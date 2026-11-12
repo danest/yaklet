@@ -1,0 +1,133 @@
+import {
+  HeadContent,
+  Link,
+  Scripts,
+  createRootRoute,
+  useLocation,
+  useRouter,
+} from "@tanstack/react-router";
+import type { ReactNode } from "react";
+import { Logo } from "#/components/Logo";
+import { Page } from "#/components/ui";
+import { getMe, signOut } from "#/server/yaklet";
+import appCss from "../styles.css?url";
+
+export const Route = createRootRoute({
+  // Every page knows who is signed in. Runs again after router.invalidate().
+  beforeLoad: async () => ({ me: await getMe() }),
+  head: () => ({
+    meta: [
+      { charSet: "utf-8" },
+      { name: "viewport", content: "width=device-width, initial-scale=1" },
+      { title: "yaklet · chat for your team" },
+      {
+        name: "description",
+        content:
+          "Simple team chat for small businesses. Open source and free to host yourself, or hosted for a flat monthly price.",
+      },
+    ],
+    links: [
+      { rel: "stylesheet", href: appCss },
+      { rel: "icon", type: "image/svg+xml", href: "/favicon.svg" },
+    ],
+  }),
+  shellComponent: Shell,
+  notFoundComponent: NotFound,
+});
+
+function Shell({ children }: { children: ReactNode }) {
+  return (
+    <html lang="en">
+      <head>
+        <HeadContent />
+      </head>
+      <body>
+        <TopBar />
+        <main>{children}</main>
+        <Scripts />
+      </body>
+    </html>
+  );
+}
+
+function TopBar() {
+  const { me } = Route.useRouteContext();
+  const router = useRouter();
+  const { pathname } = useLocation();
+  // The signed-out homepage is wider than the app pages.
+  const home = !me && pathname === "/";
+
+  async function leave() {
+    await signOut();
+    await router.invalidate();
+    await router.navigate({ to: "/signin" });
+  }
+
+  return (
+    <header className="bg-blue text-white">
+      <div
+        className={`mx-auto flex h-11 w-full items-center justify-between px-4 ${home ? "max-w-4xl" : "max-w-xl"}`}
+      >
+        <Link
+          to="/"
+          className="flex items-center gap-1.5 text-white no-underline"
+        >
+          <Logo size={22} bubble="#ffffff" horns="#1f5fbf" />
+          <span className="text-[17px] font-bold">yaklet</span>
+        </Link>
+        {home && (
+          <nav className="flex items-center gap-5 text-[13px] font-medium">
+            <a
+              href="#pricing"
+              className="hidden text-white no-underline hover:underline sm:inline"
+            >
+              Pricing
+            </a>
+            <a
+              href="#questions"
+              className="hidden text-white no-underline hover:underline sm:inline"
+            >
+              Questions
+            </a>
+            <Link
+              to="/signin"
+              className="flex min-h-11 items-center text-white no-underline hover:underline"
+            >
+              Sign in
+            </Link>
+          </nav>
+        )}
+        {me && (
+          <div className="flex items-center gap-4 text-[13px]">
+            <span className="hidden text-white/80 sm:inline">
+              {me.user.email}
+            </span>
+            <button
+              type="button"
+              onClick={leave}
+              className="min-h-11 cursor-pointer font-medium text-white underline-offset-4 hover:underline"
+            >
+              Sign out
+            </button>
+          </div>
+        )}
+      </div>
+    </header>
+  );
+}
+
+function NotFound() {
+  return (
+    <Page>
+      <div className="pt-10 text-center">
+        <h1 className="text-3xl font-bold">This page wandered off</h1>
+        <p className="mt-2 text-ink-soft">
+          It may have moved, or you may not have access to it.
+        </p>
+        <Link to="/" className="mt-6 inline-block font-semibold text-blue">
+          Back to your workspaces
+        </Link>
+      </div>
+    </Page>
+  );
+}

@@ -1,0 +1,6 @@
+# Matches the toolchain of the Zed commit that gpui is pinned to (see crates/app/Cargo.toml).
+[toolchain]
+channel = "1.98.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
+targets = ["wasm32-unknown-unknown"] # the Cloudflare Worker

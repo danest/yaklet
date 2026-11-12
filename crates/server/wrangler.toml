@@ -1,0 +1,47 @@
+name = "yaklet"
+main = "build/index.js"
+compatibility_date = "2026-09-01"
+
+[build]
+command = "cargo install -q \"worker-build@^0.9\" && worker-build --release"
+
+[vars]
+# "false": this server is one team's own. The first person to sign in creates
+#          the workspace; after that only invited people can sign in.
+# "true":  a hosted service. Anyone can sign up and create workspaces.
+HOSTED = "false"
+
+# Sign-in codes and invitations are sent by email. Until you set this up they
+# are written to the server log instead (see them with `wrangler tail`).
+# To send real email:
+#   1. wrangler email sending enable yourdomain.com
+#   2. Uncomment the lines below, using an address on that domain.
+# EMAIL_FROM = "yaklet@yourdomain.com"
+#
+# [[send_email]]
+# name = "EMAIL"
+
+# DIRECTORY: one object with accounts, sessions, workspaces, members, invites.
+# WORKSPACE: one object per workspace, with its channels, direct messages,
+#            messages and WebSockets.
+# Both keep their data in the SQLite database built into each Durable Object.
+[durable_objects]
+bindings = [
+  { name = "DIRECTORY", class_name = "Directory" },
+  { name = "WORKSPACE", class_name = "Workspace" },
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Channel"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["Directory"]
+
+# Channels moved into one object per workspace. This drops the old
+# one-object-per-channel messages, which only ever existed in development.
+[[migrations]]
+tag = "v3"
+new_sqlite_classes = ["Workspace"]
+deleted_classes = ["Channel"]

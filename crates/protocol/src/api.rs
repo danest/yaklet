@@ -1,0 +1,153 @@
+//! JSON bodies of the HTTP API.
+//!
+//! Every route except `/info` and the two under `/auth` needs an
+//! `Authorization: Bearer <token>` header. Errors are an [`ApiError`] body with
+//! a 4xx or 5xx status.
+//!
+//! | Route                                     | Request             | Response         |
+//! | ----------------------------------------- | ------------------- | ---------------- |
+//! | `GET /info`                               |                     | [`ServerInfo`]   |
+//! | `POST /auth/code`                         | [`RequestCode`]     | 204              |
+//! | `POST /auth/verify`                       | [`VerifyCode`]      | [`Session`]      |
+//! | `POST /auth/logout`                       |                     | 204              |
+//! | `GET /me`                                 |                     | [`Me`]           |
+//! | `PATCH /me`                               | [`UpdateMe`]        | [`User`]         |
+//! | `POST /workspaces`                        | [`CreateWorkspace`] | [`Workspace`]    |
+//! | `GET /workspaces/{id}/members`            |                     | `Vec<`[`Member`]`>` |
+//! | `GET /workspaces/{id}/invites`            |                     | `Vec<`[`Invite`]`>` |
+//! | `POST /workspaces/{id}/invites`           | [`CreateInvite`]    | [`Invite`]       |
+//! | `DELETE /workspaces/{id}/invites/{id}`    |                     | 204              |
+//! | `POST /invites/{id}/accept`               |                     | [`Workspace`]    |
+//! | `GET /workspaces/{id}/ws`                 | WebSocket upgrade   | chat protocol    |
+//! | `POST /workspaces/{id}/channels`          | [`CreateChannel`]   | [`Channel`]      |
+//! | `POST /workspaces/{id}/channels/{id}/members` | [`AddToChannel`] | [`Channel`]     |
+//! | `POST /workspaces/{id}/dms`               | [`OpenDirect`]      | [`Channel`]      |
+//!
+//! [`Channel`]: crate::Channel
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiError {
+    pub error: String,
+}
+
+/// What kind of server this is, so a client can adjust what it offers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerInfo {
+    /// `true` for a hosted service where anyone can sign up and create
+    /// workspaces; `false` for one team's own server.
+    pub hosted: bool,
+    /// `false` when no email sender is configured, in which case sign-in
+    /// codes are written to the server log instead.
+    pub sends_email: bool,
+    /// `false` on a self-hosted server that already has its one workspace.
+    pub can_create_workspace: bool,
+}
+
+/// Asks the server to email a sign-in code. Signing in and signing up are the
+/// same request: an unknown address becomes a new account once verified.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestCode {
+    pub email: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifyCode {
+    pub email: String,
+    pub code: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Session {
+    /// Send as `Authorization: Bearer <token>`. Shown only once.
+    pub token: String,
+    pub user: User,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct User {
+    pub id: String,
+    pub email: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateMe {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Me {
+    pub user: User,
+    pub workspaces: Vec<Workspace>,
+    /// Invitations waiting for this user to accept.
+    pub invites: Vec<Invite>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    /// Can invite people. The person who created the workspace.
+    Owner,
+    Member,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Workspace {
+    pub id: String,
+    pub name: String,
+    /// The signed-in user's role in this workspace.
+    pub role: Role,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateWorkspace {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Member {
+    pub user_id: String,
+    pub email: String,
+    pub name: String,
+    pub role: Role,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateInvite {
+    pub email: String,
+}
+
+/// An invitation for one email address to join one workspace. Whoever signs in
+/// with that address can accept it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Invite {
+    pub id: String,
+    pub email: String,
+    pub workspace_id: String,
+    pub workspace_name: String,
+    /// Display name of the person who sent the invitation.
+    pub invited_by: String,
+}
+
+/// Creates a channel. The person creating it is its first member.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateChannel {
+    /// Tidied by [`crate::channel_name`] before it is saved.
+    pub name: String,
+    /// `true` for a channel only the people added to it can see.
+    pub private: bool,
+}
+
+/// Adds someone to a private channel. Anyone already in it can do this.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddToChannel {
+    pub user_id: String,
+}
+
+/// Opens the direct message with someone, starting it if needed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenDirect {
+    pub user_id: String,
+}

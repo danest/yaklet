@@ -1,0 +1,23 @@
+[package]
+name = "yaklet"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+yaklet-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# gpui is not published in a current form on crates.io, so it is pinned to a Zed commit.
+gpui = { git = "https://github.com/zed-industries/zed", rev = "78f5d7446c55f6c1aa9b66e8111f6b3f4625ebb0" }
+# `runtime_shaders` compiles the Metal shaders at startup, so building on macOS
+# needs only the Xcode command line tools, not the separate Metal Toolchain.
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "78f5d7446c55f6c1aa9b66e8111f6b3f4625ebb0", features = ["font-kit", "runtime_shaders"] }
+unicode-segmentation = "1.10"
+async-channel = "2"
+dirs = "6"
+ureq = { version = "2", features = ["json"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+futures-util = "0.3"
+tokio = { version = "1", features = ["rt", "net", "time", "macros"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
