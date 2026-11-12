@@ -6,6 +6,9 @@ mod session;
 mod text_input;
 mod theme;
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gpui::{
     App, Bounds, Context, Entity, Focusable, FontWeight, KeyBinding, Window, WindowBounds,
     WindowOptions, actions, div, prelude::*, px, relative, rgb, size,
@@ -44,6 +47,8 @@ struct Shell {
     email_input: Entity<TextInput>,
     code_input: Entity<TextInput>,
     name_input: Entity<TextInput>,
+    /// See [`title_bar`].
+    moving: Rc<Cell<bool>>,
 }
 
 impl Shell {
@@ -75,6 +80,7 @@ impl Shell {
             screen: Screen::Email,
             busy: false,
             problem: None,
+            moving: Rc::default(),
             email: String::new(),
             token,
             me: None,
@@ -404,15 +410,7 @@ impl Render for Shell {
             .text_size(px(14.))
             .line_height(relative(LEADING))
             .child(
-                div()
-                    .h(px(38.))
-                    .flex_none()
-                    .px_5()
-                    .flex()
-                    .items_center()
-                    .bg(rgb(BLUE))
-                    .text_color(rgb(PAPER))
-                    .text_size(px(14.))
+                title_bar(&self.moving)
                     .font_weight(FontWeight::BOLD)
                     .child("yaklet"),
             )
@@ -470,9 +468,12 @@ fn main() {
                     focus: true,
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(size(px(420.), px(360.))),
+                    // Our blue bar is the title bar: macOS draws only the
+                    // window buttons, on top of it.
                     titlebar: Some(gpui::TitlebarOptions {
                         title: Some("yaklet".into()),
-                        ..Default::default()
+                        appears_transparent: true,
+                        traffic_light_position: Some(traffic_lights()),
                     }),
                     ..Default::default()
                 },

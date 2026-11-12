@@ -1,10 +1,12 @@
 //! Colors and the few shared controls. Matches the web app.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    Div, FontFeatures, FontWeight, SharedString, Stateful, Svg, div, prelude::*, px, relative, rgb,
-    svg,
+    Div, FontFeatures, FontWeight, MouseButton, Pixels, Point, SharedString, Stateful, Svg,
+    WindowControlArea, div, point, prelude::*, px, relative, rgb, svg,
 };
 
 pub const GROUND: u32 = 0xeef2f7;
@@ -21,6 +23,16 @@ pub const BLUE_WASH: u32 = 0xe4eefc;
 pub const SIDEBAR: u32 = 0xeef2f7;
 pub const SIDEBAR_HOVER: u32 = 0xe2e8f1;
 pub const SIDEBAR_PRESSED: u32 = 0xd8e0ec;
+
+/// Height of the blue bar along the top, which is also the window's title bar.
+pub const TITLE_BAR_HEIGHT: f32 = 38.;
+/// Where macOS draws the close, minimize and zoom buttons: vertically centred
+/// in the title bar (the buttons are 14px tall).
+pub fn traffic_lights() -> Point<Pixels> {
+    point(px(12.), px((TITLE_BAR_HEIGHT - 14.) / 2.))
+}
+/// Room to leave on the left of the title bar for those buttons.
+const TRAFFIC_LIGHTS_WIDTH: f32 = 84.;
 
 /// Body leading. gpui defaults to 1.618, which is far too loose for UI text.
 pub const LEADING: f32 = 1.43;
@@ -115,4 +127,43 @@ pub fn icon(name: &'static str, size: f32) -> Svg {
         .path(SharedString::from(format!("icons/{name}.svg")))
         .size(px(size))
         .flex_none()
+}
+
+/// The blue bar along the top of the window. It stands in for the macOS title
+/// bar, so it moves the window when dragged and zooms it on a double-click,
+/// and leaves room on the left for the window buttons.
+///
+/// `moving` remembers a press until the pointer moves, as Zed's title bar
+/// does, so that clicks and double-clicks still reach the bar.
+pub fn title_bar(moving: &Rc<Cell<bool>>) -> Stateful<Div> {
+    let (press, release, outside, drag) = (
+        moving.clone(),
+        moving.clone(),
+        moving.clone(),
+        moving.clone(),
+    );
+    div()
+        .id("title-bar")
+        .window_control_area(WindowControlArea::Drag)
+        .h(px(TITLE_BAR_HEIGHT))
+        .flex_none()
+        .pl(px(TRAFFIC_LIGHTS_WIDTH))
+        .pr(px(16.))
+        .flex()
+        .items_center()
+        .bg(rgb(BLUE))
+        .text_color(rgb(PAPER))
+        .on_mouse_down(MouseButton::Left, move |_, _, _| press.set(true))
+        .on_mouse_up(MouseButton::Left, move |_, _, _| release.set(false))
+        .on_mouse_down_out(move |_, _, _| outside.set(false))
+        .on_mouse_move(move |_, window, _| {
+            if drag.replace(false) {
+                window.start_window_move();
+            }
+        })
+        .on_click(|event, window, _| {
+            if event.click_count() == 2 {
+                window.titlebar_double_click();
+            }
+        })
 }

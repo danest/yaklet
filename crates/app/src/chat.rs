@@ -1,13 +1,15 @@
 //! The workspace screen: a sidebar of channels and direct messages, and the
 //! open channel's messages with the box to write in.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use chrono::{DateTime, Datelike, Local, TimeZone};
 use gpui::{
     AnyElement, Context, Div, ElementId, Entity, EventEmitter, Focusable, FontWeight,
-    ListAlignment, ListState, SharedString, Stateful, Window, div, list, prelude::*, px, relative,
-    rgb, rgba,
+    ListAlignment, ListState, MouseButton, SharedString, Stateful, Window, div, list, prelude::*,
+    px, relative, rgb, rgba,
 };
 use yaklet_protocol::{Channel, ChannelKind, ClientMsg, Message, ServerMsg, channel_name};
 
@@ -58,6 +60,8 @@ pub struct Chat {
     new_channel_private: bool,
     busy: bool,
     problem: Option<String>,
+    /// See [`title_bar`].
+    moving: Rc<Cell<bool>>,
 }
 
 impl Chat {
@@ -116,6 +120,7 @@ impl Chat {
             new_channel_private: false,
             busy: false,
             problem: None,
+            moving: Rc::default(),
         }
     }
 
@@ -1039,15 +1044,8 @@ impl Render for Chat {
             .text_size(px(14.))
             .line_height(relative(LEADING))
             .child(
-                div()
-                    .h(px(38.))
-                    .flex_none()
-                    .px(px(16.))
-                    .flex()
-                    .items_center()
+                title_bar(&self.moving)
                     .justify_between()
-                    .bg(rgb(BLUE))
-                    .text_color(rgb(PAPER))
                     .child(
                         div()
                             .font_weight(FontWeight::BOLD)
@@ -1076,6 +1074,11 @@ impl Render for Chat {
                             .child(
                                 div()
                                     .id("sign-out")
+                                    // A press here is a click, not the start of
+                                    // dragging the window.
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
                                     .cursor_pointer()
                                     .hover(|style| style.text_color(rgb(ON_BLUE_SOFT)))
                                     .on_click(cx.listener(|_, _, _, cx| cx.emit(SignOut)))
