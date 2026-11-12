@@ -451,6 +451,8 @@ fn main() {
     gpui_platform::application()
         .with_assets(assets::Assets)
         .run(move |cx: &mut App| {
+            #[cfg(target_os = "macos")]
+            set_dock_icon();
             TextInput::bind_keys(cx);
             cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
             cx.on_action(|_: &Quit, cx| cx.quit());
@@ -482,4 +484,24 @@ fn main() {
             .expect("open window");
             cx.activate(true);
         });
+}
+
+/// Shows yaklet's icon in the Dock. A bundled yaklet.app (see
+/// `bundle-macos.sh`) gets it from its Info.plist; this covers `cargo run`,
+/// which starts a bare binary that would otherwise get a generic icon.
+#[cfg(target_os = "macos")]
+fn set_dock_icon() {
+    use objc2::{AnyThread, MainThreadMarker};
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::NSData;
+
+    let Some(main_thread) = MainThreadMarker::new() else {
+        return;
+    };
+    let data = NSData::with_bytes(include_bytes!("../assets/yaklet.icns"));
+    let Some(icon) = NSImage::initWithData(NSImage::alloc(), &data) else {
+        return;
+    };
+    // SAFETY: on the main thread, with an image that lives as long as needed.
+    unsafe { NSApplication::sharedApplication(main_thread).setApplicationIconImage(Some(&icon)) };
 }

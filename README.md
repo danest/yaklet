@@ -65,6 +65,16 @@ remembers the session in a file only you can read
 `YAKLET_SERVER` (default `http://localhost:8787`) points the app at another
 server, for example `YAKLET_SERVER=https://yaklet.example.workers.dev cargo run`.
 
+### A double-clickable Mac app
+
+```sh
+crates/app/bundle-macos.sh
+```
+
+builds `target/release/yaklet.app` with its icon. The icon's source is
+`crates/app/assets/icon.svg`; after changing it, rebuild `yaklet.icns` with
+`crates/app/assets/make-icon.sh` (needs `cargo install resvg`).
+
 ## Deploy to Cloudflare
 
 Deploy the API first, then the web app, which reaches the API through a

@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <!-- yaklet app icon. macOS icon grid: an 824px rounded square inset 100px,
+       with the soft drop shadow macOS icons carry. -->
+  <defs>
+    <linearGradient id="body" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3f82e8"/>
+      <stop offset="1" stop-color="#1a4fb0"/>
+    </linearGradient>
+    <linearGradient id="sheen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.16"/>
+      <stop offset="0.5" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="shadow" x="-10%" y="-10%" width="120%" height="125%">
+      <feDropShadow dx="0" dy="12" stdDeviation="14" flood-color="#0b1f45" flood-opacity="0.32"/>
+    </filter>
+    <filter id="lift" x="-20%" y="-20%" width="140%" height="150%">
+      <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#0b2a66" flood-opacity="0.28"/>
+    </filter>
+  </defs>
+
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#body)" filter="url(#shadow)"/>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#sheen)"/>
+
+  <!-- The mark: a speech bubble with a yak's horns. -->
+  <g filter="url(#lift)" fill="#ffffff">
+    <!-- horns: sweep out from the head, then curve up to a point -->
+    <path d="M330 470 C 222 462 168 384 204 246 C 222 330 272 378 404 394 Z" stroke="#ffffff" stroke-width="8" stroke-linejoin="round"/>
+    <path d="M694 470 C 802 462 856 384 820 246 C 802 330 752 378 620 394 Z" stroke="#ffffff" stroke-width="8" stroke-linejoin="round"/>
+    <!-- bubble with its tail -->
+    <rect x="252" y="380" width="520" height="360" rx="150"/>
+    <path d="M340 690 L 300 812 L 450 718 Z" stroke="#ffffff" stroke-width="12" stroke-linejoin="round"/>
+  </g>
+  <!-- someone is typing -->
+  <g fill="#2560c4">
+    <circle cx="414" cy="560" r="34"/>
+    <circle cx="512" cy="560" r="34"/>
+    <circle cx="610" cy="560" r="34"/>
+  </g>
+</svg>

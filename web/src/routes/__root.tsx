@@ -29,6 +29,8 @@ export const Route = createRootRoute({
     links: [
       { rel: "stylesheet", href: appCss },
       { rel: "icon", type: "image/svg+xml", href: "/favicon.svg" },
+      // iPhones and iPads use this when someone adds yaklet to their home screen.
+      { rel: "apple-touch-icon", href: "/apple-touch-icon.png" },
     ],
   }),
   shellComponent: Shell,
@@ -72,7 +74,7 @@ function TopBar() {
           to="/"
           className="flex items-center gap-1.5 text-white no-underline"
         >
-          <Logo size={22} bubble="#ffffff" horns="#1f5fbf" />
+          <Logo height={20} color="#ffffff" dots="#1f5fbf" />
           <span className="text-[17px] font-bold">yaklet</span>
         </Link>
         {home && (
