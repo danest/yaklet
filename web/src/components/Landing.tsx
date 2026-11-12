@@ -1,6 +1,8 @@
 import { Link } from "@tanstack/react-router";
 import type { ReactNode } from "react";
 
+import { Avatar } from "#/components/Avatar";
+
 /** Set this to the public source repository to show "View the source" links. */
 const REPO_URL = "";
 
@@ -91,25 +93,21 @@ function ChatPreview() {
   const messages = [
     {
       who: "Maya",
-      tint: "bg-blue-wash text-blue-deep",
       time: "9:02 AM",
       lines: ["Morning! The Hendricks order shipped last night."],
     },
     {
       who: "Jon",
-      tint: "bg-mint-wash text-mint",
       time: "9:04 AM",
       lines: ["Nice. I’ll let them know.", "Invoice goes out today too."],
     },
     {
       who: "Priya",
-      tint: "bg-coral-wash text-coral",
       time: "9:10 AM",
       lines: ["Can someone cover the front desk at 2? Dentist."],
     },
     {
       who: "Maya",
-      tint: "bg-blue-wash text-blue-deep",
       time: "9:11 AM",
       lines: ["Got you covered."],
     },
@@ -126,11 +124,7 @@ function ChatPreview() {
       <div className="space-y-2.5 px-3.5 py-3">
         {messages.map((message, index) => (
           <div key={index} className="flex gap-2.5">
-            <span
-              className={`grid size-7 shrink-0 place-items-center rounded-full text-xs font-bold ${message.tint}`}
-            >
-              {message.who.charAt(0)}
-            </span>
+            <Avatar id={message.who.toLowerCase()} size={28} />
             <div className="min-w-0">
               <div>
                 <span className="font-semibold">{message.who}</span>{" "}

@@ -25,6 +25,26 @@ struct Identity {
     name: String,
 }
 
+/// Channels the directory asks a development workspace to start with.
+#[derive(Serialize, Deserialize)]
+struct DevSeed {
+    private_channels: Vec<SeedChannel>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SeedChannel {
+    name: String,
+    member_ids: Vec<String>,
+}
+
+/// Whether this server runs under `wrangler dev` with `DEV_TOOLS=true`, as
+/// `script/dev` starts it. Turns on signing in without a code and logging
+/// every socket message.
+fn dev_tools(env: &Env) -> bool {
+    env.var("DEV_TOOLS")
+        .is_ok_and(|value| value.to_string() == "true")
+}
+
 #[event(fetch, respond_with_errors)]
 async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     let path = req.path();

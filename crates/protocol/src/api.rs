@@ -22,6 +22,7 @@
 //! | `POST /workspaces/{id}/channels`          | [`CreateChannel`]   | [`Channel`]      |
 //! | `POST /workspaces/{id}/channels/{id}/members` | [`AddToChannel`] | [`Channel`]     |
 //! | `POST /workspaces/{id}/dms`               | [`OpenDirect`]      | [`Channel`]      |
+//! | `POST /dev/sign-in` (development only)    | [`DevSignIn`]       | [`Session`]      |
 //!
 //! [`Channel`]: crate::Channel
 
@@ -43,6 +44,21 @@ pub struct ServerInfo {
     pub sends_email: bool,
     /// `false` on a self-hosted server that already has its one workspace.
     pub can_create_workspace: bool,
+    /// `true` only on a development server (`script/dev`), which lets anyone
+    /// sign in as one of the [`DEV_PEOPLE`] without a code.
+    #[serde(default)]
+    pub dev: bool,
+}
+
+/// The made-up people a development server lets you sign in as. They share
+/// a workspace called "Dev Team". Ana and Bob also share a private #managers
+/// channel that Cara can't see.
+pub const DEV_PEOPLE: [&str; 3] = ["Ana", "Bob", "Cara"];
+
+/// Signs in as one of the [`DEV_PEOPLE`]. Development servers only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DevSignIn {
+    pub name: String,
 }
 
 /// Asks the server to email a sign-in code. Signing in and signing up are the

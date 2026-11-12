@@ -11,6 +11,8 @@ use tokio_tungstenite::tungstenite::Message as Frame;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use yaklet_protocol::{ClientMsg, ServerMsg};
 
+use crate::devtools::Logger;
+
 const RECONNECT_DELAY: Duration = Duration::from_secs(2);
 
 pub enum NetEvent {
@@ -25,8 +27,8 @@ pub struct Connection {
 }
 
 /// Connects to `url` in the background, signing in with `token`, and
-/// reconnects whenever the link drops.
-pub fn connect(url: String, token: String) -> Connection {
+/// reconnects whenever the link drops. `log` hears about every message.
+pub fn connect(url: String, token: String, log: Option<Logger>) -> Connection {
     let (outgoing, outgoing_rx) = async_channel::unbounded();
     let (events_tx, events) = async_channel::unbounded();
 
@@ -39,7 +41,13 @@ pub fn connect(url: String, token: String) -> Connection {
                 .expect("build tokio runtime");
             runtime.block_on(async move {
                 loop {
-                    let _ = session(&url, &token, &outgoing_rx, &events_tx).await;
+                    let result = session(&url, &token, &outgoing_rx, &events_tx, &log).await;
+                    if let Some(log) = &log {
+                        match result {
+                            Ok(()) => log.link("socket closed", true),
+                            Err(error) => log.link(format!("socket dropped: {error}"), true),
+                        }
+                    }
                     // The UI is gone once nobody listens for events.
                     if events_tx.send(NetEvent::Disconnected).await.is_err() {
                         return;
@@ -59,6 +67,7 @@ async fn session(
     token: &str,
     outgoing: &Receiver<ClientMsg>,
     events: &Sender<NetEvent>,
+    log: &Option<Logger>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut request = url.into_client_request()?;
     request
@@ -66,12 +75,18 @@ async fn session(
         .insert("Authorization", format!("Bearer {token}").parse()?);
     let (socket, _) = tokio_tungstenite::connect_async(request).await?;
     let (mut write, mut read) = socket.split();
+    if let Some(log) = log {
+        log.link(format!("socket connected to {url}"), false);
+    }
     events.send(NetEvent::Connected).await?;
 
     loop {
         tokio::select! {
             frame = read.next() => match frame {
                 Some(Ok(Frame::Text(text))) => {
+                    if let Some(log) = log {
+                        log.received(&text);
+                    }
                     if let Ok(msg) = serde_json::from_str(&text) {
                         events.send(NetEvent::Server(msg)).await?;
                     }
@@ -81,7 +96,11 @@ async fn session(
                 Some(Err(error)) => return Err(error.into()),
             },
             msg = outgoing.recv() => {
-                write.send(Frame::text(msg?.to_json())).await?;
+                let msg = msg?;
+                if let Some(log) = log {
+                    log.sent(&msg);
+                }
+                write.send(Frame::text(msg.to_json())).await?;
             }
         }
     }

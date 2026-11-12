@@ -12,8 +12,8 @@ use yaklet_protocol::{
     Channel, ChannelKind, ClientMsg, MAX_BODY_CHARS, Message, Person, ServerMsg, channel_name,
 };
 
-use crate::Identity;
 use crate::http::*;
+use crate::{DevSeed, Identity, dev_tools};
 
 /// How many recent messages a channel's history holds.
 const HISTORY_LIMIT: i64 = 100;
@@ -94,13 +94,19 @@ struct IdRow {
 pub struct Workspace {
     state: State,
     sql: SqlStorage,
+    /// Log every socket message, on a development server.
+    trace: bool,
 }
 
 impl DurableObject for Workspace {
-    fn new(state: State, _env: Env) -> Self {
+    fn new(state: State, env: Env) -> Self {
         let sql = state.storage().sql();
         sql.exec(SCHEMA, None).expect("create workspace tables");
-        let workspace = Self { state, sql };
+        let workspace = Self {
+            state,
+            sql,
+            trace: dev_tools(&env),
+        };
         if workspace.ensure_general().is_err() {
             console_error!("could not create #general");
         }
@@ -121,6 +127,9 @@ impl DurableObject for Workspace {
         let Some(sender) = ws.deserialize_attachment::<Identity>()? else {
             return Ok(());
         };
+        if self.trace {
+            console_log!("socket ⇡ from {}: {text}", sender.name);
+        }
         let result = match serde_json::from_str(&text) {
             Ok(ClientMsg::Send { channel_id, body }) => {
                 self.post(&sender.user_id, &channel_id, &body)
@@ -152,11 +161,20 @@ impl Workspace {
         let path = req.path();
         let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
 
-        // The directory, when someone joins the workspace or is renamed.
-        if let ["internal", "person"] = segments.as_slice() {
-            let person: Person = body(&mut req).await?;
-            self.remember(&person)?;
-            return no_content();
+        // The directory, when someone joins the workspace or is renamed, and
+        // when it sets up the development workspace.
+        match segments.as_slice() {
+            ["internal", "person"] => {
+                let person: Person = body(&mut req).await?;
+                self.remember(&person)?;
+                return no_content();
+            }
+            ["internal", "dev-seed"] => {
+                let seed: DevSeed = body(&mut req).await?;
+                self.seed(seed)?;
+                return no_content();
+            }
+            _ => {}
         }
 
         // Every other route comes through the Worker, which has checked who
@@ -290,6 +308,29 @@ impl Workspace {
         let channel = self.channel(&id)?;
         self.send_to_channel(&channel, &ServerMsg::Channel(channel.clone()).to_json());
         json(&channel)
+    }
+
+    /// Adds the development workspace's private channels, unless a channel by
+    /// that name is already there.
+    fn seed(&self, seed: DevSeed) -> Api<()> {
+        for wanted in seed.private_channels {
+            let taken = self.count(
+                "SELECT COUNT(*) AS n FROM channels WHERE kind != 'direct' AND name = ?",
+                vec![wanted.name.clone().into()],
+            )?;
+            if taken > 0 {
+                continue;
+            }
+            let id = random_hex(8)?;
+            let creator = wanted.member_ids.first().map_or("", String::as_str);
+            self.insert_channel(&id, ChannelKind::Private, &wanted.name, None, creator)?;
+            for user_id in &wanted.member_ids {
+                self.add_member(&id, user_id)?;
+            }
+            let channel = self.channel(&id)?;
+            self.send_to_channel(&channel, &ServerMsg::Channel(channel.clone()).to_json());
+        }
+        Ok(())
     }
 
     /// Every workspace starts with a public #general.
@@ -450,6 +491,14 @@ impl Workspace {
                 .flat_map(|user_id| self.state.get_websockets_with_tag(user_id))
                 .collect(),
         };
+        if self.trace {
+            let names: Vec<String> = sockets
+                .iter()
+                .filter_map(|socket| socket.deserialize_attachment::<Identity>().ok().flatten())
+                .map(|identity| identity.name)
+                .collect();
+            console_log!("socket ⇣ to [{}]: {frame}", names.join(", "));
+        }
         for socket in sockets {
             // A socket that is mid-close fails to send; the others still should.
             let _ = socket.send_with_str(frame);

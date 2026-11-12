@@ -1,0 +1,574 @@
+//! Tools for working on yaklet itself, in development builds only.
+//!
+//! Every HTTP request and socket message a window makes is printed to the
+//! terminal, tagged with who the window is signed in as, and listed in the
+//! window's network panel (⌥⌘I).
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_channel::{Receiver, Sender};
+use chrono::{DateTime, Local};
+use gpui::{
+    AnyElement, Context, FontWeight, ListAlignment, ListState, SharedString, Window, div, list,
+    prelude::*, px, relative, rgb,
+};
+use serde_json::Value;
+use yaklet_protocol::{ClientMsg, ServerMsg};
+
+use crate::ToggleNetwork;
+use crate::theme::*;
+
+/// Whether this build has the developer tools.
+pub const ENABLED: bool = cfg!(debug_assertions);
+
+/// The most entries a panel keeps. Past this, the oldest fifth is dropped.
+const KEEP: usize = 2000;
+const PANEL_HEIGHT: f32 = 260.;
+const MONO: &str = "Menlo";
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Kind {
+    /// An HTTP request and its response.
+    Http,
+    /// A message this window sent over its socket.
+    Sent,
+    /// A message the server sent this window.
+    Received,
+    /// The socket connecting or dropping.
+    Link,
+}
+
+impl Kind {
+    fn glyph(self) -> &'static str {
+        match self {
+            Kind::Http => "→",
+            Kind::Sent => "↑",
+            Kind::Received => "↓",
+            Kind::Link => "•",
+        }
+    }
+}
+
+pub struct Entry {
+    at: DateTime<Local>,
+    kind: Kind,
+    summary: String,
+    /// The HTTP status, or "failed" when there was no response.
+    status: Option<String>,
+    failed: bool,
+    took: Option<Duration>,
+    request: Option<String>,
+    response: Option<String>,
+}
+
+/// Where the API client and the socket report what they do. Cheap to clone,
+/// and safe to use from any thread.
+#[derive(Clone)]
+pub struct Logger {
+    entries: Sender<Entry>,
+    /// Who the window is signed in as, so the terminal can tell windows apart.
+    who: Arc<Mutex<String>>,
+}
+
+impl Logger {
+    pub fn new() -> (Self, Receiver<Entry>) {
+        let (entries, received) = async_channel::unbounded();
+        let logger = Self {
+            entries,
+            who: Arc::new(Mutex::new("-".to_string())),
+        };
+        (logger, received)
+    }
+
+    pub fn set_who(&self, who: &str) {
+        if let Ok(mut current) = self.who.lock() {
+            *current = if who.is_empty() { "-" } else { who }.to_string();
+        }
+    }
+
+    pub fn http(
+        &self,
+        method: &str,
+        path: &str,
+        status: Option<u16>,
+        took: Duration,
+        request: Option<&Value>,
+        response: &str,
+    ) {
+        let failed = status.is_none_or(|status| status >= 400);
+        self.record(Entry {
+            at: Local::now(),
+            kind: Kind::Http,
+            summary: format!("{method} {path}"),
+            status: Some(status.map_or("failed".to_string(), |status| status.to_string())),
+            failed,
+            took: Some(took),
+            request: request.map(|body| pretty(body.clone())),
+            response: (!response.is_empty()).then(|| match serde_json::from_str(response) {
+                Ok(body) => pretty(body),
+                Err(_) => response.to_string(),
+            }),
+        });
+    }
+
+    pub fn sent(&self, msg: &ClientMsg) {
+        let summary = match msg {
+            ClientMsg::Send { body, .. } => format!("send {}", quote(body)),
+            ClientMsg::LoadHistory { .. } => "load history".to_string(),
+        };
+        self.record(Entry {
+            at: Local::now(),
+            kind: Kind::Sent,
+            summary,
+            status: None,
+            failed: false,
+            took: None,
+            request: serde_json::to_value(msg).ok().map(pretty),
+            response: None,
+        });
+    }
+
+    pub fn received(&self, text: &str) {
+        let summary = match serde_json::from_str::<ServerMsg>(text) {
+            Ok(ServerMsg::Hello {
+                channels, people, ..
+            }) => format!(
+                "hello · {} channels · {} people",
+                channels.len(),
+                people.len()
+            ),
+            Ok(ServerMsg::History { messages, .. }) => {
+                format!("history · {} messages", messages.len())
+            }
+            Ok(ServerMsg::Message(message)) => {
+                format!("message from {} {}", message.author, quote(&message.body))
+            }
+            Ok(ServerMsg::Channel(channel)) if channel.name.is_empty() => {
+                "channel · direct message".to_string()
+            }
+            Ok(ServerMsg::Channel(channel)) => format!("channel #{}", channel.name),
+            Ok(ServerMsg::Person(person)) => format!("person {}", person.name),
+            Err(_) => "a message this app doesn't understand".to_string(),
+        };
+        self.record(Entry {
+            at: Local::now(),
+            kind: Kind::Received,
+            summary,
+            status: None,
+            failed: false,
+            took: None,
+            request: None,
+            response: Some(match serde_json::from_str(text) {
+                Ok(body) => pretty(body),
+                Err(_) => text.to_string(),
+            }),
+        });
+    }
+
+    /// The socket connected, or dropped (`failed`).
+    pub fn link(&self, summary: impl Into<String>, failed: bool) {
+        self.record(Entry {
+            at: Local::now(),
+            kind: Kind::Link,
+            summary: summary.into(),
+            status: None,
+            failed,
+            took: None,
+            request: None,
+            response: None,
+        });
+    }
+
+    fn record(&self, entry: Entry) {
+        let who = self
+            .who
+            .lock()
+            .map(|who| who.clone())
+            .unwrap_or_default();
+        let status = entry.status.as_deref().unwrap_or("");
+        let took = entry.took.map(milliseconds).unwrap_or_default();
+        eprintln!(
+            "{} {who:<6} {} {:<44} {status:>6} {took:>6}",
+            entry.at.format("%H:%M:%S%.3f"),
+            entry.kind.glyph(),
+            entry.summary,
+        );
+        // The window may be gone; nothing else needs the entry then.
+        let _ = self.entries.try_send(entry);
+    }
+}
+
+/// JSON laid out for reading, with secrets hidden.
+fn pretty(mut body: Value) -> String {
+    redact(&mut body);
+    serde_json::to_string_pretty(&body).unwrap_or_default()
+}
+
+/// Hides session tokens and sign-in codes, so the log is safe to share.
+fn redact(value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            for (key, field) in fields.iter_mut() {
+                if key == "token" || key == "code" {
+                    *field = Value::String("•••".to_string());
+                } else {
+                    redact(field);
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(redact),
+        _ => {}
+    }
+}
+
+/// `text` in quotes, cut short to fit on one line.
+fn quote(text: &str) -> String {
+    const LONGEST: usize = 40;
+    let line = text.replace('\n', " ");
+    if line.chars().count() > LONGEST {
+        format!("“{}…”", line.chars().take(LONGEST).collect::<String>())
+    } else {
+        format!("“{line}”")
+    }
+}
+
+fn milliseconds(took: Duration) -> String {
+    format!("{}ms", took.as_millis())
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Filter {
+    All,
+    Http,
+    Socket,
+}
+
+impl Filter {
+    fn allows(self, kind: Kind) -> bool {
+        match self {
+            Filter::All => true,
+            Filter::Http => kind == Kind::Http,
+            Filter::Socket => kind != Kind::Http,
+        }
+    }
+}
+
+/// The list of everything one window sent and received, along the bottom of
+/// the window. Click an entry to see its full body.
+pub struct NetworkPanel {
+    entries: Vec<Entry>,
+    /// Indexes into `entries` of the ones the filter lets through.
+    shown: Vec<usize>,
+    filter: Filter,
+    /// An index into `entries`.
+    selected: Option<usize>,
+    list: ListState,
+}
+
+impl NetworkPanel {
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            shown: Vec::new(),
+            filter: Filter::All,
+            selected: None,
+            list: ListState::new(0, ListAlignment::Bottom, px(400.)),
+        }
+    }
+
+    pub fn push(&mut self, entry: Entry, cx: &mut Context<Self>) {
+        if self.entries.len() >= KEEP {
+            let dropped = KEEP / 5;
+            self.entries.drain(..dropped);
+            self.selected = self.selected.and_then(|ix| ix.checked_sub(dropped));
+            self.refilter();
+        }
+        let allowed = self.filter.allows(entry.kind);
+        self.entries.push(entry);
+        if allowed {
+            let end = self.shown.len();
+            self.shown.push(self.entries.len() - 1);
+            self.list.splice(end..end, 1);
+        }
+        cx.notify();
+    }
+
+    fn refilter(&mut self) {
+        self.shown = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| self.filter.allows(entry.kind))
+            .map(|(ix, _)| ix)
+            .collect();
+        self.list.reset(self.shown.len());
+    }
+
+    fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
+        self.filter = filter;
+        if let Some(selected) = self.selected
+            && !filter.allows(self.entries[selected].kind)
+        {
+            self.selected = None;
+        }
+        self.refilter();
+        cx.notify();
+    }
+
+    fn clear(&mut self, cx: &mut Context<Self>) {
+        self.entries.clear();
+        self.selected = None;
+        self.refilter();
+        cx.notify();
+    }
+
+    fn filter_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        filter: Filter,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let on = self.filter == filter;
+        div()
+            .id(id)
+            .px(px(7.))
+            .h(px(20.))
+            .flex()
+            .items_center()
+            .rounded(px(5.))
+            .cursor_pointer()
+            .map(|button| {
+                if on {
+                    button
+                        .bg(rgb(SIDEBAR_PRESSED))
+                        .text_color(rgb(INK))
+                        .font_weight(FontWeight::SEMIBOLD)
+                } else {
+                    button
+                        .text_color(rgb(INK_SOFT))
+                        .hover(|style| style.bg(rgb(SIDEBAR_HOVER)))
+                }
+            })
+            .on_click(cx.listener(move |panel, _, _, cx| panel.set_filter(filter, cx)))
+            .child(label)
+    }
+
+    fn render_row(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let Some(&entry_ix) = self.shown.get(ix) else {
+            return div().into_any_element();
+        };
+        let entry = &self.entries[entry_ix];
+        let selected = self.selected == Some(entry_ix);
+        let soft = |text: String| div().flex_none().text_color(rgb(INK_SOFT)).child(text);
+
+        div()
+            .id(("network-row", entry_ix))
+            .h(px(22.))
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .cursor_pointer()
+            .map(|row| {
+                if selected {
+                    row.bg(rgb(BLUE_WASH))
+                } else {
+                    row.hover(|style| style.bg(rgb(BLUE_TINT)))
+                }
+            })
+            .on_click(cx.listener(move |panel, _, _, cx| {
+                panel.selected = (panel.selected != Some(entry_ix)).then_some(entry_ix);
+                cx.notify();
+            }))
+            .child(soft(entry.at.format("%H:%M:%S%.3f").to_string()))
+            .child(
+                div()
+                    .w(px(12.))
+                    .flex_none()
+                    .text_color(if entry.kind == Kind::Http {
+                        rgb(INK_SOFT)
+                    } else {
+                        rgb(BLUE)
+                    })
+                    .child(entry.kind.glyph()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(if entry.failed { rgb(CORAL) } else { rgb(INK) })
+                    .child(entry.summary.clone()),
+            )
+            .when_some(entry.status.clone(), |row, status| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .text_color(if entry.failed {
+                            rgb(CORAL)
+                        } else {
+                            rgb(INK_SOFT)
+                        })
+                        .child(status),
+                )
+            })
+            .when_some(entry.took, |row, took| {
+                row.child(soft(milliseconds(took)).w(px(52.)).flex().justify_end())
+            })
+            .into_any_element()
+    }
+
+    fn render_detail(&self, entry: &Entry) -> impl IntoElement {
+        let mut facts = vec![entry.at.format("%H:%M:%S%.3f").to_string()];
+        facts.extend(entry.status.clone());
+        facts.extend(entry.took.map(milliseconds));
+        let (first, second) = match entry.kind {
+            Kind::Http => ("Request", "Response"),
+            Kind::Sent | Kind::Received | Kind::Link => ("Message", "Message"),
+        };
+        let section = |title: &'static str, body: &Option<String>| {
+            body.clone().map(|body| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(INK_SOFT))
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .font_family(SharedString::from(MONO))
+                            .text_size(px(11.5))
+                            .child(body),
+                    )
+            })
+        };
+
+        div()
+            .id("network-detail")
+            .w(relative(0.45))
+            .flex_none()
+            .h_full()
+            .overflow_y_scroll()
+            .border_l_1()
+            .border_color(rgb(LINE))
+            .p(px(10.))
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if entry.failed { rgb(CORAL) } else { rgb(INK) })
+                            .child(entry.summary.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_color(rgb(INK_SOFT))
+                            .child(facts.join(" · ")),
+                    ),
+            )
+            .children(section(first, &entry.request))
+            .children(section(second, &entry.response))
+    }
+}
+
+impl Render for NetworkPanel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let count = self.shown.len();
+        let header = div()
+            .h(px(30.))
+            .flex_none()
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .bg(rgb(SIDEBAR))
+            .border_b_1()
+            .border_color(rgb(LINE))
+            .child(
+                div()
+                    .mr(px(8.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(INK))
+                    .child("Network"),
+            )
+            .child(self.filter_button("filter-all", "All", Filter::All, cx))
+            .child(self.filter_button("filter-http", "HTTP", Filter::Http, cx))
+            .child(self.filter_button("filter-socket", "Socket", Filter::Socket, cx))
+            .child(div().flex_1())
+            .child(
+                div()
+                    .mr(px(8.))
+                    .text_color(rgb(INK_SOFT))
+                    .child(if count == 1 {
+                        "1 event".to_string()
+                    } else {
+                        format!("{count} events")
+                    }),
+            )
+            .child(
+                link_button("network-clear", "Clear")
+                    .mr(px(8.))
+                    .on_click(cx.listener(|panel, _, _, cx| panel.clear(cx))),
+            )
+            .child(
+                link_button("network-close", "Close")
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleNetwork), cx)),
+            );
+
+        let rows = if self.shown.is_empty() {
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(rgb(INK_SOFT))
+                .child("Nothing yet. Requests and socket messages show up here.")
+                .into_any_element()
+        } else {
+            list(
+                self.list.clone(),
+                cx.processor(|panel, ix, _, cx| panel.render_row(ix, cx)),
+            )
+            .flex_1()
+            .h_full()
+            .font_family(SharedString::from(MONO))
+            .text_size(px(11.5))
+            .into_any_element()
+        };
+        let detail = self
+            .selected
+            .and_then(|ix| self.entries.get(ix))
+            .map(|entry| self.render_detail(entry));
+
+        div()
+            .h(px(PANEL_HEIGHT))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .bg(rgb(PAPER))
+            .border_t_1()
+            .border_color(rgb(FIELD))
+            .text_size(px(12.))
+            .line_height(relative(1.45))
+            .child(header)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .flex()
+                    .child(rows)
+                    .children(detail),
+            )
+    }
+}

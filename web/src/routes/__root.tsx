@@ -65,8 +65,12 @@ function TopBar() {
     await router.navigate({ to: "/signin" });
   }
 
+  // Deep orange while developing, the same as the desktop app's development
+  // builds, so a local page is never mistaken for the real site.
+  const bar = import.meta.env.DEV ? "#c2560c" : "#1f5fbf";
+
   return (
-    <header className="bg-blue text-white">
+    <header className="text-white" style={{ backgroundColor: bar }}>
       <div
         className={`mx-auto flex h-11 w-full items-center justify-between px-4 ${home ? "max-w-4xl" : "max-w-xl"}`}
       >
@@ -74,7 +78,7 @@ function TopBar() {
           to="/"
           className="flex items-center gap-1.5 text-white no-underline"
         >
-          <Logo height={20} color="#ffffff" dots="#1f5fbf" />
+          <Logo height={20} color="#ffffff" dots={bar} />
           <span className="text-[17px] font-bold">yaklet</span>
         </Link>
         {home && (

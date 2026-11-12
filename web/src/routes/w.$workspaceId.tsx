@@ -7,7 +7,8 @@ import {
 } from "@tanstack/react-router";
 import { useState } from "react";
 import type { FormEvent } from "react";
-import { Button, Card, Field, Initial, Page, Problem } from "#/components/ui";
+import { Avatar } from "#/components/Avatar";
+import { Button, Card, Field, Page, Problem } from "#/components/ui";
 import type { Invite } from "#/lib/types";
 import { createInvite, getWorkspace, revokeInvite } from "#/server/yaklet";
 
@@ -61,7 +62,7 @@ function WorkspacePage() {
           <ul className="mt-2.5 space-y-2.5">
             {members.map((member) => (
               <li key={member.user_id} className="flex items-center gap-2.5">
-                <Initial name={member.name} />
+                <Avatar id={member.user_id} />
                 <div className="min-w-0 flex-1">
                   <div className="truncate font-semibold">
                     {member.name}

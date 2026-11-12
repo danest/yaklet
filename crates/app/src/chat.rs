@@ -13,7 +13,9 @@ use gpui::{
 };
 use yaklet_protocol::{Channel, ChannelKind, ClientMsg, Message, ServerMsg, channel_name};
 
+use crate::ToggleNetwork;
 use crate::api::{self, Api};
+use crate::devtools;
 use crate::net::{self, NetEvent};
 use crate::text_input::{Submitted, TextInput, TextInputColors};
 use crate::theme::*;
@@ -88,7 +90,7 @@ impl Chat {
             .detach();
         window.focus(&composer.focus_handle(cx), cx);
 
-        let connection = net::connect(url, token);
+        let connection = net::connect(url, token, api.log().cloned());
         let events = connection.events;
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(event) = events.recv().await {
@@ -471,7 +473,7 @@ impl Chat {
                         .gap_2()
                         .border_t_1()
                         .border_color(rgb(LINE))
-                        .child(avatar(&me, &self.name(&me), 24.))
+                        .child(avatar(&me, 24.))
                         .child(
                             div()
                                 .min_w_0()
@@ -551,7 +553,7 @@ impl Chat {
                 .into_any_element(),
             ChannelKind::Direct => {
                 let other = self.other_person(channel).unwrap_or_default();
-                avatar(&other, &self.title(channel), 20.).into_any_element()
+                avatar(&other, 20.).into_any_element()
             }
         };
 
@@ -629,7 +631,7 @@ impl Chat {
                 .into_any_element(),
             ChannelKind::Direct => {
                 let other = self.other_person(channel).unwrap_or_default();
-                avatar(&other, &self.title(channel), 24.).into_any_element()
+                avatar(&other, 24.).into_any_element()
             }
         };
         let count = channel.member_ids.len();
@@ -732,7 +734,7 @@ impl Chat {
         let gutter = if grouped {
             div().w(px(32.)).flex_none()
         } else {
-            avatar(&message.author_id, &author, 32.)
+            avatar(&message.author_id, 32.)
         };
 
         let row = div()
@@ -1010,7 +1012,7 @@ impl Chat {
             .hover(|style| style.bg(rgb(BLUE_TINT)))
             .active(|style| style.bg(rgb(BLUE_WASH)))
             .on_click(cx.listener(move |chat, _, window, cx| on_pick(chat, window, cx)))
-            .child(avatar(&user_id, &name, 28.))
+            .child(avatar(&user_id, 28.))
             .child(div().font_weight(FontWeight::SEMIBOLD).child(name))
     }
 
@@ -1058,12 +1060,29 @@ impl Render for Chat {
                             .items_center()
                             .gap_4()
                             .text_size(px(12.))
+                            .when(devtools::ENABLED, |bar| {
+                                bar.child(
+                                    div()
+                                        .id("network")
+                                        // A press here is a click, not the
+                                        // start of dragging the window.
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .cursor_pointer()
+                                        .hover(|style| style.text_color(rgb(ON_BAR_SOFT)))
+                                        .on_click(|_, window, cx| {
+                                            window.dispatch_action(Box::new(ToggleNetwork), cx)
+                                        })
+                                        .child("Network"),
+                                )
+                            })
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap_1p5()
-                                    .text_color(rgb(ON_BLUE_SOFT))
+                                    .text_color(rgb(ON_BAR_SOFT))
                                     .child(div().size_2().rounded_full().bg(if self.connected {
                                         rgba(0xffffffff)
                                     } else {
@@ -1080,7 +1099,7 @@ impl Render for Chat {
                                         cx.stop_propagation()
                                     })
                                     .cursor_pointer()
-                                    .hover(|style| style.text_color(rgb(ON_BLUE_SOFT)))
+                                    .hover(|style| style.text_color(rgb(ON_BAR_SOFT)))
                                     .on_click(cx.listener(|_, _, _, cx| cx.emit(SignOut)))
                                     .child("Sign out"),
                             ),

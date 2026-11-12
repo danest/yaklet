@@ -108,15 +108,3 @@ export function Problem({ children }: { children: ReactNode }) {
     </p>
   );
 }
-
-/** A round badge with someone's initial. */
-export function Initial({ name }: { name: string }) {
-  return (
-    <span
-      aria-hidden
-      className="grid size-8 shrink-0 place-items-center rounded-full bg-blue-wash text-sm font-bold uppercase text-blue-deep"
-    >
-      {name.trim().charAt(0) || "?"}
-    </span>
-  );
-}

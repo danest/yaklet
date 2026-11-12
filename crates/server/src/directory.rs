@@ -10,13 +10,17 @@ use sha2::{Digest, Sha256};
 use worker::wasm_bindgen::JsValue;
 use worker::*;
 use yaklet_protocol::api::{
-    ApiError, CreateInvite, CreateWorkspace, Invite, Me, Member, RequestCode, Role, ServerInfo,
-    Session, UpdateMe, User, VerifyCode, Workspace,
+    ApiError, CreateInvite, CreateWorkspace, DEV_PEOPLE, DevSignIn, Invite, Me, Member,
+    RequestCode, Role, ServerInfo, Session, UpdateMe, User, VerifyCode, Workspace,
 };
 use yaklet_protocol::{MAX_NAME_CHARS, Person};
 
-use crate::Identity;
 use crate::http::*;
+use crate::{DevSeed, Identity, SeedChannel, dev_tools};
+
+/// The workspace the [`DEV_PEOPLE`] share on a development server.
+const DEV_WORKSPACE_ID: &str = "dev-team";
+const DEV_WORKSPACE_NAME: &str = "Dev Team";
 
 const MINUTE_MS: i64 = 60 * 1000;
 const DAY_MS: i64 = 24 * 60 * MINUTE_MS;
@@ -124,7 +128,12 @@ impl Directory {
                 hosted: self.hosted(),
                 sends_email: self.env.var("EMAIL_FROM").is_ok(),
                 can_create_workspace: self.may_create_workspace()?,
+                dev: self.dev(&req),
             }),
+            (Method::Post, ["dev", "sign-in"]) if self.dev(&req) => {
+                let body = body(&mut req).await?;
+                self.dev_sign_in(body).await
+            }
             (Method::Post, ["auth", "code"]) => {
                 let body = body(&mut req).await?;
                 self.request_code(body, &req).await
@@ -261,34 +270,43 @@ impl Directory {
                     .chars()
                     .take(MAX_NAME_CHARS)
                     .collect();
-                let user = User {
-                    id: random_hex(8)?,
-                    email,
-                    name,
-                };
-                self.sql.exec(
-                    "INSERT INTO users (id, email, name, created_at_ms) VALUES (?, ?, ?, ?)",
-                    vec![
-                        user.id.clone().into(),
-                        user.email.clone().into(),
-                        user.name.clone().into(),
-                        now_ms().into(),
-                    ],
-                )?;
-                user
+                self.create_user(email, name)?
             }
         };
+        let token = self.start_session(&user.id)?;
+        json(&Session { token, user })
+    }
 
+    fn create_user(&self, email: String, name: String) -> Api<User> {
+        let user = User {
+            id: random_hex(8)?,
+            email,
+            name,
+        };
+        self.sql.exec(
+            "INSERT INTO users (id, email, name, created_at_ms) VALUES (?, ?, ?, ?)",
+            vec![
+                user.id.clone().into(),
+                user.email.clone().into(),
+                user.name.clone().into(),
+                now_ms().into(),
+            ],
+        )?;
+        Ok(user)
+    }
+
+    /// Starts a session for the user and returns its token.
+    fn start_session(&self, user_id: &str) -> Api<String> {
         let token = random_hex(32)?;
         self.sql.exec(
             "INSERT INTO sessions (token_hash, user_id, expires_at_ms) VALUES (?, ?, ?)",
             vec![
                 sha256_hex(&token).into(),
-                user.id.clone().into(),
+                user_id.into(),
                 (now_ms() + SESSION_TTL_MS).into(),
             ],
         )?;
-        json(&Session { token, user })
+        Ok(token)
     }
 
     fn logout(&self, req: &Request) -> Api<Response> {
@@ -495,6 +513,81 @@ impl Directory {
         })
     }
 
+    // --- Development ---
+
+    /// Whether to offer the development shortcuts: the server has
+    /// `DEV_TOOLS=true` and is answering on this computer. Both are checked so
+    /// a deployed server can't turn them on by mistake.
+    fn dev(&self, req: &Request) -> bool {
+        let local = req.url().is_ok_and(|url| {
+            matches!(
+                url.host_str(),
+                Some("localhost" | "127.0.0.1" | "[::1]")
+            )
+        });
+        local && dev_tools(&self.env)
+    }
+
+    /// Signs in as one of the made-up [`DEV_PEOPLE`], without a code. The
+    /// first time, this creates all of them, their workspace, and a private
+    /// channel for Ana and Bob.
+    async fn dev_sign_in(&self, body: DevSignIn) -> Api<Response> {
+        let Some(wanted) = DEV_PEOPLE
+            .iter()
+            .position(|name| name.eq_ignore_ascii_case(body.name.trim()))
+        else {
+            return fail(400, "Pick one of the development people.");
+        };
+
+        let mut people = Vec::new();
+        for name in DEV_PEOPLE {
+            let email = format!("{}@yaklet.test", name.to_lowercase());
+            let user = match self.user_by_email(&email)? {
+                Some(user) => user,
+                None => self.create_user(email, name.to_string())?,
+            };
+            people.push(user);
+        }
+
+        let new = self.count(
+            "SELECT COUNT(*) AS n FROM workspaces WHERE id = ?",
+            vec![DEV_WORKSPACE_ID.into()],
+        )? == 0;
+        if new {
+            self.sql.exec(
+                "INSERT INTO workspaces (id, name, created_at_ms) VALUES (?, ?, ?)",
+                vec![
+                    DEV_WORKSPACE_ID.into(),
+                    DEV_WORKSPACE_NAME.into(),
+                    now_ms().into(),
+                ],
+            )?;
+            for (i, user) in people.iter().enumerate() {
+                let role = if i == 0 { Role::Owner } else { Role::Member };
+                self.add_member(DEV_WORKSPACE_ID, &user.id, role)?;
+            }
+            for user in &people {
+                self.tell_workspace(DEV_WORKSPACE_ID, user).await;
+            }
+            let seed = DevSeed {
+                private_channels: vec![SeedChannel {
+                    name: "managers".to_string(),
+                    member_ids: vec![people[0].id.clone(), people[1].id.clone()],
+                }],
+            };
+            if let Err(error) = self
+                .post_to_workspace(DEV_WORKSPACE_ID, "dev-seed", &seed)
+                .await
+            {
+                console_error!("seeding the dev workspace: {error}");
+            }
+        }
+
+        let user = people.swap_remove(wanted);
+        let token = self.start_session(&user.id)?;
+        json(&Session { token, user })
+    }
+
     // --- Called by the Worker ---
 
     /// Tells the Worker who is opening a WebSocket, if they belong to `workspace`.
@@ -575,26 +668,32 @@ impl Directory {
             user_id: user.id.clone(),
             name: user.name.clone(),
         };
-        let result = async {
-            let headers = Headers::new();
-            headers.set("Content-Type", "application/json")?;
-            let request = Request::new_with_init(
-                "https://workspace/internal/person",
-                RequestInit::new()
-                    .with_method(Method::Post)
-                    .with_headers(headers)
-                    .with_body(Some(JsValue::from_str(&serde_json::to_string(&person)?))),
-            )?;
-            self.env
-                .durable_object("WORKSPACE")?
-                .get_by_name(workspace)?
-                .fetch_with_request(request)
-                .await
-        }
-        .await;
-        if let Err(error) = result {
+        if let Err(error) = self.post_to_workspace(workspace, "person", &person).await {
             console_error!("telling workspace {workspace} about {}: {error}", user.id);
         }
+    }
+
+    /// Posts `body` to one of a workspace object's `/internal/` routes.
+    async fn post_to_workspace(
+        &self,
+        workspace: &str,
+        route: &str,
+        body: &impl serde::Serialize,
+    ) -> Result<Response> {
+        let headers = Headers::new();
+        headers.set("Content-Type", "application/json")?;
+        let request = Request::new_with_init(
+            &format!("https://workspace/internal/{route}"),
+            RequestInit::new()
+                .with_method(Method::Post)
+                .with_headers(headers)
+                .with_body(Some(JsValue::from_str(&serde_json::to_string(body)?))),
+        )?;
+        self.env
+            .durable_object("WORKSPACE")?
+            .get_by_name(workspace)?
+            .fetch_with_request(request)
+            .await
     }
 
     fn add_member(&self, workspace: &str, user_id: &str, role: Role) -> Api<()> {

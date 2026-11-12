@@ -38,23 +38,51 @@ const TRAFFIC_LIGHTS_WIDTH: f32 = 84.;
 pub const LEADING: f32 = 1.43;
 /// Leading for headings, which want to sit tighter than body text.
 pub const LEADING_TIGHT: f32 = 1.2;
-pub const ON_BLUE_SOFT: u32 = 0xdbe7f8;
+
+/// The bar along the top: yaklet blue, or deep orange in a development build
+/// so it is never mistaken for the real app.
+pub const BAR: u32 = if cfg!(debug_assertions) { 0xc2560c } else { BLUE };
+/// Quieter text on the bar.
+pub const ON_BAR_SOFT: u32 = if cfg!(debug_assertions) {
+    0xfde3cf
+} else {
+    0xdbe7f8
+};
 pub const CORAL: u32 = 0xb3261e;
 pub const CORAL_WASH: u32 = 0xfdecea;
 
-/// Background and letter colors for avatars, picked per person.
-const AVATARS: [(u32, u32); 5] = [
-    (0xe4eefc, 0x174a96),
-    (0xdff3e8, 0x17603c),
-    (0xfdecea, 0x9a2018),
-    (0xf3e8fb, 0x5b2a86),
-    (0xfdf0d5, 0x7a4b00),
+/// The colors of default profile pictures, each a strong and a pale shade.
+/// A picture is a strong figure on the pale shade, or the other way round,
+/// so these make 22 pictures. Keep in step with web/src/components/Avatar.tsx.
+const AVATAR_COLORS: [(u32, u32); 11] = [
+    (0x1f5fbf, 0xe4eefc), // blue
+    (0x2a86c9, 0xe2f1fb), // sky
+    (0x12806f, 0xdcf2ee), // teal
+    (0x2e8540, 0xe1f3e5), // green
+    (0xb77a06, 0xfbf0d4), // amber
+    (0xc75a1c, 0xfce9dd), // orange
+    (0xc03a32, 0xfbe4e2), // red
+    (0xb8366f, 0xfae3ee), // pink
+    (0x6d45b8, 0xece6fa), // purple
+    (0x4f2d6b, 0xf0e9f5), // plum
+    (0x4a5872, 0xe8ecf2), // slate
 ];
 
-/// The same person always gets the same avatar colors.
+/// Someone's default picture: background and figure colors. Picked from a
+/// hash of their user id, so they get the same one everywhere, on the web
+/// too.
 pub fn avatar_colors(user_id: &str) -> (u32, u32) {
-    let sum: usize = user_id.bytes().map(usize::from).sum();
-    AVATARS[sum % AVATARS.len()]
+    // 32-bit FNV-1a: tiny, and easy to match in TypeScript.
+    let hash = user_id.bytes().fold(0x811c_9dc5_u32, |hash, byte| {
+        (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+    });
+    let pick = hash as usize % (AVATAR_COLORS.len() * 2);
+    let (strong, pale) = AVATAR_COLORS[pick / 2];
+    if pick.is_multiple_of(2) {
+        (pale, strong)
+    } else {
+        (strong, pale)
+    }
 }
 
 /// A solid blue button. The caller adds `on_click`.
@@ -86,26 +114,17 @@ pub fn link_button(id: &'static str, label: impl Into<SharedString>) -> Stateful
         .child(label.into())
 }
 
-/// A round badge with someone's initial, in their colors.
-pub fn avatar(user_id: &str, name: &str, size: f32) -> Div {
-    let (background, letter) = avatar_colors(user_id);
-    let initial: String = name
-        .chars()
-        .next()
-        .map(|first| first.to_uppercase().collect())
-        .unwrap_or_else(|| "?".to_string());
+/// Someone's default profile picture: a figure on a rounded square, in their
+/// colors.
+pub fn avatar(user_id: &str, size: f32) -> Div {
+    let (background, figure) = avatar_colors(user_id);
     div()
         .size(px(size))
         .flex_none()
-        .rounded_full()
+        // Matches the corners the figure is clipped to in person.svg.
+        .rounded(px(size * 0.26))
         .bg(rgb(background))
-        .text_color(rgb(letter))
-        .text_size(px(size * 0.45))
-        .font_weight(FontWeight::BOLD)
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(initial)
+        .child(icon("person", size).text_color(rgb(figure)))
 }
 
 /// Fixed-width digits, so times line up and don't shift as they change.
@@ -151,7 +170,7 @@ pub fn title_bar(moving: &Rc<Cell<bool>>) -> Stateful<Div> {
         .pr(px(16.))
         .flex()
         .items_center()
-        .bg(rgb(BLUE))
+        .bg(rgb(BAR))
         .text_color(rgb(PAPER))
         .on_mouse_down(MouseButton::Left, move |_, _, _| press.set(true))
         .on_mouse_up(MouseButton::Left, move |_, _, _| release.set(false))
@@ -166,4 +185,18 @@ pub fn title_bar(moving: &Rc<Cell<bool>>) -> Stateful<Div> {
                 window.titlebar_double_click();
             }
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The web app must pick the same colors; these are what
+    /// web/src/components/Avatar.tsx gives for the same ids.
+    #[test]
+    fn avatar_colors_match_the_web_app() {
+        assert_eq!(avatar_colors("maya"), (0xb8366f, 0xfae3ee));
+        assert_eq!(avatar_colors("jon"), (0xfbe4e2, 0xc03a32));
+        assert_eq!(avatar_colors("priya"), (0xe2f1fb, 0x2a86c9));
+    }
 }

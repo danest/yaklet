@@ -1,30 +1,58 @@
 //! Calls to the yaklet HTTP API. These block, so run them off the UI thread.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use yaklet_protocol::Channel;
 use yaklet_protocol::api::{
-    AddToChannel, ApiError, CreateChannel, CreateWorkspace, Me, OpenDirect, RequestCode,
-    ServerInfo, Session, VerifyCode, Workspace,
+    AddToChannel, ApiError, CreateChannel, CreateWorkspace, DevSignIn, Me, OpenDirect,
+    RequestCode, ServerInfo, Session, VerifyCode, Workspace,
 };
+
+use crate::devtools::Logger;
 
 /// An error message that is safe to show the person.
 pub type Result<T> = std::result::Result<T, String>;
+
+/// The error when the server doesn't answer at all.
+pub const UNREACHABLE: &str = "Can’t reach the yaklet server. Check your connection.";
 
 #[derive(Clone)]
 pub struct Api {
     base: String,
     token: Option<String>,
+    /// Development builds: where each request is reported.
+    log: Option<Logger>,
 }
 
 impl Api {
-    pub fn new(base: &str, token: Option<String>) -> Self {
+    pub fn new(base: &str, token: Option<String>, log: Option<Logger>) -> Self {
         Self {
             base: base.trim_end_matches('/').to_string(),
             token,
+            log,
         }
+    }
+
+    /// The same client, signed in with `token`.
+    pub fn with_token(&self, token: String) -> Self {
+        Self {
+            token: Some(token),
+            ..self.clone()
+        }
+    }
+
+    pub fn log(&self) -> Option<&Logger> {
+        self.log.as_ref()
+    }
+
+    /// Signs in as one of the made-up people on a development server.
+    pub fn dev_sign_in(&self, name: &str) -> Result<Session> {
+        let body = DevSignIn {
+            name: name.to_string(),
+        };
+        json(self.send("POST", "/dev/sign-in", Some(&body))?)
     }
 
     pub fn info(&self) -> Result<ServerInfo> {
@@ -92,34 +120,42 @@ impl Api {
         json(self.send("POST", &format!("/workspaces/{workspace}/dms"), Some(&body))?)
     }
 
-    fn send(
-        &self,
-        method: &str,
-        path: &str,
-        body: Option<&impl Serialize>,
-    ) -> Result<ureq::Response> {
+    /// Makes a request and returns the response body.
+    fn send(&self, method: &str, path: &str, body: Option<&impl Serialize>) -> Result<String> {
+        let started = Instant::now();
+        let body = body.and_then(|body| serde_json::to_value(body).ok());
         let mut request =
             ureq::request(method, &format!("{}{path}", self.base)).timeout(Duration::from_secs(15));
         if let Some(token) = &self.token {
             request = request.set("Authorization", &format!("Bearer {token}"));
         }
-        let result = match body {
+        let result = match &body {
             Some(body) => request.send_json(body),
             None => request.call(),
         };
-        match result {
-            Ok(response) => Ok(response),
-            Err(ureq::Error::Status(_, response)) => Err(response
-                .into_json::<ApiError>()
-                .map(|body| body.error)
-                .unwrap_or_else(|_| "Something went wrong. Try again.".to_string())),
-            Err(_) => Err("Can’t reach the yaklet server. Check your connection.".to_string()),
+
+        let (status, text, outcome) = match result {
+            Ok(response) => {
+                let status = response.status();
+                let text = response.into_string().unwrap_or_default();
+                (Some(status), text.clone(), Ok(text))
+            }
+            Err(ureq::Error::Status(status, response)) => {
+                let text = response.into_string().unwrap_or_default();
+                let problem = serde_json::from_str::<ApiError>(&text)
+                    .map(|body| body.error)
+                    .unwrap_or_else(|_| "Something went wrong. Try again.".to_string());
+                (Some(status), text, Err(problem))
+            }
+            Err(error) => (None, error.to_string(), Err(UNREACHABLE.to_string())),
+        };
+        if let Some(log) = &self.log {
+            log.http(method, path, status, started.elapsed(), body.as_ref(), &text);
         }
+        outcome
     }
 }
 
-fn json<T: DeserializeOwned>(response: ureq::Response) -> Result<T> {
-    response
-        .into_json()
-        .map_err(|_| "The server sent something unexpected.".to_string())
+fn json<T: DeserializeOwned>(body: String) -> Result<T> {
+    serde_json::from_str(&body).map_err(|_| "The server sent something unexpected.".to_string())
 }

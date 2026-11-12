@@ -1,51 +1,121 @@
-//! Remembers the signed-in session between launches.
+//! Remembers who is signed in between launches.
 //!
-//! The token is kept in a file only the current user can read. It is not in
-//! the system keychain yet.
+//! A release build has one window and keeps its session in `session.json`.
+//! A development build can have a window per person (⌘N) and keeps every
+//! window's session in `dev-sessions.json`, so the same people come back after
+//! each rebuild. Either file is readable only by the current user. Tokens are
+//! not in the system keychain yet.
 
 use std::path::PathBuf;
 
+use gpui::{App, Global};
 use serde::{Deserialize, Serialize};
+
+use crate::devtools;
 
 #[derive(Serialize, Deserialize)]
 struct Saved {
     server: String,
-    token: String,
+    #[serde(default)]
+    tokens: Vec<String>,
+    /// How earlier versions stored their one session.
+    #[serde(default, skip_serializing)]
+    token: Option<String>,
 }
 
-fn path() -> Option<PathBuf> {
-    Some(dirs::config_dir()?.join("yaklet").join("session.json"))
+/// The session of every open window, in the order the windows were opened.
+pub struct Sessions {
+    server: String,
+    windows: Vec<(u64, Option<String>)>,
+    next_window: u64,
 }
 
-/// The saved token for `server`, if there is one.
-pub fn load(server: &str) -> Option<String> {
-    let saved: Saved = serde_json::from_slice(&std::fs::read(path()?).ok()?).ok()?;
-    (saved.server == server).then_some(saved.token)
-}
+impl Global for Sessions {}
 
-pub fn save(server: &str, token: &str) {
-    let Some(path) = path() else { return };
-    let saved = Saved {
-        server: server.to_string(),
-        token: token.to_string(),
-    };
-    let Ok(json) = serde_json::to_vec(&saved) else {
-        return;
-    };
-    if let Some(folder) = path.parent() {
-        let _ = std::fs::create_dir_all(folder);
+impl Sessions {
+    /// Starts tracking windows for `server` and returns the sessions saved
+    /// last time, one per window to reopen.
+    pub fn start(server: &str, cx: &mut App) -> Vec<String> {
+        cx.set_global(Sessions {
+            server: server.to_string(),
+            windows: Vec::new(),
+            next_window: 0,
+        });
+        let Some(saved) = path()
+            .and_then(|path| std::fs::read(path).ok())
+            .and_then(|bytes| serde_json::from_slice::<Saved>(&bytes).ok())
+        else {
+            return Vec::new();
+        };
+        if saved.server != server {
+            return Vec::new();
+        }
+        let mut tokens = saved.tokens;
+        tokens.extend(saved.token);
+        tokens
     }
-    if std::fs::write(&path, json).is_ok() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+
+    /// Makes room for a new window and returns the key to its session.
+    pub fn add_window(token: Option<String>, cx: &mut App) -> u64 {
+        let sessions = cx.global_mut::<Sessions>();
+        let key = sessions.next_window;
+        sessions.next_window += 1;
+        sessions.windows.push((key, token));
+        key
+    }
+
+    /// Remembers the window's session, or that it signed out (`None`).
+    pub fn set(key: u64, token: Option<String>, cx: &mut App) {
+        let sessions = cx.global_mut::<Sessions>();
+        if let Some(window) = sessions.windows.iter_mut().find(|(k, _)| *k == key) {
+            window.1 = token;
+        }
+        sessions.save();
+    }
+
+    /// Forgets a window that was closed.
+    pub fn remove_window(key: u64, cx: &mut App) {
+        let sessions = cx.global_mut::<Sessions>();
+        sessions.windows.retain(|(k, _)| *k != key);
+        sessions.save();
+    }
+
+    fn save(&self) {
+        let Some(path) = path() else { return };
+        let saved = Saved {
+            server: self.server.clone(),
+            tokens: self
+                .windows
+                .iter()
+                .filter_map(|(_, token)| token.clone())
+                .collect(),
+            token: None,
+        };
+        if saved.tokens.is_empty() {
+            let _ = std::fs::remove_file(path);
+            return;
+        }
+        let Ok(json) = serde_json::to_vec(&saved) else {
+            return;
+        };
+        if let Some(folder) = path.parent() {
+            let _ = std::fs::create_dir_all(folder);
+        }
+        if std::fs::write(&path, json).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            }
         }
     }
 }
 
-pub fn clear() {
-    if let Some(path) = path() {
-        let _ = std::fs::remove_file(path);
-    }
+fn path() -> Option<PathBuf> {
+    let file = if devtools::ENABLED {
+        "dev-sessions.json"
+    } else {
+        "session.json"
+    };
+    Some(dirs::config_dir()?.join("yaklet").join(file))
 }
