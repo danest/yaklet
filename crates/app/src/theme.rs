@@ -23,6 +23,8 @@ pub const BLUE_WASH: u32 = 0xe4eefc;
 pub const SIDEBAR: u32 = 0xeef2f7;
 pub const SIDEBAR_HOVER: u32 = 0xe2e8f1;
 pub const SIDEBAR_PRESSED: u32 = 0xd8e0ec;
+/// Selected text: blue at 20%, as RGBA for `rgba()`.
+pub const SELECTION: u32 = 0x1f5fbf33;
 
 /// Height of the blue bar along the top, which is also the window's title bar.
 pub const TITLE_BAR_HEIGHT: f32 = 38.;
@@ -41,7 +43,11 @@ pub const LEADING_TIGHT: f32 = 1.2;
 
 /// The bar along the top: yaklet blue, or deep orange in a development build
 /// so it is never mistaken for the real app.
-pub const BAR: u32 = if cfg!(debug_assertions) { 0xc2560c } else { BLUE };
+pub const BAR: u32 = if cfg!(debug_assertions) {
+    0xc2560c
+} else {
+    BLUE
+};
 /// Quieter text on the bar.
 pub const ON_BAR_SOFT: u32 = if cfg!(debug_assertions) {
     0xfde3cf

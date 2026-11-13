@@ -5,15 +5,19 @@
 //! - [`workspace::Workspace`]: one object per workspace, holding its channels,
 //!   direct messages, messages and every open WebSocket.
 //!
-//! The Worker itself only routes. Before anything reaches a workspace it asks
-//! the directory who is calling and whether they belong there.
+//! The Worker itself mostly routes. Before anything reaches a workspace it
+//! asks the directory who is calling and whether they belong there. It also
+//! moves shared images in and out of R2 (see [`images`]).
 
 use serde::{Deserialize, Serialize};
 use worker::wasm_bindgen::JsValue;
 use worker::*;
+use yaklet_protocol::ImageInfo;
 
 mod directory;
 mod http;
+mod images;
+mod previews;
 mod workspace;
 
 /// Who is calling a workspace. The Worker gets this from the directory and
@@ -37,6 +41,13 @@ struct SeedChannel {
     member_ids: Vec<String>,
 }
 
+/// An image the Worker has just stored in R2, for its workspace to record.
+#[derive(Serialize, Deserialize)]
+struct NewImage {
+    channel_id: String,
+    image: ImageInfo,
+}
+
 /// Whether this server runs under `wrangler dev` with `DEV_TOOLS=true`, as
 /// `script/dev` starts it. Turns on signing in without a code and logging
 /// every socket message.
@@ -56,12 +67,29 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         // Reserved for calls between the Worker and its Durable Objects.
         ["internal", ..] => Response::error("not found", 404),
         ["workspaces", workspace, rest @ ..]
+            if !plain(workspace) || !rest.iter().all(|s| plain(s)) =>
+        {
+            Response::error("not found", 404)
+        }
+        ["workspaces", workspace, "images", rest @ ..] => {
+            images::handle(req, &env, &directory, workspace, rest).await
+        }
+        ["workspaces", workspace, rest @ ..]
             if matches!(rest.first(), Some(&"ws" | &"channels" | &"dms")) =>
         {
             to_workspace(req, &env, &directory, workspace, rest).await
         }
         _ => directory.fetch_with_request(req).await,
     }
+}
+
+/// Only ids and route names in a workspace path; anything else could steer
+/// the request.
+fn plain(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 /// Checks with the directory that the caller belongs to `workspace`, then
@@ -73,17 +101,28 @@ async fn to_workspace(
     workspace: &str,
     rest: &[&str],
 ) -> Result<Response> {
-    // Only ids and route names; anything else could steer the request.
-    let plain = |segment: &&str| {
-        !segment.is_empty()
-            && segment
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    let caller = match authorize(&req, directory, workspace).await? {
+        Ok(caller) => caller,
+        Err(refusal) => return Ok(refusal),
     };
-    if !plain(&workspace) || !rest.iter().all(plain) {
-        return Response::error("not found", 404);
-    }
+    let path = rest.join("/");
+    let body = if req.headers().get("Upgrade")?.as_deref() == Some("websocket") {
+        Body::WebSocket
+    } else if req.method() == Method::Get {
+        Body::Empty
+    } else {
+        Body::Json(req.text().await?)
+    };
+    call_workspace(env, workspace, &caller, req.method(), &path, body).await
+}
 
+/// Asks the directory who is calling and whether they belong to `workspace`.
+/// When they don't, `Err` holds the directory's answer to pass back as it is.
+async fn authorize(
+    req: &Request,
+    directory: &Stub,
+    workspace: &str,
+) -> Result<std::result::Result<Identity, Response>> {
     let mut check = Request::new_with_init(
         &format!("https://directory/internal/authorize/{workspace}"),
         RequestInit::new().with_headers(req.headers().clone()),
@@ -92,22 +131,41 @@ async fn to_workspace(
     check.headers_mut()?.delete("Upgrade")?;
     let mut verdict = directory.fetch_with_request(check).await?;
     if verdict.status_code() != 200 {
-        return Ok(verdict);
+        return Ok(Err(verdict));
     }
-    let identity: Identity = verdict.json().await?;
+    Ok(Ok(verdict.json().await?))
+}
 
+/// What to send a workspace's object along with a request.
+enum Body {
+    Empty,
+    Json(String),
+    WebSocket,
+}
+
+/// Calls `path` on `workspace`'s object as `caller`.
+async fn call_workspace(
+    env: &Env,
+    workspace: &str,
+    caller: &Identity,
+    method: Method,
+    path: &str,
+    body: Body,
+) -> Result<Response> {
     let url = Url::parse_with_params(
-        &format!("https://workspace/{}", rest.join("/")),
-        [("user_id", &identity.user_id), ("name", &identity.name)],
+        &format!("https://workspace/{path}"),
+        [("user_id", &caller.user_id), ("name", &caller.name)],
     )?;
     let headers = Headers::new();
     let mut init = RequestInit::new();
-    init.with_method(req.method());
-    if req.headers().get("Upgrade")?.as_deref() == Some("websocket") {
-        headers.set("Upgrade", "websocket")?;
-    } else if req.method() != Method::Get {
-        headers.set("Content-Type", "application/json")?;
-        init.with_body(Some(JsValue::from_str(&req.text().await?)));
+    init.with_method(method);
+    match body {
+        Body::Empty => {}
+        Body::Json(json) => {
+            headers.set("Content-Type", "application/json")?;
+            init.with_body(Some(JsValue::from_str(&json)));
+        }
+        Body::WebSocket => headers.set("Upgrade", "websocket")?,
     }
     init.with_headers(headers);
 

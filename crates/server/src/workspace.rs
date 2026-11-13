@@ -4,19 +4,34 @@
 //! Each person keeps one WebSocket per workspace. Sockets are tagged with
 //! their user id, so a message in a private channel or direct message goes
 //! only to the sockets of the people in it.
+//!
+//! It also records every shared image: which channel it was uploaded to, by
+//! whom, and which message it was sent with. The bytes are in R2 (see
+//! `images.rs`). And it previews the links in messages (see `previews.rs`),
+//! keeping each preview's picture in R2 the same way.
+
+use std::collections::HashMap;
 
 use serde::Deserialize;
 use worker::*;
 use yaklet_protocol::api::{AddToChannel, CreateChannel, OpenDirect};
 use yaklet_protocol::{
-    Channel, ChannelKind, ClientMsg, MAX_BODY_CHARS, Message, Person, ServerMsg, channel_name,
+    Channel, ChannelKind, ClientMsg, ImageInfo, LinkPreview, MAX_BODY_CHARS,
+    MAX_IMAGES_PER_MESSAGE, MAX_REACTIONS, Message, Person, Reaction, ServerMsg, channel_name,
+    image_name, is_reaction,
 };
 
 use crate::http::*;
-use crate::{DevSeed, Identity, dev_tools};
+use crate::previews::previews_for;
+use crate::{DevSeed, Identity, NewImage, dev_tools};
 
-/// How many recent messages a channel's history holds.
+/// Past any message id, for asking for the most recent page: JavaScript's
+/// largest exact integer, as SQL values cross into JavaScript.
+const NEWEST: i64 = (1 << 53) - 1;
+/// How many messages a page of a channel's history holds.
 const HISTORY_LIMIT: i64 = 100;
+/// Widest or tallest image the server accepts, in pixels.
+const MAX_IMAGE_SIDE: u32 = 50_000;
 
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS people (
@@ -46,6 +61,45 @@ const SCHEMA: &str = "
         sent_at_ms INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS messages_by_channel ON messages (channel_id, id);
+    CREATE TABLE IF NOT EXISTS images (
+        id TEXT PRIMARY KEY,
+        channel_id TEXT NOT NULL REFERENCES channels (id),
+        uploader_id TEXT NOT NULL,
+        -- Empty until the image is sent with a message.
+        message_id INTEGER REFERENCES messages (id),
+        position INTEGER NOT NULL DEFAULT 0,
+        name TEXT NOT NULL,
+        content_type TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        width INTEGER NOT NULL,
+        height INTEGER NOT NULL,
+        uploaded_at_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS images_by_message ON images (message_id, position);
+    CREATE TABLE IF NOT EXISTS link_previews (
+        message_id INTEGER NOT NULL REFERENCES messages (id),
+        position INTEGER NOT NULL,
+        url TEXT NOT NULL,
+        site TEXT,
+        title TEXT,
+        description TEXT,
+        -- The server's copy of its picture, if it has one.
+        image_id TEXT,
+        image_name TEXT,
+        image_type TEXT,
+        image_size INTEGER,
+        image_width INTEGER,
+        image_height INTEGER,
+        PRIMARY KEY (message_id, position)
+    );
+    CREATE INDEX IF NOT EXISTS link_previews_by_image ON link_previews (image_id);
+    CREATE TABLE IF NOT EXISTS reactions (
+        message_id INTEGER NOT NULL REFERENCES messages (id),
+        emoji TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        reacted_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (message_id, emoji, user_id)
+    );
 ";
 
 /// A channel with its members as one comma-separated column. Public channels
@@ -57,6 +111,107 @@ const CHANNEL_COLUMNS: &str = "
     FROM channels c";
 
 const MESSAGE_COLUMNS: &str = "id, channel_id, author_id, author, body, sent_at_ms";
+
+const IMAGE_COLUMNS: &str =
+    "id, name, content_type, size, width, height, channel_id, uploader_id, message_id";
+
+#[derive(Deserialize)]
+struct ImageRow {
+    id: String,
+    name: String,
+    content_type: String,
+    size: u64,
+    width: u32,
+    height: u32,
+    channel_id: String,
+    uploader_id: String,
+    message_id: Option<i64>,
+}
+
+impl From<ImageRow> for ImageInfo {
+    fn from(row: ImageRow) -> Self {
+        ImageInfo {
+            id: row.id,
+            name: row.name,
+            content_type: row.content_type,
+            size: row.size,
+            width: row.width,
+            height: row.height,
+        }
+    }
+}
+
+const PREVIEW_COLUMNS: &str = "p.message_id, p.url, p.site, p.title, p.description,
+    p.image_id, p.image_name, p.image_type, p.image_size, p.image_width, p.image_height,
+    m.channel_id";
+
+#[derive(Deserialize)]
+struct PreviewRow {
+    message_id: i64,
+    url: String,
+    site: Option<String>,
+    title: Option<String>,
+    description: Option<String>,
+    image_id: Option<String>,
+    image_name: Option<String>,
+    image_type: Option<String>,
+    image_size: Option<u64>,
+    image_width: Option<u32>,
+    image_height: Option<u32>,
+    channel_id: String,
+}
+
+impl PreviewRow {
+    fn image(&self) -> Option<ImageInfo> {
+        Some(ImageInfo {
+            id: self.image_id.clone()?,
+            name: self.image_name.clone()?,
+            content_type: self.image_type.clone()?,
+            size: self.image_size?,
+            width: self.image_width?,
+            height: self.image_height?,
+        })
+    }
+}
+
+impl From<PreviewRow> for LinkPreview {
+    fn from(row: PreviewRow) -> Self {
+        LinkPreview {
+            image: row.image(),
+            url: row.url,
+            site: row.site,
+            title: row.title,
+            description: row.description,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ReactionRow {
+    message_id: i64,
+    emoji: String,
+    user_id: String,
+}
+
+/// Groups reaction rows, oldest first, into each message's reactions in
+/// the order their emoji were first used.
+fn group_reactions(rows: Vec<ReactionRow>) -> HashMap<i64, Vec<Reaction>> {
+    let mut by_message: HashMap<i64, Vec<Reaction>> = HashMap::new();
+    for row in rows {
+        let reactions = by_message.entry(row.message_id).or_default();
+        match reactions
+            .iter_mut()
+            .find(|reaction| reaction.emoji == row.emoji)
+        {
+            Some(reaction) => reaction.user_ids.push(row.user_id),
+            None => reactions.push(Reaction {
+                emoji: row.emoji,
+                user_ids: vec![row.user_id],
+            }),
+        }
+    }
+    by_message
+}
 
 #[derive(Deserialize)]
 struct ChannelRow {
@@ -93,6 +248,7 @@ struct IdRow {
 #[durable_object]
 pub struct Workspace {
     state: State,
+    env: Env,
     sql: SqlStorage,
     /// Log every socket message, on a development server.
     trace: bool,
@@ -106,6 +262,7 @@ impl DurableObject for Workspace {
             state,
             sql,
             trace: dev_tools(&env),
+            env,
         };
         if workspace.ensure_general().is_err() {
             console_error!("could not create #general");
@@ -131,12 +288,24 @@ impl DurableObject for Workspace {
             console_log!("socket ⇡ from {}: {text}", sender.name);
         }
         let result = match serde_json::from_str(&text) {
-            Ok(ClientMsg::Send { channel_id, body }) => {
-                self.post(&sender.user_id, &channel_id, &body)
+            Ok(ClientMsg::Send {
+                channel_id,
+                body,
+                image_ids,
+            }) => match self.post(&sender.user_id, &channel_id, &body, &image_ids) {
+                Ok(Some((channel, message))) => self.add_previews(&channel, &message).await,
+                Ok(None) => Ok(()),
+                Err(failure) => Err(failure),
+            },
+            Ok(ClientMsg::LoadHistory { channel_id, before }) => {
+                self.send_history(&ws, &sender.user_id, &channel_id, before)
             }
-            Ok(ClientMsg::LoadHistory { channel_id }) => {
-                self.send_history(&ws, &sender.user_id, &channel_id)
-            }
+            Ok(ClientMsg::React {
+                channel_id,
+                message_id,
+                emoji,
+                on,
+            }) => self.react(&sender.user_id, &channel_id, message_id, &emoji, on),
             Err(_) => Ok(()),
         };
         // A message for a channel the sender can't see is dropped quietly; the
@@ -201,6 +370,13 @@ impl Workspace {
                 let body: OpenDirect = body(&mut req).await?;
                 self.open_direct(&caller, body)
             }
+            // The Worker, once it has stored an image's bytes.
+            (Method::Post, ["images"]) => {
+                let new: NewImage = body(&mut req).await?;
+                json(&self.add_image(&caller, new)?)
+            }
+            // The Worker, before it hands out an image's bytes.
+            (Method::Get, ["images", id]) => json(&self.image_for(&caller, id)?),
             _ => fail(404, "not found"),
         }
     }
@@ -429,16 +605,25 @@ impl Workspace {
 
     // --- Messages ---
 
-    fn post(&self, user_id: &str, channel_id: &str, body: &str) -> Api<()> {
+    /// Saves and sends a message, returning it so its links can be
+    /// previewed. `None` when there was nothing to send.
+    fn post(
+        &self,
+        user_id: &str,
+        channel_id: &str,
+        body: &str,
+        image_ids: &[String],
+    ) -> Api<Option<(Channel, Message)>> {
         let channel = self.visible_channel(channel_id, user_id)?;
         let body: String = body.trim().chars().take(MAX_BODY_CHARS).collect();
-        if body.is_empty() {
-            return Ok(());
+        let images = self.unsent_images(&channel.id, user_id, image_ids)?;
+        if body.is_empty() && images.is_empty() {
+            return Ok(None);
         }
         let author = self
             .name_of(user_id)?
             .unwrap_or_else(|| "someone".to_string());
-        let message: Message = self
+        let mut message: Message = self
             .sql
             .exec(
                 &format!(
@@ -454,31 +639,372 @@ impl Workspace {
                 ],
             )?
             .one()?;
-        self.send_to_channel(&channel, &ServerMsg::Message(message).to_json());
+        for (position, image) in images.iter().enumerate() {
+            self.sql.exec(
+                "UPDATE images SET message_id = ?, position = ? WHERE id = ?",
+                vec![
+                    message.id.into(),
+                    (position as i64).into(),
+                    image.id.clone().into(),
+                ],
+            )?;
+        }
+        message.images = images;
+        self.send_to_channel(&channel, &ServerMsg::Message(message.clone()).to_json());
+        Ok(Some((channel, message)))
+    }
+
+    /// Fetches what the links in `message` point to, saves it and sends it
+    /// to the channel. Runs after the message has gone out, so a slow site
+    /// never holds it up.
+    async fn add_previews(&self, channel: &Channel, message: &Message) -> Api<()> {
+        let Some(workspace) = self.state.id().name() else {
+            return Ok(());
+        };
+        let bucket = self.env.bucket("FILES")?;
+        let previews = previews_for(&bucket, &workspace, &message.body).await;
+        if previews.is_empty() {
+            return Ok(());
+        }
+        for (position, preview) in previews.iter().enumerate() {
+            let image = preview.image.as_ref();
+            self.sql.exec(
+                "INSERT INTO link_previews (message_id, position, url, site, title,
+                     description, image_id, image_name, image_type, image_size,
+                     image_width, image_height)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                vec![
+                    message.id.into(),
+                    (position as i64).into(),
+                    preview.url.clone().into(),
+                    preview.site.clone().into(),
+                    preview.title.clone().into(),
+                    preview.description.clone().into(),
+                    image.map(|image| image.id.clone()).into(),
+                    image.map(|image| image.name.clone()).into(),
+                    image.map(|image| image.content_type.clone()).into(),
+                    image.map(|image| image.size as i64).into(),
+                    image.map(|image| i64::from(image.width)).into(),
+                    image.map(|image| i64::from(image.height)).into(),
+                ],
+            )?;
+        }
+        let frame = ServerMsg::Previews {
+            channel_id: channel.id.clone(),
+            message_id: message.id,
+            previews,
+        };
+        self.send_to_channel(channel, &frame.to_json());
         Ok(())
     }
 
-    fn send_history(&self, ws: &WebSocket, user_id: &str, channel_id: &str) -> Api<()> {
+    /// Sends a page of up to [`HISTORY_LIMIT`] messages: the most recent, or
+    /// those just before `before`.
+    fn send_history(
+        &self,
+        ws: &WebSocket,
+        user_id: &str,
+        channel_id: &str,
+        before: Option<i64>,
+    ) -> Api<()> {
         let channel = self.visible_channel(channel_id, user_id)?;
         let mut messages: Vec<Message> = self
             .sql
             .exec(
                 &format!(
                     "SELECT {MESSAGE_COLUMNS} FROM messages WHERE channel_id = ?
-                     ORDER BY id DESC LIMIT ?"
+                     AND id < ? ORDER BY id DESC LIMIT ?"
                 ),
-                vec![channel.id.clone().into(), HISTORY_LIMIT.into()],
+                vec![
+                    channel.id.clone().into(),
+                    before.unwrap_or(NEWEST).into(),
+                    HISTORY_LIMIT.into(),
+                ],
             )?
             .to_array()?;
         messages.reverse();
+
+        // A full page may have been the last: look for one message older.
+        let more = match messages.first() {
+            Some(oldest) if messages.len() as i64 == HISTORY_LIMIT => {
+                self.count(
+                    "SELECT COUNT(*) AS n FROM (
+                         SELECT 1 FROM messages WHERE channel_id = ? AND id < ? LIMIT 1
+                     )",
+                    vec![channel.id.clone().into(), oldest.id.into()],
+                )? > 0
+            }
+            _ => false,
+        };
+        if let (Some(oldest), Some(newest)) = (
+            messages.first().map(|message| message.id),
+            messages.last().map(|message| message.id),
+        ) {
+            let rows: Vec<ImageRow> = self
+                .sql
+                .exec(
+                    &format!(
+                        "SELECT {IMAGE_COLUMNS} FROM images
+                         WHERE channel_id = ? AND message_id BETWEEN ? AND ?
+                         ORDER BY message_id, position"
+                    ),
+                    vec![channel.id.clone().into(), oldest.into(), newest.into()],
+                )?
+                .to_array()?;
+            let mut by_message: HashMap<i64, Vec<ImageInfo>> = HashMap::new();
+            for row in rows {
+                if let Some(message_id) = row.message_id {
+                    by_message.entry(message_id).or_default().push(row.into());
+                }
+            }
+            for message in &mut messages {
+                message.images = by_message.remove(&message.id).unwrap_or_default();
+            }
+
+            let rows: Vec<PreviewRow> = self
+                .sql
+                .exec(
+                    &format!(
+                        "SELECT {PREVIEW_COLUMNS} FROM link_previews p
+                         JOIN messages m ON m.id = p.message_id
+                         WHERE m.channel_id = ? AND p.message_id BETWEEN ? AND ?
+                         ORDER BY p.message_id, p.position"
+                    ),
+                    vec![channel.id.clone().into(), oldest.into(), newest.into()],
+                )?
+                .to_array()?;
+            let mut by_message: HashMap<i64, Vec<LinkPreview>> = HashMap::new();
+            for row in rows {
+                by_message
+                    .entry(row.message_id)
+                    .or_default()
+                    .push(row.into());
+            }
+            for message in &mut messages {
+                message.previews = by_message.remove(&message.id).unwrap_or_default();
+            }
+
+            let rows: Vec<ReactionRow> = self
+                .sql
+                .exec(
+                    "SELECT r.message_id, r.emoji, r.user_id FROM reactions r
+                     JOIN messages m ON m.id = r.message_id
+                     WHERE m.channel_id = ? AND r.message_id BETWEEN ? AND ?
+                     ORDER BY r.reacted_at_ms",
+                    vec![channel.id.clone().into(), oldest.into(), newest.into()],
+                )?
+                .to_array()?;
+            let mut by_message = group_reactions(rows);
+            for message in &mut messages {
+                message.reactions = by_message.remove(&message.id).unwrap_or_default();
+            }
+        }
+
         ws.send_with_str(
             ServerMsg::History {
                 channel_id: channel.id,
                 messages,
+                before,
+                more,
             }
             .to_json(),
         )?;
         Ok(())
+    }
+
+    // --- Reactions ---
+
+    /// Adds or takes back `user_id`'s `emoji` on a message, then tells the
+    /// channel its reactions now.
+    fn react(
+        &self,
+        user_id: &str,
+        channel_id: &str,
+        message_id: i64,
+        emoji: &str,
+        on: bool,
+    ) -> Api<()> {
+        let channel = self.visible_channel(channel_id, user_id)?;
+        if !is_reaction(emoji) {
+            return fail(400, "A reaction is one emoji.");
+        }
+        let exists = self.count(
+            "SELECT COUNT(*) AS n FROM messages WHERE id = ? AND channel_id = ?",
+            vec![message_id.into(), channel.id.clone().into()],
+        )?;
+        if exists == 0 {
+            return fail(404, "No such message.");
+        }
+        if on {
+            let kinds = self.count(
+                "SELECT COUNT(DISTINCT emoji) AS n FROM reactions WHERE message_id = ?",
+                vec![message_id.into()],
+            )?;
+            let used = self.count(
+                "SELECT COUNT(*) AS n FROM reactions WHERE message_id = ? AND emoji = ?",
+                vec![message_id.into(), emoji.into()],
+            )?;
+            if used == 0 && kinds >= MAX_REACTIONS as i64 {
+                return Ok(());
+            }
+            self.sql.exec(
+                "INSERT OR IGNORE INTO reactions (message_id, emoji, user_id, reacted_at_ms)
+                 VALUES (?, ?, ?, ?)",
+                vec![
+                    message_id.into(),
+                    emoji.into(),
+                    user_id.into(),
+                    now_ms().into(),
+                ],
+            )?;
+        } else {
+            self.sql.exec(
+                "DELETE FROM reactions WHERE message_id = ? AND emoji = ? AND user_id = ?",
+                vec![message_id.into(), emoji.into(), user_id.into()],
+            )?;
+        }
+        let rows: Vec<ReactionRow> = self
+            .sql
+            .exec(
+                "SELECT message_id, emoji, user_id FROM reactions WHERE message_id = ?
+                 ORDER BY reacted_at_ms",
+                vec![message_id.into()],
+            )?
+            .to_array()?;
+        let reactions = group_reactions(rows)
+            .remove(&message_id)
+            .unwrap_or_default();
+        let frame = ServerMsg::Reactions {
+            channel_id: channel.id.clone(),
+            message_id,
+            reactions,
+        };
+        self.send_to_channel(&channel, &frame.to_json());
+        Ok(())
+    }
+
+    // --- Images ---
+
+    /// Records an image the Worker stored for `caller`, if they can post in
+    /// its channel.
+    fn add_image(&self, caller: &Identity, new: NewImage) -> Api<ImageInfo> {
+        let channel = self.visible_channel(&new.channel_id, &caller.user_id)?;
+        let mut image = new.image;
+        image.name = image_name(&image.name);
+        let sensible = 1..=MAX_IMAGE_SIDE;
+        if !sensible.contains(&image.width) || !sensible.contains(&image.height) {
+            return fail(400, "That image’s width and height don’t look right.");
+        }
+        self.sql.exec(
+            "INSERT INTO images (id, channel_id, uploader_id, name, content_type, size,
+                                 width, height, uploaded_at_ms)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            vec![
+                image.id.clone().into(),
+                channel.id.into(),
+                caller.user_id.clone().into(),
+                image.name.clone().into(),
+                image.content_type.clone().into(),
+                (image.size as i64).into(),
+                i64::from(image.width).into(),
+                i64::from(image.height).into(),
+                now_ms().into(),
+            ],
+        )?;
+        Ok(image)
+    }
+
+    /// The image, if `caller` may see it: anyone who can see its channel once
+    /// it is sent, and only its uploader before then. Fails the same way for
+    /// an image that does not exist, so nobody learns which ids are real.
+    fn image_for(&self, caller: &Identity, id: &str) -> Api<ImageInfo> {
+        let row = self
+            .sql
+            .exec(
+                &format!("SELECT {IMAGE_COLUMNS} FROM images WHERE id = ?"),
+                vec![id.into()],
+            )?
+            .to_array::<ImageRow>()?
+            .pop();
+        let Some(row) = row else {
+            return self.preview_image_for(caller, id);
+        };
+        let visible = match row.message_id {
+            Some(_) => self
+                .visible_channel(&row.channel_id, &caller.user_id)
+                .is_ok(),
+            None => row.uploader_id == caller.user_id,
+        };
+        if visible {
+            Ok(row.into())
+        } else {
+            fail(404, "No such image.")
+        }
+    }
+
+    /// A link preview's picture, for anyone who can see the message.
+    fn preview_image_for(&self, caller: &Identity, id: &str) -> Api<ImageInfo> {
+        let row = self
+            .sql
+            .exec(
+                &format!(
+                    "SELECT {PREVIEW_COLUMNS} FROM link_previews p
+                     JOIN messages m ON m.id = p.message_id
+                     WHERE p.image_id = ?"
+                ),
+                vec![id.into()],
+            )?
+            .to_array::<PreviewRow>()?
+            .pop();
+        match row {
+            Some(row)
+                if self
+                    .visible_channel(&row.channel_id, &caller.user_id)
+                    .is_ok() =>
+            {
+                row.image().map_or_else(|| fail(404, "No such image."), Ok)
+            }
+            _ => fail(404, "No such image."),
+        }
+    }
+
+    /// The images `user_id` uploaded to `channel_id` and hasn't sent yet,
+    /// in the order asked for.
+    fn unsent_images(
+        &self,
+        channel_id: &str,
+        user_id: &str,
+        ids: &[String],
+    ) -> Api<Vec<ImageInfo>> {
+        if ids.len() > MAX_IMAGES_PER_MESSAGE {
+            return fail(
+                400,
+                &format!("A message can have up to {MAX_IMAGES_PER_MESSAGE} images."),
+            );
+        }
+        let mut images: Vec<ImageInfo> = Vec::new();
+        for id in ids {
+            if images.iter().any(|image| &image.id == id) {
+                continue;
+            }
+            let row = self
+                .sql
+                .exec(
+                    &format!(
+                        "SELECT {IMAGE_COLUMNS} FROM images
+                         WHERE id = ? AND channel_id = ? AND uploader_id = ?
+                           AND message_id IS NULL"
+                    ),
+                    vec![id.as_str().into(), channel_id.into(), user_id.into()],
+                )?
+                .to_array::<ImageRow>()?
+                .pop();
+            match row {
+                Some(row) => images.push(row.into()),
+                None => return fail(400, "That image can’t be sent here."),
+            }
+        }
+        Ok(images)
     }
 
     /// Sends `frame` to every open socket of everyone who can see `channel`.

@@ -6,7 +6,8 @@ that fits in Cloudflare's free plan.
 
 **Status: early.** You can sign in by email, create a workspace, invite people,
 and chat in public channels, private channels and direct messages from the
-desktop app. No file uploads yet, and no chat in the browser.
+desktop app, sharing images and GIFs as you go. No other files yet, and no
+chat in the browser.
 
 ## Layout
 
@@ -59,6 +60,68 @@ build keeps one session per window in `dev-sessions.json` beside it.
 `YAKLET_SERVER` (default `http://localhost:8787`) points the app at another
 server, for example `YAKLET_SERVER=https://yaklet.example.workers.dev cargo run`.
 
+Drag over messages to select their text, across as many as you like; hold
+the drag above or below the list to scroll to more. Double-click takes a word,
+triple-click a message, Shift-click extends, and ⌘A with nothing typed selects
+the whole channel. Copy with ⌘C or Edit › Copy: within one message you get
+just the text, across several each name and time comes along, and pictures
+come as their file names. The message box keeps the cursor, so you can paste
+straight into it, line breaks and all. In the box, Return sends and
+Shift-Return starts a new line; it grows to ten lines, then scrolls.
+
+A channel opens on its latest 100 messages. Scrolling up loads the 100
+before those as you near the top, keeping your place, until a note says
+you've reached the start.
+
+### Images
+
+Add images to a message with the picture button beside the box (⌘- or
+Shift-click to pick several), by pasting (a screenshot, or files copied in
+Finder), or by dropping them on the channel. They all start uploading as
+soon as they're added, so Enter sends right away; if
+one is still uploading, the message goes when it's done. Click an image in
+a message to see it full size: ← and → step through the others sent with it,
+⌘C copies, ⌘S saves to Downloads, ⌘O opens it in Preview, Esc closes.
+GIFs play, unless Reduce Motion is on in System Settings.
+
+Up to 10 images a message, 25 MB each. The server keeps PNG, JPEG, GIF and
+WebP, which browsers can show too. The app converts the rest before sending:
+HEIC and AVIF photos from iPhones and Macs to JPEG (with macOS's `sips`),
+TIFF, BMP and ICO to PNG. SVG isn't accepted.
+
+The bytes go to an R2 bucket (`FILES` in `crates/server/wrangler.toml`), and
+the workspace's Durable Object records which channel each image belongs to.
+Only people who can see that channel can fetch it, and an image nobody has
+sent yet is visible only to whoever uploaded it. The app keeps fetched images
+in `~/Library/Caches/yaklet/images`.
+
+### Links, emoji and reactions
+
+Web addresses in messages (`https://…`, `http://…` or `www.…`) are links:
+blue, underlined while pointed at, and opened in your browser with a click.
+A drag over one selects it instead.
+
+A moment after a message with links is sent, the server previews up to three
+of them. A page gets a card with its site, title, description and picture,
+from its Open Graph tags; a link straight to a picture or GIF shows the
+picture. The workspace's Durable Object does the fetching, so the sites see
+the server rather than the people reading, and it copies each picture into
+R2 beside shared images, visible to the same people. It only fetches public
+web addresses, gives up after 6 seconds, reads at most 512 KB of a page and
+copies pictures up to 10 MB.
+
+Emoji: type `:tada:` and it becomes 🎉; after `:` and two letters, matching
+emoji are suggested above the box (↑ ↓ to choose, Return or Tab to add, Esc
+to close). The smiley button on the right of the box opens the Mac's emoji
+picker. A message of only a few emoji shows them big. Names are GitHub's, as
+most chat apps use.
+
+Reactions: point at a message for six quick ones at its top right, or the
+smiley there for any emoji. Under the message each emoji shows how many
+reacted, outlined in blue when one is yours; click it to add yours or take it
+back, and point at it to see who. A message can have up to 20 different
+emoji.
+
 ### A double-clickable Mac app
 
 ```sh
@@ -108,6 +171,18 @@ the local web app, so a development build is never mistaken for the real one.
 - **Start in any order.** If the app starts before the server, it waits and
   signs everyone in once the server is up.
 
+### A long conversation
+
+`script/seed-long-thread` (with `script/dev` running) fills `#long-thread`
+with 1200 messages from Ana, Bob and Cara, sent through the server as if
+they'd typed them: short and long ones, lists over several lines, emoji,
+other alphabets, a very long unbroken reference, a few links (which get
+previews) and reactions on about one in ten. Every hundredth message says
+how far along it is, such as `— message 300 of 1200 —`. Use it to see how
+scrolling, loading older messages and selecting cope with a big history.
+`script/seed-long-thread 3000 big` puts 3000 in `#big` instead; running it
+again adds more. Needs Node.
+
 ### Seeing what is sent
 
 - **In the terminal.** `cargo run` prints every request and socket message,
@@ -126,6 +201,13 @@ the local web app, so a development build is never mistaken for the real one.
   `→` is an HTTP request with its status and time, `↑` a message the app sent
   on its socket, `↓` one the server sent it, and `•` the socket connecting or
   dropping. A `-` in the name column is a window nobody is signed in to yet.
+  Image uploads and downloads are HTTP requests (`POST` and
+  `GET /workspaces/…/images`), and a message with images ends in
+  `+ 2 images`. Link previews arrive as `↓ previews · 2 links` just after
+  their message, and reactions as `↑ react 🎉` and
+  `↓ reactions · 🎉 2 👍 1`. Opening a channel loads its latest page
+  (`↓ history · 100 messages · more before`); scrolling up asks for the one
+  before (`↑ load history before message 1101`).
 - **In the app.** The network panel lists the same events along the bottom of
   its window, filtered to All, HTTP or Socket. Click one to see the full
   request and response, or the full message.
@@ -140,8 +222,9 @@ the local web app, so a development build is never mistaken for the real one.
 Quit the app and stop `script/dev`, then:
 
 ```sh
-rm -r crates/server/.wrangler/state                        # every local account, workspace and message
+rm -r crates/server/.wrangler/state                        # every local account, workspace, message and image
 rm ~/Library/Application\ Support/yaklet/dev-sessions.json # who each window was
+rm -r ~/Library/Caches/yaklet/images                       # images the app has fetched
 ```
 
 The next sign-in as Ana, Bob or Cara creates them and Dev Team again.
@@ -172,9 +255,12 @@ Deploy the API first, then the web app, which reaches the API through a
 service binding:
 
 ```sh
-cd crates/server && wrangler deploy
+cd crates/server && wrangler r2 bucket create yaklet-files   # once, for shared images
+wrangler deploy
 cd ../../web && npm install && npm run deploy
 ```
+
+R2's free tier stores 10 GB, and downloads are never charged for.
 
 ### Sending email
 

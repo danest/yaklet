@@ -14,6 +14,20 @@ yaklet-protocol = { path = "crates/protocol" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+# Unoptimized, decoding one photo takes seconds; optimized, milliseconds.
+# Development builds optimize just the image decoders.
+[profile.dev.package]
+image = { opt-level = 3 }
+zune-jpeg = { opt-level = 3 }
+zune-core = { opt-level = 3 }
+png = { opt-level = 3 }
+gif = { opt-level = 3 }
+image-webp = { opt-level = 3 }
+fdeflate = { opt-level = 3 }
+miniz_oxide = { opt-level = 3 }
+weezl = { opt-level = 3 }
+tiff = { opt-level = 3 }
+
 [profile.release]
 opt-level = "s"
 lto = true

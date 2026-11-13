@@ -1,16 +1,26 @@
 //! Calls to the yaklet HTTP API. These block, so run them off the UI thread.
 
+use std::io::{Cursor, Read};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use yaklet_protocol::Channel;
+use serde_json::json;
 use yaklet_protocol::api::{
-    AddToChannel, ApiError, CreateChannel, CreateWorkspace, DevSignIn, Me, OpenDirect,
-    RequestCode, ServerInfo, Session, VerifyCode, Workspace,
+    AddToChannel, ApiError, CreateChannel, CreateWorkspace, DevSignIn, Me, OpenDirect, RequestCode,
+    ServerInfo, Session, VerifyCode, Workspace,
 };
+use yaklet_protocol::{Channel, ImageInfo, MAX_IMAGE_BYTES};
 
 use crate::devtools::Logger;
+use crate::images::{Upload, human_size};
+
+/// Most requests are small and should answer quickly.
+const TIMEOUT: Duration = Duration::from_secs(15);
+/// Images can take a while on a slow connection.
+const IMAGE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// An error message that is safe to show the person.
 pub type Result<T> = std::result::Result<T, String>;
@@ -120,20 +130,95 @@ impl Api {
         json(self.send("POST", &format!("/workspaces/{workspace}/dms"), Some(&body))?)
     }
 
+    /// Uploads an image to a channel, counting the bytes sent so far into
+    /// `sent`. It is shared once a message names it.
+    pub fn upload_image(
+        &self,
+        workspace: &str,
+        channel_id: &str,
+        upload: &Upload,
+        sent: Arc<AtomicU64>,
+    ) -> Result<ImageInfo> {
+        let path = format!("/workspaces/{workspace}/images");
+        let started = Instant::now();
+        let request = self
+            .request("POST", &path, IMAGE_TIMEOUT)
+            .query("channel_id", channel_id)
+            .query("name", &upload.name)
+            .query("width", &upload.width.to_string())
+            .query("height", &upload.height.to_string())
+            .set("Content-Type", upload.content_type)
+            // Without a length ureq would send the body in chunks, and the
+            // server needs the length to store it.
+            .set("Content-Length", &upload.bytes.len().to_string());
+        let result = request.send(Counting {
+            bytes: Cursor::new(&upload.bytes),
+            sent,
+        });
+        let note = json!({
+            "image": upload.name,
+            "type": upload.content_type,
+            "size": human_size(upload.bytes.len() as u64),
+            "width": upload.width,
+            "height": upload.height,
+        });
+        json(self.finish("POST", &path, started, Some(&note), result)?)
+    }
+
+    /// Fetches an image's bytes.
+    pub fn download_image(&self, workspace: &str, id: &str) -> Result<Vec<u8>> {
+        let path = format!("/workspaces/{workspace}/images/{id}");
+        let started = Instant::now();
+        match self.request("GET", &path, IMAGE_TIMEOUT).call() {
+            Ok(response) => {
+                let status = response.status();
+                let mut bytes = Vec::new();
+                let read = response
+                    .into_reader()
+                    .take(MAX_IMAGE_BYTES + 1)
+                    .read_to_end(&mut bytes);
+                if let Some(log) = &self.log {
+                    let note = format!("({} of image)", human_size(bytes.len() as u64));
+                    log.http("GET", &path, Some(status), started.elapsed(), None, &note);
+                }
+                read.map(|_| bytes).map_err(|_| UNREACHABLE.to_string())
+            }
+            failed => self
+                .finish("GET", &path, started, None, failed)
+                .map(String::into_bytes),
+        }
+    }
+
+    fn request(&self, method: &str, path: &str, timeout: Duration) -> ureq::Request {
+        let request = ureq::request(method, &format!("{}{path}", self.base)).timeout(timeout);
+        match &self.token {
+            Some(token) => request.set("Authorization", &format!("Bearer {token}")),
+            None => request,
+        }
+    }
+
     /// Makes a request and returns the response body.
     fn send(&self, method: &str, path: &str, body: Option<&impl Serialize>) -> Result<String> {
         let started = Instant::now();
         let body = body.and_then(|body| serde_json::to_value(body).ok());
-        let mut request =
-            ureq::request(method, &format!("{}{path}", self.base)).timeout(Duration::from_secs(15));
-        if let Some(token) = &self.token {
-            request = request.set("Authorization", &format!("Bearer {token}"));
-        }
+        let request = self.request(method, path, TIMEOUT);
         let result = match &body {
             Some(body) => request.send_json(body),
             None => request.call(),
         };
+        self.finish(method, path, started, body.as_ref(), result)
+    }
 
+    /// Reads a response's body, or turns a failure into something to show,
+    /// and reports the request to the network panel.
+    fn finish(
+        &self,
+        method: &str,
+        path: &str,
+        started: Instant,
+        body: Option<&serde_json::Value>,
+        result: std::result::Result<ureq::Response, ureq::Error>,
+    ) -> Result<String> {
         let (status, text, outcome) = match result {
             Ok(response) => {
                 let status = response.status();
@@ -150,9 +235,23 @@ impl Api {
             Err(error) => (None, error.to_string(), Err(UNREACHABLE.to_string())),
         };
         if let Some(log) = &self.log {
-            log.http(method, path, status, started.elapsed(), body.as_ref(), &text);
+            log.http(method, path, status, started.elapsed(), body, &text);
         }
         outcome
+    }
+}
+
+/// An upload's body, counting what has been handed to the connection.
+struct Counting<'a> {
+    bytes: Cursor<&'a Vec<u8>>,
+    sent: Arc<AtomicU64>,
+}
+
+impl Read for Counting<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.bytes.read(buf)?;
+        self.sent.fetch_add(read as u64, Ordering::Relaxed);
+        Ok(read)
     }
 }
 

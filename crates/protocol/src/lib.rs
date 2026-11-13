@@ -17,6 +17,19 @@ pub const MAX_NAME_CHARS: usize = 32;
 /// Longest channel name the server accepts, in characters.
 pub const MAX_CHANNEL_NAME_CHARS: usize = 40;
 
+/// Largest image the server accepts, in bytes.
+pub const MAX_IMAGE_BYTES: u64 = 25 * 1024 * 1024;
+/// Most images one message can carry.
+pub const MAX_IMAGES_PER_MESSAGE: usize = 10;
+/// Most different emoji one message can be reacted with.
+pub const MAX_REACTIONS: usize = 20;
+/// Longest image file name the server keeps, in characters.
+pub const MAX_FILE_NAME_CHARS: usize = 120;
+/// The image types the server stores, which every browser and the desktop
+/// app can show. The app converts other types before sending them: HEIC and
+/// AVIF photos to JPEG, TIFF and BMP to PNG.
+pub const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChannelKind {
@@ -54,9 +67,85 @@ pub struct Message {
     pub author_id: String,
     /// The author's display name when the message was sent.
     pub author: String,
+    /// Empty when the message is only images.
     pub body: String,
     /// Milliseconds since the Unix epoch, stamped by the server.
     pub sent_at_ms: i64,
+    /// Images shared with the message, in the order they were added.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageInfo>,
+    /// What the links in it point to. Empty when sent; the server fills
+    /// them in a moment later with [`ServerMsg::Previews`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previews: Vec<LinkPreview>,
+    /// Emoji people reacted with, in the order they were first used.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reactions: Vec<Reaction>,
+}
+
+/// One emoji on a message, and who reacted with it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reaction {
+    pub emoji: String,
+    /// In the order they reacted.
+    pub user_ids: Vec<String>,
+}
+
+/// Whether `text` can be a reaction: one short emoji-like thing, with no
+/// letters, digits or spaces.
+pub fn is_reaction(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 32
+        && !text.is_ascii()
+        && !text
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c.is_alphanumeric())
+}
+
+/// What a link in a message points to, as the server found it. A link
+/// straight to a picture or GIF has only `image`, to show as it is; a page
+/// has a title or description, and maybe a picture.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkPreview {
+    /// The address that was fetched, from [`link_url`].
+    pub url: String,
+    /// The site's name, such as "GitHub".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// A copy the server keeps, fetched like any shared image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<ImageInfo>,
+}
+
+impl LinkPreview {
+    /// A link straight to a picture or GIF, shown as the picture.
+    pub fn is_media(&self) -> bool {
+        self.image.is_some()
+            && self.site.is_none()
+            && self.title.is_none()
+            && self.description.is_none()
+    }
+}
+
+/// An image someone shared. Its bytes are at
+/// `GET /workspaces/{workspace}/images/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageInfo {
+    pub id: String,
+    /// The file name it was shared under, such as "receipt.jpg".
+    pub name: String,
+    /// One of [`IMAGE_TYPES`].
+    pub content_type: String,
+    /// In bytes.
+    pub size: u64,
+    /// In pixels, the right way up: a portrait photo is taller than wide even
+    /// when its camera stored it sideways.
+    pub width: u32,
+    pub height: u32,
 }
 
 /// Sent by the app.
@@ -65,11 +154,28 @@ pub struct Message {
 pub enum ClientMsg {
     Send {
         channel_id: String,
+        /// May be empty when there are images.
         body: String,
+        /// Images to share with the message, already uploaded to this
+        /// channel by the sender and not yet sent.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        image_ids: Vec<String>,
     },
-    /// Asks for a channel's recent messages; answered with [`ServerMsg::History`].
+    /// Asks for a page of a channel's messages; answered with
+    /// [`ServerMsg::History`].
     LoadHistory {
         channel_id: String,
+        /// Only messages older than this id, for the page before those
+        /// loaded already. `None` for the most recent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<i64>,
+    },
+    /// Adds (`on`) or takes back a reaction to a message.
+    React {
+        channel_id: String,
+        message_id: i64,
+        emoji: String,
+        on: bool,
     },
 }
 
@@ -84,10 +190,16 @@ pub enum ServerMsg {
         channels: Vec<Channel>,
         people: Vec<Person>,
     },
-    /// A channel's recent messages, oldest first.
+    /// A page of a channel's messages, oldest first.
     History {
         channel_id: String,
         messages: Vec<Message>,
+        /// The `before` this answers: `None` for the most recent page.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<i64>,
+        /// Whether there are older messages still to load.
+        #[serde(default)]
+        more: bool,
     },
     /// A message someone just posted, including the sender's own.
     Message(Message),
@@ -95,6 +207,18 @@ pub enum ServerMsg {
     Channel(Channel),
     /// Someone joined the workspace or changed their name.
     Person(Person),
+    /// Previews of the links in a message, found after it was sent.
+    Previews {
+        channel_id: String,
+        message_id: i64,
+        previews: Vec<LinkPreview>,
+    },
+    /// A message's reactions, after someone added or took one back.
+    Reactions {
+        channel_id: String,
+        message_id: i64,
+        reactions: Vec<Reaction>,
+    },
 }
 
 impl ClientMsg {
@@ -106,6 +230,100 @@ impl ClientMsg {
 impl ServerMsg {
     pub fn to_json(&self) -> String {
         serde_json::to_string(self).expect("ServerMsg serializes")
+    }
+}
+
+/// Tidies the name an image is shared under: no folders, no control
+/// characters, and at most [`MAX_FILE_NAME_CHARS`] characters, keeping the
+/// extension when it has to shorten it.
+pub fn image_name(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or_default();
+    let clean: String = base.chars().filter(|c| !c.is_control()).collect();
+    let clean = clean.trim();
+    if clean.is_empty() {
+        return "image".to_string();
+    }
+    if clean.chars().count() <= MAX_FILE_NAME_CHARS {
+        return clean.to_string();
+    }
+    let (stem, extension) = match clean.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() && extension.chars().count() <= 8 => {
+            (stem, format!(".{extension}"))
+        }
+        _ => (clean, String::new()),
+    };
+    let keep = MAX_FILE_NAME_CHARS - extension.chars().count();
+    let stem: String = stem.chars().take(keep).collect();
+    format!("{}{extension}", stem.trim_end())
+}
+
+/// Where the web links are in a message: addresses starting `http://`,
+/// `https://` or `www.`, without punctuation that ends the sentence around
+/// them. The app shows these as links and the server previews them, so
+/// both agree on what counts.
+pub fn find_links(text: &str) -> Vec<std::ops::Range<usize>> {
+    let lower = text.to_ascii_lowercase();
+    let mut links = Vec::new();
+    let mut from = 0;
+    while from < text.len() {
+        let next = ["https://", "http://", "www."]
+            .iter()
+            .filter_map(|prefix| {
+                let at = lower[from..].find(prefix)? + from;
+                Some((at, prefix.len()))
+            })
+            .min();
+        let Some((start, prefix_len)) = next else {
+            break;
+        };
+        // Not in the middle of a word, an email address or another link.
+        let joined = text[..start]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric() || matches!(c, '@' | '/' | '.' | '-' | '_'));
+        let mut end = text[start..]
+            .find(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"'))
+            .map_or(text.len(), |len| start + len);
+        // Sentence punctuation after a link isn't part of it; a closing
+        // bracket is only when the link opened one.
+        while let Some(last) = text[start..end].chars().next_back() {
+            let unmatched = |open: char, close: char| {
+                last == close
+                    && text[start..end].matches(close).count()
+                        > text[start..end].matches(open).count()
+            };
+            if matches!(last, '.' | ',' | ':' | ';' | '!' | '?' | '\'' | '*' | '_')
+                || unmatched('(', ')')
+                || unmatched('[', ']')
+                || unmatched('{', '}')
+            {
+                end -= last.len_utf8();
+            } else {
+                break;
+            }
+        }
+        // Something after the prefix that could be a site.
+        let host = &text[start + prefix_len..end];
+        if !joined && host.chars().next().is_some_and(|c| c.is_alphanumeric()) {
+            links.push(start..end);
+            from = end;
+        } else {
+            from = start + prefix_len;
+        }
+    }
+    links
+}
+
+/// The address to open for a link [`find_links`] found: `www.` ones get
+/// `https://` in front.
+pub fn link_url(link: &str) -> String {
+    if link
+        .get(..4)
+        .is_some_and(|start| start.eq_ignore_ascii_case("www."))
+    {
+        format!("https://{link}")
+    } else {
+        link.to_string()
     }
 }
 
@@ -143,7 +361,8 @@ mod tests {
         assert_eq!(
             ClientMsg::Send {
                 channel_id: "c1".into(),
-                body: "hi".into()
+                body: "hi".into(),
+                image_ids: vec![],
             }
             .to_json(),
             r#"{"type":"send","channel_id":"c1","body":"hi"}"#
@@ -155,6 +374,9 @@ mod tests {
             author: "kev".into(),
             body: "hi".into(),
             sent_at_ms: 5,
+            images: vec![],
+            previews: vec![],
+            reactions: vec![],
         };
         assert_eq!(
             ServerMsg::Message(msg.clone()).to_json(),
@@ -173,6 +395,8 @@ mod tests {
         let json = ServerMsg::History {
             channel_id: "c1".into(),
             messages: vec![msg],
+            before: Some(40),
+            more: true,
         }
         .to_json();
         assert_eq!(
@@ -182,11 +406,114 @@ mod tests {
     }
 
     #[test]
+    fn images_ride_along_with_messages() {
+        // An older app that knows nothing of images still sends valid messages.
+        let old: ClientMsg =
+            serde_json::from_str(r#"{"type":"send","channel_id":"c1","body":"hi"}"#).unwrap();
+        assert!(matches!(old, ClientMsg::Send { image_ids, .. } if image_ids.is_empty()));
+
+        let send = ClientMsg::Send {
+            channel_id: "c1".into(),
+            body: String::new(),
+            image_ids: vec!["f1".into()],
+        };
+        assert_eq!(
+            send.to_json(),
+            r#"{"type":"send","channel_id":"c1","body":"","image_ids":["f1"]}"#
+        );
+
+        let message = ServerMsg::Message(Message {
+            id: 2,
+            channel_id: "c1".into(),
+            author_id: "u1".into(),
+            author: "kev".into(),
+            body: String::new(),
+            sent_at_ms: 5,
+            images: vec![ImageInfo {
+                id: "f1".into(),
+                name: "cat.gif".into(),
+                content_type: "image/gif".into(),
+                size: 2048,
+                width: 480,
+                height: 270,
+            }],
+            previews: vec![],
+            reactions: vec![],
+        });
+        let json = message.to_json();
+        assert!(json.ends_with(
+            r#""images":[{"id":"f1","name":"cat.gif","content_type":"image/gif","size":2048,"width":480,"height":270}]}"#
+        ));
+        assert_eq!(serde_json::from_str::<ServerMsg>(&json).unwrap(), message);
+    }
+
+    #[test]
     fn roles_use_lowercase_names() {
         assert_eq!(
             serde_json::to_string(&api::Role::Owner).unwrap(),
             r#""owner""#
         );
+    }
+
+    #[test]
+    fn image_names_are_tidied() {
+        assert_eq!(image_name("cat.gif"), "cat.gif");
+        assert_eq!(image_name("../../etc/passwd"), "passwd");
+        assert_eq!(
+            image_name(r"C:\Users\kev\Desktop\receipt.jpg"),
+            "receipt.jpg"
+        );
+        assert_eq!(image_name("  sun\u{0}set.png "), "sunset.png");
+        assert_eq!(image_name(""), "image");
+        assert_eq!(image_name("folder/"), "image");
+        let long = image_name(&format!("{}.jpeg", "x".repeat(300)));
+        assert_eq!(long.chars().count(), MAX_FILE_NAME_CHARS);
+        assert!(long.ends_with("x.jpeg"));
+    }
+
+    #[test]
+    fn links_are_found_without_the_punctuation_around_them() {
+        let found = |text: &str| -> Vec<String> {
+            find_links(text)
+                .into_iter()
+                .map(|range| text[range].to_string())
+                .collect()
+        };
+        assert_eq!(
+            found("Menu is at https://example.com/menu (it has pictures)."),
+            ["https://example.com/menu"]
+        );
+        assert_eq!(found("see www.yaklet.app."), ["www.yaklet.app"]);
+        assert_eq!(
+            found("(https://en.wikipedia.org/wiki/Rust_(programming_language))"),
+            ["https://en.wikipedia.org/wiki/Rust_(programming_language)"]
+        );
+        assert_eq!(
+            found("two: http://a.com, HTTPS://B.COM/x?y=1&z=2!"),
+            ["http://a.com", "HTTPS://B.COM/x?y=1&z=2"]
+        );
+        assert_eq!(
+            found("hi\nhttps://mainframe.app/"),
+            ["https://mainframe.app/"]
+        );
+        assert_eq!(found("<https://café.fr/menü>"), ["https://café.fr/menü"]);
+        assert!(found("ana@www.example.com and https:// and xhttps://a.com").is_empty());
+        assert!(found("no links here").is_empty());
+        assert_eq!(link_url("www.yaklet.app"), "https://www.yaklet.app");
+        assert_eq!(link_url("http://a.com"), "http://a.com");
+    }
+
+    #[test]
+    fn reactions_are_single_emoji() {
+        assert!(is_reaction("👍"));
+        assert!(is_reaction("👍🏽"));
+        assert!(is_reaction("❤️"));
+        assert!(is_reaction("🧑‍💻"));
+        assert!(!is_reaction(""));
+        assert!(!is_reaction("ok"));
+        assert!(!is_reaction("👍 👍"));
+        assert!(!is_reaction("é"));
+        assert!(!is_reaction(&"🎉".repeat(10)));
     }
 
     #[test]

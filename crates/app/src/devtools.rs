@@ -114,8 +114,19 @@ impl Logger {
 
     pub fn sent(&self, msg: &ClientMsg) {
         let summary = match msg {
-            ClientMsg::Send { body, .. } => format!("send {}", quote(body)),
-            ClientMsg::LoadHistory { .. } => "load history".to_string(),
+            ClientMsg::Send {
+                body, image_ids, ..
+            } => format!("send {}{}", quote(body), images(image_ids.len())),
+            ClientMsg::LoadHistory { before: None, .. } => "load history".to_string(),
+            ClientMsg::LoadHistory {
+                before: Some(id), ..
+            } => format!("load history before message {id}"),
+            ClientMsg::React {
+                emoji, on: true, ..
+            } => format!("react {emoji}"),
+            ClientMsg::React {
+                emoji, on: false, ..
+            } => format!("take back {emoji}"),
         };
         self.record(Entry {
             at: Local::now(),
@@ -138,17 +149,33 @@ impl Logger {
                 channels.len(),
                 people.len()
             ),
-            Ok(ServerMsg::History { messages, .. }) => {
-                format!("history · {} messages", messages.len())
-            }
-            Ok(ServerMsg::Message(message)) => {
-                format!("message from {} {}", message.author, quote(&message.body))
-            }
+            Ok(ServerMsg::History { messages, more, .. }) => format!(
+                "history · {} messages{}",
+                messages.len(),
+                if more { " · more before" } else { "" }
+            ),
+            Ok(ServerMsg::Message(message)) => format!(
+                "message from {} {}{}",
+                message.author,
+                quote(&message.body),
+                images(message.images.len())
+            ),
             Ok(ServerMsg::Channel(channel)) if channel.name.is_empty() => {
                 "channel · direct message".to_string()
             }
             Ok(ServerMsg::Channel(channel)) => format!("channel #{}", channel.name),
             Ok(ServerMsg::Person(person)) => format!("person {}", person.name),
+            Ok(ServerMsg::Reactions { reactions, .. }) => {
+                let shown: Vec<String> = reactions
+                    .iter()
+                    .map(|reaction| format!("{} {}", reaction.emoji, reaction.user_ids.len()))
+                    .collect();
+                format!("reactions · {}", shown.join(" "))
+            }
+            Ok(ServerMsg::Previews { previews, .. }) => match previews.len() {
+                1 => "previews · 1 link".to_string(),
+                count => format!("previews · {count} links"),
+            },
             Err(_) => "a message this app doesn't understand".to_string(),
         };
         self.record(Entry {
@@ -181,11 +208,7 @@ impl Logger {
     }
 
     fn record(&self, entry: Entry) {
-        let who = self
-            .who
-            .lock()
-            .map(|who| who.clone())
-            .unwrap_or_default();
+        let who = self.who.lock().map(|who| who.clone()).unwrap_or_default();
         let status = entry.status.as_deref().unwrap_or("");
         let took = entry.took.map(milliseconds).unwrap_or_default();
         eprintln!(
@@ -230,6 +253,15 @@ fn quote(text: &str) -> String {
         format!("“{}…”", line.chars().take(LONGEST).collect::<String>())
     } else {
         format!("“{line}”")
+    }
+}
+
+/// " + 2 images" after a message's text, or nothing.
+fn images(count: usize) -> String {
+    match count {
+        0 => String::new(),
+        1 => " + 1 image".to_string(),
+        count => format!(" + {count} images"),
     }
 }
 
@@ -471,11 +503,7 @@ impl NetworkPanel {
                             .text_color(if entry.failed { rgb(CORAL) } else { rgb(INK) })
                             .child(entry.summary.clone()),
                     )
-                    .child(
-                        div()
-                            .text_color(rgb(INK_SOFT))
-                            .child(facts.join(" · ")),
-                    ),
+                    .child(div().text_color(rgb(INK_SOFT)).child(facts.join(" · "))),
             )
             .children(section(first, &entry.request))
             .children(section(second, &entry.response))

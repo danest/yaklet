@@ -519,12 +519,9 @@ impl Directory {
     /// `DEV_TOOLS=true` and is answering on this computer. Both are checked so
     /// a deployed server can't turn them on by mistake.
     fn dev(&self, req: &Request) -> bool {
-        let local = req.url().is_ok_and(|url| {
-            matches!(
-                url.host_str(),
-                Some("localhost" | "127.0.0.1" | "[::1]")
-            )
-        });
+        let local = req
+            .url()
+            .is_ok_and(|url| matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")));
         local && dev_tools(&self.env)
     }
 

@@ -2,7 +2,10 @@ mod api;
 mod assets;
 mod chat;
 mod devtools;
+mod emoji;
+mod images;
 mod net;
+mod selectable_text;
 mod session;
 mod text_input;
 mod theme;
@@ -11,8 +14,8 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    App, Bounds, Context, Entity, Focusable, FontWeight, KeyBinding, Menu, MenuItem, Window,
-    WindowBounds, WindowOptions, actions, div, prelude::*, px, relative, rgb, size,
+    App, Bounds, Context, Entity, Focusable, FontWeight, KeyBinding, Menu, MenuItem, OsAction,
+    Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, relative, rgb, size,
 };
 use yaklet_protocol::api::{DEV_PEOPLE, Me, ServerInfo, Session, Workspace};
 
@@ -116,10 +119,7 @@ impl Shell {
             let panel = network.downgrade();
             cx.spawn(async move |_, cx| {
                 while let Ok(entry) = entries.recv().await {
-                    if panel
-                        .update(cx, |panel, cx| panel.push(entry, cx))
-                        .is_err()
-                    {
+                    if panel.update(cx, |panel, cx| panel.push(entry, cx)).is_err() {
                         break;
                     }
                 }
@@ -170,7 +170,10 @@ impl Shell {
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 let api = api.clone();
-                let info = cx.background_executor().spawn(async move { api.info() }).await;
+                let info = cx
+                    .background_executor()
+                    .spawn(async move { api.info() })
+                    .await;
                 let waiting = this.update(cx, |this, cx| {
                     // A release build waits until someone tries to sign in
                     // before saying the server is unreachable.
@@ -274,8 +277,10 @@ impl Shell {
                                 cx.background_executor()
                                     .timer(std::time::Duration::from_secs(2))
                                     .await;
-                                this.update_in(cx, |this, window, cx| this.load_account(window, cx))
-                                    .ok();
+                                this.update_in(cx, |this, window, cx| {
+                                    this.load_account(window, cx)
+                                })
+                                .ok();
                             })
                             .detach();
                         } else {
@@ -508,9 +513,9 @@ impl Shell {
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(SIDEBAR)))
                     .active(|style| style.bg(rgb(SIDEBAR_HOVER)))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.dev_sign_in(name, window, cx)
-                    }))
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.dev_sign_in(name, window, cx)),
+                    )
                     .child(avatar(name, 20.))
                     .child(name)
             }))
@@ -707,11 +712,28 @@ fn main() {
             })
             .detach();
 
-            let mut menus = vec![Menu {
-                name: "yaklet".into(),
-                items: vec![MenuItem::action("Quit yaklet", Quit)],
-                disabled: false,
-            }];
+            let mut menus = vec![
+                Menu {
+                    name: "yaklet".into(),
+                    items: vec![MenuItem::action("Quit yaklet", Quit)],
+                    disabled: false,
+                },
+                Menu {
+                    name: "Edit".into(),
+                    items: vec![
+                        MenuItem::os_action("Cut", text_input::Cut, OsAction::Cut),
+                        MenuItem::os_action("Copy", text_input::Copy, OsAction::Copy),
+                        MenuItem::os_action("Paste", text_input::Paste, OsAction::Paste),
+                        MenuItem::separator(),
+                        MenuItem::os_action(
+                            "Select All",
+                            text_input::SelectAll,
+                            OsAction::SelectAll,
+                        ),
+                    ],
+                    disabled: false,
+                },
+            ];
             if devtools::ENABLED {
                 cx.bind_keys([
                     KeyBinding::new("cmd-n", NewWindow, None),
@@ -738,10 +760,8 @@ fn main() {
 
             // Reopen everyone who was signed in last time. A release build
             // has one window.
-            let mut saved: Vec<Option<String>> = Sessions::start(&server, cx)
-                .into_iter()
-                .map(Some)
-                .collect();
+            let mut saved: Vec<Option<String>> =
+                Sessions::start(&server, cx).into_iter().map(Some).collect();
             if saved.is_empty() || !devtools::ENABLED {
                 saved.truncate(1);
                 saved.resize(1, None);
@@ -753,6 +773,12 @@ fn main() {
             if several {
                 tile_windows(cx);
             }
+            // With Reduce Motion on, GIFs show their first frame and stay put.
+            #[cfg(target_os = "macos")]
+            cx.set_reduce_motion(
+                objc2_app_kit::NSWorkspace::sharedWorkspace()
+                    .accessibilityDisplayShouldReduceMotion(),
+            );
             cx.activate(true);
         });
 }
@@ -773,6 +799,12 @@ fn open_window(server: &str, token: Option<String>, cx: &mut App) {
                 appears_transparent: true,
                 traffic_light_position: Some(traffic_lights()),
             }),
+            // gpui draws a window that isn't the active one at 30 frames a
+            // second until input arrives quickly enough, so scrolling a chat
+            // you're reading but not typing in starts out choppy and GIFs
+            // stutter. Chat apps keep every window smooth; the Low Power
+            // Mode and overheating limits still apply.
+            inactive_frame_interval: None,
             ..Default::default()
         },
         move |window, cx| cx.new(|cx| Shell::new(server, token, session_key, window, cx)),

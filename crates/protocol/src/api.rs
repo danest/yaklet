@@ -22,9 +22,22 @@
 //! | `POST /workspaces/{id}/channels`          | [`CreateChannel`]   | [`Channel`]      |
 //! | `POST /workspaces/{id}/channels/{id}/members` | [`AddToChannel`] | [`Channel`]     |
 //! | `POST /workspaces/{id}/dms`               | [`OpenDirect`]      | [`Channel`]      |
+//! | `POST /workspaces/{id}/images?…`          | image bytes         | [`ImageInfo`]    |
+//! | `GET /workspaces/{id}/images/{id}`        |                     | image bytes      |
 //! | `POST /dev/sign-in` (development only)    | [`DevSignIn`]       | [`Session`]      |
 //!
+//! Sharing an image takes two steps. First upload it to the channel it is
+//! for: the body is the image itself, with a `Content-Type` from
+//! [`IMAGE_TYPES`] and a `Content-Length` of at most [`MAX_IMAGE_BYTES`], and
+//! the query string says `channel_id`, `name`, `width` and `height` (see
+//! [`ImageInfo`]). Then send a chat message with the returned id in its
+//! `image_ids`. Until then only the uploader can fetch the image; after, anyone
+//! who can see the channel can.
+//!
 //! [`Channel`]: crate::Channel
+//! [`ImageInfo`]: crate::ImageInfo
+//! [`IMAGE_TYPES`]: crate::IMAGE_TYPES
+//! [`MAX_IMAGE_BYTES`]: crate::MAX_IMAGE_BYTES
 
 use serde::{Deserialize, Serialize};
 

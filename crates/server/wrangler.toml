@@ -21,6 +21,13 @@ HOSTED = "false"
 # [[send_email]]
 # name = "EMAIL"
 
+# Images people share, stored as "<workspace id>/<image id>". `wrangler dev`
+# keeps a local bucket under .wrangler/state; before the first deploy, create
+# the real one with:  wrangler r2 bucket create yaklet-files
+[[r2_buckets]]
+binding = "FILES"
+bucket_name = "yaklet-files"
+
 # DIRECTORY: one object with accounts, sessions, workspaces, members, invites.
 # WORKSPACE: one object per workspace, with its channels, direct messages,
 #            messages and WebSockets.

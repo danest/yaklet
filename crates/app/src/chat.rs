@@ -1,27 +1,180 @@
 //! The workspace screen: a sidebar of channels and direct messages, and the
-//! open channel's messages with the box to write in.
+//! open channel's messages with the box to write in. Images can be added to
+//! a message with the button beside the box, by pasting, or by dropping them
+//! on the channel; clicking one in a message shows it full size. Text in a
+//! message can be selected and copied.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use chrono::{DateTime, Datelike, Local, TimeZone};
+use emojis::Emoji;
 use gpui::{
-    AnyElement, Context, Div, ElementId, Entity, EventEmitter, Focusable, FontWeight,
-    ListAlignment, ListState, MouseButton, SharedString, Stateful, Window, div, list, prelude::*,
-    px, relative, rgb, rgba,
+    Animation, AnimationExt, AnyElement, AnyView, App, ClickEvent, ClipboardItem, Context,
+    DispatchPhase, Div, ElementId, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable,
+    FontWeight, ImageSource, KeyDownEvent, ListAlignment, ListState, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, PathPromptOptions, Pixels, Point, RenderImage,
+    SharedString, Stateful, StyledImage, WeakEntity, Window, canvas, div, ease_out_quint, img,
+    list, prelude::*, px, relative, rgb, rgba,
 };
-use yaklet_protocol::{Channel, ChannelKind, ClientMsg, Message, ServerMsg, channel_name};
+use unicode_segmentation::UnicodeSegmentation;
+use yaklet_protocol::{
+    Channel, ChannelKind, ClientMsg, ImageInfo, LinkPreview, MAX_IMAGES_PER_MESSAGE, Message,
+    Reaction, ServerMsg, channel_name, find_links, is_reaction, link_url,
+};
 
 use crate::ToggleNetwork;
 use crate::api::{self, Api};
 use crate::devtools;
+use crate::emoji;
+use crate::images::{self, human_size};
 use crate::net::{self, NetEvent};
-use crate::text_input::{Submitted, TextInput, TextInputColors};
+use crate::selectable_text::{At, Painted, SelectableText, Spot, TextColors, word_at};
+use crate::text_input::{
+    Copy, PastedFiles, SelectAll, Submitted, SuggestionAccept, SuggestionDismiss, SuggestionDown,
+    SuggestionUp, TextInput, TextInputColors,
+};
 use crate::theme::*;
+
+/// How close to the oldest loaded message scrolling gets before the page
+/// before it is loaded, in messages.
+const LOAD_OLDER_WITHIN: usize = 20;
 
 /// Messages from one person this close together share a single name line.
 const GROUP_WINDOW_MS: i64 = 5 * 60 * 1000;
+
+/// The largest a single image is shown in a message, in points.
+const SINGLE_IMAGE: (f32, f32) = (360., 280.);
+/// The side of each square when a message has several images.
+const IMAGE_TILE: f32 = 150.;
+/// Images are decoded at most this many pixels across or down: twice the
+/// largest they are shown, for Retina screens.
+const LIST_IMAGE_PIXELS: u32 = 720;
+/// The same, for the small previews of images about to be sent.
+const TRAY_IMAGE_PIXELS: u32 = 112;
+/// The same, for showing one image full size.
+const PREVIEW_IMAGE_PIXELS: u32 = 4096;
+/// Reactions offered when pointing at a message, before the full picker.
+const QUICK_REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "🎉", "👀", "🙏"];
+/// Text and controls on the dark preview.
+const ON_DARK_SOFT: u32 = 0xaab6c8;
+
+/// How much of a channel's history is loaded.
+#[derive(Default, Clone, Copy)]
+struct History {
+    /// Older messages are left to load.
+    more: bool,
+    /// A page of them is on its way.
+    loading: bool,
+}
+
+/// An image being added to the message you're writing.
+struct Attachment {
+    key: usize,
+    name: String,
+    /// Small, for the tray above the box. `None` until it has been read.
+    thumbnail: Option<Arc<RenderImage>>,
+    /// Bytes to send, and how many have gone. Zero until it has been read.
+    size: u64,
+    sent: Arc<AtomicU64>,
+    /// Set once the server has it.
+    uploaded: Option<ImageInfo>,
+}
+
+/// Where an image being added comes from.
+enum Source {
+    Path(PathBuf),
+    Pasted(gpui::Image),
+}
+
+/// A shared image, fetched and decoded for the message list.
+enum Loaded {
+    Loading,
+    Ready(Arc<RenderImage>),
+    Failed,
+}
+
+/// One image shown full size over the channel.
+struct Preview {
+    /// The images of the message it came from, in order, so the arrow keys
+    /// can step through ones shared together. Other messages' images are
+    /// left out.
+    images: Vec<ImageInfo>,
+    index: usize,
+    author_id: String,
+    author: String,
+    sent_at_ms: i64,
+    /// The current image decoded at full size, once ready. Until then its
+    /// smaller version from the message list stands in.
+    full: Option<(String, Arc<RenderImage>)>,
+    /// Confirms Copy or Save for a moment.
+    note: Option<&'static str>,
+}
+
+/// Text selected in the open channel, to copy. It can run across messages.
+struct TextSelection {
+    /// Where the selection started and where it ends now. `head` comes
+    /// before `anchor` when dragged upwards.
+    anchor: Spot,
+    head: Spot,
+    /// While the mouse button is still down.
+    dragging: bool,
+}
+
+impl TextSelection {
+    /// The start and end, in reading order.
+    fn bounds(&self) -> (Spot, Spot) {
+        (self.anchor.min(self.head), self.anchor.max(self.head))
+    }
+
+    /// What of `message` is selected, if any of it is.
+    fn covers(&self, message: &Message) -> Option<Covered> {
+        let (start, end) = self.bounds();
+        let id = message.id;
+        if id < start.message_id || id > end.message_id {
+            return None;
+        }
+        let len = message.body.len();
+        let offset = |at: At| match at {
+            At::Top => 0,
+            At::Text(index) => index.min(len),
+            At::End => len,
+        };
+        let from = if start.message_id == id {
+            offset(start.at)
+        } else {
+            0
+        };
+        let to = if end.message_id == id {
+            offset(end.at)
+        } else {
+            len
+        };
+        let top = Spot::new(id, At::Top);
+        Some(Covered {
+            top: start <= top && top < end,
+            text: (from < to).then_some(from..to),
+            images: !message.images.is_empty()
+                && start <= Spot::new(id, At::Text(len))
+                && Spot::new(id, At::End) <= end,
+        })
+    }
+}
+
+/// What of one message a selection takes in.
+struct Covered {
+    /// Its name line and time, and the day above it, when shown.
+    top: bool,
+    /// Part or all of its text.
+    text: Option<Range<usize>>,
+    images: bool,
+}
 
 /// Emitted when the person asks to sign out.
 pub struct SignOut;
@@ -49,12 +202,53 @@ pub struct Chat {
     /// Everyone in the workspace: user id to name.
     people: HashMap<String, String>,
     selected: Option<String>,
-    /// Loaded channels' messages. A channel is loaded when first opened.
+    /// Loaded channels' messages. A channel is loaded when first opened,
+    /// most recent first, and older pages as it's scrolled up.
     messages: HashMap<String, Vec<Message>>,
+    /// For each loaded channel, whether older messages are left to load.
+    history: HashMap<String, History>,
     /// Channels with messages posted since you last looked at them.
     unread: HashSet<String>,
     /// Unsent text per channel, kept while you look at another one.
     drafts: HashMap<String, String>,
+    /// Images being added to the message in each channel.
+    attachments: HashMap<String, Vec<Attachment>>,
+    next_attachment: usize,
+    /// Channels whose message was sent while its images were still
+    /// uploading; it goes once they are up.
+    send_when_uploaded: HashSet<String>,
+    /// Whether a task is repainting to show upload progress.
+    ticking: bool,
+    /// Shared images, by id, once asked for.
+    images: HashMap<String, Loaded>,
+    preview: Option<Preview>,
+    preview_focus: FocusHandle,
+    text_selection: Option<TextSelection>,
+    /// Where messages were drawn, to find what's under the mouse.
+    painted: Rc<RefCell<Painted>>,
+    /// Where the mouse is while selecting.
+    drag_pointer: Option<Point<Pixels>>,
+    /// Whether a task is scrolling for a drag held past the messages.
+    autoscrolling: bool,
+    /// The link the mouse is over: its message and where it starts.
+    hovered_link: Option<(i64, usize)>,
+    /// The message the mouse is over, which shows the reaction bar.
+    hovered_message: Option<i64>,
+    /// The link a press landed on, opened if it's let go without a drag.
+    pressed_link: Option<String>,
+    /// Emoji named like what's being typed after a `:`, shown above the box.
+    suggestions: Vec<&'static Emoji>,
+    suggestion_index: usize,
+    /// Where the `:name` being typed is in the box.
+    suggestion_range: Range<usize>,
+    /// Where a `:name` started that Escape closed suggestions for, so they
+    /// stay closed while it's finished.
+    dismissed_at: Option<usize>,
+    /// An unseen box the Mac's emoji picker types into when reacting.
+    reaction_catcher: Entity<TextInput>,
+    /// The message the emoji picker is choosing a reaction for, and where
+    /// its button was, to open the picker there.
+    reacting_to: Option<(i64, Point<Pixels>)>,
     pane: Pane,
     list: ListState,
     composer: Entity<TextInput>,
@@ -76,8 +270,38 @@ impl Chat {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let composer = cx.new(|cx| TextInput::new("", input_colors(), cx));
+        // Shift-Return starts a new line; the box grows to ten before it
+        // scrolls.
+        let composer = cx.new(|cx| {
+            TextInput::new("", input_colors(), cx)
+                .accept_files()
+                .multiline(10)
+        });
         cx.subscribe_in(&composer, window, Self::send).detach();
+        // `:tada:` becomes 🎉, and `:ta` suggests names.
+        cx.observe_in(&composer, window, |chat, _, window, cx| {
+            chat.composer_changed(window, cx)
+        })
+        .detach();
+        cx.subscribe_in(
+            &composer,
+            window,
+            |chat, _, pasted: &PastedFiles, window, cx| {
+                let sources = match pasted {
+                    PastedFiles::Paths(paths) => paths.iter().cloned().map(Source::Path).collect(),
+                    PastedFiles::Images(images) => {
+                        images.iter().cloned().map(Source::Pasted).collect()
+                    }
+                };
+                chat.attach(sources, window, cx);
+            },
+        )
+        .detach();
+        let reaction_catcher = cx.new(|cx| TextInput::new("", input_colors(), cx));
+        cx.observe_in(&reaction_catcher, window, |chat, _, window, cx| {
+            chat.reaction_picked(window, cx)
+        })
+        .detach();
         let channel_name_input = cx.new(|cx| TextInput::new("sales", input_colors(), cx));
         cx.subscribe_in(
             &channel_name_input,
@@ -89,6 +313,16 @@ impl Chat {
         cx.observe(&channel_name_input, |_, _, cx| cx.notify())
             .detach();
         window.focus(&composer.focus_handle(cx), cx);
+
+        // Nearing the top loads the page of messages before. The list is
+        // mid-scroll when it calls this, so loading mustn't touch it.
+        let list = ListState::new(0, ListAlignment::Bottom, px(500.));
+        let this = cx.entity().downgrade();
+        list.set_scroll_handler(move |event, _, cx| {
+            if event.visible_range.start < LOAD_OLDER_WITHIN {
+                this.update(cx, |chat, cx| chat.load_older(cx)).ok();
+            }
+        });
 
         let connection = net::connect(url, token, api.log().cloned());
         let events = connection.events;
@@ -113,10 +347,31 @@ impl Chat {
             people: HashMap::new(),
             selected: None,
             messages: HashMap::new(),
+            history: HashMap::new(),
             unread: HashSet::new(),
             drafts: HashMap::new(),
+            attachments: HashMap::new(),
+            next_attachment: 0,
+            send_when_uploaded: HashSet::new(),
+            ticking: false,
+            images: HashMap::new(),
+            preview: None,
+            preview_focus: cx.focus_handle(),
+            text_selection: None,
+            painted: Rc::default(),
+            drag_pointer: None,
+            autoscrolling: false,
+            hovered_link: None,
+            hovered_message: None,
+            pressed_link: None,
+            suggestions: Vec::new(),
+            suggestion_index: 0,
+            suggestion_range: 0..0,
+            dismissed_at: None,
+            reaction_catcher,
+            reacting_to: None,
             pane: Pane::Messages,
-            list: ListState::new(0, ListAlignment::Bottom, px(500.)),
+            list,
             composer,
             channel_name_input,
             new_channel_private: false,
@@ -143,6 +398,10 @@ impl Chat {
                     .collect();
                 // Anything could have been said while disconnected: reload.
                 self.messages.clear();
+                self.history.clear();
+                // And images that failed to load may load now.
+                self.images
+                    .retain(|_, loaded| !matches!(loaded, Loaded::Failed));
                 let visible: HashSet<String> = self
                     .channels
                     .iter()
@@ -167,6 +426,7 @@ impl Chat {
                         self.list.reset(0);
                         let _ = self.outgoing.try_send(ClientMsg::LoadHistory {
                             channel_id: target.clone(),
+                            before: None,
                         });
                         self.selected = Some(target);
                     }
@@ -175,11 +435,46 @@ impl Chat {
             NetEvent::Server(ServerMsg::History {
                 channel_id,
                 messages,
+                before,
+                more,
             }) => {
-                if self.selected.as_deref() == Some(channel_id.as_str()) {
-                    self.list.reset(messages.len());
+                let showing = self.selected.as_deref() == Some(channel_id.as_str());
+                match before {
+                    None => {
+                        if showing {
+                            self.list.reset(messages.len());
+                        }
+                        self.messages.insert(channel_id.clone(), messages);
+                    }
+                    // Older messages, to go above those loaded, if they still
+                    // follow on from them.
+                    Some(before) => {
+                        let Some(stored) = self.messages.get_mut(&channel_id) else {
+                            return;
+                        };
+                        if stored.first().map(|message| message.id) != Some(before) {
+                            return;
+                        }
+                        let count = messages.len();
+                        stored.splice(0..0, messages);
+                        if showing && count > 0 {
+                            // The list keeps what's on screen where it is.
+                            self.list.splice(0..0, count);
+                        } else if showing && !more {
+                            // Nothing older after all: the first message gains
+                            // the note that this is the start, so measure it
+                            // again.
+                            self.list.splice(0..1, 1);
+                        }
+                    }
                 }
-                self.messages.insert(channel_id, messages);
+                self.history.insert(
+                    channel_id,
+                    History {
+                        more,
+                        loading: false,
+                    },
+                );
             }
             NetEvent::Server(ServerMsg::Message(message)) => {
                 let showing = self.selected.as_deref() == Some(message.channel_id.as_str());
@@ -192,6 +487,37 @@ impl Chat {
                     if showing {
                         let end = stored.len() - 1;
                         self.list.splice(end..end, 1);
+                    }
+                }
+            }
+            NetEvent::Server(ServerMsg::Previews {
+                channel_id,
+                message_id,
+                previews,
+            }) => {
+                let showing = self.selected.as_deref() == Some(channel_id.as_str());
+                if let Some(stored) = self.messages.get_mut(&channel_id)
+                    && let Some(ix) = stored.iter().position(|m| m.id == message_id)
+                {
+                    stored[ix].previews = previews;
+                    if showing {
+                        // It's taller now: measure it again.
+                        self.list.splice(ix..ix + 1, 1);
+                    }
+                }
+            }
+            NetEvent::Server(ServerMsg::Reactions {
+                channel_id,
+                message_id,
+                reactions,
+            }) => {
+                let showing = self.selected.as_deref() == Some(channel_id.as_str());
+                if let Some(stored) = self.messages.get_mut(&channel_id)
+                    && let Some(ix) = stored.iter().position(|m| m.id == message_id)
+                {
+                    stored[ix].reactions = reactions;
+                    if showing {
+                        self.list.splice(ix..ix + 1, 1);
                     }
                 }
             }
@@ -243,32 +569,1058 @@ impl Chat {
                 self.list.reset(0);
                 let _ = self.outgoing.try_send(ClientMsg::LoadHistory {
                     channel_id: channel_id.clone(),
+                    before: None,
                 });
             }
         }
         self.selected = Some(channel_id);
         self.pane = Pane::Messages;
         self.problem = None;
+        self.text_selection = None;
         window.focus(&self.composer.focus_handle(cx), cx);
         cx.notify();
     }
 
     fn send(
         &mut self,
-        input: &Entity<TextInput>,
+        _: &Entity<TextInput>,
         _: &Submitted,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.submit(window, cx);
+    }
+
+    /// Sends what is in the box, with its images.
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Keep the draft while offline rather than dropping it on the floor.
         let Some(channel_id) = self.selected.clone() else {
             return;
         };
-        if !self.connected || input.read(cx).text().trim().is_empty() {
+        let attachments = self
+            .attachments
+            .get(&channel_id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let no_text = self.composer.read(cx).text().trim().is_empty();
+        if !self.connected || (no_text && attachments.is_empty()) {
             return;
         }
-        let body = input.update(cx, |input, cx| input.take_text(window, cx));
-        let _ = self.outgoing.try_send(ClientMsg::Send { channel_id, body });
+        if attachments.iter().any(|a| a.uploaded.is_none()) {
+            self.send_when_uploaded.insert(channel_id);
+            cx.notify();
+            return;
+        }
+        let image_ids = self
+            .attachments
+            .remove(&channel_id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|attachment| attachment.uploaded.map(|image| image.id))
+            .collect();
+        self.send_when_uploaded.remove(&channel_id);
+        let body = self
+            .composer
+            .update(cx, |input, cx| input.take_text(window, cx));
+        let _ = self.outgoing.try_send(ClientMsg::Send {
+            channel_id,
+            body,
+            image_ids,
+        });
+        cx.notify();
+    }
+
+    // --- Adding images to a message ---
+
+    fn pick_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Add".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = picked.await {
+                let sources = paths.into_iter().map(Source::Path).collect();
+                this.update_in(cx, |chat, window, cx| chat.attach(sources, window, cx))
+                    .ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Adds images to the message being written in the open channel, and
+    /// starts uploading them right away so sending is quick.
+    fn attach(&mut self, sources: Vec<Source>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(channel_id) = self.selected.clone() else {
+            return;
+        };
+        if self.pane != Pane::Messages || sources.is_empty() {
+            return;
+        }
+        let attached = self.attachments.get(&channel_id).map_or(0, Vec::len);
+        let room = MAX_IMAGES_PER_MESSAGE.saturating_sub(attached);
+        self.problem = (sources.len() > room)
+            .then(|| format!("A message can have up to {MAX_IMAGES_PER_MESSAGE} images."));
+        for source in sources.into_iter().take(room) {
+            let key = self.next_attachment;
+            self.next_attachment += 1;
+            let name = match &source {
+                Source::Path(path) => path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                Source::Pasted(_) => "Pasted image".to_string(),
+            };
+            let sent = Arc::new(AtomicU64::new(0));
+            self.attachments
+                .entry(channel_id.clone())
+                .or_default()
+                .push(Attachment {
+                    key,
+                    name,
+                    thumbnail: None,
+                    size: 0,
+                    sent: sent.clone(),
+                    uploaded: None,
+                });
+            self.upload(key, channel_id.clone(), source, sent, window, cx);
+        }
+        self.tick(cx);
+        window.focus(&self.composer.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn upload(
+        &mut self,
+        key: usize,
+        channel_id: String,
+        source: Source,
+        sent: Arc<AtomicU64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (api, workspace) = (self.api.clone(), self.workspace_id.clone());
+        cx.spawn_in(window, async move |this, cx| {
+            // Reading, converting and shrinking happen off the UI thread.
+            let prepared = cx
+                .background_executor()
+                .spawn(async move {
+                    let upload = match &source {
+                        Source::Path(path) => images::from_path(path),
+                        Source::Pasted(image) => images::from_clipboard(image),
+                    }?;
+                    let thumbnail =
+                        images::decode(&upload.bytes, upload.content_type, TRAY_IMAGE_PIXELS).ok();
+                    Ok::<_, String>((upload, thumbnail))
+                })
+                .await;
+            let upload = match prepared {
+                Ok((upload, thumbnail)) => {
+                    let wanted = this.update(cx, |chat, cx| {
+                        let Some(attachment) = chat.attachment_mut(key) else {
+                            return false;
+                        };
+                        attachment.name = upload.name.clone();
+                        attachment.size = upload.bytes.len() as u64;
+                        attachment.thumbnail = thumbnail;
+                        cx.notify();
+                        true
+                    });
+                    // Removed while it was being read.
+                    if !matches!(wanted, Ok(true)) {
+                        return;
+                    }
+                    upload
+                }
+                Err(problem) => {
+                    this.update_in(cx, |chat, window, cx| {
+                        chat.finish_upload(key, Err(problem), window, cx)
+                    })
+                    .ok();
+                    return;
+                }
+            };
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let image = api
+                        .upload_image(&workspace, &channel_id, &upload, sent)
+                        .map_err(|problem| format!("Couldn’t send {}. {problem}", upload.name))?;
+                    // So the message shows at once, without fetching it back.
+                    images::keep(&image.id, &upload.bytes);
+                    Ok(image)
+                })
+                .await;
+            this.update_in(cx, |chat, window, cx| {
+                chat.finish_upload(key, result, window, cx)
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn finish_upload(
+        &mut self,
+        key: usize,
+        result: Result<ImageInfo, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Gone if it was removed while uploading.
+        let Some((channel_id, index)) = self.find_attachment(key) else {
+            return;
+        };
+        let Some(attachments) = self.attachments.get_mut(&channel_id) else {
+            return;
+        };
+        match result {
+            Ok(image) => attachments[index].uploaded = Some(image),
+            Err(problem) => {
+                attachments.remove(index);
+                if attachments.is_empty() {
+                    self.attachments.remove(&channel_id);
+                }
+                // Don't send the message without it.
+                self.send_when_uploaded.remove(&channel_id);
+                self.problem = Some(problem);
+            }
+        }
+        self.send_if_uploaded(&channel_id, window, cx);
+        cx.notify();
+    }
+
+    fn remove_attachment(&mut self, key: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((channel_id, index)) = self.find_attachment(key) else {
+            return;
+        };
+        if let Some(attachments) = self.attachments.get_mut(&channel_id) {
+            attachments.remove(index);
+            if attachments.is_empty() {
+                self.attachments.remove(&channel_id);
+            }
+        }
+        self.send_if_uploaded(&channel_id, window, cx);
+        cx.notify();
+    }
+
+    /// Sends the message waiting in `channel_id` once its images are all up.
+    fn send_if_uploaded(&mut self, channel_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let uploaded = self
+            .attachments
+            .get(channel_id)
+            .is_none_or(|attachments| attachments.iter().all(|a| a.uploaded.is_some()));
+        if !uploaded || !self.send_when_uploaded.remove(channel_id) {
+            return;
+        }
+        // Only if it is still the open channel; otherwise its draft is
+        // put away, and Enter will send it later.
+        if self.selected.as_deref() == Some(channel_id) && self.pane == Pane::Messages {
+            self.submit(window, cx);
+        }
+    }
+
+    fn find_attachment(&self, key: usize) -> Option<(String, usize)> {
+        self.attachments
+            .iter()
+            .find_map(|(channel_id, attachments)| {
+                attachments
+                    .iter()
+                    .position(|attachment| attachment.key == key)
+                    .map(|index| (channel_id.clone(), index))
+            })
+    }
+
+    fn attachment_mut(&mut self, key: usize) -> Option<&mut Attachment> {
+        self.attachments
+            .values_mut()
+            .flatten()
+            .find(|attachment| attachment.key == key)
+    }
+
+    /// Repaints ten times a second while anything is uploading, to move the
+    /// progress bars.
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        if self.ticking {
+            return;
+        }
+        self.ticking = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let uploading = this.update(cx, |chat, cx| {
+                    chat.ticking = chat
+                        .attachments
+                        .values()
+                        .flatten()
+                        .any(|attachment| attachment.uploaded.is_none());
+                    cx.notify();
+                    chat.ticking
+                });
+                if !matches!(uploading, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    // --- Showing shared images ---
+
+    /// Starts fetching and decoding an image for the message list, unless
+    /// that has already started.
+    fn load_image(&mut self, image: &ImageInfo, cx: &mut Context<Self>) {
+        if self.images.contains_key(&image.id) {
+            return;
+        }
+        self.images.insert(image.id.clone(), Loaded::Loading);
+        let (api, workspace, image) = (self.api.clone(), self.workspace_id.clone(), image.clone());
+        cx.spawn(async move |this, cx| {
+            let id = image.id.clone();
+            let decoded = cx
+                .background_executor()
+                .spawn(async move {
+                    let bytes = fetch(&api, &workspace, &image.id)?;
+                    images::decode(&bytes, &image.content_type, LIST_IMAGE_PIXELS)
+                })
+                .await;
+            this.update(cx, |chat, cx| {
+                chat.images
+                    .insert(id, decoded.map_or(Loaded::Failed, Loaded::Ready));
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Asks for the page of messages before those loaded in the open
+    /// channel, unless there are none or a page is already coming.
+    fn load_older(&mut self, cx: &mut Context<Self>) {
+        let Some(channel_id) = self.selected.clone() else {
+            return;
+        };
+        let Some(oldest) = self
+            .messages
+            .get(&channel_id)
+            .and_then(|messages| messages.first())
+            .map(|message| message.id)
+        else {
+            return;
+        };
+        let history = self.history.entry(channel_id.clone()).or_default();
+        if !history.more || history.loading {
+            return;
+        }
+        history.loading = true;
+        let _ = self.outgoing.try_send(ClientMsg::LoadHistory {
+            channel_id,
+            before: Some(oldest),
+        });
+        cx.notify();
+    }
+
+    // --- Emoji by name ---
+
+    fn composer_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (text, cursor) = {
+            let input = self.composer.read(cx);
+            (input.text().to_string(), input.cursor())
+        };
+        let Some(cursor) = cursor else {
+            return self.close_suggestions(cx);
+        };
+        if let Some((range, emoji)) = emoji::typed_shortcode(&text, cursor) {
+            self.composer.update(cx, |input, cx| {
+                input.replace(range, emoji.as_str(), window, cx)
+            });
+            return self.close_suggestions(cx);
+        }
+        let Some((range, name)) = emoji::typing_name(&text, cursor) else {
+            self.dismissed_at = None;
+            return self.close_suggestions(cx);
+        };
+        if self.dismissed_at == Some(range.start) {
+            return;
+        }
+        let found = emoji::suggestions(name);
+        if found.is_empty() {
+            return self.close_suggestions(cx);
+        }
+        if range.start != self.suggestion_range.start || found != self.suggestions {
+            self.suggestion_index = 0;
+        }
+        self.suggestions = found;
+        self.suggestion_range = range;
+        self.composer
+            .update(cx, |input, cx| input.set_suggesting(true, cx));
+        cx.notify();
+    }
+
+    fn close_suggestions(&mut self, cx: &mut Context<Self>) {
+        if self.suggestions.is_empty() {
+            return;
+        }
+        self.suggestions.clear();
+        self.composer
+            .update(cx, |input, cx| input.set_suggesting(false, cx));
+        cx.notify();
+    }
+
+    fn suggestion_up(&mut self, _: &SuggestionUp, _: &mut Window, cx: &mut Context<Self>) {
+        let count = self.suggestions.len().max(1);
+        self.suggestion_index = (self.suggestion_index + count - 1) % count;
+        cx.notify();
+    }
+
+    fn suggestion_down(&mut self, _: &SuggestionDown, _: &mut Window, cx: &mut Context<Self>) {
+        let count = self.suggestions.len().max(1);
+        self.suggestion_index = (self.suggestion_index + 1) % count;
+        cx.notify();
+    }
+
+    fn suggestion_accept(
+        &mut self,
+        _: &SuggestionAccept,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.accept_suggestion(self.suggestion_index, window, cx);
+    }
+
+    fn suggestion_dismiss(
+        &mut self,
+        _: &SuggestionDismiss,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismissed_at = Some(self.suggestion_range.start);
+        self.close_suggestions(cx);
+    }
+
+    /// Puts the chosen emoji in place of the `:name` typed so far.
+    fn accept_suggestion(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(emoji) = self.suggestions.get(index) else {
+            return;
+        };
+        let replacement = format!("{} ", emoji.as_str());
+        let range = self.suggestion_range.clone();
+        self.close_suggestions(cx);
+        self.composer.update(cx, |input, cx| {
+            input.replace(range, &replacement, window, cx)
+        });
+        window.focus(&self.composer.focus_handle(cx), cx);
+    }
+
+    /// Opens the Mac's emoji picker, which types into the box.
+    fn pick_emoji(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.composer.focus_handle(cx), cx);
+        window.show_character_palette();
+    }
+
+    // --- Reactions ---
+
+    /// Adds `emoji` to a message, or takes it back.
+    fn react(&mut self, message_id: i64, emoji: &str, on: bool) {
+        let Some(channel_id) = self.selected.clone() else {
+            return;
+        };
+        let _ = self.outgoing.try_send(ClientMsg::React {
+            channel_id,
+            message_id,
+            emoji: emoji.to_string(),
+            on,
+        });
+    }
+
+    /// Adds `emoji` unless it's already mine, then takes it back.
+    fn toggle_reaction(&mut self, message_id: i64, emoji: &str) {
+        let mine = self
+            .selected
+            .as_ref()
+            .and_then(|id| self.messages.get(id))
+            .and_then(|messages| messages.iter().find(|m| m.id == message_id))
+            .is_some_and(|message| {
+                message
+                    .reactions
+                    .iter()
+                    .any(|reaction| reaction.emoji == emoji && self.is_mine(reaction))
+            });
+        self.react(message_id, emoji, !mine);
+    }
+
+    fn is_mine(&self, reaction: &Reaction) -> bool {
+        self.me
+            .as_ref()
+            .is_some_and(|me| reaction.user_ids.contains(me))
+    }
+
+    /// "You, Ana and Cara reacted with 🎉".
+    fn reacted_with(&self, reaction: &Reaction) -> String {
+        let names: Vec<String> = reaction
+            .user_ids
+            .iter()
+            .map(|id| {
+                if self.me.as_ref() == Some(id) {
+                    "You".to_string()
+                } else {
+                    self.people
+                        .get(id)
+                        .cloned()
+                        .unwrap_or_else(|| "Someone".to_string())
+                }
+            })
+            .collect();
+        let who = match names.as_slice() {
+            [] => String::new(),
+            [one] => one.clone(),
+            [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+        };
+        format!("{who} reacted with {}", reaction.emoji)
+    }
+
+    /// The emoji under a message: one pill each, with how many reacted,
+    /// marked when one is yours. Clicking adds yours or takes it back.
+    fn render_reactions(&self, message: &Message, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if message.reactions.is_empty() {
+            return None;
+        }
+        let id = message.id;
+        let pills = message.reactions.iter().map(|reaction| {
+            let mine = self.is_mine(reaction);
+            let emoji = reaction.emoji.clone();
+            let tip: SharedString = self.reacted_with(reaction).into();
+            div()
+                .id(ElementId::Name(format!("reaction-{id}-{emoji}").into()))
+                .h(px(24.))
+                .px(px(7.))
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .rounded_full()
+                .border_1()
+                .border_color(rgb(if mine { BLUE } else { LINE }))
+                .bg(rgb(if mine { BLUE_WASH } else { PAPER }))
+                .cursor_pointer()
+                .hover(move |style| style.border_color(rgb(if mine { BLUE_DEEP } else { FIELD })))
+                .tooltip(move |_, cx| Tip::view(tip.clone(), cx))
+                .on_click(cx.listener(move |chat, _, _, _| chat.toggle_reaction(id, &emoji)))
+                .child(div().text_size(px(14.)).child(reaction.emoji.clone()))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_features(tabular_digits())
+                        .text_color(rgb(if mine { BLUE } else { INK_SOFT }))
+                        .child(reaction.user_ids.len().to_string()),
+                )
+        });
+        let more = div()
+            .id(ElementId::Name(format!("reaction-{id}-more").into()))
+            .h(px(24.))
+            .w(px(32.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .border_1()
+            .border_color(rgb(LINE))
+            .cursor_pointer()
+            .hover(|style| style.border_color(rgb(FIELD)))
+            .on_click(cx.listener(move |chat, event: &ClickEvent, window, cx| {
+                chat.pick_reaction(id, event.position(), window, cx)
+            }))
+            .child(icon("smile", 14.).text_color(rgb(INK_SOFT)));
+        Some(
+            div()
+                .pt(px(4.))
+                .flex()
+                .flex_wrap()
+                .gap(px(4.))
+                .children(pills)
+                .child(more)
+                .into_any_element(),
+        )
+    }
+
+    /// Quick reactions, shown at the top right of a message while it's
+    /// pointed at, and a button for any other emoji.
+    fn render_reaction_bar(&self, message_id: i64, cx: &mut Context<Self>) -> impl IntoElement {
+        let quick = QUICK_REACTIONS.iter().map(|emoji| {
+            div()
+                .id(ElementId::Name(
+                    format!("quick-{message_id}-{emoji}").into(),
+                ))
+                .size(px(28.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .text_size(px(16.))
+                .hover(|style| style.bg(rgb(BLUE_TINT)))
+                .on_click(cx.listener(move |chat, _, _, _| chat.toggle_reaction(message_id, emoji)))
+                .child(*emoji)
+        });
+        div()
+            .absolute()
+            .top(px(-6.))
+            .right(px(16.))
+            .p(px(2.))
+            .flex()
+            .items_center()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(PAPER))
+            .shadow_sm()
+            .children(quick)
+            .child(
+                div()
+                    .id(ElementId::Name(format!("quick-{message_id}-more").into()))
+                    .size(px(28.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(BLUE_TINT)))
+                    .on_click(cx.listener(move |chat, event: &ClickEvent, window, cx| {
+                        chat.pick_reaction(message_id, event.position(), window, cx)
+                    }))
+                    .child(icon("smile", 16.).text_color(rgb(INK_SOFT))),
+            )
+    }
+
+    fn hover_message(&mut self, message_id: i64, hovered: bool, cx: &mut Context<Self>) {
+        let now = if hovered {
+            Some(message_id)
+        } else if self.hovered_message == Some(message_id) {
+            None
+        } else {
+            return;
+        };
+        if now != self.hovered_message {
+            self.hovered_message = now;
+            cx.notify();
+        }
+    }
+
+    /// Opens the Mac's emoji picker beside `at`, to react to a message.
+    fn pick_reaction(
+        &mut self,
+        message_id: i64,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.reacting_to = Some((message_id, at));
+        window.focus(&self.reaction_catcher.focus_handle(cx), cx);
+        window.show_character_palette();
+        cx.notify();
+    }
+
+    /// The emoji picker typed into the unseen box: react with it. Anything
+    /// else typed there, with the picker closed, belongs in the message box.
+    fn reaction_picked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let typed = self.reaction_catcher.read(cx).text().to_string();
+        if typed.is_empty() {
+            return;
+        }
+        self.reaction_catcher
+            .update(cx, |input, cx| input.take_text(window, cx));
+        let emoji = typed
+            .graphemes(true)
+            .find(|grapheme| is_reaction(grapheme))
+            .map(str::to_string);
+        match (self.reacting_to.take(), emoji) {
+            (Some((message_id, _)), Some(emoji)) => self.react(message_id, &emoji, true),
+            _ => self.composer.update(cx, |input, cx| {
+                let end = input.text().len();
+                input.replace(end..end, &typed, window, cx)
+            }),
+        }
+        window.focus(&self.composer.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    // --- Selecting text in messages ---
+
+    /// A press on a message. A click places the start of a selection, which
+    /// a drag then stretches over as many messages as it crosses; a
+    /// double-click takes a word, a triple-click a message's text, and
+    /// Shift-click extends what's selected.
+    fn press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(spot) = self.painted.borrow().spot_at(event.position) else {
+            return;
+        };
+        let id = spot.message_id;
+        let whole = (Spot::new(id, At::Top), Spot::new(id, At::End));
+        let (anchor, head) = match (event.click_count, spot.at) {
+            (1, _) => match &self.text_selection {
+                Some(selection) if event.modifiers.shift => (selection.anchor, spot),
+                _ => (spot, spot),
+            },
+            (2, At::Text(index)) => {
+                let word = word_at(self.body_of(id).unwrap_or_default(), index);
+                (
+                    Spot::new(id, At::Text(word.start)),
+                    Spot::new(id, At::Text(word.end)),
+                )
+            }
+            (_, At::Text(_)) => {
+                let len = self.body_of(id).map_or(0, str::len);
+                (Spot::new(id, At::Text(0)), Spot::new(id, At::Text(len)))
+            }
+            (_, At::Top) => whole,
+            (_, At::End) => (spot, spot),
+        };
+        self.text_selection = Some(TextSelection {
+            anchor,
+            head,
+            dragging: true,
+        });
+        self.drag_pointer = Some(event.position);
+        // Opened on release, if the mouse doesn't drag off to select.
+        self.pressed_link = (event.click_count == 1 && !event.modifiers.shift)
+            .then(|| self.painted.borrow().link_at(event.position))
+            .flatten();
+        // The box keeps focus so typing carries on there. With nothing
+        // selected in it, Copy reaches this selection.
+        self.composer
+            .update(cx, |input, cx| input.deselect(window, cx));
+        window.focus(&self.composer.focus_handle(cx), cx);
+        // Don't let the window take it as a press elsewhere, which clears.
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// The mouse moved with the button down, anywhere.
+    fn drag(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(selection) = self.text_selection.as_mut().filter(|s| s.dragging) else {
+            return;
+        };
+        self.drag_pointer = Some(position);
+        if let Some(spot) = self.painted.borrow().spot_at(position)
+            && spot != selection.head
+        {
+            selection.head = spot;
+            cx.notify();
+        }
+        let viewport = self.list.viewport_bounds();
+        if position.y < viewport.top() || position.y > viewport.bottom() {
+            self.autoscroll(window, cx);
+        }
+    }
+
+    fn release(&mut self, cx: &mut Context<Self>) {
+        self.drag_pointer = None;
+        let link = self.pressed_link.take();
+        if let Some(selection) = &mut self.text_selection {
+            selection.dragging = false;
+            // Just a click, which opens a link it was on.
+            if selection.anchor == selection.head {
+                self.text_selection = None;
+                if let Some(url) = link {
+                    cx.open_url(&url);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// The mouse moved onto the link starting at byte `start` of a message,
+    /// or off one (`None`).
+    fn hover_link(&mut self, message_id: i64, start: Option<usize>, cx: &mut Context<Self>) {
+        let hovered = start.map(|start| (message_id, start));
+        // Leaving this message's text only clears a link of its own.
+        let mine = self.hovered_link.is_some_and(|(id, _)| id == message_id);
+        if hovered != self.hovered_link && (hovered.is_some() || mine) {
+            self.hovered_link = hovered;
+            cx.notify();
+        }
+    }
+
+    /// Scrolls while a drag is held above or below the messages, faster
+    /// the further out it is, so a selection can reach messages off screen.
+    fn autoscroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.autoscrolling {
+            return;
+        }
+        self.autoscrolling = true;
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let going = this.update(cx, |chat, cx| {
+                    chat.autoscrolling = chat.scroll_toward_pointer(cx);
+                    chat.autoscrolling
+                });
+                if !matches!(going, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// One step of [`Self::autoscroll`]. False once there's nothing to do.
+    fn scroll_toward_pointer(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(pointer) = self.drag_pointer else {
+            return false;
+        };
+        let viewport = self.list.viewport_bounds();
+        let beyond = if pointer.y < viewport.top() {
+            pointer.y - viewport.top()
+        } else if pointer.y > viewport.bottom() {
+            pointer.y - viewport.bottom()
+        } else {
+            return false;
+        };
+        let before = self.list.logical_scroll_top();
+        self.list
+            .scroll_by(px((f32::from(beyond) / 3.).clamp(-40., 40.)));
+        let after = self.list.logical_scroll_top();
+        if (before.item_ix, before.offset_in_item) != (after.item_ix, after.offset_in_item) {
+            // Messages drawn last frame have moved; the next frame moves
+            // the end of the selection onto what's now at the pointer.
+            if let Some(selection) = &mut self.text_selection
+                && let Some(spot) = self.painted.borrow().spot_at(pointer)
+            {
+                selection.head = spot;
+            }
+            cx.notify();
+        }
+        true
+    }
+
+    /// Select All with nothing typed: every message loaded in the channel.
+    fn select_all_messages(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(messages) = self.selected.as_ref().and_then(|id| self.messages.get(id)) else {
+            return cx.propagate();
+        };
+        let (Some(first), Some(last)) = (messages.first(), messages.last()) else {
+            return cx.propagate();
+        };
+        self.text_selection = Some(TextSelection {
+            anchor: Spot::new(first.id, At::Top),
+            head: Spot::new(last.id, At::End),
+            dragging: false,
+        });
+        cx.notify();
+    }
+
+    fn body_of(&self, message_id: i64) -> Option<&str> {
+        let messages = self.messages.get(self.selected.as_ref()?)?;
+        let message = messages.iter().find(|message| message.id == message_id)?;
+        Some(&message.body)
+    }
+
+    fn copy_text(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        match self.selected_text() {
+            Some(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+            None => cx.propagate(),
+        }
+    }
+
+    /// The selection as plain text; see [`copied_text`].
+    fn selected_text(&self) -> Option<String> {
+        let selection = self.text_selection.as_ref()?;
+        let messages = self.messages.get(self.selected.as_ref()?)?;
+        copied_text(selection, messages, |message| self.author_of(message))
+    }
+
+    /// Their name today, falling back to the one the message was sent under.
+    fn author_of(&self, message: &Message) -> String {
+        self.people
+            .get(&message.author_id)
+            .cloned()
+            .unwrap_or_else(|| message.author.clone())
+    }
+
+    fn open_preview(&mut self, image_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(messages) = self.selected.as_ref().and_then(|id| self.messages.get(id)) else {
+            return;
+        };
+        let Some((message, images, index)) = messages.iter().find_map(|message| {
+            let images = shown_images(message);
+            let index = images.iter().position(|image| image.id == image_id)?;
+            Some((message, images, index))
+        }) else {
+            return;
+        };
+        self.preview = Some(Preview {
+            images,
+            index,
+            author_id: message.author_id.clone(),
+            author: message.author.clone(),
+            sent_at_ms: message.sent_at_ms,
+            full: None,
+            note: None,
+        });
+        window.focus(&self.preview_focus, cx);
+        self.load_full_size(window, cx);
+        cx.notify();
+    }
+
+    fn load_full_size(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(image) = self.previewed().cloned() else {
+            return;
+        };
+        // Its message-list version stands in until this is ready.
+        self.load_image(&image, cx);
+        let (api, workspace) = (self.api.clone(), self.workspace_id.clone());
+        cx.spawn_in(window, async move |this, cx| {
+            let decoded = cx
+                .background_executor()
+                .spawn({
+                    let image = image.clone();
+                    async move {
+                        let bytes = fetch(&api, &workspace, &image.id)?;
+                        images::decode(&bytes, &image.content_type, PREVIEW_IMAGE_PIXELS)
+                    }
+                })
+                .await;
+            let Ok(decoded) = decoded else {
+                return;
+            };
+            this.update_in(cx, |chat, window, cx| {
+                let current = chat.previewed().is_some_and(|shown| shown.id == image.id);
+                match &mut chat.preview {
+                    Some(preview) if current => {
+                        if let Some((_, old)) = preview.full.replace((image.id, decoded)) {
+                            let _ = window.drop_image(old);
+                        }
+                        cx.notify();
+                    }
+                    // Closed, or moved on to another image, meanwhile.
+                    _ => {
+                        let _ = window.drop_image(decoded);
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn previewed(&self) -> Option<&ImageInfo> {
+        let preview = self.preview.as_ref()?;
+        preview.images.get(preview.index)
+    }
+
+    fn step_preview(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(preview) = &mut self.preview else {
+            return;
+        };
+        let Some(index) = preview
+            .index
+            .checked_add_signed(step)
+            .filter(|index| *index < preview.images.len())
+        else {
+            return;
+        };
+        preview.index = index;
+        preview.note = None;
+        // Full-size images are big; keep only the one on screen.
+        if let Some((_, old)) = preview.full.take() {
+            let _ = window.drop_image(old);
+        }
+        self.load_full_size(window, cx);
+        cx.notify();
+    }
+
+    fn close_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((_, full)) = self.preview.take().and_then(|preview| preview.full) {
+            let _ = window.drop_image(full);
+        }
+        window.focus(&self.composer.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn preview_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        match (keystroke.key.as_str(), keystroke.modifiers.platform) {
+            ("escape", _) | ("space", false) => self.close_preview(window, cx),
+            ("left", false) => self.step_preview(-1, window, cx),
+            ("right", false) => self.step_preview(1, window, cx),
+            ("c", true) => self.copy_image(cx),
+            ("s", true) => self.save_image(cx),
+            ("o", true) => self.open_image(cx),
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    fn copy_image(&mut self, cx: &mut Context<Self>) {
+        let Some(image) = self.previewed().cloned() else {
+            return;
+        };
+        let copied = images::cached(&image.id)
+            .zip(images::gpui_format(&image.content_type))
+            .map(|(bytes, format)| {
+                cx.write_to_clipboard(ClipboardItem::new_image(&gpui::Image::from_bytes(
+                    format, bytes,
+                )));
+            });
+        self.show_note(
+            if copied.is_some() {
+                "Copied"
+            } else {
+                "Still loading…"
+            },
+            cx,
+        );
+    }
+
+    fn save_image(&mut self, cx: &mut Context<Self>) {
+        let Some(image) = self.previewed().cloned() else {
+            return;
+        };
+        let saved = images::save_to_downloads(&image.id, &image.name);
+        self.show_note(
+            if saved.is_some() {
+                "Saved to Downloads"
+            } else {
+                "Couldn’t save it"
+            },
+            cx,
+        );
+    }
+
+    fn open_image(&mut self, cx: &mut Context<Self>) {
+        let Some(image) = self.previewed().cloned() else {
+            return;
+        };
+        match images::copy_for_opening(&image.id, &image.name) {
+            Some(path) => cx.open_with_system(&path),
+            None => self.show_note("Couldn’t open it", cx),
+        }
+    }
+
+    /// Shows `note` in the preview for two seconds.
+    fn show_note(&mut self, note: &'static str, cx: &mut Context<Self>) {
+        let Some(preview) = &mut self.preview else {
+            return;
+        };
+        preview.note = Some(note);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            this.update(cx, |chat, cx| {
+                if let Some(preview) = &mut chat.preview
+                    && preview.note == Some(note)
+                {
+                    preview.note = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     // --- Actions that call the HTTP API ---
@@ -676,60 +2028,500 @@ impl Chat {
                     _ => format!("This is the very start of #{}. Say hello.", channel.name),
                 })
                 .into_any_element(),
-            Some(_) => list(
-                self.list.clone(),
-                cx.processor(|chat, ix, _, _| chat.render_message(ix)),
-            )
-            .flex_1()
-            .py(px(8.))
-            .into_any_element(),
+            Some(_) => {
+                let loading = self
+                    .history
+                    .get(&channel.id)
+                    .is_some_and(|history| history.loading);
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        list(
+                            self.list.clone(),
+                            cx.processor(|chat, ix, _, cx| chat.render_message(ix, cx)),
+                        )
+                        .flex_1()
+                        .py(px(8.)),
+                    )
+                    // Over the messages, so they don't move when it goes.
+                    .when(loading, |area| {
+                        area.child(
+                            div()
+                                .absolute()
+                                .top(px(8.))
+                                .left_0()
+                                .right_0()
+                                .flex()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .px(px(10.))
+                                        .py(px(4.))
+                                        .rounded_full()
+                                        .bg(rgb(PAPER))
+                                        .border_1()
+                                        .border_color(rgb(LINE))
+                                        .shadow_sm()
+                                        .text_size(px(12.))
+                                        .text_color(rgb(INK_SOFT))
+                                        .child("Loading earlier messages…"),
+                                ),
+                        )
+                    })
+                    .into_any_element()
+            }
             None => div().flex_1().into_any_element(),
         };
+
+        let attachments = self
+            .attachments
+            .get(&channel.id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let waiting = self.send_when_uploaded.contains(&channel.id);
+        let composer =
+            div()
+                .px(px(6.))
+                .py(px(5.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(rgb(FIELD))
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .when(!attachments.is_empty(), |composer| {
+                    composer.child(
+                        div()
+                            .pt(px(6.))
+                            .px(px(4.))
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(10.))
+                            .children(attachments.iter().map(|a| self.attachment_tile(a, cx))),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        // The button stays by the last line as the box grows.
+                        .items_end()
+                        .gap(px(4.))
+                        .child(composer_button("attach", "image").on_click(
+                            cx.listener(|chat, _, window, cx| chat.pick_images(window, cx)),
+                        ))
+                        // Padded to the buttons' height, so one line sits level
+                        // with them.
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .py(px(4.))
+                                .child(self.composer.clone()),
+                        )
+                        .child(composer_button("emoji", "smile").on_click(
+                            cx.listener(|chat, _, window, cx| chat.pick_emoji(window, cx)),
+                        )),
+                );
 
         div()
             .flex_1()
             .min_w_0()
             .flex()
             .flex_col()
+            // Images dropped anywhere on the channel are added to the message.
+            .on_drop(cx.listener(|chat, dropped: &ExternalPaths, window, cx| {
+                let sources = dropped.paths().iter().cloned().map(Source::Path).collect();
+                chat.attach(sources, window, cx);
+            }))
+            .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(rgb(BLUE_TINT)))
+            .when(
+                self.text_selection
+                    .as_ref()
+                    .is_some_and(|selection| selection.dragging),
+                |column| column.child(drag_tracker(cx.entity().downgrade())),
+            )
             .child(header)
             .child(messages)
             .child(
-                div().flex_none().px(px(16.)).pt(px(4.)).pb(px(12.)).child(
-                    div()
-                        .px(px(12.))
-                        .py(px(8.))
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(rgb(FIELD))
-                        .child(self.composer.clone()),
-                ),
+                div()
+                    .flex_none()
+                    .relative()
+                    .px(px(16.))
+                    .pt(px(4.))
+                    .pb(px(12.))
+                    .children(self.render_suggestions(cx))
+                    .child(composer)
+                    .when(waiting, |area| {
+                        area.child(
+                            div()
+                                .pt(px(4.))
+                                .text_size(px(12.))
+                                .text_color(rgb(INK_SOFT))
+                                .child("Sending as soon as the images finish uploading…"),
+                        )
+                    })
+                    .children(self.problem.clone().map(|problem| {
+                        div()
+                            .pt(px(4.))
+                            .text_size(px(12.))
+                            .text_color(rgb(CORAL))
+                            .child(problem)
+                    })),
             )
             .into_any_element()
     }
 
-    fn render_message(&self, ix: usize) -> AnyElement {
+    /// An image waiting to be sent, above the box.
+    fn attachment_tile(&self, attachment: &Attachment, cx: &mut Context<Self>) -> Stateful<Div> {
+        let key = attachment.key;
+        let progress = match (&attachment.uploaded, attachment.size) {
+            (Some(_), _) => None,
+            (None, 0) => Some(0.),
+            (None, size) => {
+                Some((attachment.sent.load(Ordering::Relaxed) as f32 / size as f32).min(1.))
+            }
+        };
+        div()
+            .id(("attachment", key))
+            .relative()
+            .size(px(56.))
+            .flex_none()
+            .rounded(px(8.))
+            .bg(rgb(GROUND))
+            .children(attachment.thumbnail.clone().map(|thumbnail| {
+                img(ImageSource::Render(thumbnail))
+                    .size_full()
+                    .rounded(px(8.))
+                    .object_fit(ObjectFit::Cover)
+            }))
+            .child(hairline())
+            .when_some(progress, |tile, progress| {
+                // Washed out, with a bar, until the server has it.
+                tile.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(px(8.))
+                        .bg(rgba(0xffffff8c)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(7.))
+                        .right(px(7.))
+                        .bottom(px(7.))
+                        .h(px(4.))
+                        .rounded_full()
+                        .bg(rgba(0x172b4d2e))
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(progress))
+                                .rounded_full()
+                                .bg(rgb(BLUE)),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .id(("remove-attachment", key))
+                    .absolute()
+                    .top(px(-6.))
+                    .right(px(-6.))
+                    .size(px(20.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .bg(rgb(INK))
+                    .border_2()
+                    .border_color(rgb(PAPER))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(INK_SOFT)))
+                    .on_click(cx.listener(move |chat, _, window, cx| {
+                        chat.remove_attachment(key, window, cx)
+                    }))
+                    .child(icon("close", 10.).text_color(rgb(PAPER))),
+            )
+    }
+
+    /// Emoji named like the `:name` being typed, in a list over the
+    /// messages just above the box.
+    fn render_suggestions(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if self.suggestions.is_empty() {
+            return None;
+        }
+        let rows = self.suggestions.iter().enumerate().map(|(ix, emoji)| {
+            let chosen = ix == self.suggestion_index;
+            div()
+                .id(ElementId::NamedInteger("suggestion".into(), ix as u64))
+                .h(px(32.))
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .when(chosen, |row| row.bg(rgb(BLUE_WASH)))
+                .when(!chosen, |row| row.hover(|style| style.bg(rgb(BLUE_TINT))))
+                .on_click(
+                    cx.listener(move |chat, _, window, cx| chat.accept_suggestion(ix, window, cx)),
+                )
+                .child(div().text_size(px(18.)).child(emoji.as_str()))
+                .child(format!(":{}:", emoji.shortcode().unwrap_or_default()))
+        });
+        Some(
+            div()
+                .absolute()
+                .left(px(16.))
+                .right(px(16.))
+                .bottom(relative(1.))
+                .p(px(4.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(rgb(LINE))
+                .bg(rgb(PAPER))
+                .shadow_md()
+                .occlude()
+                .child(
+                    div()
+                        .px(px(10.))
+                        .pt(px(4.))
+                        .pb(px(2.))
+                        .text_size(px(12.))
+                        .text_color(rgb(INK_SOFT))
+                        .child("Emoji · ↑↓ to choose, Return or Tab to add, Esc to close"),
+                )
+                .children(rows),
+        )
+    }
+
+    /// What a link in a message points to: the picture or GIF itself, or a
+    /// card with the page's site, title, description and picture.
+    fn render_link_preview(&self, preview: &LinkPreview, cx: &mut Context<Self>) -> AnyElement {
+        if preview.is_media()
+            && let Some(image) = &preview.image
+        {
+            let (width, height) = fitted(image.width, image.height, SINGLE_IMAGE.0, SINGLE_IMAGE.1);
+            return div()
+                .pt(px(4.))
+                .child(self.image_tile(image, width, height, false, cx))
+                .into_any_element();
+        }
+        let url = preview.url.clone();
+        let picture = preview.image.as_ref().map(|image| {
+            let (width, height) = fitted(image.width, image.height, 360., 200.);
+            let shown = match self.images.get(&image.id) {
+                Some(Loaded::Ready(decoded)) => Some(
+                    img(ImageSource::Render(decoded.clone()))
+                        .id(ElementId::Name(format!("link-picture-{}", image.id).into()))
+                        .size_full()
+                        .rounded(px(6.))
+                        .object_fit(ObjectFit::Cover),
+                ),
+                _ => None,
+            };
+            div()
+                .mt(px(6.))
+                .relative()
+                .w(px(width))
+                .h(px(height))
+                .rounded(px(6.))
+                .bg(rgb(GROUND))
+                .children(shown)
+                .child(hairline())
+        });
+        div()
+            .id(ElementId::Name(format!("link-{}", preview.url).into()))
+            .mt(px(6.))
+            .max_w(px(520.))
+            .pl(px(12.))
+            .border_l_4()
+            .border_color(rgb(SIDEBAR_PRESSED))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .cursor_pointer()
+            .on_click(move |_, _, cx| cx.open_url(&url))
+            .when_some(preview.site.clone(), |card, site| {
+                card.child(
+                    div()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(INK_SOFT))
+                        .child(site),
+                )
+            })
+            .when_some(preview.title.clone(), |card, title| {
+                card.child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(BLUE))
+                        .hover(|style| style.underline())
+                        .child(title),
+                )
+            })
+            .when_some(preview.description.clone(), |card, description| {
+                card.child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(rgb(INK_SOFT))
+                        .line_clamp(3)
+                        .child(description),
+                )
+            })
+            .children(picture)
+            .into_any_element()
+    }
+
+    /// A message's images: one shown at its own shape, or several as
+    /// squares.
+    fn render_images(
+        &self,
+        message: &Message,
+        selected: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if let [image] = message.images.as_slice() {
+            let (width, height) = fitted(image.width, image.height, SINGLE_IMAGE.0, SINGLE_IMAGE.1);
+            return div()
+                .pt(px(4.))
+                .child(self.image_tile(image, width, height, selected, cx))
+                .into_any_element();
+        }
+        div()
+            .pt(px(4.))
+            .max_w(px(IMAGE_TILE * 3. + 12.))
+            .flex()
+            .flex_wrap()
+            .gap(px(6.))
+            .children(
+                message
+                    .images
+                    .iter()
+                    .map(|image| self.image_tile(image, IMAGE_TILE, IMAGE_TILE, selected, cx)),
+            )
+            .into_any_element()
+    }
+
+    fn image_tile(
+        &self,
+        image: &ImageInfo,
+        width: f32,
+        height: f32,
+        selected: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let content = match self.images.get(&image.id) {
+            Some(Loaded::Ready(decoded)) => Some(
+                img(ImageSource::Render(decoded.clone()))
+                    // An id lets an animated GIF remember which frame it is on.
+                    .id(ElementId::Name(format!("picture-{}", image.id).into()))
+                    .size_full()
+                    .rounded(px(8.))
+                    .object_fit(ObjectFit::Cover)
+                    .into_any_element(),
+            ),
+            Some(Loaded::Failed) => Some(
+                div()
+                    .size_full()
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.))
+                    .text_color(rgb(INK_SOFT))
+                    .child("Can’t show this image")
+                    .into_any_element(),
+            ),
+            Some(Loaded::Loading) | None => None,
+        };
+        let id = image.id.clone();
+        div()
+            .id(ElementId::Name(format!("image-{}", image.id).into()))
+            .relative()
+            .flex_none()
+            .w(px(width))
+            .h(px(height))
+            .rounded(px(8.))
+            .bg(rgb(GROUND))
+            .cursor_pointer()
+            .hover(|style| style.opacity(0.92))
+            .on_click(cx.listener(move |chat, _, window, cx| chat.open_preview(&id, window, cx)))
+            .children(content)
+            .child(hairline())
+            // Part of a text selection: tinted, and copied as its name.
+            .when(selected, |tile| {
+                tile.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(px(8.))
+                        .bg(rgba(SELECTION)),
+                )
+            })
+            .when(image.content_type == "image/gif", |tile| {
+                tile.child(
+                    div()
+                        .absolute()
+                        .left(px(6.))
+                        .bottom(px(6.))
+                        .px(px(4.))
+                        .rounded(px(4.))
+                        .bg(rgba(0x0b1220b3))
+                        .text_color(rgb(PAPER))
+                        .text_size(px(10.))
+                        .line_height(px(15.))
+                        .font_weight(FontWeight::BOLD)
+                        .child("GIF"),
+                )
+            })
+    }
+
+    fn render_message(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let Some(messages) = self.selected.as_ref().and_then(|id| self.messages.get(id)) else {
             return div().into_any_element();
         };
-        let Some(message) = messages.get(ix) else {
+        let Some(message) = messages.get(ix).cloned() else {
             return div().into_any_element();
         };
-        let previous = ix.checked_sub(1).and_then(|ix| messages.get(ix));
+        let previous = ix.checked_sub(1).and_then(|ix| messages.get(ix)).cloned();
+        let previous = previous.as_ref();
+        for image in message.images.iter().chain(
+            message
+                .previews
+                .iter()
+                .filter_map(|preview| preview.image.as_ref()),
+        ) {
+            self.load_image(image, cx);
+        }
         let sent = local(message.sent_at_ms);
-
-        let new_day = previous
-            .is_none_or(|previous| local(previous.sent_at_ms).date_naive() != sent.date_naive());
-        let grouped = !new_day
-            && previous.is_some_and(|previous| {
-                previous.author_id == message.author_id
-                    && message.sent_at_ms - previous.sent_at_ms < GROUP_WINDOW_MS
+        let (new_day, grouped) = starts(previous, &message);
+        // Above the very first message once there's nothing older to load.
+        let start_note = (ix == 0)
+            .then_some(self.selected.as_ref())
+            .flatten()
+            .filter(|id| self.history.get(*id).is_some_and(|history| !history.more))
+            .and_then(|id| self.channel(id))
+            .map(|channel| match channel.kind {
+                ChannelKind::Direct => format!(
+                    "This is the start of your conversation with {}.",
+                    self.title(channel)
+                ),
+                _ => format!("This is the very start of #{}.", channel.name),
             });
-        // Today's name, falling back to the one the message was sent under.
-        let author = self
-            .people
-            .get(&message.author_id)
-            .cloned()
-            .unwrap_or_else(|| message.author.clone());
+        let author = self.author_of(&message);
+        let covered = self
+            .text_selection
+            .as_ref()
+            .and_then(|selection| selection.covers(&message));
+        let top_selected = covered.as_ref().is_some_and(|covered| covered.top);
+        let images_selected = covered.as_ref().is_some_and(|covered| covered.images);
+        let text_selected = covered.and_then(|covered| covered.text);
 
         let gutter = if grouped {
             div().w(px(32.)).flex_none()
@@ -737,7 +2529,15 @@ impl Chat {
             avatar(&message.author_id, 32.)
         };
 
+        let id = message.id;
         let row = div()
+            .id(ElementId::NamedInteger("message".into(), id as u64))
+            .on_hover(
+                cx.listener(move |chat, hovered: &bool, _, cx| {
+                    chat.hover_message(id, *hovered, cx)
+                }),
+            )
+            .relative()
             .w_full()
             .px(px(16.))
             .pt(if grouped { px(1.) } else { px(8.) })
@@ -758,25 +2558,105 @@ impl Chat {
                                 .flex()
                                 .items_baseline()
                                 .gap_2()
-                                .child(div().font_weight(FontWeight::SEMIBOLD).child(author))
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .when(top_selected, selected)
+                                        .child(author),
+                                )
                                 .child(
                                     div()
                                         .text_size(px(11.5))
                                         .font_features(tabular_digits())
                                         .text_color(rgb(INK_SOFT))
+                                        .when(top_selected, selected)
                                         .child(sent.format("%-I:%M %p").to_string()),
                                 ),
                         )
                     })
-                    .child(div().child(message.body.clone())),
-            );
+                    .when(!message.body.is_empty(), |column| {
+                        let links = find_links(&message.body)
+                            .into_iter()
+                            .map(|range| {
+                                let url = link_url(&message.body[range.clone()]);
+                                (range, url)
+                            })
+                            .collect();
+                        let id = message.id;
+                        let chat = cx.entity().downgrade();
+                        // A few emoji on their own are shown big.
+                        let big = emoji::only_emoji(&message.body).is_some_and(|count| count <= 8);
+                        column.child(
+                            div()
+                                .when(big, |text| text.text_size(px(32.)).line_height(px(42.)))
+                                .child(SelectableText::new(
+                                    message.body.clone(),
+                                    text_selected,
+                                    links,
+                                    self.hovered_link
+                                        .filter(|(message_id, _)| *message_id == id)
+                                        .map(|(_, start)| start),
+                                    TextColors {
+                                        selection: rgba(SELECTION).into(),
+                                        link: rgb(BLUE).into(),
+                                    },
+                                    id,
+                                    self.painted.clone(),
+                                    move |start, _, cx| {
+                                        chat.update(cx, |chat, cx| chat.hover_link(id, start, cx))
+                                            .ok();
+                                    },
+                                )),
+                        )
+                    })
+                    .when(!message.images.is_empty(), |column| {
+                        column.child(self.render_images(&message, images_selected, cx))
+                    })
+                    .children(
+                        message
+                            .previews
+                            .iter()
+                            .map(|preview| self.render_link_preview(preview, cx)),
+                    )
+                    .children(self.render_reactions(&message, cx)),
+            )
+            // Only on the message pointed at: one bar, not one per message.
+            .when(self.hovered_message == Some(id), |row| {
+                row.child(self.render_reaction_bar(id, cx))
+            });
+
+        // Notes where the whole row went, day and all, for selecting.
+        let painted = self.painted.clone();
+        let id = message.id;
+        let outline = canvas(
+            move |bounds, _, _| painted.borrow_mut().add_row(id, bounds),
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
 
         div()
             .w_full()
+            .relative()
             .flex()
             .flex_col()
-            .when(new_day, |column| column.child(day_divider(&sent)))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::press))
+            .when_some(start_note, |column, note| {
+                column.child(
+                    div()
+                        .px(px(16.))
+                        .pt(px(16.))
+                        .pb(px(4.))
+                        .text_size(px(13.))
+                        .text_color(rgb(INK_SOFT))
+                        .child(note),
+                )
+            })
+            .when(new_day, |column| {
+                column.child(day_divider(&sent, top_selected))
+            })
             .child(row)
+            .child(outline)
             .into_any_element()
     }
 
@@ -1027,10 +2907,269 @@ impl Chat {
             self.select(id, window, cx);
         }
     }
+
+    /// One image full size over the channel, with who sent it and what can
+    /// be done with it.
+    fn render_preview(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let preview = self.preview.as_ref()?;
+        let image = preview.images.get(preview.index)?;
+        let count = preview.images.len();
+
+        let shown = preview
+            .full
+            .as_ref()
+            .filter(|(id, _)| id == &image.id)
+            .map(|(_, decoded)| decoded.clone())
+            .or_else(|| match self.images.get(&image.id) {
+                Some(Loaded::Ready(decoded)) => Some(decoded.clone()),
+                _ => None,
+            });
+        // As big as fits, leaving room for the arrows, but no bigger than the
+        // image. Sized here rather than by the image itself so the
+        // stand-in and the full-size version take the same space.
+        let viewport = window.viewport_size();
+        let (width, height) = fitted(
+            image.width,
+            image.height,
+            f32::from(viewport.width) - 2. * 72.,
+            f32::from(viewport.height) - TITLE_BAR_HEIGHT - 52. - 40.,
+        );
+        let picture = match shown {
+            Some(decoded) => img(ImageSource::Render(decoded))
+                .id(ElementId::Name(format!("preview-{}", image.id).into()))
+                .w(px(width))
+                .h(px(height))
+                .object_fit(ObjectFit::Contain)
+                .into_any_element(),
+            None => div()
+                .w(px(width))
+                .h(px(height))
+                .rounded(px(4.))
+                .bg(rgba(0xffffff14))
+                .into_any_element(),
+        };
+
+        let sent = local(preview.sent_at_ms);
+        let author = self
+            .people
+            .get(&preview.author_id)
+            .cloned()
+            .unwrap_or_else(|| preview.author.clone());
+        let header = div()
+            .h(px(52.))
+            .flex_none()
+            .px(px(16.))
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .child(avatar(&preview.author_id, 28.))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap_2()
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child(author))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(ON_DARK_SOFT))
+                                    .child(format!(
+                                        "{} at {}",
+                                        day_label(&sent),
+                                        sent.format("%-I:%M %p")
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(ON_DARK_SOFT))
+                            .truncate()
+                            .child(format!("{} · {}", image.name, human_size(image.size))),
+                    ),
+            )
+            .child(div().flex_1())
+            .when_some(preview.note, |header, note| {
+                header.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(ON_DARK_SOFT))
+                        .child(note),
+                )
+            })
+            .when(count > 1, |header| {
+                header.child(
+                    div()
+                        .px(px(6.))
+                        .text_size(px(12.))
+                        .font_features(tabular_digits())
+                        .text_color(rgb(ON_DARK_SOFT))
+                        .child(format!("{} of {count}", preview.index + 1)),
+                )
+            })
+            .child(
+                dark_button("preview-copy", "Copy")
+                    .on_click(cx.listener(|chat, _, _, cx| chat.copy_image(cx))),
+            )
+            .child(
+                dark_button("preview-save", "Save")
+                    .on_click(cx.listener(|chat, _, _, cx| chat.save_image(cx))),
+            )
+            .child(
+                dark_button("preview-open", "Open")
+                    .on_click(cx.listener(|chat, _, _, cx| chat.open_image(cx))),
+            )
+            .child(
+                div()
+                    .id("preview-close")
+                    .size(px(30.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgba(0xffffff1f)))
+                    .active(|style| style.bg(rgba(0xffffff2e)))
+                    .on_click(cx.listener(|chat, _, window, cx| chat.close_preview(window, cx)))
+                    .child(icon("close", 16.).text_color(rgb(PAPER))),
+            );
+
+        let arrow = |id: &'static str, icon_name: &'static str, step: isize| {
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .w(px(72.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .map(|side| {
+                    if step < 0 {
+                        side.left_0()
+                    } else {
+                        side.right_0()
+                    }
+                })
+                .child(
+                    div()
+                        .id(id)
+                        .size(px(40.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .bg(rgba(0xffffff1a))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgba(0xffffff33)))
+                        .active(|style| style.bg(rgba(0xffffff47)))
+                        .on_click(cx.listener(move |chat, _, window, cx| {
+                            chat.step_preview(step, window, cx)
+                        }))
+                        .child(icon(icon_name, 20.).text_color(rgb(PAPER))),
+                )
+        };
+
+        let overlay = div()
+            .id("preview")
+            .absolute()
+            .top(px(TITLE_BAR_HEIGHT))
+            .left_0()
+            .right_0()
+            .bottom_0()
+            // Nothing behind it can be clicked or scrolled while it is open.
+            .occlude()
+            .track_focus(&self.preview_focus)
+            .on_key_down(cx.listener(Self::preview_key))
+            .bg(rgba(0x0b1220f2))
+            .text_color(rgb(PAPER))
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .pb(px(40.))
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(picture)
+                    .when(preview.index > 0, |stage| {
+                        stage.child(arrow("preview-previous", "chevron-left", -1))
+                    })
+                    .when(preview.index + 1 < count, |stage| {
+                        stage.child(arrow("preview-next", "chevron-right", 1))
+                    }),
+            );
+        Some(
+            overlay
+                .with_animation(
+                    "preview-in",
+                    Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()),
+                    |overlay, shown| overlay.opacity(shown),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+/// An image's bytes: kept from before, or fetched now and kept.
+fn fetch(api: &Api, workspace: &str, id: &str) -> Result<Vec<u8>, String> {
+    if let Some(bytes) = images::cached(id) {
+        return Ok(bytes);
+    }
+    let bytes = api.download_image(workspace, id)?;
+    images::keep(id, &bytes);
+    Ok(bytes)
+}
+
+/// The size to show an image at, in points: within `max_width` ×
+/// `max_height`, never bigger than it is, and never too small to click.
+fn fitted(width: u32, height: u32, max_width: f32, max_height: f32) -> (f32, f32) {
+    let (width, height) = (width.max(1) as f32, height.max(1) as f32);
+    let scale = (max_width / width).min(max_height / height).min(1.);
+    ((width * scale).max(32.), (height * scale).max(32.))
+}
+
+/// A faint edge over an image, so a white screenshot doesn't melt into the
+/// white page.
+fn hairline() -> Div {
+    div()
+        .absolute()
+        .inset_0()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(rgba(0x172b4d1f))
+}
+
+/// A text button on the dark image preview.
+fn dark_button(id: &'static str, label: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(30.))
+        .px(px(10.))
+        .flex()
+        .items_center()
+        .rounded(px(6.))
+        .text_size(px(13.))
+        .font_weight(FontWeight::MEDIUM)
+        .cursor_pointer()
+        .hover(|style| style.bg(rgba(0xffffff1f)))
+        .active(|style| style.bg(rgba(0xffffff2e)))
+        .child(label)
 }
 
 impl Render for Chat {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Messages note where they're drawn as this frame is painted.
+        self.painted.borrow_mut().clear();
+        let preview = self.render_preview(window, cx);
         let status = match (self.connected, self.me.is_some()) {
             (true, _) => "Connected",
             (false, false) => "Connecting…",
@@ -1039,8 +3178,26 @@ impl Render for Chat {
 
         div()
             .size_full()
+            .relative()
             .flex()
             .flex_col()
+            // Copy with nothing selected in the box copies what's selected
+            // in the messages, and Select All with nothing typed selects
+            // them all. A press anywhere but on a message lets go of it.
+            .on_action(cx.listener(Self::copy_text))
+            .on_action(cx.listener(Self::select_all_messages))
+            .on_action(cx.listener(Self::suggestion_up))
+            .on_action(cx.listener(Self::suggestion_down))
+            .on_action(cx.listener(Self::suggestion_accept))
+            .on_action(cx.listener(Self::suggestion_dismiss))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|chat, _, _, cx| {
+                    if chat.text_selection.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
             .bg(rgb(PAPER))
             .text_color(rgb(INK))
             .text_size(px(14.))
@@ -1113,6 +3270,20 @@ impl Render for Chat {
                     .child(self.render_sidebar(cx))
                     .child(self.render_main(cx)),
             )
+            // Unseen, where the emoji picker opens for a reaction; it types
+            // the chosen emoji in here.
+            .child(
+                div()
+                    .absolute()
+                    .left(self.reacting_to.map_or(px(0.), |(_, at)| at.x))
+                    .top(self.reacting_to.map_or(px(0.), |(_, at)| at.y))
+                    .w(px(2.))
+                    .h(px(20.))
+                    .overflow_hidden()
+                    .opacity(0.)
+                    .child(self.reaction_catcher.clone()),
+            )
+            .children(preview)
     }
 }
 
@@ -1120,7 +3291,7 @@ pub fn input_colors() -> TextInputColors {
     TextInputColors {
         placeholder: rgb(INK_SOFT).into(),
         cursor: rgb(BLUE).into(),
-        selection: rgba(0x1f5fbf33).into(),
+        selection: rgba(SELECTION).into(),
     }
 }
 
@@ -1164,7 +3335,169 @@ fn day_label(day: &DateTime<Local>) -> String {
     }
 }
 
-fn day_divider(day: &DateTime<Local>) -> impl IntoElement {
+/// The selection as plain text. Within one message it's just the text.
+/// Across messages, each name line taken in comes first, as on screen:
+///
+/// ```text
+/// Ana  12:41 PM
+/// Are we still on for lunch?
+/// [menu.jpg]
+///
+/// Cara  12:43 PM
+/// Yes!
+/// ```
+fn copied_text(
+    selection: &TextSelection,
+    messages: &[Message],
+    author_of: impl Fn(&Message) -> String,
+) -> Option<String> {
+    // Groups of lines under one name, or a day.
+    let mut blocks: Vec<Vec<String>> = Vec::new();
+    for (ix, message) in messages.iter().enumerate() {
+        let Some(covered) = selection.covers(message) else {
+            continue;
+        };
+        let previous = ix.checked_sub(1).and_then(|ix| messages.get(ix));
+        let (new_day, grouped) = starts(previous, message);
+        if covered.top && new_day {
+            blocks.push(vec![day_label(&local(message.sent_at_ms))]);
+        }
+        if (covered.top && !grouped) || blocks.is_empty() {
+            blocks.push(Vec::new());
+        }
+        let lines = blocks.last_mut()?;
+        if covered.top && !grouped {
+            lines.push(format!(
+                "{}  {}",
+                author_of(message),
+                local(message.sent_at_ms).format("%-I:%M %p")
+            ));
+        }
+        if let Some(text) = covered.text.and_then(|range| message.body.get(range)) {
+            lines.push(text.to_string());
+        }
+        if covered.images {
+            lines.extend(
+                message
+                    .images
+                    .iter()
+                    .map(|image| format!("[{}]", image.name)),
+            );
+        }
+    }
+    let text = blocks
+        .iter()
+        .filter(|lines| !lines.is_empty())
+        .map(|lines| lines.join("\n"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    (!text.is_empty()).then_some(text)
+}
+
+/// Whether `message` starts a new day, and whether it's grouped under the
+/// name line of the one before (same person, a few minutes apart).
+fn starts(previous: Option<&Message>, message: &Message) -> (bool, bool) {
+    let sent = local(message.sent_at_ms).date_naive();
+    let new_day = previous.is_none_or(|previous| local(previous.sent_at_ms).date_naive() != sent);
+    let grouped = !new_day
+        && previous.is_some_and(|previous| {
+            previous.author_id == message.author_id
+                && message.sent_at_ms - previous.sent_at_ms < GROUP_WINDOW_MS
+        });
+    (new_day, grouped)
+}
+
+/// The pictures a message shows full size when clicked: those shared with
+/// it, then any linked straight to.
+fn shown_images(message: &Message) -> Vec<ImageInfo> {
+    message
+        .images
+        .iter()
+        .chain(
+            message
+                .previews
+                .iter()
+                .filter(|preview| preview.is_media())
+                .filter_map(|preview| preview.image.as_ref()),
+        )
+        .cloned()
+        .collect()
+}
+
+/// A small dark label shown while pointing at something, such as who
+/// reacted with an emoji.
+struct Tip(SharedString);
+
+impl Tip {
+    fn view(text: SharedString, cx: &mut App) -> AnyView {
+        cx.new(|_| Tip(text)).into()
+    }
+}
+
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .max_w(px(280.))
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(6.))
+            .bg(rgba(0x0b1220ee))
+            .text_color(rgb(PAPER))
+            .text_size(px(12.))
+            .line_height(relative(LEADING_TIGHT))
+            .child(self.0.clone())
+    }
+}
+
+/// One of the square buttons beside the message box. The caller adds
+/// `on_click`.
+fn composer_button(id: &'static str, icon_name: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .size(px(28.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.))
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(BLUE_TINT)))
+        .active(|style| style.bg(rgb(BLUE_WASH)))
+        .child(icon(icon_name, 18.).text_color(rgb(INK_SOFT)))
+}
+
+/// Shows text as part of a selection.
+fn selected(text: Div) -> Div {
+    text.bg(rgba(SELECTION))
+}
+
+/// While text is being selected, follows the mouse anywhere, even outside
+/// the window, until the button is let go.
+fn drag_tracker(chat: WeakEntity<Chat>) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |_, _, window, _| {
+            let moved = chat.clone();
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                if phase == DispatchPhase::Bubble && event.pressed_button == Some(MouseButton::Left)
+                {
+                    moved
+                        .update(cx, |chat, cx| chat.drag(event.position, window, cx))
+                        .ok();
+                }
+            });
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
+                    chat.update(cx, |chat, cx| chat.release(cx)).ok();
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_0()
+}
+
+fn day_divider(day: &DateTime<Local>, selected_day: bool) -> impl IntoElement {
     let line = || div().flex_1().h(px(1.)).bg(rgb(LINE));
     div()
         .w_full()
@@ -1180,7 +3513,140 @@ fn day_divider(day: &DateTime<Local>) -> impl IntoElement {
                 .text_size(px(11.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(INK_SOFT))
+                .when(selected_day, selected)
                 .child(day_label(day)),
         )
         .child(line())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOON: i64 = 1_763_035_200_000;
+
+    fn message(id: i64, author: &str, minutes: i64, body: &str, images: &[&str]) -> Message {
+        Message {
+            id,
+            channel_id: "c1".into(),
+            author_id: author.to_lowercase(),
+            author: author.into(),
+            body: body.into(),
+            sent_at_ms: NOON + minutes * 60_000,
+            images: images
+                .iter()
+                .map(|name| ImageInfo {
+                    id: format!("i{id}"),
+                    name: name.to_string(),
+                    content_type: "image/jpeg".into(),
+                    size: 1,
+                    width: 1,
+                    height: 1,
+                })
+                .collect(),
+            previews: vec![],
+            reactions: vec![],
+        }
+    }
+
+    fn lunch() -> Vec<Message> {
+        vec![
+            message(1, "Ana", 0, "Are we still on for lunch?", &["menu.jpg"]),
+            message(2, "Ana", 1, "Noon?", &[]),
+            message(3, "Cara", 2, "Yes!", &[]),
+        ]
+    }
+
+    fn copy(messages: &[Message], anchor: Spot, head: Spot) -> Option<String> {
+        let selection = TextSelection {
+            anchor,
+            head,
+            dragging: false,
+        };
+        copied_text(&selection, messages, |message| message.author.clone())
+    }
+
+    fn time(minutes: i64) -> String {
+        local(NOON + minutes * 60_000)
+            .format("%-I:%M %p")
+            .to_string()
+    }
+
+    #[test]
+    fn copying_within_a_message_is_just_the_text() {
+        let messages = lunch();
+        let copied = copy(
+            &messages,
+            Spot::new(1, At::Text(4)),
+            Spot::new(1, At::Text(6)),
+        );
+        assert_eq!(copied.as_deref(), Some("we"));
+    }
+
+    #[test]
+    fn copying_across_messages_keeps_who_said_what() {
+        let messages = lunch();
+        // Dragged upwards, from the middle of Cara's reply into Ana's text.
+        let copied = copy(
+            &messages,
+            Spot::new(3, At::Text(2)),
+            Spot::new(1, At::Text(4)),
+        );
+        assert_eq!(
+            copied.unwrap(),
+            format!(
+                "we still on for lunch?\n[menu.jpg]\nNoon?\n\nCara  {}\nYe",
+                time(2)
+            )
+        );
+    }
+
+    #[test]
+    fn copying_everything_includes_the_day() {
+        let messages = lunch();
+        let copied = copy(&messages, Spot::new(1, At::Top), Spot::new(3, At::End));
+        assert_eq!(
+            copied.unwrap(),
+            format!(
+                "{}\n\nAna  {}\nAre we still on for lunch?\n[menu.jpg]\nNoon?\n\nCara  {}\nYes!",
+                day_label(&local(NOON)),
+                time(0),
+                time(2)
+            )
+        );
+    }
+
+    #[test]
+    fn images_are_taken_in_once_the_selection_passes_them() {
+        let messages = lunch();
+        let selection = |head| TextSelection {
+            anchor: Spot::new(1, At::Text(0)),
+            head,
+            dragging: true,
+        };
+        // Still on the text: the picture below it isn't selected yet.
+        let covered = selection(Spot::new(1, At::Text(10))).covers(&messages[0]);
+        assert!(!covered.unwrap().images);
+        // Over the picture, or past it.
+        assert!(
+            selection(Spot::new(1, At::End))
+                .covers(&messages[0])
+                .unwrap()
+                .images
+        );
+        assert!(
+            selection(Spot::new(2, At::Top))
+                .covers(&messages[0])
+                .unwrap()
+                .images
+        );
+        // Messages outside the selection aren't touched.
+        assert!(
+            selection(Spot::new(1, At::End))
+                .covers(&messages[2])
+                .is_none()
+        );
+        // A press and no drag selects nothing.
+        assert!(copy(&messages, Spot::new(2, At::Top), Spot::new(2, At::Top)).is_none());
+    }
 }
