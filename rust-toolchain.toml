@@ -1,6 +1,7 @@
-# Matches the toolchain of the Zed commit that gpui is pinned to (see crates/app/Cargo.toml).
+# Newer than the Zed commit gpui is pinned to (1.98.1; see crates/app/Cargo.toml),
+# which builds fine. 1.100 is the first with dependency cooldowns (.cargo/config.toml).
 [toolchain]
-channel = "1.98.1"
+channel = "1.100.0"
 profile = "minimal"
 components = ["rustfmt", "clippy"]
 targets = ["wasm32-unknown-unknown"] # the Cloudflare Worker
