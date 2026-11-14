@@ -16,6 +16,7 @@ use yaklet_protocol::api::{
 use yaklet_protocol::{MAX_NAME_CHARS, Person};
 
 use crate::http::*;
+use crate::mail;
 use crate::{DevSeed, Identity, SeedChannel, dev_tools};
 
 /// The workspace the [`DEV_PEOPLE`] share on a development server.
@@ -70,7 +71,20 @@ const SCHEMA: &str = "
         created_at_ms INTEGER NOT NULL,
         UNIQUE (workspace_id, email)
     );
+    -- Development servers keep every email here instead of sending it; see
+    -- /dev/mail.
+    CREATE TABLE IF NOT EXISTS dev_mail (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        to_address TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        text_body TEXT NOT NULL,
+        html_body TEXT NOT NULL,
+        sent_at_ms INTEGER NOT NULL
+    );
 ";
+
+/// How many emails the development inbox keeps.
+const DEV_MAIL_KEPT: i64 = 200;
 
 const INVITE_COLUMNS: &str = "
     SELECT i.id, i.email, i.workspace_id, w.name AS workspace_name, u.name AS invited_by
@@ -83,6 +97,47 @@ struct CodeRow {
     code_hash: String,
     sent_at_ms: i64,
     attempts: i64,
+}
+
+#[derive(Deserialize)]
+struct IdRow {
+    id: i64,
+}
+
+#[derive(Deserialize)]
+struct DevMailRow {
+    id: i64,
+    to_address: String,
+    subject: String,
+    text_body: String,
+    html_body: String,
+    sent_at_ms: i64,
+}
+
+impl From<DevMailRow> for mail::Caught {
+    fn from(row: DevMailRow) -> Self {
+        mail::Caught {
+            id: row.id,
+            email: mail::Email {
+                to: row.to_address,
+                subject: row.subject,
+                text: row.text_body,
+                html: row.html_body,
+            },
+            sent_at_ms: row.sent_at_ms,
+        }
+    }
+}
+
+/// "just now", "4 min ago", "2 h ago" or "3 days ago".
+fn ago(ms: i64) -> String {
+    let minutes = ms / MINUTE_MS;
+    match minutes {
+        0 => "just now".to_string(),
+        1..=59 => format!("{minutes} min ago"),
+        60..=1439 => format!("{} h ago", minutes / 60),
+        _ => format!("{} days ago", minutes / 1440),
+    }
 }
 
 #[derive(Deserialize)]
@@ -126,14 +181,35 @@ impl Directory {
         match (req.method(), segments.as_slice()) {
             (Method::Get, ["info"]) => json(&ServerInfo {
                 hosted: self.hosted(),
-                sends_email: self.env.var("EMAIL_FROM").is_ok(),
+                // A development server "sends" to its inbox.
+                sends_email: self.dev(&req) || self.env.var("EMAIL_FROM").is_ok(),
                 can_create_workspace: self.may_create_workspace()?,
                 dev: self.dev(&req),
+                dev_inbox: if self.dev(&req) {
+                    Some(format!(
+                        "{}/dev/mail",
+                        req.url()?.origin().ascii_serialization()
+                    ))
+                } else {
+                    None
+                },
             }),
             (Method::Post, ["dev", "sign-in"]) if self.dev(&req) => {
                 let body = body(&mut req).await?;
                 self.dev_sign_in(body).await
             }
+            (Method::Get, ["dev", "mail"]) if self.dev(&req) => self.dev_inbox(&req),
+            (Method::Get, ["dev", "mail", "latest"]) if self.dev(&req) => {
+                json(&serde_json::json!({ "id": self.latest_dev_mail()? }))
+            }
+            (Method::Post, ["dev", "mail", "clear"]) if self.dev(&req) => {
+                self.sql.exec("DELETE FROM dev_mail", None)?;
+                let mut inbox = req.url()?;
+                inbox.set_path("/dev/mail");
+                inbox.set_query(None);
+                Ok(Response::redirect_with_status(inbox, 303)?)
+            }
+            (Method::Get, ["dev", "mail", "previews"]) if self.dev(&req) => self.dev_previews(&req),
             (Method::Post, ["auth", "code"]) => {
                 let body = body(&mut req).await?;
                 self.request_code(body, &req).await
@@ -199,14 +275,8 @@ impl Directory {
         )?;
 
         let host = req.url()?.host_str().unwrap_or("yaklet").to_string();
-        let text = format!(
-            "Your yaklet sign-in code is {code}\n\n\
-             It works for 10 minutes on {host}. If you did not ask for it, ignore this email."
-        );
-        if let Err(error) = self
-            .send_email(&email, "Your yaklet sign-in code", &text)
-            .await
-        {
+        let message = mail::sign_in_code(&email, &code, &host);
+        if let Err(error) = self.deliver(&message, req).await {
             console_error!("sending sign-in code failed: {error}");
             self.sql.exec(
                 "DELETE FROM login_codes WHERE email = ?",
@@ -462,18 +532,21 @@ impl Directory {
             .one()?;
 
         let host = req.url()?.host_str().unwrap_or("yaklet").to_string();
-        let subject = format!(
-            "{} invited you to {} on yaklet",
-            invite.invited_by, invite.workspace_name
-        );
-        let text = format!(
-            "{} invited you to join the {} workspace on yaklet.\n\n\
-             To accept, sign in to {host} with this email address ({email}).",
-            invite.invited_by, invite.workspace_name
+        let link = self.web_app(req).map(|app| {
+            let mut link = app.join("/signin").unwrap_or(app);
+            link.query_pairs_mut().append_pair("email", &email);
+            link.to_string()
+        });
+        let message = mail::invitation(
+            &email,
+            &invite.invited_by,
+            &invite.workspace_name,
+            link.as_deref(),
+            &host,
         );
         // The invitation stands even if the email fails: the invitee sees it
         // as soon as they sign in.
-        if let Err(error) = self.send_email(&email, &subject, &text).await {
+        if let Err(error) = self.deliver(&message, req).await {
             console_error!("sending invite email failed: {error}");
         }
         json(&invite)
@@ -740,18 +813,152 @@ impl Directory {
     /// Emails `text` to `to`. Without an `EMAIL_FROM` setting there is no
     /// sender, so the email goes to the server log instead: enough for local
     /// development, or for an owner trying things out with `wrangler tail`.
-    async fn send_email(&self, to: &str, subject: &str, text: &str) -> Result<()> {
+    /// Sends an email: through Cloudflare Email Service when `EMAIL_FROM`
+    /// is set, into the inbox at `/dev/mail` on a development server, and
+    /// otherwise only to the log, for a server that has no email yet.
+    async fn deliver(&self, email: &mail::Email, req: &Request) -> Result<()> {
+        if self.dev(req) {
+            let id: IdRow = self
+                .sql
+                .exec(
+                    "INSERT INTO dev_mail (to_address, subject, text_body, html_body, sent_at_ms)
+                     VALUES (?, ?, ?, ?, ?) RETURNING id",
+                    vec![
+                        email.to.clone().into(),
+                        email.subject.clone().into(),
+                        email.text.clone().into(),
+                        email.html.clone().into(),
+                        now_ms().into(),
+                    ],
+                )?
+                .one()?;
+            self.sql.exec(
+                "DELETE FROM dev_mail WHERE id <= ?",
+                vec![(id.id - DEV_MAIL_KEPT).into()],
+            )?;
+            let origin = req.url()?.origin().ascii_serialization();
+            console_log!(
+                "✉ “{}” to {} — see it at {origin}/dev/mail?id={}",
+                email.subject,
+                email.to,
+                id.id
+            );
+            return Ok(());
+        }
         let Ok(from) = self.env.var("EMAIL_FROM") else {
-            console_log!("[email not sent: EMAIL_FROM is unset] to {to}: {subject}\n{text}");
+            console_log!(
+                "[email not sent: EMAIL_FROM is unset] to {}: {}\n{}",
+                email.to,
+                email.subject,
+                email.text
+            );
             return Ok(());
         };
-        let message = SendEmailBuilder::new(&from.to_string(), to, subject);
-        message.set_text(text);
+        let from = from.to_string();
+        let message = SendEmailBuilder::new(&from, &email.to, &email.subject);
+        // Shown as "yaklet <EMAIL_FROM>" in mail apps.
+        message.set_from_with_email_address(&EmailAddress::new("yaklet", &from));
+        message.set_text(&email.text);
+        message.set_html(&email.html);
         self.env
             .send_email("EMAIL")?
             .send_with_builder(&message)
             .await?;
         Ok(())
+    }
+
+    /// Where the web app is, for links in emails: `APP_URL`, or the local
+    /// one on a development server.
+    fn web_app(&self, req: &Request) -> Option<Url> {
+        match self.env.var("APP_URL") {
+            Ok(url) => Url::parse(&url.to_string()).ok(),
+            Err(_) if self.dev(req) => Url::parse("http://localhost:3000").ok(),
+            Err(_) => None,
+        }
+    }
+
+    // --- The development inbox ---
+
+    fn latest_dev_mail(&self) -> Api<i64> {
+        self.count("SELECT COALESCE(MAX(id), 0) AS n FROM dev_mail", vec![])
+    }
+
+    /// Every email the server would have sent, newest first, with the one
+    /// asked for (`?id=`, or the newest) open beside them.
+    fn dev_inbox(&self, req: &Request) -> Api<Response> {
+        let url = req.url()?;
+        let query = |name: &str| {
+            url.query_pairs()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.into_owned())
+        };
+        let rows: Vec<DevMailRow> = self
+            .sql
+            .exec(
+                "SELECT id, to_address, subject, text_body, html_body, sent_at_ms
+                 FROM dev_mail ORDER BY id DESC",
+                None,
+            )?
+            .to_array()?;
+        let caught: Vec<mail::Caught> = rows.into_iter().map(Into::into).collect();
+        let wanted = query("id")
+            .and_then(|id| id.parse::<i64>().ok())
+            .or(caught.first().map(|caught| caught.id));
+        let now = now_ms();
+        let items: Vec<mail::Item> = caught
+            .iter()
+            .map(|caught| mail::Item {
+                title: caught.email.subject.clone(),
+                detail: format!("{} · {}", caught.email.to, ago(now - caught.sent_at_ms)),
+                href: format!("/dev/mail?id={}", caught.id),
+                chosen: Some(caught.id) == wanted,
+            })
+            .collect();
+        let shown = caught.iter().find(|caught| Some(caught.id) == wanted);
+        let page = mail::inbox_page(
+            "Development inbox",
+            ("/dev/mail/previews", "Previews of every email"),
+            &items,
+            shown.map(|caught| &caught.email),
+            query("view").as_deref() == Some("text"),
+            &shown.map_or("/dev/mail".to_string(), |caught| {
+                format!("/dev/mail?id={}", caught.id)
+            }),
+            Some(self.latest_dev_mail()?),
+        );
+        Ok(Response::from_html(page)?)
+    }
+
+    /// Each kind of email with made-up details, to see how they look.
+    fn dev_previews(&self, req: &Request) -> Api<Response> {
+        let url = req.url()?;
+        let query = |name: &str| {
+            url.query_pairs()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.into_owned())
+        };
+        let previews = mail::previews();
+        let wanted = query("name").unwrap_or_else(|| previews[0].0.to_string());
+        let items: Vec<mail::Item> = previews
+            .iter()
+            .map(|(name, email)| mail::Item {
+                title: name.replace('-', " "),
+                detail: email.subject.clone(),
+                href: format!("/dev/mail/previews?name={name}"),
+                chosen: *name == wanted,
+            })
+            .collect();
+        let shown = previews.iter().find(|(name, _)| *name == wanted);
+        let page = mail::inbox_page(
+            "Email previews",
+            ("/dev/mail", "Back to the inbox"),
+            &items,
+            shown.map(|(_, email)| email),
+            query("view").as_deref() == Some("text"),
+            &format!("/dev/mail/previews?name={wanted}"),
+            None,
+        );
+        Ok(Response::from_html(page)?)
     }
 }
 

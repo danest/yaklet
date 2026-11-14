@@ -207,6 +207,11 @@ impl TextInput {
             .then_some(self.selected_range.start)
     }
 
+    /// Types `text` at the cursor, in place of anything selected.
+    pub fn insert(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.replace_text_in_range(None, text, window, cx);
+    }
+
     /// Replaces the bytes in `range` with `text`, leaving the cursor after it.
     pub fn replace(
         &mut self,

@@ -46,10 +46,11 @@ for what it gives you.
 
 ### Signing in with email
 
-You can also sign in with any email address, as on a real server. Email
-sending is not set up locally, so the 6-digit code is printed in the
-`script/dev` log. `HOSTED=false script/dev` runs the API as one team's own
-server instead of the hosted service.
+You can also sign in with any email address, as on a real server. Nothing is
+really sent in development: the email with the 6-digit code lands in the
+development inbox (see [Reading the emails](#reading-the-emails)).
+`HOSTED=false script/dev` runs the API as one team's own server instead of the
+hosted service.
 
 ### Desktop app
 
@@ -112,15 +113,17 @@ copies pictures up to 10 MB.
 
 Emoji: type `:tada:` and it becomes 🎉; after `:` and two letters, matching
 emoji are suggested above the box (↑ ↓ to choose, Return or Tab to add, Esc
-to close). The smiley button on the right of the box opens the Mac's emoji
-picker. A message of only a few emoji shows them big. Names are GitHub's, as
-most chat apps use.
+to close). The smiley on the right of the box opens yaklet's emoji picker
+beside it: search by name, the ones you've picked lately first, then every
+emoji by category, with tabs to jump between them. A message of only a few
+emoji shows them big. Names are GitHub's, as most chat apps use. Emoji newer
+than Unicode 15.1 aren't offered, since older Macs draw them as a box.
 
-Reactions: point at a message for six quick ones at its top right, or the
-smiley there for any emoji. Under the message each emoji shows how many
-reacted, outlined in blue when one is yours; click it to add yours or take it
-back, and point at it to see who. A message can have up to 20 different
-emoji.
+Reactions: point at a message and click the smiley at its top right to pick
+one. Under the message each emoji shows how many reacted, outlined in blue
+when one is yours; click it to add yours or take it back, point at it to see
+who, or use the smiley after them for another. A message can have up to 20
+different emoji.
 
 ### A double-clickable Mac app
 
@@ -182,6 +185,23 @@ how far along it is, such as `— message 300 of 1200 —`. Use it to see how
 scrolling, loading older messages and selecting cope with a big history.
 `script/seed-long-thread 3000 big` puts 3000 in `#big` instead; running it
 again adds more. Needs Node.
+
+### Reading the emails
+
+A development server never sends email. Everything it would send, such as
+sign-in codes and invitations, is kept in its inbox at
+<http://localhost:8787/dev/mail>, much like Rails' letter_opener: emails down
+the side, the chosen one as a mail app would show it, or as plain text. It
+updates by itself as emails arrive. Open it from **Mail** in the desktop app's
+title bar or from the sign-in screen; the `script/dev` log also prints a link
+for each one (`✉ “Your yaklet sign-in code is 482913” to dana@example.com`).
+<http://localhost:8787/dev/mail/previews> shows each kind of email with
+made-up details, to check a change to one without making it happen. The
+emails themselves are in `crates/server/src/mail.rs`.
+
+To try inviting someone: as Ana (an owner of Dev Team), pick **Invite people**
+in the sidebar and invite an address such as `dana@example.com`. Open another
+window, sign in with that address using the code from the inbox, and join.
 
 ### Seeing what is sent
 
@@ -264,9 +284,24 @@ R2's free tier stores 10 GB, and downloads are never charged for.
 
 ### Sending email
 
-Until email is set up, sign-in codes and invitations are written to the API's
-log; read them with `wrangler tail` in `crates/server`. To send real email,
-follow the comments next to `EMAIL_FROM` in `crates/server/wrangler.toml`.
+yaklet sends sign-in codes and invitations with
+[Cloudflare Email Service](https://developers.cloudflare.com/email-service/),
+from a Worker binding, as HTML with a plain-text version. To turn it on:
+
+1. Onboard the domain to send from: `wrangler email sending enable
+   yourdomain.com`, or in the dashboard under Compute › Email Service › Email
+   Sending › Onboard Domain. This adds its SPF, DKIM and DMARC records;
+   allow a few minutes for them to take.
+2. In `crates/server/wrangler.toml`, uncomment `EMAIL_FROM` with an address on
+   that domain, and the `[[send_email]]` binding below it.
+3. Set `APP_URL` there to where the web app lives, so invitations get a Join
+   button.
+4. `wrangler deploy`.
+
+Until then, the emails are written to the API's log instead; read them with
+`wrangler tail` in `crates/server`. To try real sending from `wrangler dev`,
+add `remote = true` to the binding and run it without `DEV_TOOLS`; with
+`script/dev`, emails always go to the development inbox.
 
 ## API
 

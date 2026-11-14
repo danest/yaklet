@@ -10,6 +10,13 @@ use unicode_segmentation::UnicodeSegmentation;
 /// Most suggestions shown at once.
 pub const MAX_SUGGESTIONS: usize = 8;
 
+/// Whether the Mac can draw `emoji`. Newer ones come out as a box with a
+/// question mark until the system's emoji font catches up; Unicode 15.1's
+/// are in macOS 14.4 and later.
+pub fn drawable(emoji: &Emoji) -> bool {
+    emoji.unicode_version() <= emojis::UnicodeVersion::new(15, 1)
+}
+
 /// A name being typed just before `cursor`: from a `:` at the start of a
 /// word, at least two letters long. The range covers the `:` and the name.
 pub fn typing_name(text: &str, cursor: usize) -> Option<(Range<usize>, &str)> {
@@ -42,7 +49,7 @@ pub fn suggestions(query: &str) -> Vec<&'static Emoji> {
     let query = query.to_ascii_lowercase();
     let mut starting = Vec::new();
     let mut containing = Vec::new();
-    for emoji in emojis::iter() {
+    for emoji in emojis::iter().filter(|emoji| drawable(emoji)) {
         if emoji.shortcodes().any(|code| code.starts_with(&query)) {
             starting.push(emoji);
         } else if emoji.shortcodes().any(|code| code.contains(&query)) {
@@ -105,6 +112,13 @@ mod tests {
         assert!(found.len() <= MAX_SUGGESTIONS);
         let pizza = suggestions("pizz");
         assert_eq!(pizza.first().map(|emoji| emoji.as_str()), Some("🍕"));
+    }
+
+    #[test]
+    fn emoji_too_new_for_the_mac_are_left_out() {
+        assert!(drawable(emojis::get("🫠").unwrap()));
+        assert!(!drawable(emojis::get("🫫").unwrap()));
+        assert!(suggestions("cracking").is_empty());
     }
 
     #[test]

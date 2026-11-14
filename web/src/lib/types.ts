@@ -6,6 +6,9 @@ export interface ServerInfo {
   hosted: boolean;
   sends_email: boolean;
   can_create_workspace: boolean;
+  dev?: boolean;
+  /** On a development server, the page showing every email it would have sent. */
+  dev_inbox?: string;
 }
 
 export interface User {

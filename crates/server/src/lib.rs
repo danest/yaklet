@@ -17,6 +17,7 @@ use yaklet_protocol::ImageInfo;
 mod directory;
 mod http;
 mod images;
+mod mail;
 mod previews;
 mod workspace;
 

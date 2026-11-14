@@ -3,6 +3,7 @@ mod assets;
 mod chat;
 mod devtools;
 mod emoji;
+mod emoji_picker;
 mod images;
 mod net;
 mod selectable_text;
@@ -391,8 +392,8 @@ impl Shell {
             workspace.id
         );
         let api = self.api();
-        let chat =
-            cx.new(|cx| Chat::new(api, url, token, workspace.id, workspace.name, window, cx));
+        let dev_inbox = self.info.as_ref().and_then(|info| info.dev_inbox.clone());
+        let chat = cx.new(|cx| Chat::new(api, url, token, workspace, dev_inbox, window, cx));
         cx.subscribe_in(&chat, window, |this, _, _: &SignOut, window, cx| {
             this.sign_out(window, cx)
         })
@@ -528,6 +529,7 @@ impl Shell {
                 "If {} can sign in here, a 6-digit code is on its way. It works for 10 minutes.",
                 self.email
             )),
+            self.dev_inbox_link(),
             Self::label("6-digit code").into_any_element(),
             Self::field(&self.code_input).into_any_element(),
             primary_button("sign-in", self.busy_label("Sign in"))
@@ -540,6 +542,16 @@ impl Shell {
                 }))
                 .into_any_element(),
         ]
+    }
+
+    /// On a development server, where its emails go instead of being sent.
+    fn dev_inbox_link(&self) -> gpui::AnyElement {
+        match self.info.as_ref().and_then(|info| info.dev_inbox.clone()) {
+            Some(inbox) => link_button("dev-inbox", "Development server: open its inbox")
+                .on_click(move |_, _, cx| cx.open_url(&inbox))
+                .into_any_element(),
+            None => div().into_any_element(),
+        }
     }
 
     fn setup_form(&self, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
@@ -571,7 +583,8 @@ impl Shell {
         } else if may_create {
             form.push(heading("Name your workspace"));
             form.push(note(
-                "A workspace is your team’s home. You can invite people from the web app.".into(),
+                "A workspace is your team’s home. Once it’s made, invite people from its sidebar."
+                    .into(),
             ));
             form.push(Self::label("Workspace name").into_any_element());
             form.push(Self::field(&self.name_input).into_any_element());

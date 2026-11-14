@@ -5,8 +5,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    Div, FontFeatures, FontWeight, MouseButton, Pixels, Point, SharedString, Stateful, Svg,
-    WindowControlArea, div, point, prelude::*, px, relative, rgb, svg,
+    AnyView, App, Context, Div, ElementId, FontFeatures, FontWeight, MouseButton, Pixels, Point,
+    SharedString, Stateful, Svg, Window, WindowControlArea, div, point, prelude::*, px, relative,
+    rgb, rgba, svg,
 };
 
 pub const GROUND: u32 = 0xeef2f7;
@@ -91,6 +92,31 @@ pub fn avatar_colors(user_id: &str) -> (u32, u32) {
     }
 }
 
+/// A small dark label shown while pointing at something, such as who
+/// reacted with an emoji.
+pub struct Tip(SharedString);
+
+impl Tip {
+    pub fn view(text: SharedString, cx: &mut App) -> AnyView {
+        cx.new(|_| Tip(text)).into()
+    }
+}
+
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .max_w(px(280.))
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(6.))
+            .bg(rgba(0x0b1220ee))
+            .text_color(rgb(PAPER))
+            .text_size(px(12.))
+            .line_height(relative(LEADING_TIGHT))
+            .child(self.0.clone())
+    }
+}
+
 /// A solid blue button. The caller adds `on_click`.
 pub fn primary_button(id: &'static str, label: impl Into<SharedString>) -> Stateful<Div> {
     div()
@@ -111,7 +137,7 @@ pub fn primary_button(id: &'static str, label: impl Into<SharedString>) -> State
 }
 
 /// A text-only button. The caller adds `on_click`.
-pub fn link_button(id: &'static str, label: impl Into<SharedString>) -> Stateful<Div> {
+pub fn link_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
     div()
         .id(id)
         .text_color(rgb(BLUE))

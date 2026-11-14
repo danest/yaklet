@@ -9,8 +9,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use yaklet_protocol::api::{
-    AddToChannel, ApiError, CreateChannel, CreateWorkspace, DevSignIn, Me, OpenDirect, RequestCode,
-    ServerInfo, Session, VerifyCode, Workspace,
+    AddToChannel, ApiError, CreateChannel, CreateInvite, CreateWorkspace, DevSignIn, Invite, Me,
+    Member, OpenDirect, RequestCode, ServerInfo, Session, VerifyCode, Workspace,
 };
 use yaklet_protocol::{Channel, ImageInfo, MAX_IMAGE_BYTES};
 
@@ -97,6 +97,40 @@ impl Api {
             name: name.to_string(),
         };
         json(self.send("POST", "/workspaces", Some(&body))?)
+    }
+
+    pub fn members(&self, workspace: &str) -> Result<Vec<Member>> {
+        json(self.send(
+            "GET",
+            &format!("/workspaces/{workspace}/members"),
+            None::<&()>,
+        )?)
+    }
+
+    /// Invitations not accepted yet. Owners only.
+    pub fn invites(&self, workspace: &str) -> Result<Vec<Invite>> {
+        json(self.send(
+            "GET",
+            &format!("/workspaces/{workspace}/invites"),
+            None::<&()>,
+        )?)
+    }
+
+    /// Invites `email` to the workspace, which emails them. Owners only.
+    pub fn create_invite(&self, workspace: &str, email: &str) -> Result<Invite> {
+        let body = CreateInvite {
+            email: email.to_string(),
+        };
+        json(self.send(
+            "POST",
+            &format!("/workspaces/{workspace}/invites"),
+            Some(&body),
+        )?)
+    }
+
+    pub fn revoke_invite(&self, workspace: &str, invite_id: &str) -> Result<()> {
+        let path = format!("/workspaces/{workspace}/invites/{invite_id}");
+        self.send("DELETE", &path, None::<&()>).map(drop)
     }
 
     pub fn accept_invite(&self, invite_id: &str) -> Result<Workspace> {

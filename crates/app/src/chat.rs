@@ -16,23 +16,24 @@ use std::time::Duration;
 use chrono::{DateTime, Datelike, Local, TimeZone};
 use emojis::Emoji;
 use gpui::{
-    Animation, AnimationExt, AnyElement, AnyView, App, ClickEvent, ClipboardItem, Context,
-    DispatchPhase, Div, ElementId, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable,
-    FontWeight, ImageSource, KeyDownEvent, ListAlignment, ListState, MouseButton, MouseDownEvent,
+    Anchor, Animation, AnimationExt, AnyElement, Bounds, ClipboardItem, Context, DispatchPhase,
+    Div, ElementId, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, FontWeight,
+    ImageSource, KeyDownEvent, ListAlignment, ListState, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ObjectFit, PathPromptOptions, Pixels, Point, RenderImage,
-    SharedString, Stateful, StyledImage, WeakEntity, Window, canvas, div, ease_out_quint, img,
-    list, prelude::*, px, relative, rgb, rgba,
+    SharedString, Stateful, StyledImage, Subscription, WeakEntity, Window, anchored, canvas,
+    deferred, div, ease_out_quint, img, list, point, prelude::*, px, relative, rgb, rgba,
 };
-use unicode_segmentation::UnicodeSegmentation;
+use yaklet_protocol::api::{Invite, Member, Role, Workspace};
 use yaklet_protocol::{
     Channel, ChannelKind, ClientMsg, ImageInfo, LinkPreview, MAX_IMAGES_PER_MESSAGE, Message,
-    Reaction, ServerMsg, channel_name, find_links, is_reaction, link_url,
+    Reaction, ServerMsg, channel_name, find_links, link_url,
 };
 
 use crate::ToggleNetwork;
 use crate::api::{self, Api};
 use crate::devtools;
 use crate::emoji;
+use crate::emoji_picker::{EmojiPicker, PickerEvent};
 use crate::images::{self, human_size};
 use crate::net::{self, NetEvent};
 use crate::selectable_text::{At, Painted, SelectableText, Spot, TextColors, word_at};
@@ -60,10 +61,26 @@ const LIST_IMAGE_PIXELS: u32 = 720;
 const TRAY_IMAGE_PIXELS: u32 = 112;
 /// The same, for showing one image full size.
 const PREVIEW_IMAGE_PIXELS: u32 = 4096;
-/// Reactions offered when pointing at a message, before the full picker.
-const QUICK_REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "🎉", "👀", "🙏"];
+/// What the emoji picker starts with under "Frequently used", before
+/// anything has been picked.
+const STARTING_EMOJI: [&str; 8] = ["👍", "❤️", "😂", "🎉", "👀", "🙏", "🔥", "✅"];
 /// Text and controls on the dark preview.
 const ON_DARK_SOFT: u32 = 0xaab6c8;
+
+/// What a picked emoji goes to.
+#[derive(Clone, Copy, PartialEq)]
+enum PickerTarget {
+    Composer,
+    Reaction(i64),
+}
+
+struct OpenPicker {
+    view: Entity<EmojiPicker>,
+    target: PickerTarget,
+    /// The button that opened it.
+    opener: Bounds<Pixels>,
+    _events: Subscription,
+}
 
 /// How much of a channel's history is loaded.
 #[derive(Default, Clone, Copy)]
@@ -188,12 +205,29 @@ enum Pane {
     NewChannel,
     NewDirect,
     AddPeople,
+    /// Inviting people to the workspace. Owners only.
+    Invite,
+}
+
+/// Who's in the workspace and who's been invited, for the invite pane.
+struct Roster {
+    members: Vec<Member>,
+    invites: Vec<Invite>,
 }
 
 pub struct Chat {
     api: Api,
     workspace_id: String,
     workspace_name: String,
+    /// Owners can invite people.
+    role: Role,
+    /// Development servers: the page showing the emails they'd have sent.
+    dev_inbox: Option<String>,
+    invite_input: Entity<TextInput>,
+    /// Loaded when the invite pane opens.
+    roster: Option<Roster>,
+    /// Addresses just invited, to say so.
+    invited: Vec<String>,
     outgoing: async_channel::Sender<ClientMsg>,
     connected: bool,
     /// Who is signed in, from the server's hello. `None` until connected.
@@ -244,11 +278,12 @@ pub struct Chat {
     /// Where a `:name` started that Escape closed suggestions for, so they
     /// stay closed while it's finished.
     dismissed_at: Option<usize>,
-    /// An unseen box the Mac's emoji picker types into when reacting.
-    reaction_catcher: Entity<TextInput>,
-    /// The message the emoji picker is choosing a reaction for, and where
-    /// its button was, to open the picker there.
-    reacting_to: Option<(i64, Point<Pixels>)>,
+    /// The emoji picker, while it's open.
+    picker: Option<OpenPicker>,
+    /// Emoji picked lately, most recent first, shown first in the picker.
+    recent_emoji: Vec<String>,
+    /// Where each button that opens the picker was drawn, to open it there.
+    anchors: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
     pane: Pane,
     list: ListState,
     composer: Entity<TextInput>,
@@ -265,11 +300,16 @@ impl Chat {
         api: Api,
         url: String,
         token: String,
-        workspace_id: String,
-        workspace_name: String,
+        workspace: Workspace,
+        dev_inbox: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let Workspace {
+            id: workspace_id,
+            name: workspace_name,
+            role,
+        } = workspace;
         // Shift-Return starts a new line; the box grows to ten before it
         // scrolls.
         let composer = cx.new(|cx| {
@@ -297,11 +337,6 @@ impl Chat {
             },
         )
         .detach();
-        let reaction_catcher = cx.new(|cx| TextInput::new("", input_colors(), cx));
-        cx.observe_in(&reaction_catcher, window, |chat, _, window, cx| {
-            chat.reaction_picked(window, cx)
-        })
-        .detach();
         let channel_name_input = cx.new(|cx| TextInput::new("sales", input_colors(), cx));
         cx.subscribe_in(
             &channel_name_input,
@@ -312,6 +347,13 @@ impl Chat {
         // Re-render as the name is typed, to show what it will be saved as.
         cx.observe(&channel_name_input, |_, _, cx| cx.notify())
             .detach();
+        let invite_input = cx.new(|cx| TextInput::new("name@company.com", input_colors(), cx));
+        cx.subscribe_in(
+            &invite_input,
+            window,
+            |chat, _, _: &Submitted, window, cx| chat.send_invites(window, cx),
+        )
+        .detach();
         window.focus(&composer.focus_handle(cx), cx);
 
         // Nearing the top loads the page of messages before. The list is
@@ -340,6 +382,11 @@ impl Chat {
             api,
             workspace_id,
             workspace_name,
+            role,
+            dev_inbox,
+            invite_input,
+            roster: None,
+            invited: Vec::new(),
             outgoing: connection.outgoing,
             connected: false,
             me: None,
@@ -368,8 +415,9 @@ impl Chat {
             suggestion_index: 0,
             suggestion_range: 0..0,
             dismissed_at: None,
-            reaction_catcher,
-            reacting_to: None,
+            picker: None,
+            recent_emoji: STARTING_EMOJI.map(str::to_string).to_vec(),
+            anchors: Rc::default(),
             pane: Pane::Messages,
             list,
             composer,
@@ -1014,10 +1062,64 @@ impl Chat {
         window.focus(&self.composer.focus_handle(cx), cx);
     }
 
-    /// Opens the Mac's emoji picker, which types into the box.
-    fn pick_emoji(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    // --- The emoji picker ---
+
+    /// Opens the emoji picker beside the button drawn as `anchor`, or
+    /// closes it if that's what opened it.
+    fn toggle_picker(
+        &mut self,
+        target: PickerTarget,
+        anchor: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .picker
+            .as_ref()
+            .is_some_and(|open| open.target == target)
+        {
+            return self.close_picker(window, cx);
+        }
+        let Some(opener) = self.anchors.borrow().get(anchor).copied() else {
+            return;
+        };
+        let recent = self.recent_emoji.clone();
+        let view = cx.new(|cx| EmojiPicker::new(recent, opener, input_colors(), window, cx));
+        let events = cx.subscribe_in(&view, window, |chat, _, event, window, cx| match event {
+            PickerEvent::Picked(emoji) => chat.picked(emoji.clone(), window, cx),
+            PickerEvent::Dismissed => chat.close_picker(window, cx),
+        });
+        self.picker = Some(OpenPicker {
+            view,
+            target,
+            opener,
+            _events: events,
+        });
+        cx.notify();
+    }
+
+    fn picked(&mut self, emoji: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = self.picker.take() else {
+            return;
+        };
+        self.recent_emoji.retain(|used| used != &emoji);
+        self.recent_emoji.insert(0, emoji.clone());
+        self.recent_emoji.truncate(16);
+        match open.target {
+            PickerTarget::Composer => self
+                .composer
+                .update(cx, |input, cx| input.insert(&emoji, window, cx)),
+            PickerTarget::Reaction(message_id) => self.react(message_id, &emoji, true),
+        }
         window.focus(&self.composer.focus_handle(cx), cx);
-        window.show_character_palette();
+        cx.notify();
+    }
+
+    fn close_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picker.take().is_some() {
+            window.focus(&self.composer.focus_handle(cx), cx);
+            cx.notify();
+        }
     }
 
     // --- Reactions ---
@@ -1117,8 +1219,10 @@ impl Chat {
                         .child(reaction.user_ids.len().to_string()),
                 )
         });
+        let anchor = format!("reaction-{id}-more");
         let more = div()
-            .id(ElementId::Name(format!("reaction-{id}-more").into()))
+            .id(ElementId::Name(anchor.clone().into()))
+            .relative()
             .h(px(24.))
             .w(px(32.))
             .flex()
@@ -1129,10 +1233,11 @@ impl Chat {
             .border_color(rgb(LINE))
             .cursor_pointer()
             .hover(|style| style.border_color(rgb(FIELD)))
-            .on_click(cx.listener(move |chat, event: &ClickEvent, window, cx| {
-                chat.pick_reaction(id, event.position(), window, cx)
-            }))
-            .child(icon("smile", 14.).text_color(rgb(INK_SOFT)));
+            .child(icon("smile", 14.).text_color(rgb(INK_SOFT)))
+            .child(remember_bounds(&self.anchors, anchor.clone()))
+            .on_click(cx.listener(move |chat, _, window, cx| {
+                chat.toggle_picker(PickerTarget::Reaction(id), &anchor, window, cx)
+            }));
         Some(
             div()
                 .pt(px(4.))
@@ -1145,52 +1250,40 @@ impl Chat {
         )
     }
 
-    /// Quick reactions, shown at the top right of a message while it's
-    /// pointed at, and a button for any other emoji.
+    /// A button at the top right of the message pointed at, to react to it.
     fn render_reaction_bar(&self, message_id: i64, cx: &mut Context<Self>) -> impl IntoElement {
-        let quick = QUICK_REACTIONS.iter().map(|emoji| {
-            div()
-                .id(ElementId::Name(
-                    format!("quick-{message_id}-{emoji}").into(),
-                ))
-                .size(px(28.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(6.))
-                .cursor_pointer()
-                .text_size(px(16.))
-                .hover(|style| style.bg(rgb(BLUE_TINT)))
-                .on_click(cx.listener(move |chat, _, _, _| chat.toggle_reaction(message_id, emoji)))
-                .child(*emoji)
-        });
+        let anchor = format!("react-{message_id}");
+        let open = self
+            .picker
+            .as_ref()
+            .is_some_and(|open| open.target == PickerTarget::Reaction(message_id));
         div()
             .absolute()
-            .top(px(-6.))
+            .top(px(4.))
             .right(px(16.))
             .p(px(2.))
-            .flex()
-            .items_center()
             .rounded(px(8.))
             .border_1()
             .border_color(rgb(LINE))
             .bg(rgb(PAPER))
             .shadow_sm()
-            .children(quick)
             .child(
                 div()
-                    .id(ElementId::Name(format!("quick-{message_id}-more").into()))
+                    .id(ElementId::Name(anchor.clone().into()))
+                    .relative()
                     .size(px(28.))
                     .flex()
                     .items_center()
                     .justify_center()
                     .rounded(px(6.))
                     .cursor_pointer()
+                    .when(open, |button| button.bg(rgb(BLUE_WASH)))
                     .hover(|style| style.bg(rgb(BLUE_TINT)))
-                    .on_click(cx.listener(move |chat, event: &ClickEvent, window, cx| {
-                        chat.pick_reaction(message_id, event.position(), window, cx)
-                    }))
-                    .child(icon("smile", 16.).text_color(rgb(INK_SOFT))),
+                    .child(icon("smile", 16.).text_color(rgb(INK_SOFT)))
+                    .child(remember_bounds(&self.anchors, anchor.clone()))
+                    .on_click(cx.listener(move |chat, _, window, cx| {
+                        chat.toggle_picker(PickerTarget::Reaction(message_id), &anchor, window, cx)
+                    })),
             )
     }
 
@@ -1206,44 +1299,6 @@ impl Chat {
             self.hovered_message = now;
             cx.notify();
         }
-    }
-
-    /// Opens the Mac's emoji picker beside `at`, to react to a message.
-    fn pick_reaction(
-        &mut self,
-        message_id: i64,
-        at: Point<Pixels>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.reacting_to = Some((message_id, at));
-        window.focus(&self.reaction_catcher.focus_handle(cx), cx);
-        window.show_character_palette();
-        cx.notify();
-    }
-
-    /// The emoji picker typed into the unseen box: react with it. Anything
-    /// else typed there, with the picker closed, belongs in the message box.
-    fn reaction_picked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let typed = self.reaction_catcher.read(cx).text().to_string();
-        if typed.is_empty() {
-            return;
-        }
-        self.reaction_catcher
-            .update(cx, |input, cx| input.take_text(window, cx));
-        let emoji = typed
-            .graphemes(true)
-            .find(|grapheme| is_reaction(grapheme))
-            .map(str::to_string);
-        match (self.reacting_to.take(), emoji) {
-            (Some((message_id, _)), Some(emoji)) => self.react(message_id, &emoji, true),
-            _ => self.composer.update(cx, |input, cx| {
-                let end = input.text().len();
-                input.replace(end..end, &typed, window, cx)
-            }),
-        }
-        window.focus(&self.composer.focus_handle(cx), cx);
-        cx.notify();
     }
 
     // --- Selecting text in messages ---
@@ -1707,9 +1762,91 @@ impl Chat {
         );
     }
 
+    // --- Inviting people ---
+
+    fn load_roster(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.run(
+            window,
+            cx,
+            |api, workspace| Ok((api.members(&workspace)?, api.invites(&workspace)?)),
+            |chat, (members, invites), _, _| {
+                chat.roster = Some(Roster { members, invites });
+            },
+        );
+    }
+
+    /// Invites every address typed in the box, which can hold several.
+    fn send_invites(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let typed = self.invite_input.read(cx).text().to_string();
+        let addresses = addresses_in(&typed);
+        if addresses.is_empty() {
+            self.problem = Some("Enter an email address.".to_string());
+            cx.notify();
+            return;
+        }
+        self.run(
+            window,
+            cx,
+            move |api, workspace| {
+                let results: Vec<(String, api::Result<Invite>)> = addresses
+                    .into_iter()
+                    .map(|address| {
+                        let result = api.create_invite(&workspace, &address);
+                        (address, result)
+                    })
+                    .collect();
+                Ok((results, api.invites(&workspace)))
+            },
+            |chat, (results, invites), window, cx| {
+                let mut invited = Vec::new();
+                let mut left = Vec::new();
+                let mut problems = Vec::new();
+                for (address, result) in results {
+                    match result {
+                        Ok(invite) => invited.push(invite.email),
+                        Err(problem) => {
+                            problems.push(format!("{address}: {problem}"));
+                            left.push(address);
+                        }
+                    }
+                }
+                chat.invited = invited;
+                chat.problem = (!problems.is_empty()).then(|| problems.join("\n"));
+                // Keep only the addresses that didn't work, to fix and retry.
+                chat.invite_input
+                    .update(cx, |input, cx| input.set_text(left.join(", "), window, cx));
+                if let (Some(roster), Ok(invites)) = (&mut chat.roster, invites) {
+                    roster.invites = invites;
+                }
+            },
+        );
+    }
+
+    fn cancel_invite(&mut self, invite_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.run(
+            window,
+            cx,
+            move |api, workspace| {
+                api.revoke_invite(&workspace, &invite_id)?;
+                api.invites(&workspace)
+            },
+            |chat, invites, _, _| {
+                chat.invited.clear();
+                if let Some(roster) = &mut chat.roster {
+                    roster.invites = invites;
+                }
+            },
+        );
+    }
+
     fn show(&mut self, pane: Pane, window: &mut Window, cx: &mut Context<Self>) {
         if pane == Pane::NewChannel {
             window.focus(&self.channel_name_input.focus_handle(cx), cx);
+        }
+        if pane == Pane::Invite && self.pane != Pane::Invite {
+            window.focus(&self.invite_input.focus_handle(cx), cx);
+            self.invited.clear();
+            self.load_roster(window, cx);
         }
         self.pane = pane;
         self.problem = None;
@@ -1812,7 +1949,10 @@ impl Chat {
                         directs
                             .into_iter()
                             .map(|channel| self.sidebar_row(channel, cx)),
-                    ),
+                    )
+                    .when(self.role == Role::Owner, |list| {
+                        list.child(self.invite_row(cx))
+                    }),
             )
             .when(!me.is_empty(), |sidebar| {
                 sidebar.child(
@@ -1949,12 +2089,209 @@ impl Chat {
             })
     }
 
+    /// "Invite people", under the direct messages.
+    fn invite_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let chosen = self.pane == Pane::Invite;
+        div()
+            .id("invite-people")
+            .mx(px(8.))
+            .mt(px(10.))
+            .h(px(26.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .map(|row| {
+                if chosen {
+                    row.bg(rgb(BLUE_WASH))
+                        .text_color(rgb(BLUE_DEEP))
+                        .font_weight(FontWeight::SEMIBOLD)
+                } else {
+                    row.text_color(rgb(INK_SOFT))
+                        .hover(|style| style.bg(rgb(SIDEBAR_HOVER)))
+                        .active(|style| style.bg(rgb(SIDEBAR_PRESSED)))
+                }
+            })
+            .on_click(cx.listener(|chat, _, window, cx| chat.show(Pane::Invite, window, cx)))
+            .child(div().w(px(20.)).flex_none().flex().justify_center().child(
+                icon("plus", 14.).text_color(rgb(if chosen { BLUE_DEEP } else { INK_SOFT })),
+            ))
+            .child("Invite people")
+    }
+
+    fn render_invite(&self, cx: &mut Context<Self>) -> AnyElement {
+        let workspace = self.workspace_name.clone();
+        let several = addresses_in(self.invite_input.read(cx).text()).len() > 1;
+        let button = match (self.busy, several) {
+            (true, _) => "One sec…",
+            (false, true) => "Send invites",
+            (false, false) => "Send invite",
+        };
+        let mut pane = self
+            .pane(format!("Invite people to {workspace}"))
+            .child(
+                div()
+                    .max_w(px(460.))
+                    .text_color(rgb(INK_SOFT))
+                    .child(format!(
+                        "They’ll get an email. Once they sign in with that address, \
+                     they can join {workspace}."
+                    )),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(460.))
+                    .pt(px(6.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(label("Email addresses"))
+                    .child(field(&self.invite_input))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(INK_SOFT))
+                            .child("Separate several with commas or spaces."),
+                    )
+                    .child(
+                        div()
+                            .pt(px(4.))
+                            .flex()
+                            .items_center()
+                            .gap(px(16.))
+                            .child(primary_button("send-invites", button).on_click(
+                                cx.listener(|chat, _, window, cx| chat.send_invites(window, cx)),
+                            ))
+                            .child(link_button("invite-done", "Done").on_click(cx.listener(
+                                |chat, _, window, cx| chat.back_to_messages(window, cx),
+                            ))),
+                    )
+                    .when(!self.invited.is_empty(), |form| {
+                        form.child(
+                            div()
+                                .px(px(12.))
+                                .py(px(8.))
+                                .rounded(px(8.))
+                                .bg(rgb(BLUE_WASH))
+                                .text_color(rgb(BLUE_DEEP))
+                                .child(format!("Invited {}.", and_list(&self.invited))),
+                        )
+                    })
+                    .children(self.problem_note()),
+            );
+        if let Some(inbox) = self.dev_inbox.clone() {
+            pane = pane.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(INK_SOFT))
+                    .flex()
+                    .gap(px(4.))
+                    .child("Development server: emails go to")
+                    .child(
+                        link_button("open-inbox", "its inbox")
+                            .on_click(move |_, _, cx| cx.open_url(&inbox)),
+                    ),
+            );
+        }
+        let Some(roster) = &self.roster else {
+            return pane.into_any_element();
+        };
+        if !roster.invites.is_empty() {
+            pane = pane.child(section_title("Waiting to join")).child(
+                div().w_full().max_w(px(460.)).flex().flex_col().children(
+                    roster.invites.iter().map(|invite| {
+                        let id = invite.id.clone();
+                        div()
+                            .h(px(34.))
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .border_b_1()
+                            .border_color(rgb(LINE))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(invite.email.clone()),
+                            )
+                            .child(
+                                link_button(
+                                    ElementId::Name(format!("cancel-invite-{}", invite.id).into()),
+                                    "Cancel invite",
+                                )
+                                .on_click(cx.listener(
+                                    move |chat, _, window, cx| {
+                                        chat.cancel_invite(id.clone(), window, cx)
+                                    },
+                                )),
+                            )
+                    }),
+                ),
+            );
+        }
+        let mut members: Vec<&Member> = roster.members.iter().collect();
+        members.sort_by_key(|member| member.name.to_lowercase());
+        pane.child(section_title(format!("In {workspace} · {}", members.len())))
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(460.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .children(members.into_iter().map(|member| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(avatar(&member.user_id, 28.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(member.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(12.))
+                                            .text_color(rgb(INK_SOFT))
+                                            .child(member.email.clone()),
+                                    ),
+                            )
+                            .when(member.role == Role::Owner, |row| {
+                                row.child(
+                                    div()
+                                        .px(px(8.))
+                                        .py(px(2.))
+                                        .rounded_full()
+                                        .bg(rgb(BLUE_WASH))
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(BLUE_DEEP))
+                                        .child("Owner"),
+                                )
+                            })
+                    })),
+            )
+            .into_any_element()
+    }
+
     fn render_main(&self, cx: &mut Context<Self>) -> AnyElement {
         match self.pane {
             Pane::Messages => self.render_channel(cx),
             Pane::NewChannel => self.render_new_channel(cx),
             Pane::NewDirect => self.render_new_direct(cx),
             Pane::AddPeople => self.render_add_people(cx),
+            Pane::Invite => self.render_invite(cx),
         }
     }
 
@@ -2122,9 +2459,19 @@ impl Chat {
                                 .py(px(4.))
                                 .child(self.composer.clone()),
                         )
-                        .child(composer_button("emoji", "smile").on_click(
-                            cx.listener(|chat, _, window, cx| chat.pick_emoji(window, cx)),
-                        )),
+                        .child(
+                            composer_button("emoji", "smile")
+                                .relative()
+                                .child(remember_bounds(&self.anchors, "composer-emoji".into()))
+                                .on_click(cx.listener(|chat, _, window, cx| {
+                                    chat.toggle_picker(
+                                        PickerTarget::Composer,
+                                        "composer-emoji",
+                                        window,
+                                        cx,
+                                    )
+                                })),
+                        ),
                 );
 
         div()
@@ -2621,9 +2968,14 @@ impl Chat {
                     .children(self.render_reactions(&message, cx)),
             )
             // Only on the message pointed at: one bar, not one per message.
-            .when(self.hovered_message == Some(id), |row| {
-                row.child(self.render_reaction_bar(id, cx))
-            });
+            .when(
+                self.hovered_message == Some(id)
+                    || self
+                        .picker
+                        .as_ref()
+                        .is_some_and(|open| open.target == PickerTarget::Reaction(id)),
+                |row| row.child(self.render_reaction_bar(id, cx)),
+            );
 
         // Notes where the whole row went, day and all, for selecting.
         let painted = self.painted.clone();
@@ -3170,10 +3522,11 @@ impl Render for Chat {
         // Messages note where they're drawn as this frame is painted.
         self.painted.borrow_mut().clear();
         let preview = self.render_preview(window, cx);
+        // Only worth saying when something's wrong.
         let status = match (self.connected, self.me.is_some()) {
-            (true, _) => "Connected",
-            (false, false) => "Connecting…",
-            (false, true) => "Reconnecting…",
+            (true, _) => None,
+            (false, false) => Some("Connecting…"),
+            (false, true) => Some("Reconnecting…"),
         };
 
         div()
@@ -3234,19 +3587,30 @@ impl Render for Chat {
                                         .child("Network"),
                                 )
                             })
-                            .child(
+                            .when_some(self.dev_inbox.clone(), |bar, inbox| {
+                                bar.child(
+                                    div()
+                                        .id("mail")
+                                        // A press here is a click, not the
+                                        // start of dragging the window.
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .cursor_pointer()
+                                        .hover(|style| style.text_color(rgb(ON_BAR_SOFT)))
+                                        .on_click(move |_, _, cx| cx.open_url(&inbox))
+                                        .child("Mail"),
+                                )
+                            })
+                            .children(status.map(|status| {
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap_1p5()
                                     .text_color(rgb(ON_BAR_SOFT))
-                                    .child(div().size_2().rounded_full().bg(if self.connected {
-                                        rgba(0xffffffff)
-                                    } else {
-                                        rgba(0xffffff66)
-                                    }))
-                                    .child(status),
-                            )
+                                    .child(div().size_2().rounded_full().bg(rgba(0xffffff66)))
+                                    .child(status)
+                            }))
                             .child(
                                 div()
                                     .id("sign-out")
@@ -3270,19 +3634,22 @@ impl Render for Chat {
                     .child(self.render_sidebar(cx))
                     .child(self.render_main(cx)),
             )
-            // Unseen, where the emoji picker opens for a reaction; it types
-            // the chosen emoji in here.
-            .child(
-                div()
-                    .absolute()
-                    .left(self.reacting_to.map_or(px(0.), |(_, at)| at.x))
-                    .top(self.reacting_to.map_or(px(0.), |(_, at)| at.y))
-                    .w(px(2.))
-                    .h(px(20.))
-                    .overflow_hidden()
-                    .opacity(0.)
-                    .child(self.reaction_catcher.clone()),
-            )
+            // Beside the button that opened it: above the message box's,
+            // below a message's, whichever way it fits.
+            .children(self.picker.as_ref().map(|open| {
+                let (anchor, corner, gap) = match open.target {
+                    PickerTarget::Composer => (Anchor::BottomRight, Anchor::TopRight, px(-6.)),
+                    PickerTarget::Reaction(_) => (Anchor::TopRight, Anchor::BottomRight, px(6.)),
+                };
+                deferred(
+                    anchored()
+                        .anchor(anchor)
+                        .attach(open.opener, corner)
+                        .offset(point(px(0.), gap))
+                        .child(open.view.clone()),
+                )
+                .with_priority(1)
+            }))
             .children(preview)
     }
 }
@@ -3293,6 +3660,38 @@ pub fn input_colors() -> TextInputColors {
         cursor: rgb(BLUE).into(),
         selection: rgba(SELECTION).into(),
     }
+}
+
+/// The email addresses in what was typed: split at commas, semicolons and
+/// spaces, each once, in order.
+fn addresses_in(typed: &str) -> Vec<String> {
+    let mut addresses: Vec<String> = Vec::new();
+    for address in typed.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+        let address = address.trim().to_lowercase();
+        if !address.is_empty() && !addresses.contains(&address) {
+            addresses.push(address);
+        }
+    }
+    addresses
+}
+
+/// "a", "a and b", "a, b and c".
+fn and_list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+fn section_title(text: impl Into<SharedString>) -> impl IntoElement {
+    div()
+        .pt(px(18.))
+        .pb(px(4.))
+        .text_size(px(12.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(INK_SOFT))
+        .child(text.into())
 }
 
 fn label(text: &'static str) -> impl IntoElement {
@@ -3424,29 +3823,21 @@ fn shown_images(message: &Message) -> Vec<ImageInfo> {
         .collect()
 }
 
-/// A small dark label shown while pointing at something, such as who
-/// reacted with an emoji.
-struct Tip(SharedString);
-
-impl Tip {
-    fn view(text: SharedString, cx: &mut App) -> AnyView {
-        cx.new(|_| Tip(text)).into()
-    }
-}
-
-impl Render for Tip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .max_w(px(280.))
-            .px(px(8.))
-            .py(px(4.))
-            .rounded(px(6.))
-            .bg(rgba(0x0b1220ee))
-            .text_color(rgb(PAPER))
-            .text_size(px(12.))
-            .line_height(relative(LEADING_TIGHT))
-            .child(self.0.clone())
-    }
+/// Notes where the element it's in was drawn, under `key`, so a popover can
+/// open beside it.
+fn remember_bounds(
+    anchors: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+    key: String,
+) -> impl IntoElement {
+    let anchors = anchors.clone();
+    canvas(
+        move |bounds, _, _| {
+            anchors.borrow_mut().insert(key, bounds);
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .size_full()
 }
 
 /// One of the square buttons beside the message box. The caller adds
@@ -3570,6 +3961,20 @@ mod tests {
         local(NOON + minutes * 60_000)
             .format("%-I:%M %p")
             .to_string()
+    }
+
+    #[test]
+    fn several_addresses_can_be_invited_at_once() {
+        assert_eq!(
+            addresses_in("dana@example.com, Eli@Example.com;fay@example.com\n dana@example.com"),
+            ["dana@example.com", "eli@example.com", "fay@example.com"]
+        );
+        assert!(addresses_in(" , ; ").is_empty());
+        assert_eq!(and_list(&["a".into()]), "a");
+        assert_eq!(
+            and_list(&["a".into(), "b".into(), "c".into()]),
+            "a, b and c"
+        );
     }
 
     #[test]
