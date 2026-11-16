@@ -44,24 +44,33 @@ pub fn typed_shortcode(text: &str, cursor: usize) -> Option<(Range<usize>, &'sta
     Some((range.start..cursor, emoji))
 }
 
-/// Emoji whose names start with `query`, then ones that contain it.
-pub fn suggestions(query: &str) -> Vec<&'static Emoji> {
-    let query = query.to_ascii_lowercase();
+/// Every emoji the Mac can draw whose shortcode or name starts with `query`,
+/// then those that contain it, ignoring case. "thumbs up", "thumbsup" and
+/// "+1" all find 👍; "germany" finds 🇩🇪.
+pub fn search(query: &str) -> Vec<&'static Emoji> {
+    let query = query.trim().to_lowercase().replace(' ', "_");
+    if query.is_empty() {
+        return Vec::new();
+    }
     let mut starting = Vec::new();
     let mut containing = Vec::new();
     for emoji in emojis::iter().filter(|emoji| drawable(emoji)) {
-        if emoji.shortcodes().any(|code| code.starts_with(&query)) {
+        let name = emoji.name().to_lowercase().replace(' ', "_");
+        if emoji.shortcodes().any(|code| code.starts_with(&query)) || name.starts_with(&query) {
             starting.push(emoji);
-        } else if emoji.shortcodes().any(|code| code.contains(&query)) {
+        } else if emoji.shortcodes().any(|code| code.contains(&query)) || name.contains(&query) {
             containing.push(emoji);
-        }
-        if starting.len() >= MAX_SUGGESTIONS {
-            break;
         }
     }
     starting.extend(containing);
-    starting.truncate(MAX_SUGGESTIONS);
     starting
+}
+
+/// The first few of [`search`], for suggestions while a `:name` is typed.
+pub fn suggestions(query: &str) -> Vec<&'static Emoji> {
+    let mut found = search(query);
+    found.truncate(MAX_SUGGESTIONS);
+    found
 }
 
 /// How many emoji `text` is, when it's nothing but a few of them, to show
@@ -112,6 +121,17 @@ mod tests {
         assert!(found.len() <= MAX_SUGGESTIONS);
         let pizza = suggestions("pizz");
         assert_eq!(pizza.first().map(|emoji| emoji.as_str()), Some("🍕"));
+    }
+
+    #[test]
+    fn search_ignores_case_and_spaces() {
+        assert!(search("germany").iter().any(|emoji| emoji.as_str() == "🇩🇪"));
+        assert!(
+            search("Thumbs Up")
+                .iter()
+                .any(|emoji| emoji.as_str() == "👍")
+        );
+        assert!(search("   ").is_empty());
     }
 
     #[test]

@@ -82,6 +82,29 @@ struct OpenPicker {
     _events: Subscription,
 }
 
+/// A message sent and not yet heard back about. It goes back in the box if
+/// the connection drops first or the server refuses it.
+struct Unconfirmed {
+    client_id: String,
+    channel_id: String,
+    body: String,
+    attachments: Vec<Attachment>,
+}
+
+/// A message put back in the box when its connection dropped. It may have
+/// arrived anyway; the channel's history says so once it's reloaded.
+struct PutBack {
+    client_id: String,
+    channel_id: String,
+    body: String,
+    image_ids: Vec<String>,
+}
+
+/// How much memory decoded images in the message list may take. Past it,
+/// those shown longest ago are let go, to decode again from the disk cache
+/// if they come back into view.
+const DECODED_IMAGE_BUDGET: usize = 300 * 1024 * 1024;
+
 /// How much of a channel's history is loaded.
 #[derive(Default, Clone, Copy)]
 struct History {
@@ -255,6 +278,14 @@ pub struct Chat {
     ticking: bool,
     /// Shared images, by id, once asked for.
     images: HashMap<String, Loaded>,
+    /// The frame each decoded image was last drawn in, to let go of those
+    /// not seen for longest.
+    shown_at: HashMap<String, u64>,
+    frame: u64,
+    unconfirmed: Vec<Unconfirmed>,
+    put_back: Vec<PutBack>,
+    /// Counts sends, for making up their ids.
+    sends: u64,
     preview: Option<Preview>,
     preview_focus: FocusHandle,
     text_selection: Option<TextSelection>,
@@ -402,6 +433,11 @@ impl Chat {
             send_when_uploaded: HashSet::new(),
             ticking: false,
             images: HashMap::new(),
+            shown_at: HashMap::new(),
+            frame: 0,
+            unconfirmed: Vec::new(),
+            put_back: Vec::new(),
+            sends: 0,
             preview: None,
             preview_focus: cx.focus_handle(),
             text_selection: None,
@@ -431,8 +467,39 @@ impl Chat {
 
     fn handle(&mut self, event: NetEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            NetEvent::Connected => self.connected = true,
-            NetEvent::Disconnected => self.connected = false,
+            NetEvent::Connected => {
+                self.connected = true;
+                // A message waiting for its images that couldn't go while
+                // offline goes now.
+                if let Some(channel_id) = self.selected.clone() {
+                    self.send_if_uploaded(&channel_id, window, cx);
+                }
+            }
+            NetEvent::Disconnected => {
+                self.connected = false;
+                for sent in std::mem::take(&mut self.unconfirmed) {
+                    self.put_back(
+                        sent,
+                        "Your message didn’t send: the connection dropped. It’s back in the box.",
+                        window,
+                        cx,
+                    );
+                }
+            }
+            NetEvent::SignedOut => cx.emit(SignOut),
+            NetEvent::Server(ServerMsg::Error { client_id, message }) => {
+                let refused = client_id.and_then(|id| {
+                    let ix = self
+                        .unconfirmed
+                        .iter()
+                        .position(|sent| sent.client_id == id)?;
+                    Some(self.unconfirmed.remove(ix))
+                });
+                match refused {
+                    Some(sent) => self.put_back(sent, &message, window, cx),
+                    None => self.problem = Some(message),
+                }
+            }
             NetEvent::Server(ServerMsg::Hello {
                 user_id,
                 channels,
@@ -467,16 +534,23 @@ impl Chat {
                     .or(self.channels.first())
                     .map(|channel| channel.id.clone());
                 if let Some(target) = keep.or(general) {
-                    if self.pane == Pane::Messages {
-                        self.select(target, window, cx);
-                    } else {
-                        // Don't pull someone out of a form they're filling in.
+                    if self.selected.as_ref() == Some(&target) {
+                        // Still there: reload its messages, leaving the box,
+                        // the focus and anything open over it alone.
                         self.list.reset(0);
+                        self.text_selection = None;
+                        self.drag_pointer = None;
                         let _ = self.outgoing.try_send(ClientMsg::LoadHistory {
-                            channel_id: target.clone(),
+                            channel_id: target,
                             before: None,
                         });
-                        self.selected = Some(target);
+                    } else {
+                        // Gone while offline: open another, taking focus
+                        // only if nothing else has it.
+                        let focus = self.pane == Pane::Messages
+                            && self.preview.is_none()
+                            && self.picker.is_none();
+                        self.open_channel(target, focus, window, cx);
                     }
                 }
             }
@@ -493,6 +567,7 @@ impl Chat {
                             self.list.reset(messages.len());
                         }
                         self.messages.insert(channel_id.clone(), messages);
+                        self.settle_put_back(&channel_id, window, cx);
                     }
                     // Older messages, to go above those loaded, if they still
                     // follow on from them.
@@ -530,7 +605,13 @@ impl Chat {
                 if !showing && !mine {
                     self.unread.insert(message.channel_id.clone());
                 }
-                if let Some(stored) = self.messages.get_mut(&message.channel_id) {
+                if let Some(client_id) = &message.client_id {
+                    self.confirm(client_id, window);
+                }
+                if let Some(stored) = self.messages.get_mut(&message.channel_id)
+                    // Sent again after a reconnect, and already shown.
+                    && !stored.iter().any(|known| known.id == message.id)
+                {
                     stored.push(message);
                     if showing {
                         let end = stored.len() - 1;
@@ -550,7 +631,9 @@ impl Chat {
                     stored[ix].previews = previews;
                     if showing {
                         // It's taller now: measure it again.
-                        self.list.splice(ix..ix + 1, 1);
+                        // Measure it again where it is: a splice would move
+                        // the view to its top.
+                        self.list.remeasure_items(ix..ix + 1);
                     }
                 }
             }
@@ -565,7 +648,9 @@ impl Chat {
                 {
                     stored[ix].reactions = reactions;
                     if showing {
-                        self.list.splice(ix..ix + 1, 1);
+                        // Measure it again where it is: a splice would move
+                        // the view to its top.
+                        self.list.remeasure_items(ix..ix + 1);
                     }
                 }
             }
@@ -589,6 +674,22 @@ impl Chat {
     }
 
     fn select(&mut self, channel_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.pane = Pane::Messages;
+        self.open_channel(channel_id, true, window, cx);
+    }
+
+    /// Opens `channel_id`, putting away the open channel's draft and taking
+    /// out this one's. `focus` puts the cursor in its box.
+    fn open_channel(
+        &mut self,
+        channel_id: String,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected.as_ref() != Some(&channel_id) {
+            self.close_picker_quietly(cx);
+        }
         if let Some(previous) = self.selected.take() {
             let draft = self.composer.read(cx).text().to_string();
             if draft.is_empty() {
@@ -622,10 +723,12 @@ impl Chat {
             }
         }
         self.selected = Some(channel_id);
-        self.pane = Pane::Messages;
         self.problem = None;
         self.text_selection = None;
-        window.focus(&self.composer.focus_handle(cx), cx);
+        self.drag_pointer = None;
+        if focus {
+            window.focus(&self.composer.focus_handle(cx), cx);
+        }
         cx.notify();
     }
 
@@ -659,22 +762,150 @@ impl Chat {
             cx.notify();
             return;
         }
-        let image_ids = self
-            .attachments
-            .remove(&channel_id)
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|attachment| attachment.uploaded.map(|image| image.id))
+        let attachments = self.attachments.remove(&channel_id).unwrap_or_default();
+        let image_ids = attachments
+            .iter()
+            .filter_map(|attachment| attachment.uploaded.as_ref().map(|image| image.id.clone()))
             .collect();
         self.send_when_uploaded.remove(&channel_id);
         let body = self
             .composer
             .update(cx, |input, cx| input.take_text(window, cx));
+        // Kept until the server sends it back, in case it never arrives.
+        self.sends += 1;
+        let client_id = format!(
+            "{:x}-{:x}",
+            Local::now().timestamp_nanos_opt().unwrap_or_default(),
+            self.sends
+        );
+        self.unconfirmed.push(Unconfirmed {
+            client_id: client_id.clone(),
+            channel_id: channel_id.clone(),
+            body: body.clone(),
+            attachments,
+        });
         let _ = self.outgoing.try_send(ClientMsg::Send {
             channel_id,
             body,
             image_ids,
+            client_id: Some(client_id),
         });
+        cx.notify();
+    }
+
+    /// Puts a message that didn't send back in its channel's box, ahead of
+    /// anything typed since, with its images.
+    fn put_back(
+        &mut self,
+        sent: Unconfirmed,
+        note: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Unconfirmed {
+            client_id,
+            channel_id,
+            body,
+            mut attachments,
+        } = sent;
+        let combine = |typed: &str| match (body.is_empty(), typed.is_empty()) {
+            (_, true) => body.clone(),
+            (true, false) => typed.to_string(),
+            (false, false) => format!("{body}\n{typed}"),
+        };
+        let open = self.selected.as_deref() == Some(channel_id.as_str());
+        if open {
+            let typed = self.composer.read(cx).text().to_string();
+            let text = combine(&typed);
+            self.composer
+                .update(cx, |input, cx| input.set_text(text, window, cx));
+            self.problem = Some(note.to_string());
+        } else {
+            let typed = self.drafts.remove(&channel_id).unwrap_or_default();
+            self.drafts.insert(channel_id.clone(), combine(&typed));
+        }
+        let image_ids = attachments
+            .iter()
+            .filter_map(|attachment| attachment.uploaded.as_ref().map(|image| image.id.clone()))
+            .collect();
+        let waiting = self.attachments.entry(channel_id.clone()).or_default();
+        attachments.append(waiting);
+        *waiting = attachments;
+        self.put_back.push(PutBack {
+            client_id,
+            channel_id,
+            body,
+            image_ids,
+        });
+        cx.notify();
+    }
+
+    /// A message this app sent arrived: it's no longer unconfirmed.
+    fn confirm(&mut self, client_id: &str, window: &mut Window) {
+        let Some(ix) = self
+            .unconfirmed
+            .iter()
+            .position(|sent| sent.client_id == client_id)
+        else {
+            return;
+        };
+        let sent = self.unconfirmed.remove(ix);
+        for attachment in sent.attachments {
+            if let Some(thumbnail) = attachment.thumbnail {
+                let _ = window.drop_image(thumbnail);
+            }
+        }
+    }
+
+    /// After reconnecting, a channel's history shows whether messages put
+    /// back in its box arrived after all. Those that did come out of the box
+    /// again, unless it's been changed since.
+    fn settle_put_back(&mut self, channel_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(messages) = self.messages.get(channel_id) else {
+            return;
+        };
+        let arrived: HashSet<String> = messages
+            .iter()
+            .filter_map(|message| message.client_id.clone())
+            .collect();
+        let (settled, waiting): (Vec<PutBack>, Vec<PutBack>) = std::mem::take(&mut self.put_back)
+            .into_iter()
+            .partition(|put| put.channel_id == channel_id);
+        self.put_back = waiting;
+        for put in settled
+            .into_iter()
+            .filter(|put| arrived.contains(&put.client_id))
+        {
+            let open = self.selected.as_deref() == Some(channel_id);
+            let typed = if open {
+                self.composer.read(cx).text().to_string()
+            } else {
+                self.drafts.get(channel_id).cloned().unwrap_or_default()
+            };
+            if let Some(rest) = typed.strip_prefix(&put.body) {
+                let rest = rest.strip_prefix('\n').unwrap_or(rest).to_string();
+                if open {
+                    self.composer
+                        .update(cx, |input, cx| input.set_text(rest, window, cx));
+                    self.problem = None;
+                } else if rest.is_empty() {
+                    self.drafts.remove(channel_id);
+                } else {
+                    self.drafts.insert(channel_id.to_string(), rest);
+                }
+            }
+            if let Some(attachments) = self.attachments.get_mut(channel_id) {
+                attachments.retain(|attachment| {
+                    !attachment
+                        .uploaded
+                        .as_ref()
+                        .is_some_and(|image| put.image_ids.contains(&image.id))
+                });
+                if attachments.is_empty() {
+                    self.attachments.remove(channel_id);
+                }
+            }
+        }
         cx.notify();
     }
 
@@ -843,7 +1074,10 @@ impl Chat {
             return;
         };
         if let Some(attachments) = self.attachments.get_mut(&channel_id) {
-            attachments.remove(index);
+            let removed = attachments.remove(index);
+            if let Some(thumbnail) = removed.thumbnail {
+                let _ = window.drop_image(thumbnail);
+            }
             if attachments.is_empty() {
                 self.attachments.remove(&channel_id);
             }
@@ -858,7 +1092,8 @@ impl Chat {
             .attachments
             .get(channel_id)
             .is_none_or(|attachments| attachments.iter().all(|a| a.uploaded.is_some()));
-        if !uploaded || !self.send_when_uploaded.remove(channel_id) {
+        // Offline, it keeps waiting, and goes once connected again.
+        if !uploaded || !self.connected || !self.send_when_uploaded.remove(channel_id) {
             return;
         }
         // Only if it is still the open channel; otherwise its draft is
@@ -920,6 +1155,7 @@ impl Chat {
     /// Starts fetching and decoding an image for the message list, unless
     /// that has already started.
     fn load_image(&mut self, image: &ImageInfo, cx: &mut Context<Self>) {
+        self.shown_at.insert(image.id.clone(), self.frame);
         if self.images.contains_key(&image.id) {
             return;
         }
@@ -929,10 +1165,7 @@ impl Chat {
             let id = image.id.clone();
             let decoded = cx
                 .background_executor()
-                .spawn(async move {
-                    let bytes = fetch(&api, &workspace, &image.id)?;
-                    images::decode(&bytes, &image.content_type, LIST_IMAGE_PIXELS)
-                })
+                .spawn(async move { fetch_decoded(&api, &workspace, &image, LIST_IMAGE_PIXELS) })
                 .await;
             this.update(cx, |chat, cx| {
                 chat.images
@@ -942,6 +1175,47 @@ impl Chat {
             .ok();
         })
         .detach();
+    }
+
+    /// Lets go of the decoded images shown longest ago once they take more
+    /// than [`DECODED_IMAGE_BUDGET`], here and on the graphics card. Those in
+    /// view, or in last frame's, stay.
+    fn let_go_of_images(&mut self, window: &mut Window) {
+        let size = |image: &RenderImage| -> usize {
+            (0..image.frame_count())
+                .map(|frame| {
+                    let size = image.size(frame);
+                    size.width.0.max(0) as usize * size.height.0.max(0) as usize * 4
+                })
+                .sum()
+        };
+        let mut ready: Vec<(u64, usize, String)> = self
+            .images
+            .iter()
+            .filter_map(|(id, loaded)| match loaded {
+                Loaded::Ready(image) => Some((
+                    self.shown_at.get(id).copied().unwrap_or_default(),
+                    size(image),
+                    id.clone(),
+                )),
+                _ => None,
+            })
+            .collect();
+        let mut total: usize = ready.iter().map(|(_, bytes, _)| bytes).sum();
+        if total <= DECODED_IMAGE_BUDGET {
+            return;
+        }
+        ready.sort_unstable();
+        for (shown, bytes, id) in ready {
+            if total <= DECODED_IMAGE_BUDGET || shown + 2 >= self.frame {
+                break;
+            }
+            if let Some(Loaded::Ready(image)) = self.images.remove(&id) {
+                let _ = window.drop_image(image);
+            }
+            self.shown_at.remove(&id);
+            total -= bytes;
+        }
     }
 
     /// Asks for the page of messages before those loaded in the open
@@ -1084,7 +1358,9 @@ impl Chat {
             return;
         };
         let recent = self.recent_emoji.clone();
-        let view = cx.new(|cx| EmojiPicker::new(recent, opener, input_colors(), window, cx));
+        let for_reaction = matches!(target, PickerTarget::Reaction(_));
+        let view =
+            cx.new(|cx| EmojiPicker::new(recent, opener, for_reaction, input_colors(), window, cx));
         let events = cx.subscribe_in(&view, window, |chat, _, event, window, cx| match event {
             PickerEvent::Picked(emoji) => chat.picked(emoji.clone(), window, cx),
             PickerEvent::Dismissed => chat.close_picker(window, cx),
@@ -1109,7 +1385,8 @@ impl Chat {
             PickerTarget::Composer => self
                 .composer
                 .update(cx, |input, cx| input.insert(&emoji, window, cx)),
-            PickerTarget::Reaction(message_id) => self.react(message_id, &emoji, true),
+            // Picking one you've reacted with takes it back, as its pill does.
+            PickerTarget::Reaction(message_id) => self.toggle_reaction(message_id, &emoji),
         }
         window.focus(&self.composer.focus_handle(cx), cx);
         cx.notify();
@@ -1118,6 +1395,13 @@ impl Chat {
     fn close_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.picker.take().is_some() {
             window.focus(&self.composer.focus_handle(cx), cx);
+            cx.notify();
+        }
+    }
+
+    /// Closes the picker without moving the focus, as when its channel goes.
+    fn close_picker_quietly(&mut self, cx: &mut Context<Self>) {
+        if self.picker.take().is_some() {
             cx.notify();
         }
     }
@@ -1533,10 +1817,7 @@ impl Chat {
                 .background_executor()
                 .spawn({
                     let image = image.clone();
-                    async move {
-                        let bytes = fetch(&api, &workspace, &image.id)?;
-                        images::decode(&bytes, &image.content_type, PREVIEW_IMAGE_PIXELS)
-                    }
+                    async move { fetch_decoded(&api, &workspace, &image, PREVIEW_IMAGE_PIXELS) }
                 })
                 .await;
             let Ok(decoded) = decoded else {
@@ -3472,13 +3753,25 @@ impl Chat {
 }
 
 /// An image's bytes: kept from before, or fetched now and kept.
-fn fetch(api: &Api, workspace: &str, id: &str) -> Result<Vec<u8>, String> {
-    if let Some(bytes) = images::cached(id) {
-        return Ok(bytes);
+/// An image decoded to at most `max` pixels across, from the disk cache or
+/// the server. Only bytes that decode are cached, and a cached copy that
+/// doesn't is forgotten, so it's fetched again next time.
+fn fetch_decoded(
+    api: &Api,
+    workspace: &str,
+    image: &ImageInfo,
+    max: u32,
+) -> Result<Arc<RenderImage>, String> {
+    if let Some(bytes) = images::cached(&image.id) {
+        match images::decode(&bytes, &image.content_type, max) {
+            Ok(decoded) => return Ok(decoded),
+            Err(_) => images::forget(&image.id),
+        }
     }
-    let bytes = api.download_image(workspace, id)?;
-    images::keep(id, &bytes);
-    Ok(bytes)
+    let bytes = api.download_image(workspace, &image.id)?;
+    let decoded = images::decode(&bytes, &image.content_type, max)?;
+    images::keep(&image.id, &bytes);
+    Ok(decoded)
 }
 
 /// The size to show an image at, in points: within `max_width` ×
@@ -3521,6 +3814,8 @@ impl Render for Chat {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Messages note where they're drawn as this frame is painted.
         self.painted.borrow_mut().clear();
+        self.frame += 1;
+        self.let_go_of_images(window);
         let preview = self.render_preview(window, cx);
         // Only worth saying when something's wrong.
         let status = match (self.connected, self.me.is_some()) {
@@ -3937,6 +4232,7 @@ mod tests {
                 .collect(),
             previews: vec![],
             reactions: vec![],
+            client_id: None,
         }
     }
 

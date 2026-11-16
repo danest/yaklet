@@ -270,10 +270,17 @@ impl Shell {
                 match result {
                     Ok(value) => done(this, value, window, cx),
                     Err(problem) if matches!(this.screen, Screen::Loading) => {
-                        if problem == api::UNREACHABLE {
+                        // Only a 401 means the session is over. Anything
+                        // else (a server error, a Wi-Fi login page) is
+                        // waited out, keeping the session.
+                        if problem != api::SIGNED_OUT {
                             // Keep the session and try again: the server may
                             // not have started yet.
-                            this.problem = Some(this.unreachable_note());
+                            this.problem = Some(if problem == api::UNREACHABLE {
+                                this.unreachable_note()
+                            } else {
+                                problem
+                            });
                             cx.spawn_in(window, async move |this, cx| {
                                 cx.background_executor()
                                     .timer(std::time::Duration::from_secs(2))

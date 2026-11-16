@@ -374,6 +374,13 @@ pub fn cached(id: &str) -> Option<Vec<u8>> {
     std::fs::read(cache_path(id)?).ok()
 }
 
+/// Forgets a kept copy, as when it turns out not to decode.
+pub fn forget(id: &str) {
+    if let Some(path) = cache_path(id) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// Keeps an image's bytes for next time. Best effort: a failure only means
 /// fetching it again.
 pub fn keep(id: &str, bytes: &[u8]) {

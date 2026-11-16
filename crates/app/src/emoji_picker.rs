@@ -10,7 +10,9 @@ use gpui::{
     Window, div, prelude::*, px, rgb, uniform_list,
 };
 
-use crate::emoji::drawable;
+use yaklet_protocol::is_reaction;
+
+use crate::emoji::{drawable, search};
 use crate::text_input::{Submitted, TextInput, TextInputColors};
 use crate::theme::*;
 
@@ -56,12 +58,16 @@ pub struct EmojiPicker {
     /// The button it opened from. A press there is left to the button,
     /// which closes it, rather than closing and reopening it.
     opener: Bounds<Pixels>,
+    /// Offers only emoji the server takes as reactions.
+    for_reaction: bool,
 }
 
 impl EmojiPicker {
+    /// `for_reaction` offers only emoji the server takes as reactions.
     pub fn new(
         recent: Vec<String>,
         opener: Bounds<Pixels>,
+        for_reaction: bool,
         colors: TextInputColors,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -85,6 +91,7 @@ impl EmojiPicker {
             recent,
             scroll: UniformListScrollHandle::new(),
             opener,
+            for_reaction,
         };
         picker.build("");
         picker
@@ -98,7 +105,7 @@ impl EmojiPicker {
     }
 
     fn build(&mut self, query: &str) {
-        (self.rows, self.sections) = arrange(query, &self.recent);
+        (self.rows, self.sections) = arrange(query, &self.recent, self.for_reaction);
         self.first = self.rows.iter().find_map(|row| match row {
             Row::Emoji(emoji) => emoji.first().copied(),
             Row::Heading(_) => None,
@@ -323,7 +330,9 @@ impl Focusable for EmojiPicker {
 /// The rows to show for `query`: with none, the emoji used most and then
 /// every category under a heading, each with a tab; otherwise the emoji
 /// whose names start with it, then those that contain it.
-fn arrange(query: &str, recent: &[String]) -> (Vec<Row>, Vec<Section>) {
+fn arrange(query: &str, recent: &[String], for_reaction: bool) -> (Vec<Row>, Vec<Section>) {
+    let offered =
+        |emoji: &&'static Emoji| drawable(emoji) && (!for_reaction || is_reaction(emoji.as_str()));
     let mut rows = Vec::new();
     let mut sections = Vec::new();
     let mut add = |glyph, name: &'static str, emoji: Vec<&'static Emoji>| {
@@ -337,36 +346,23 @@ fn arrange(query: &str, recent: &[String]) -> (Vec<Row>, Vec<Section>) {
             rows.push(Row::Emoji(chunk.to_vec()));
         }
     };
-    if query.is_empty() {
+    if query.trim().is_empty() {
         let used: Vec<&'static Emoji> = recent
             .iter()
             .filter_map(|emoji| emojis::get(emoji))
+            .filter(offered)
             .collect();
         if !used.is_empty() {
             add("🕘", "Frequently used", used);
         }
         for group in Group::iter() {
             let (glyph, name) = describe(group);
-            add(
-                glyph,
-                name,
-                group.emojis().filter(|emoji| drawable(emoji)).collect(),
-            );
+            add(glyph, name, group.emojis().filter(offered).collect());
         }
         return (rows, sections);
     }
-    let query = query.replace(' ', "_");
-    let (mut starting, mut containing) = (Vec::new(), Vec::new());
-    for emoji in emojis::iter().filter(|emoji| drawable(emoji)) {
-        let name = emoji.name().replace(' ', "_");
-        if emoji.shortcodes().any(|code| code.starts_with(&query)) || name.starts_with(&query) {
-            starting.push(emoji);
-        } else if emoji.shortcodes().any(|code| code.contains(&query)) || name.contains(&query) {
-            containing.push(emoji);
-        }
-    }
-    starting.extend(containing);
-    for chunk in starting.chunks(COLUMNS) {
+    let found: Vec<&'static Emoji> = search(query).into_iter().filter(offered).collect();
+    for chunk in found.chunks(COLUMNS) {
         rows.push(Row::Emoji(chunk.to_vec()));
     }
     (rows, sections)
@@ -415,7 +411,7 @@ mod tests {
             "👍".to_string(),
             "not an emoji".to_string(),
         ];
-        let (rows, sections) = arrange("", &recent);
+        let (rows, sections) = arrange("", &recent, false);
         let all = shown(&rows);
         assert_eq!(&all[..3], ["🎉", "👍", "😀"]);
         assert_eq!(sections.len(), 10);
@@ -426,12 +422,22 @@ mod tests {
     }
 
     #[test]
+    fn reactions_offer_only_what_the_server_takes() {
+        let (rows, _) = arrange("", &[], true);
+        let offered = shown(&rows);
+        assert!(offered.iter().all(|emoji| is_reaction(emoji)));
+        // Keycaps and boxed letters are emoji the server takes now.
+        assert!(offered.contains(&"1️⃣") && offered.contains(&"ℹ️"));
+        assert!(offered.len() > 1800);
+    }
+
+    #[test]
     fn searching_puts_names_that_start_with_it_first() {
-        let (rows, sections) = arrange("pizz", &[]);
+        let (rows, sections) = arrange("pizz", &[], false);
         assert!(sections.is_empty());
         assert_eq!(shown(&rows).first(), Some(&"🍕"));
-        let (rows, _) = arrange("thumbs up", &[]);
+        let (rows, _) = arrange("thumbs up", &[], false);
         assert!(shown(&rows).contains(&"👍"));
-        assert!(arrange("zzzzqqq", &[]).0.is_empty());
+        assert!(arrange("zzzzqqq", &[], false).0.is_empty());
     }
 }

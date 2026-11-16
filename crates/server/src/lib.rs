@@ -28,6 +28,14 @@ mod workspace;
 struct Identity {
     user_id: String,
     name: String,
+    /// Which of their sessions is calling: the start of a hash of its
+    /// token, never the token. A workspace closes that session's sockets
+    /// when it's signed out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session: Option<String>,
+    /// When that session runs out, in milliseconds since the Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires_at_ms: Option<i64>,
 }
 
 /// Channels the directory asks a development workspace to start with.
@@ -153,10 +161,17 @@ async fn call_workspace(
     path: &str,
     body: Body,
 ) -> Result<Response> {
-    let url = Url::parse_with_params(
+    let mut url = Url::parse_with_params(
         &format!("https://workspace/{path}"),
         [("user_id", &caller.user_id), ("name", &caller.name)],
     )?;
+    if let Some(session) = &caller.session {
+        url.query_pairs_mut().append_pair("session", session);
+    }
+    if let Some(expires) = caller.expires_at_ms {
+        url.query_pairs_mut()
+            .append_pair("expires_at_ms", &expires.to_string());
+    }
     let headers = Headers::new();
     let mut init = RequestInit::new();
     init.with_method(method);

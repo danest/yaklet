@@ -10,6 +10,7 @@
 //! `images.rs`). And it previews the links in messages (see `previews.rs`),
 //! keeping each preview's picture in R2 the same way.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 
 use serde::Deserialize;
@@ -28,6 +29,8 @@ use crate::{DevSeed, Identity, NewImage, dev_tools};
 /// Past any message id, for asking for the most recent page: JavaScript's
 /// largest exact integer, as SQL values cross into JavaScript.
 const NEWEST: i64 = (1 << 53) - 1;
+/// Messages previewed at once; see `Workspace::previewing`.
+const MAX_PREVIEWING: usize = 2;
 /// How many messages a page of a channel's history holds.
 const HISTORY_LIMIT: i64 = 100;
 /// Widest or tallest image the server accepts, in pixels: what the app will
@@ -111,7 +114,15 @@ const CHANNEL_COLUMNS: &str = "
             AS member_ids
     FROM channels c";
 
-const MESSAGE_COLUMNS: &str = "id, channel_id, author_id, author, body, sent_at_ms";
+const MESSAGE_COLUMNS: &str = "id, channel_id, author_id, author, body, sent_at_ms, client_id";
+
+/// Changes to tables made by earlier versions, run after [`SCHEMA`]. Each
+/// runs once: it's skipped when what it adds is already there.
+const MIGRATIONS: [(&str, &str, &str); 1] = [(
+    "messages",
+    "client_id",
+    "ALTER TABLE messages ADD COLUMN client_id TEXT",
+)];
 
 const IMAGE_COLUMNS: &str =
     "id, name, content_type, size, width, height, channel_id, uploader_id, message_id";
@@ -214,6 +225,12 @@ fn group_reactions(rows: Vec<ReactionRow>) -> HashMap<i64, Vec<Reaction>> {
     by_message
 }
 
+/// The session the directory says was signed out.
+#[derive(Deserialize)]
+struct EndedSession {
+    session: String,
+}
+
 #[derive(Deserialize)]
 struct ChannelRow {
     id: String,
@@ -251,6 +268,9 @@ pub struct Workspace {
     state: State,
     env: Env,
     sql: SqlStorage,
+    /// Messages whose links are being previewed right now. Each holds a
+    /// picture in memory while copying it, so only a few go at once.
+    previewing: Cell<usize>,
     /// Log every socket message, on a development server.
     trace: bool,
 }
@@ -259,11 +279,29 @@ impl DurableObject for Workspace {
     fn new(state: State, env: Env) -> Self {
         let sql = state.storage().sql();
         sql.exec(SCHEMA, None).expect("create workspace tables");
+        for (table, column, change) in MIGRATIONS {
+            let present = sql
+                .exec(
+                    "SELECT COUNT(*) AS n FROM pragma_table_info(?) WHERE name = ?",
+                    vec![table.into(), column.into()],
+                )
+                .and_then(|cursor| cursor.one::<Count>())
+                .is_ok_and(|row| row.n > 0);
+            if !present {
+                sql.exec(change, None).expect("update workspace tables");
+            }
+        }
+        sql.exec(
+            "CREATE INDEX IF NOT EXISTS messages_by_client_id ON messages (author_id, client_id)",
+            None,
+        )
+        .expect("index messages by client id");
         let workspace = Self {
             state,
             sql,
             trace: dev_tools(&env),
             env,
+            previewing: Cell::new(0),
         };
         if workspace.ensure_general().is_err() {
             console_error!("could not create #general");
@@ -285,19 +323,40 @@ impl DurableObject for Workspace {
         let Some(sender) = ws.deserialize_attachment::<Identity>()? else {
             return Ok(());
         };
+        // A session that's run out since the socket opened: close it, and the
+        // app finds out when reconnecting is refused.
+        if sender
+            .expires_at_ms
+            .is_some_and(|expires| expires <= now_ms())
+        {
+            let _ = ws.close(Some(4001), Some("session ended"));
+            return Ok(());
+        }
         if self.trace {
             console_log!("socket ⇡ from {}: {text}", sender.name);
         }
+        let mut about = None;
         let result = match serde_json::from_str(&text) {
             Ok(ClientMsg::Send {
                 channel_id,
                 body,
                 image_ids,
-            }) => match self.post(&sender.user_id, &channel_id, &body, &image_ids) {
-                Ok(Some((channel, message))) => self.add_previews(&channel, &message).await,
-                Ok(None) => Ok(()),
-                Err(failure) => Err(failure),
-            },
+                client_id,
+            }) => {
+                about = client_id.clone();
+                match self.post(
+                    &ws,
+                    &sender.user_id,
+                    &channel_id,
+                    &body,
+                    &image_ids,
+                    client_id,
+                ) {
+                    Ok(Some((channel, message))) => self.add_previews(&channel, &message).await,
+                    Ok(None) => Ok(()),
+                    Err(failure) => Err(failure),
+                }
+            }
             Ok(ClientMsg::LoadHistory { channel_id, before }) => {
                 self.send_history(&ws, &sender.user_id, &channel_id, before)
             }
@@ -309,10 +368,21 @@ impl DurableObject for Workspace {
             }) => self.react(&sender.user_id, &channel_id, message_id, &emoji, on),
             Err(_) => Ok(()),
         };
-        // A message for a channel the sender can't see is dropped quietly; the
-        // client only offers channels it was told about.
-        if let Err(Failure(500, _)) = result {
-            console_error!("handling a message from {} failed", sender.user_id);
+        match result {
+            Ok(()) => {}
+            Err(Failure(500, _)) => {
+                console_error!("handling a message from {} failed", sender.user_id);
+            }
+            // Refused: say why, so the app can put a message back in its box.
+            Err(Failure(_, message)) => {
+                let _ = ws.send_with_str(
+                    ServerMsg::Error {
+                        client_id: about,
+                        message,
+                    }
+                    .to_json(),
+                );
+            }
         }
         Ok(())
     }
@@ -342,6 +412,20 @@ impl Workspace {
             ["internal", "dev-seed"] => {
                 let seed: DevSeed = body(&mut req).await?;
                 self.seed(seed)?;
+                return no_content();
+            }
+            // Someone signed out: close that session's sockets.
+            ["internal", "close-session"] => {
+                let ended: EndedSession = body(&mut req).await?;
+                let sockets = self
+                    .state
+                    .get_websockets_with_tag(&format!("session:{}", ended.session));
+                if self.trace {
+                    console_log!("signed out: closing {} socket(s)", sockets.len());
+                }
+                for socket in sockets {
+                    let _ = socket.close(Some(4001), Some("signed out"));
+                }
                 return no_content();
             }
             _ => {}
@@ -390,8 +474,9 @@ impl Workspace {
         // Hibernation API: the object can be evicted from memory between
         // messages while Cloudflare keeps the sockets open. The tag and the
         // attachment both survive that.
+        let session = format!("session:{}", caller.session.as_deref().unwrap_or_default());
         self.state
-            .accept_websocket_with_tags(&pair.server, &[&caller.user_id]);
+            .accept_websocket_with_tags(&pair.server, &[&caller.user_id, &session]);
         pair.server.serialize_attachment(&caller)?;
 
         let hello = ServerMsg::Hello {
@@ -610,12 +695,40 @@ impl Workspace {
     /// previewed. `None` when there was nothing to send.
     fn post(
         &self,
+        ws: &WebSocket,
         user_id: &str,
         channel_id: &str,
         body: &str,
         image_ids: &[String],
+        client_id: Option<String>,
     ) -> Api<Option<(Channel, Message)>> {
         let channel = self.visible_channel(channel_id, user_id)?;
+        let client_id = client_id.filter(|id| !id.is_empty() && id.len() <= 64);
+        // Sent again by an app that never heard it arrive: answer with the
+        // one already posted, to that app only, rather than posting it twice.
+        if let Some(id) = &client_id {
+            let mut posted: Vec<Message> = self
+                .sql
+                .exec(
+                    &format!(
+                        "SELECT {MESSAGE_COLUMNS} FROM messages
+                         WHERE author_id = ? AND client_id = ? AND channel_id = ?"
+                    ),
+                    vec![
+                        user_id.into(),
+                        id.as_str().into(),
+                        channel.id.clone().into(),
+                    ],
+                )?
+                .to_array()?;
+            if !posted.is_empty() {
+                self.attach_extras(&channel.id, &mut posted)?;
+                for message in posted {
+                    ws.send_with_str(ServerMsg::Message(message).to_json())?;
+                }
+                return Ok(None);
+            }
+        }
         let body: String = body.trim().chars().take(MAX_BODY_CHARS).collect();
         let images = self.unsent_images(&channel.id, user_id, image_ids)?;
         if body.is_empty() && images.is_empty() {
@@ -628,8 +741,8 @@ impl Workspace {
             .sql
             .exec(
                 &format!(
-                    "INSERT INTO messages (channel_id, author_id, author, body, sent_at_ms)
-                     VALUES (?, ?, ?, ?, ?) RETURNING {MESSAGE_COLUMNS}"
+                    "INSERT INTO messages (channel_id, author_id, author, body, sent_at_ms, client_id)
+                     VALUES (?, ?, ?, ?, ?, ?) RETURNING {MESSAGE_COLUMNS}"
                 ),
                 vec![
                     channel.id.clone().into(),
@@ -637,6 +750,7 @@ impl Workspace {
                     author.into(),
                     body.into(),
                     now_ms().into(),
+                    client_id.into(),
                 ],
             )?
             .one()?;
@@ -662,8 +776,15 @@ impl Workspace {
         let Some(workspace) = self.state.id().name() else {
             return Ok(());
         };
+        // A burst of messages with links goes unpreviewed rather than taking
+        // the object's memory.
+        if self.previewing.get() >= MAX_PREVIEWING {
+            return Ok(());
+        }
         let bucket = self.env.bucket("FILES")?;
+        self.previewing.set(self.previewing.get() + 1);
         let previews = previews_for(&bucket, &workspace, &message.body).await;
+        self.previewing.set(self.previewing.get() - 1);
         if previews.is_empty() {
             return Ok(());
         }
@@ -737,69 +858,7 @@ impl Workspace {
             }
             _ => false,
         };
-        if let (Some(oldest), Some(newest)) = (
-            messages.first().map(|message| message.id),
-            messages.last().map(|message| message.id),
-        ) {
-            let rows: Vec<ImageRow> = self
-                .sql
-                .exec(
-                    &format!(
-                        "SELECT {IMAGE_COLUMNS} FROM images
-                         WHERE channel_id = ? AND message_id BETWEEN ? AND ?
-                         ORDER BY message_id, position"
-                    ),
-                    vec![channel.id.clone().into(), oldest.into(), newest.into()],
-                )?
-                .to_array()?;
-            let mut by_message: HashMap<i64, Vec<ImageInfo>> = HashMap::new();
-            for row in rows {
-                if let Some(message_id) = row.message_id {
-                    by_message.entry(message_id).or_default().push(row.into());
-                }
-            }
-            for message in &mut messages {
-                message.images = by_message.remove(&message.id).unwrap_or_default();
-            }
-
-            let rows: Vec<PreviewRow> = self
-                .sql
-                .exec(
-                    &format!(
-                        "SELECT {PREVIEW_COLUMNS} FROM link_previews p
-                         JOIN messages m ON m.id = p.message_id
-                         WHERE m.channel_id = ? AND p.message_id BETWEEN ? AND ?
-                         ORDER BY p.message_id, p.position"
-                    ),
-                    vec![channel.id.clone().into(), oldest.into(), newest.into()],
-                )?
-                .to_array()?;
-            let mut by_message: HashMap<i64, Vec<LinkPreview>> = HashMap::new();
-            for row in rows {
-                by_message
-                    .entry(row.message_id)
-                    .or_default()
-                    .push(row.into());
-            }
-            for message in &mut messages {
-                message.previews = by_message.remove(&message.id).unwrap_or_default();
-            }
-
-            let rows: Vec<ReactionRow> = self
-                .sql
-                .exec(
-                    "SELECT r.message_id, r.emoji, r.user_id FROM reactions r
-                     JOIN messages m ON m.id = r.message_id
-                     WHERE m.channel_id = ? AND r.message_id BETWEEN ? AND ?
-                     ORDER BY r.reacted_at_ms",
-                    vec![channel.id.clone().into(), oldest.into(), newest.into()],
-                )?
-                .to_array()?;
-            let mut by_message = group_reactions(rows);
-            for message in &mut messages {
-                message.reactions = by_message.remove(&message.id).unwrap_or_default();
-            }
-        }
+        self.attach_extras(&channel.id, &mut messages)?;
 
         ws.send_with_str(
             ServerMsg::History {
@@ -810,6 +869,76 @@ impl Workspace {
             }
             .to_json(),
         )?;
+        Ok(())
+    }
+
+    /// Fills in the images, link previews and reactions of `messages`, which
+    /// are in order and all from `channel_id`.
+    fn attach_extras(&self, channel_id: &str, messages: &mut [Message]) -> Api<()> {
+        let (Some(oldest), Some(newest)) = (
+            messages.first().map(|message| message.id),
+            messages.last().map(|message| message.id),
+        ) else {
+            return Ok(());
+        };
+        let rows: Vec<ImageRow> = self
+            .sql
+            .exec(
+                &format!(
+                    "SELECT {IMAGE_COLUMNS} FROM images
+                         WHERE channel_id = ? AND message_id BETWEEN ? AND ?
+                         ORDER BY message_id, position"
+                ),
+                vec![channel_id.into(), oldest.into(), newest.into()],
+            )?
+            .to_array()?;
+        let mut by_message: HashMap<i64, Vec<ImageInfo>> = HashMap::new();
+        for row in rows {
+            if let Some(message_id) = row.message_id {
+                by_message.entry(message_id).or_default().push(row.into());
+            }
+        }
+        for message in messages.iter_mut() {
+            message.images = by_message.remove(&message.id).unwrap_or_default();
+        }
+
+        let rows: Vec<PreviewRow> = self
+            .sql
+            .exec(
+                &format!(
+                    "SELECT {PREVIEW_COLUMNS} FROM link_previews p
+                         JOIN messages m ON m.id = p.message_id
+                         WHERE m.channel_id = ? AND p.message_id BETWEEN ? AND ?
+                         ORDER BY p.message_id, p.position"
+                ),
+                vec![channel_id.into(), oldest.into(), newest.into()],
+            )?
+            .to_array()?;
+        let mut by_message: HashMap<i64, Vec<LinkPreview>> = HashMap::new();
+        for row in rows {
+            by_message
+                .entry(row.message_id)
+                .or_default()
+                .push(row.into());
+        }
+        for message in messages.iter_mut() {
+            message.previews = by_message.remove(&message.id).unwrap_or_default();
+        }
+
+        let rows: Vec<ReactionRow> = self
+            .sql
+            .exec(
+                "SELECT r.message_id, r.emoji, r.user_id FROM reactions r
+                     JOIN messages m ON m.id = r.message_id
+                     WHERE m.channel_id = ? AND r.message_id BETWEEN ? AND ?
+                     ORDER BY r.reacted_at_ms",
+                vec![channel_id.into(), oldest.into(), newest.into()],
+            )?
+            .to_array()?;
+        let mut by_message = group_reactions(rows);
+        for message in messages.iter_mut() {
+            message.reactions = by_message.remove(&message.id).unwrap_or_default();
+        }
         Ok(())
     }
 

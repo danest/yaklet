@@ -15,12 +15,14 @@ pub struct Email {
     pub html: String,
 }
 
-/// The sign-in code someone asked for.
-pub fn sign_in_code(to: &str, code: &str, host: &str) -> Email {
+/// The sign-in code someone asked for. `site` names where it works, such as
+/// "chat.example.com", when the server knows.
+pub fn sign_in_code(to: &str, code: &str, site: Option<&str>) -> Email {
     let subject = format!("Your yaklet sign-in code is {code}");
+    let on = site.map(|site| format!(" on {site}")).unwrap_or_default();
     let text = format!(
         "Your yaklet sign-in code is {code}\n\n\
-         It works for 10 minutes on {host}. If you didn't ask for it, you can \
+         It works for 10 minutes{on}. If you didn't ask for it, you can \
          ignore this email."
     );
     let body = format!(
@@ -28,10 +30,10 @@ pub fn sign_in_code(to: &str, code: &str, host: &str) -> Email {
          <p style=\"margin:0 0 20px;padding:14px 0;border-radius:10px;background:#f3f7fd;\
             text-align:center;font:600 32px/1 'SF Mono',Menlo,Consolas,monospace;\
             letter-spacing:8px;color:#172b4d\">{code}</p>\
-         <p style=\"margin:0;color:#51607a;font-size:14px\">It works for 10 minutes on \
-            {host}. If you didn't ask for it, you can ignore this email.</p>",
+         <p style=\"margin:0;color:#51607a;font-size:14px\">It works for 10 \
+            minutes{on}. If you didn't ask for it, you can ignore this email.</p>",
         code = escape(code),
-        host = escape(host),
+        on = escape(&on),
     );
     Email {
         to: to.to_string(),
@@ -42,18 +44,21 @@ pub fn sign_in_code(to: &str, code: &str, host: &str) -> Email {
 }
 
 /// An invitation to a workspace. `link` opens the web app's sign-in page,
-/// when the server knows where that is.
+/// and `site` names the server, when the server knows them.
 pub fn invitation(
     to: &str,
     inviter: &str,
     workspace: &str,
     link: Option<&str>,
-    host: &str,
+    site: Option<&str>,
 ) -> Email {
     let subject = format!("{inviter} invited you to {workspace} on yaklet");
-    let how = match link {
-        Some(link) => format!("To join, sign in at {link} with this email address ({to})."),
-        None => format!("To join, sign in to {host} in yaklet with this email address ({to})."),
+    let how = match (link, site) {
+        (Some(link), _) => format!("To join, sign in at {link} with this email address ({to})."),
+        (None, Some(site)) => {
+            format!("To join, sign in to {site} in yaklet with this email address ({to}).")
+        }
+        (None, None) => format!("To join, sign in to yaklet with this email address ({to})."),
     };
     let text = format!(
         "{inviter} invited you to join {workspace}, their team's chat on yaklet.\n\n{how}\n\n\
@@ -69,9 +74,9 @@ pub fn invitation(
         ),
         None => String::new(),
     };
-    let where_to = match link {
-        Some(_) => String::new(),
-        None => format!(" to {}", escape(host)),
+    let where_to = match (link, site) {
+        (None, Some(site)) => format!(" to {}", escape(site)),
+        _ => String::new(),
     };
     let body = format!(
         "<p style=\"margin:0 0 16px\"><strong>{inviter}</strong> invited you to join \
@@ -143,7 +148,7 @@ pub fn previews() -> Vec<(&'static str, Email)> {
     vec![
         (
             "sign-in-code",
-            sign_in_code("dana@example.com", "482913", "localhost"),
+            sign_in_code("dana@example.com", "482913", Some("localhost")),
         ),
         (
             "invitation",
@@ -152,12 +157,18 @@ pub fn previews() -> Vec<(&'static str, Email)> {
                 "Ana",
                 "Dev Team",
                 Some("http://localhost:3000/signin?email=dana%40example.com"),
-                "localhost",
+                Some("localhost"),
             ),
         ),
         (
             "invitation-without-link",
-            invitation("dana@example.com", "Ana", "Dev Team", None, "localhost"),
+            invitation(
+                "dana@example.com",
+                "Ana",
+                "Dev Team",
+                None,
+                Some("localhost"),
+            ),
         ),
     ]
 }
@@ -304,7 +315,7 @@ mod tests {
             "Ana <script>",
             "Tom & Jerry's \"Café\"",
             Some("https://yaklet.app/signin?email=dana%40example.com"),
-            "localhost",
+            Some("localhost"),
         );
         assert!(email.html.contains("Ana &lt;script&gt;"));
         assert!(
@@ -331,8 +342,21 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_server_isnt_named() {
+        let code = sign_in_code("dana@example.com", "482913", None);
+        assert!(code.text.contains("It works for 10 minutes. If"));
+        let invite = invitation("dana@example.com", "Ana", "Dev Team", None, None);
+        assert!(
+            invite
+                .text
+                .contains("sign in to yaklet with this email address")
+        );
+        assert!(!invite.text.contains(" api"));
+    }
+
+    #[test]
     fn a_sign_in_code_is_in_the_subject_and_both_versions() {
-        let email = sign_in_code("dana@example.com", "482913", "yaklet.example.com");
+        let email = sign_in_code("dana@example.com", "482913", Some("yaklet.example.com"));
         assert_eq!(email.subject, "Your yaklet sign-in code is 482913");
         assert!(email.text.contains("482913"));
         assert!(email.html.contains(">482913</p>"));
@@ -341,7 +365,13 @@ mod tests {
 
     #[test]
     fn the_inbox_shows_the_email_without_running_it() {
-        let email = invitation("dana@example.com", "Ana", "Dev Team", None, "localhost");
+        let email = invitation(
+            "dana@example.com",
+            "Ana",
+            "Dev Team",
+            None,
+            Some("localhost"),
+        );
         let page = inbox_page(
             "Inbox",
             ("/dev/mail/previews", "Previews"),

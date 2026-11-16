@@ -121,6 +121,30 @@ struct CodeRow {
 }
 
 #[derive(Deserialize)]
+struct UserSessionRow {
+    id: String,
+    email: String,
+    name: String,
+    expires_at_ms: i64,
+}
+
+#[derive(Deserialize)]
+struct UserIdRow {
+    user_id: String,
+}
+
+/// A session as workspaces know it.
+struct SessionRow {
+    id: String,
+    expires_at_ms: i64,
+}
+
+/// What workspaces call a session: the start of its token's hash.
+fn session_id(token_hash: &str) -> String {
+    token_hash.chars().take(32).collect()
+}
+
+#[derive(Deserialize)]
 struct CountRow {
     count: i64,
 }
@@ -255,7 +279,7 @@ impl Directory {
                 let body = body(&mut req).await?;
                 self.verify_code(body, &req)
             }
-            (Method::Post, ["auth", "logout"]) => self.logout(&req),
+            (Method::Post, ["auth", "logout"]) => self.logout(&req).await,
             (Method::Get, ["me"]) => self.me(&req),
             (Method::Patch, ["me"]) => {
                 let body = body(&mut req).await?;
@@ -324,8 +348,8 @@ impl Directory {
             ],
         )?;
 
-        let host = req.url()?.host_str().unwrap_or("yaklet").to_string();
-        let message = mail::sign_in_code(&email, &code, &host);
+        let site = self.site_name(req);
+        let message = mail::sign_in_code(&email, &code, site.as_deref());
         if let Err(error) = self.deliver(&message, req).await {
             console_error!("sending sign-in code failed: {error}");
             self.sql.exec(
@@ -449,12 +473,43 @@ impl Directory {
         Ok(token)
     }
 
-    fn logout(&self, req: &Request) -> Api<Response> {
-        if let Some(token) = bearer_token(req) {
-            self.sql.exec(
-                "DELETE FROM sessions WHERE token_hash = ?",
-                vec![sha256_hex(&token).into()],
-            )?;
+    async fn logout(&self, req: &Request) -> Api<Response> {
+        let Some(token) = bearer_token(req) else {
+            return no_content();
+        };
+        let hash = sha256_hex(&token);
+        let user_id = self
+            .sql
+            .exec(
+                "SELECT user_id FROM sessions WHERE token_hash = ?",
+                vec![hash.clone().into()],
+            )?
+            .to_array::<UserIdRow>()?
+            .pop()
+            .map(|row| row.user_id);
+        self.sql.exec(
+            "DELETE FROM sessions WHERE token_hash = ?",
+            vec![hash.clone().into()],
+        )?;
+        // Its open chat connections close too, in every workspace; the same
+        // person's other devices stay connected.
+        if let Some(user_id) = user_id {
+            let workspaces: Vec<WorkspaceId> = self
+                .sql
+                .exec(
+                    "SELECT workspace_id FROM members WHERE user_id = ?",
+                    vec![user_id.into()],
+                )?
+                .to_array()?;
+            let session = serde_json::json!({ "session": session_id(&hash) });
+            for workspace in workspaces {
+                if let Err(error) = self
+                    .post_to_workspace(&workspace.workspace_id, "close-session", &session)
+                    .await
+                {
+                    console_error!("closing sockets in {}: {error}", workspace.workspace_id);
+                }
+            }
         }
         no_content()
     }
@@ -618,9 +673,15 @@ impl Directory {
             )?
             .one()?;
 
-        let host = req.url()?.host_str().unwrap_or("yaklet").to_string();
-        let link = self.web_app(req).map(|app| {
-            let mut link = app.join("/signin").unwrap_or(app);
+        let site = self.site_name(req);
+        let link = self.web_app(req).map(|mut app| {
+            // Under any path APP_URL has: "https://example.com/chat/" signs in
+            // at "/chat/signin".
+            if !app.path().ends_with('/') {
+                let path = format!("{}/", app.path());
+                app.set_path(&path);
+            }
+            let mut link = app.join("signin").unwrap_or(app);
             link.query_pairs_mut().append_pair("email", &email);
             link.to_string()
         });
@@ -629,7 +690,7 @@ impl Directory {
             &invite.invited_by,
             &invite.workspace_name,
             link.as_deref(),
-            &host,
+            site.as_deref(),
         );
         // Inviting the same address again within the hour, or an address
         // that's had several invitations today, records the invitation
@@ -762,11 +823,13 @@ impl Directory {
 
     /// Tells the Worker who is opening a WebSocket, if they belong to `workspace`.
     fn authorize(&self, req: &Request, workspace: &str) -> Api<Response> {
-        let user = self.user(req)?;
+        let (user, session) = self.session(req)?;
         self.role(workspace, &user.id)?;
         json(&Identity {
             user_id: user.id,
             name: user.name,
+            session: Some(session.id),
+            expires_at_ms: Some(session.expires_at_ms),
         })
     }
 
@@ -784,24 +847,41 @@ impl Directory {
             .is_ok_and(|value| value.to_string() == "true")
     }
 
-    /// The user the request's bearer token belongs to.
-    fn user(&self, req: &Request) -> Api<User> {
+    /// The user the request's bearer token belongs to, with that session.
+    fn session(&self, req: &Request) -> Api<(User, SessionRow)> {
         let Some(token) = bearer_token(req) else {
             return fail(401, "Sign in first.");
         };
-        let user = self
+        let hash = sha256_hex(&token);
+        let row = self
             .sql
             .exec(
-                "SELECT u.id, u.email, u.name FROM sessions s JOIN users u ON u.id = s.user_id
+                "SELECT u.id, u.email, u.name, s.expires_at_ms FROM sessions s
+                 JOIN users u ON u.id = s.user_id
                  WHERE s.token_hash = ? AND s.expires_at_ms > ?",
-                vec![sha256_hex(&token).into(), now_ms().into()],
+                vec![hash.clone().into(), now_ms().into()],
             )?
-            .to_array::<User>()?
+            .to_array::<UserSessionRow>()?
             .pop();
-        match user {
-            Some(user) => Ok(user),
+        match row {
+            Some(row) => Ok((
+                User {
+                    id: row.id,
+                    email: row.email,
+                    name: row.name,
+                },
+                SessionRow {
+                    id: session_id(&hash),
+                    expires_at_ms: row.expires_at_ms,
+                },
+            )),
             None => fail(401, "Your session has ended. Sign in again."),
         }
+    }
+
+    /// The user the request's bearer token belongs to.
+    fn user(&self, req: &Request) -> Api<User> {
+        Ok(self.session(req)?.0)
     }
 
     /// The user's role in the workspace. Fails the same way for a workspace
@@ -1005,11 +1085,24 @@ impl Directory {
     /// Where the web app is, for links in emails: `APP_URL`, or the local
     /// one on a development server.
     fn web_app(&self, req: &Request) -> Option<Url> {
-        match self.env.var("APP_URL") {
-            Ok(url) => Url::parse(&url.to_string()).ok(),
-            Err(_) if self.dev(req) => Url::parse("http://localhost:3000").ok(),
-            Err(_) => None,
+        // A development server links to the local web app even when APP_URL
+        // is set for production.
+        if self.dev(req) {
+            return Url::parse("http://localhost:3000").ok();
         }
+        Url::parse(&self.env.var("APP_URL").ok()?.to_string()).ok()
+    }
+
+    /// What to call this server in emails: the web app's address, or the
+    /// one asked, but not "api", the web app's name for the API over its
+    /// service binding. `None` when there's nothing better.
+    fn site_name(&self, req: &Request) -> Option<String> {
+        if let Some(app) = self.web_app(req) {
+            return app.host_str().map(str::to_string);
+        }
+        let url = req.url().ok()?;
+        let host = url.host_str()?;
+        (host.contains('.') || host == "localhost").then(|| host.to_string())
     }
 
     // --- The development inbox ---

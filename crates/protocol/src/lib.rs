@@ -81,6 +81,10 @@ pub struct Message {
     /// Emoji people reacted with, in the order they were first used.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reactions: Vec<Reaction>,
+    /// The id the sender's app gave it in [`ClientMsg::Send`], so the app
+    /// knows it arrived.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
 }
 
 /// One emoji on a message, and who reacted with it.
@@ -91,15 +95,60 @@ pub struct Reaction {
     pub user_ids: Vec<String>,
 }
 
-/// Whether `text` can be a reaction: one short emoji-like thing, with no
-/// letters, digits or spaces.
+/// Whether `text` can be a reaction: one short emoji, not words, and no
+/// invisible characters.
+///
+/// The server has no list of every emoji, so this goes by what emoji are
+/// made of: a pictograph, the emoji variation selector (U+FE0F) or a keycap
+/// (U+20E3), with joiners (U+200D) and tag characters for flags allowed in
+/// between. Letters never are, nor digits outside a keycap like 1️⃣.
 pub fn is_reaction(text: &str) -> bool {
-    !text.is_empty()
-        && text.len() <= 32
-        && !text.is_ascii()
-        && !text
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || c.is_alphanumeric())
+    if text.is_empty() || text.len() > 32 {
+        return false;
+    }
+    let keycap = text.contains('\u{20E3}');
+    let mut emoji = false;
+    for c in text.chars() {
+        let code = c as u32;
+        let invisible = matches!(code,
+            0x00AD | 0x061C | 0x115F | 0x1160 | 0x180E | 0x200B..=0x200C | 0x200E..=0x200F
+            | 0x202A..=0x202E | 0x2060..=0x206F | 0x3164 | 0xFEFF | 0xFFA0 | 0xFFF0..=0xFFFB);
+        if c.is_whitespace() || c.is_control() || invisible {
+            return false;
+        }
+        if c.is_ascii_alphanumeric() || c == '#' || c == '*' {
+            // Only as the base of a keycap.
+            if !(keycap && (c.is_ascii_digit() || c == '#' || c == '*')) {
+                return false;
+            }
+            continue;
+        }
+        let picture = code >= 0x1F000
+            || (0x2190..=0x2BFF).contains(&code)
+            || matches!(
+                code,
+                0x00A9
+                    | 0x00AE
+                    | 0x203C
+                    | 0x2049
+                    | 0x2122
+                    | 0x2139
+                    | 0x24C2
+                    | 0x3030
+                    | 0x303D
+                    | 0x3297
+                    | 0x3299
+            )
+            || code == 0xFE0F
+            || code == 0x20E3;
+        if picture {
+            emoji = true;
+        } else if c.is_alphanumeric() {
+            // A letter or digit that isn't part of an emoji: words.
+            return false;
+        }
+    }
+    emoji
 }
 
 /// What a link in a message points to, as the server found it. A link
@@ -160,6 +209,11 @@ pub enum ClientMsg {
         /// channel by the sender and not yet sent.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         image_ids: Vec<String>,
+        /// A unique id the app makes up, sent back on the posted message
+        /// (or an [`ServerMsg::Error`]). Sending the same id twice posts it
+        /// once, so an app unsure whether it arrived can send it again.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_id: Option<String>,
     },
     /// Asks for a page of a channel's messages; answered with
     /// [`ServerMsg::History`].
@@ -218,6 +272,14 @@ pub enum ServerMsg {
         channel_id: String,
         message_id: i64,
         reactions: Vec<Reaction>,
+    },
+    /// Something this app asked for that the server refused, such as a
+    /// message it couldn't post. Sent only to the socket that asked.
+    Error {
+        /// The [`ClientMsg::Send`] it's about, if it's about one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_id: Option<String>,
+        message: String,
     },
 }
 
@@ -366,6 +428,7 @@ mod tests {
                 channel_id: "c1".into(),
                 body: "hi".into(),
                 image_ids: vec![],
+                client_id: None,
             }
             .to_json(),
             r#"{"type":"send","channel_id":"c1","body":"hi"}"#
@@ -380,6 +443,7 @@ mod tests {
             images: vec![],
             previews: vec![],
             reactions: vec![],
+            client_id: None,
         };
         assert_eq!(
             ServerMsg::Message(msg.clone()).to_json(),
@@ -419,6 +483,7 @@ mod tests {
             channel_id: "c1".into(),
             body: String::new(),
             image_ids: vec!["f1".into()],
+            client_id: None,
         };
         assert_eq!(
             send.to_json(),
@@ -442,6 +507,7 @@ mod tests {
             }],
             previews: vec![],
             reactions: vec![],
+            client_id: None,
         });
         let json = message.to_json();
         assert!(json.ends_with(
@@ -540,14 +606,37 @@ mod tests {
 
     #[test]
     fn reactions_are_single_emoji() {
-        assert!(is_reaction("👍"));
-        assert!(is_reaction("👍🏽"));
-        assert!(is_reaction("❤️"));
-        assert!(is_reaction("🧑‍💻"));
-        assert!(!is_reaction(""));
-        assert!(!is_reaction("ok"));
-        assert!(!is_reaction("👍 👍"));
-        assert!(!is_reaction("é"));
+        for emoji in [
+            "👍",
+            "👍🏽",
+            "❤️",
+            "🧑‍💻",
+            "🇩🇪",
+            "🏴󠁧󠁢󠁳󠁣󠁴󠁿",
+            "1️⃣",
+            "#️⃣",
+            "🅰️",
+            "ℹ️",
+            "Ⓜ️",
+            "©️",
+            "™️",
+            "↗️",
+        ] {
+            assert!(is_reaction(emoji), "{emoji}");
+        }
+        for text in [
+            "",
+            "ok",
+            "1",
+            "#",
+            "👍 👍",
+            "é",
+            "a👍",
+            "\u{200B}",
+            "👍\u{202E}",
+        ] {
+            assert!(!is_reaction(text), "{text:?}");
+        }
         assert!(!is_reaction(&"🎉".repeat(10)));
     }
 

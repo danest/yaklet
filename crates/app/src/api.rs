@@ -27,6 +27,9 @@ pub type Result<T> = std::result::Result<T, String>;
 
 /// The error when the server doesn't answer at all.
 pub const UNREACHABLE: &str = "Can’t reach the yaklet server. Check your connection.";
+/// The error when the server says the session is over (401): the only one
+/// that means signing in again.
+pub const SIGNED_OUT: &str = "You’ve been signed out. Sign in again.";
 
 #[derive(Clone)]
 pub struct Api {
@@ -215,7 +218,14 @@ impl Api {
                     let note = format!("({} of image)", human_size(bytes.len() as u64));
                     log.http("GET", &path, Some(status), started.elapsed(), None, &note);
                 }
-                read.map(|_| bytes).map_err(|_| UNREACHABLE.to_string())
+                match read {
+                    // More than any image can be: not one.
+                    Ok(_) if bytes.len() as u64 > MAX_IMAGE_BYTES => {
+                        Err("That image is too big.".to_string())
+                    }
+                    Ok(_) => Ok(bytes),
+                    Err(_) => Err(UNREACHABLE.to_string()),
+                }
             }
             failed => self
                 .finish("GET", &path, started, None, failed)
@@ -261,9 +271,15 @@ impl Api {
             }
             Err(ureq::Error::Status(status, response)) => {
                 let text = response.into_string().unwrap_or_default();
-                let problem = serde_json::from_str::<ApiError>(&text)
-                    .map(|body| body.error)
-                    .unwrap_or_else(|_| "Something went wrong. Try again.".to_string());
+                // A wrong sign-in code is a 401 too, but only a request made
+                // with a session can find the session over.
+                let problem = if status == 401 && self.token.is_some() {
+                    SIGNED_OUT.to_string()
+                } else {
+                    serde_json::from_str::<ApiError>(&text)
+                        .map(|body| body.error)
+                        .unwrap_or_else(|_| "Something went wrong. Try again.".to_string())
+                };
                 (Some(status), text, Err(problem))
             }
             Err(error) => (None, error.to_string(), Err(UNREACHABLE.to_string())),
