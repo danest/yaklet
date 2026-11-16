@@ -233,24 +233,32 @@ pub fn decode(bytes: &[u8], content_type: &str, max: u32) -> Result<Arc<RenderIm
         .ok_or("Couldn’t show this image.")?;
     let mut frames: Vec<Frame> = match format {
         ImageFormat::Gif => {
-            let decoder = GifDecoder::new(Cursor::new(bytes)).map_err(failed)?;
-            fit_frames(decoder.into_frames().collect_frames().map_err(failed)?, max)
+            let mut decoder = GifDecoder::new(Cursor::new(bytes)).map_err(failed)?;
+            check_size(decoder.dimensions(), MAX_ANIMATION_PIXELS)?;
+            decoder.set_limits(decoding_limits()).map_err(failed)?;
+            fit_frames(decoder.into_frames(), max)?
         }
         ImageFormat::WebP => {
             let mut decoder = WebPDecoder::new(Cursor::new(bytes)).map_err(failed)?;
             if decoder.has_animation() {
+                check_size(decoder.dimensions(), MAX_ANIMATION_PIXELS)?;
+                decoder.set_limits(decoding_limits()).map_err(failed)?;
                 let _ = decoder.set_background_color(image::Rgba([0, 0, 0, 0]));
-                fit_frames(decoder.into_frames().collect_frames().map_err(failed)?, max)
+                fit_frames(decoder.into_frames(), max)?
             } else {
+                check_size(decoder.dimensions(), MAX_STILL_PIXELS)?;
+                decoder.set_limits(decoding_limits()).map_err(failed)?;
                 vec![Frame::new(
                     fit(upright(decoder).map_err(failed)?, max).into_rgba8(),
                 )]
             }
         }
         format => {
-            let decoder = ImageReader::with_format(Cursor::new(bytes), format)
+            let mut decoder = ImageReader::with_format(Cursor::new(bytes), format)
                 .into_decoder()
                 .map_err(failed)?;
+            check_size(decoder.dimensions(), MAX_STILL_PIXELS)?;
+            decoder.set_limits(decoding_limits()).map_err(failed)?;
             vec![Frame::new(
                 fit(upright(decoder).map_err(failed)?, max).into_rgba8(),
             )]
@@ -263,6 +271,37 @@ pub fn decode(bytes: &[u8], content_type: &str, max: u32) -> Result<Arc<RenderIm
         }
     }
     Ok(Arc::new(RenderImage::new(frames)))
+}
+
+/// The most pixels a still image may have: 64 megapixels, more than any
+/// phone camera. Decoding takes four bytes a pixel, so this caps it at
+/// 256 MB, however small the file.
+const MAX_STILL_PIXELS: u64 = 64_000_000;
+/// The most pixels one frame of an animation may have. Every frame is
+/// drawn at this size before it's shrunk.
+const MAX_ANIMATION_PIXELS: u64 = 4096 * 4096;
+/// Frames of an animation kept, and the most memory they may take once
+/// shrunk. A longer animation stops early rather than taking more.
+const MAX_FRAMES: usize = 500;
+const MAX_FRAME_BYTES: usize = 200 * 1024 * 1024;
+
+/// Refuses an image too big to decode safely, before any of it is decoded:
+/// a tiny file can claim a huge picture.
+fn check_size((width, height): (u32, u32), max_pixels: u64) -> Result<()> {
+    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > max_pixels {
+        Err("This image is too big to show.".to_string())
+    } else {
+        Ok(())
+    }
+}
+
+/// Limits for the decoders themselves, which otherwise trust the file.
+fn decoding_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(20_000);
+    limits.max_image_height = Some(20_000);
+    limits.max_alloc = Some(MAX_STILL_PIXELS * 4 + 64 * 1024 * 1024);
+    limits
 }
 
 /// Decodes a still image the way its camera meant it to be seen.
@@ -282,14 +321,17 @@ fn fit(image: DynamicImage, max: u32) -> DynamicImage {
     }
 }
 
-fn fit_frames(frames: Vec<Frame>, max: u32) -> Vec<Frame> {
-    frames
-        .into_iter()
-        .map(|frame| {
-            let (width, height) = frame.buffer().dimensions();
-            if width <= max && height <= max {
-                return frame;
-            }
+/// Shrinks an animation's frames as each is decoded, so only one is ever
+/// full size, and stops at [`MAX_FRAMES`] or [`MAX_FRAME_BYTES`].
+fn fit_frames(frames: image::Frames<'_>, max: u32) -> Result<Vec<Frame>> {
+    let mut kept = Vec::new();
+    let mut bytes = 0;
+    for frame in frames {
+        let frame = frame.map_err(|_| "Couldn’t show this image.".to_string())?;
+        let (width, height) = frame.buffer().dimensions();
+        let frame = if width <= max && height <= max {
+            frame
+        } else {
             let scale = max as f32 / width.max(height) as f32;
             let (left, top, delay) = (frame.left(), frame.top(), frame.delay());
             let buffer = imageops::thumbnail(
@@ -298,8 +340,17 @@ fn fit_frames(frames: Vec<Frame>, max: u32) -> Vec<Frame> {
                 ((height as f32 * scale) as u32).max(1),
             );
             Frame::from_parts(buffer, left, top, delay)
-        })
-        .collect()
+        };
+        bytes += frame.buffer().len();
+        kept.push(frame);
+        if kept.len() >= MAX_FRAMES || bytes >= MAX_FRAME_BYTES {
+            break;
+        }
+    }
+    if kept.is_empty() {
+        return Err("Couldn’t show this image.".to_string());
+    }
+    Ok(kept)
 }
 
 /// gpui's name for an image type, for putting one on the clipboard.
@@ -339,41 +390,99 @@ pub fn keep(id: &str, bytes: &[u8]) {
         .and_then(|_| std::fs::rename(&partial, &path));
 }
 
+/// The name to give a shared image's file: its name, with the extension
+/// its type calls for, whatever the uploader called it. A file named
+/// "invoice.terminal" would otherwise open in Terminal, not as a picture.
+fn file_name(name: &str, content_type: &str) -> Option<String> {
+    let extension = match content_type {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        _ => return None,
+    };
+    let name = yaklet_protocol::image_name(name);
+    let stem = match name.rsplit_once('.') {
+        Some((stem, _)) => stem.trim(),
+        None => name.trim(),
+    };
+    let stem = if stem.is_empty() { "image" } else { stem };
+    Some(format!("{stem}.{extension}"))
+}
+
+/// A kept image's bytes, if they really are the type it was shared as.
+fn kept_as(id: &str, content_type: &str) -> Option<Vec<u8>> {
+    let bytes = cached(id)?;
+    let format = image::guess_format(&bytes).ok()?;
+    (ImageFormat::from_mime_type(content_type) == Some(format)).then_some(bytes)
+}
+
+/// Marks a file as downloaded, so macOS treats it as it would any file from
+/// the internet.
+fn quarantine(path: &Path) {
+    #[cfg(target_os = "macos")]
+    {
+        let seconds = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        let _ = std::process::Command::new("/usr/bin/xattr")
+            .arg("-w")
+            .arg("com.apple.quarantine")
+            .arg(format!("0081;{seconds:x};yaklet;"))
+            .arg(path)
+            .status();
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = path;
+}
+
 /// A copy of a kept image under its own name, for another app to open.
-pub fn copy_for_opening(id: &str, name: &str) -> Option<PathBuf> {
+pub fn copy_for_opening(id: &str, name: &str, content_type: &str) -> Option<PathBuf> {
+    // Checked before it's part of a path.
+    cache_path(id)?;
+    let bytes = kept_as(id, content_type)?;
     let folder = std::env::temp_dir().join("yaklet-open").join(id);
     std::fs::create_dir_all(&folder).ok()?;
-    let path = folder.join(yaklet_protocol::image_name(name));
+    let path = folder.join(file_name(name, content_type)?);
     if !path.exists() {
-        std::fs::write(&path, cached(id)?).ok()?;
+        std::fs::write(&path, bytes).ok()?;
+        quarantine(&path);
     }
     Some(path)
 }
 
 /// Saves a kept image to the Downloads folder without replacing anything
 /// there, numbering the name as Finder does: "cat.gif", "cat 2.gif", ….
-pub fn save_to_downloads(id: &str, name: &str) -> Option<PathBuf> {
+pub fn save_to_downloads(id: &str, name: &str, content_type: &str) -> Option<PathBuf> {
     let folder = dirs::download_dir()?;
-    let name = yaklet_protocol::image_name(name);
-    let (stem, extension) = match name.rsplit_once('.') {
-        Some((stem, extension)) if !stem.is_empty() => (stem.to_string(), format!(".{extension}")),
-        _ => (name.clone(), String::new()),
-    };
-    let bytes = cached(id)?;
-    (1..1000).find_map(|n| {
+    let name = file_name(name, content_type)?;
+    let (stem, extension) = name.rsplit_once('.')?;
+    let bytes = kept_as(id, content_type)?;
+    for n in 1..1000 {
         let candidate = if n == 1 {
             folder.join(&name)
         } else {
-            folder.join(format!("{stem} {n}{extension}"))
+            folder.join(format!("{stem} {n}.{extension}"))
         };
-        std::fs::OpenOptions::new()
+        let mut file = match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&candidate)
-            .ok()
-            .and_then(|mut file| std::io::Write::write_all(&mut file, &bytes).ok())
-            .map(|_| candidate)
-    })
+        {
+            Ok(file) => file,
+            // Taken: try the next number.
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        };
+        // A full disk, say: don't leave half a file, or try 999 more.
+        if std::io::Write::write_all(&mut file, &bytes).is_err() {
+            let _ = std::fs::remove_file(&candidate);
+            return None;
+        }
+        quarantine(&candidate);
+        return Some(candidate);
+    }
+    None
 }
 
 /// "840 KB", "3.2 MB".
@@ -389,6 +498,57 @@ pub fn human_size(bytes: u64) -> String {
 mod tests {
     use super::*;
     use image::{ImageBuffer, Rgba};
+
+    /// How big images in the message list are decoded.
+    const LIST_PIXELS: u32 = 720;
+
+    /// A GIF of `frames` one-pixel frames on a canvas of any size: a few
+    /// dozen bytes that claim a picture as big as they like.
+    fn tiny_gif(width: u16, height: u16, frames: usize) -> Vec<u8> {
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend(width.to_le_bytes());
+        gif.extend(height.to_le_bytes());
+        // A two-color palette: black and white.
+        gif.extend([0x80, 0, 0, 0, 0, 0, 255, 255, 255]);
+        for _ in 0..frames {
+            gif.extend([0x21, 0xF9, 4, 0, 10, 0, 0, 0]);
+            gif.extend([0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0]);
+            gif.extend([2, 2, 0x44, 0x01, 0]);
+        }
+        gif.push(0x3B);
+        gif
+    }
+
+    #[test]
+    fn a_tiny_file_claiming_a_huge_picture_is_refused() {
+        let bomb = tiny_gif(65535, 65535, 1);
+        assert!(bomb.len() < 100);
+        assert!(decode(&bomb, "image/gif", LIST_PIXELS).is_err());
+    }
+
+    #[test]
+    fn big_animations_are_shrunk_frame_by_frame() {
+        // Each frame is drawn 1500 x 1500 before shrinking: 9 MB apiece, kept
+        // only until it's shrunk.
+        let image = decode(&tiny_gif(1500, 1500, 8), "image/gif", LIST_PIXELS).unwrap();
+        assert_eq!(image.frame_count(), 8);
+        for frame in 0..image.frame_count() {
+            let size = image.size(frame);
+            assert!(size.width.0 <= LIST_PIXELS as i32 && size.height.0 <= LIST_PIXELS as i32);
+        }
+    }
+
+    #[test]
+    fn saved_images_get_the_extension_their_type_calls_for() {
+        assert_eq!(
+            file_name("Invoice.terminal", "image/png").unwrap(),
+            "Invoice.png"
+        );
+        assert_eq!(file_name("../../cat.gif", "image/gif").unwrap(), "cat.gif");
+        assert_eq!(file_name("photo", "image/jpeg").unwrap(), "photo.jpg");
+        assert_eq!(file_name(".webp", "image/webp").unwrap(), "image.webp");
+        assert!(file_name("x.png", "text/html").is_none());
+    }
 
     fn encoded(width: u32, height: u32, format: ImageFormat) -> Vec<u8> {
         let image = DynamicImage::ImageRgba8(ImageBuffer::from_pixel(

@@ -1635,7 +1635,7 @@ impl Chat {
         let Some(image) = self.previewed().cloned() else {
             return;
         };
-        let saved = images::save_to_downloads(&image.id, &image.name);
+        let saved = images::save_to_downloads(&image.id, &image.name, &image.content_type);
         self.show_note(
             if saved.is_some() {
                 "Saved to Downloads"
@@ -1650,7 +1650,7 @@ impl Chat {
         let Some(image) = self.previewed().cloned() else {
             return;
         };
-        match images::copy_for_opening(&image.id, &image.name) {
+        match images::copy_for_opening(&image.id, &image.name, &image.content_type) {
             Some(path) => cx.open_with_system(&path),
             None => self.show_note("Couldn’t open it", cx),
         }

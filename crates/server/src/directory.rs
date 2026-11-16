@@ -31,6 +31,20 @@ const CODE_TTL_MS: i64 = 10 * MINUTE_MS;
 const CODE_RESEND_MS: i64 = MINUTE_MS;
 /// Wrong guesses allowed before a code is thrown away.
 const CODE_MAX_ATTEMPTS: i64 = 5;
+const HOUR_MS: i64 = 60 * MINUTE_MS;
+/// Codes one address can be sent in a day. With five guesses each, that's
+/// 50 guesses a day at a code with a million possibilities.
+const CODES_PER_ADDRESS_PER_DAY: i64 = 10;
+/// Codes asked for, and wrong codes tried, from one client in an hour, so
+/// one person can't flood addresses with email or spoil others' codes.
+const CODES_PER_CLIENT_PER_HOUR: i64 = 20;
+const WRONG_CODES_PER_CLIENT_PER_HOUR: i64 = 30;
+/// Invitations one person, or one client, can send. On a hosted server
+/// anyone can make a workspace, so these stop it being used to send email.
+const INVITES_PER_PERSON_PER_DAY: i64 = 50;
+const INVITES_PER_CLIENT_PER_HOUR: i64 = 60;
+/// Invitation emails one address gets in a day, from every workspace.
+const INVITE_EMAILS_PER_ADDRESS_PER_DAY: i64 = 5;
 const SESSION_TTL_MS: i64 = 90 * DAY_MS;
 
 const SCHEMA: &str = "
@@ -45,6 +59,13 @@ const SCHEMA: &str = "
         code_hash TEXT NOT NULL,
         sent_at_ms INTEGER NOT NULL,
         attempts INTEGER NOT NULL DEFAULT 0
+    );
+    -- How often something has happened lately, for the limits on sign-in codes
+    -- and invitations. Keys are like 'code:<email>' or 'wrong-code:<ip>'.
+    CREATE TABLE IF NOT EXISTS limits (
+        key TEXT PRIMARY KEY,
+        window_start_ms INTEGER NOT NULL,
+        count INTEGER NOT NULL
     );
     CREATE TABLE IF NOT EXISTS sessions (
         token_hash TEXT PRIMARY KEY,
@@ -97,6 +118,22 @@ struct CodeRow {
     code_hash: String,
     sent_at_ms: i64,
     attempts: i64,
+}
+
+#[derive(Deserialize)]
+struct CountRow {
+    count: i64,
+}
+
+/// Who's asking, for limits per client: the address Cloudflare saw the
+/// request come from. The web app passes on its visitors' addresses. `None`
+/// when there's none, as in local development.
+fn client_of(req: &Request) -> Option<String> {
+    req.headers()
+        .get("CF-Connecting-IP")
+        .ok()
+        .flatten()
+        .filter(|ip| !ip.is_empty())
 }
 
 #[derive(Deserialize)]
@@ -216,7 +253,7 @@ impl Directory {
             }
             (Method::Post, ["auth", "verify"]) => {
                 let body = body(&mut req).await?;
-                self.verify_code(body)
+                self.verify_code(body, &req)
             }
             (Method::Post, ["auth", "logout"]) => self.logout(&req),
             (Method::Get, ["me"]) => self.me(&req),
@@ -249,18 +286,31 @@ impl Directory {
         let email = clean_email(&body.email)?;
         let now = now_ms();
 
-        // Answer the same way whether or not the address may sign in, so the
-        // endpoint cannot be used to find out who has an account.
+        if let Some(client) = client_of(req)
+            && !self.allow(
+                &format!("code:{client}"),
+                CODES_PER_CLIENT_PER_HOUR,
+                HOUR_MS,
+            )?
+        {
+            return fail(
+                429,
+                "Too many codes asked for from here. Try again in an hour.",
+            );
+        }
+        // Answer the same way whether or not the address may sign in, and
+        // whether or not a code was just sent, so the endpoint can't be used
+        // to find out who has an account.
         if !self.may_sign_in(&email)? {
             return no_content();
         }
         if let Some(code) = self.code_for(&email)?
             && now - code.sent_at_ms < CODE_RESEND_MS
         {
-            return fail(
-                429,
-                "A code was just sent. Wait a minute before asking again.",
-            );
+            return no_content();
+        }
+        if !self.allow(&format!("code:{email}"), CODES_PER_ADDRESS_PER_DAY, DAY_MS)? {
+            return no_content();
         }
 
         let code = format!("{:06}", random_u32()? % 1_000_000);
@@ -304,25 +354,45 @@ impl Directory {
         Ok(known > 0)
     }
 
-    fn verify_code(&self, body: VerifyCode) -> Api<Response> {
+    fn verify_code(&self, body: VerifyCode, req: &Request) -> Api<Response> {
         let email = clean_email(&body.email)?;
         let wrong = "That code is wrong or has expired.";
-        let Some(code) = self.code_for(&email)? else {
-            return fail(401, wrong);
+        let client = client_of(req);
+        if let Some(client) = &client
+            && self.over(
+                &format!("wrong-code:{client}"),
+                WRONG_CODES_PER_CLIENT_PER_HOUR,
+                HOUR_MS,
+            )?
+        {
+            return fail(429, "Too many wrong codes from here. Try again in an hour.");
+        }
+        // Every miss counts against the client, wherever it was aimed.
+        let missed = || -> Api<Response> {
+            if let Some(client) = &client {
+                self.allow(
+                    &format!("wrong-code:{client}"),
+                    WRONG_CODES_PER_CLIENT_PER_HOUR,
+                    HOUR_MS,
+                )?;
+            }
+            fail(401, wrong)
         };
+        let Some(code) = self.code_for(&email)? else {
+            return missed();
+        };
+        // A code that's expired or been guessed at too often stays, used up,
+        // until a new one replaces it: deleting it would let the next code be
+        // asked for at once, and the guessing start over.
         if now_ms() - code.sent_at_ms > CODE_TTL_MS || code.attempts >= CODE_MAX_ATTEMPTS {
-            self.sql.exec(
-                "DELETE FROM login_codes WHERE email = ?",
-                vec![email.into()],
-            )?;
-            return fail(401, wrong);
+            return missed();
         }
         if hash_code(&email, body.code.trim()) != code.code_hash {
             self.sql.exec(
                 "UPDATE login_codes SET attempts = attempts + 1 WHERE email = ?",
                 vec![email.into()],
             )?;
-            return fail(401, wrong);
+            return missed();
         }
         self.sql.exec(
             "DELETE FROM login_codes WHERE email = ?",
@@ -502,6 +572,23 @@ impl Directory {
     ) -> Api<Response> {
         let inviter = self.owner(req, workspace)?;
         let email = clean_email(&body.email)?;
+        let too_many = "That's a lot of invitations. Try again later.";
+        if !self.allow(
+            &format!("invite:{}", inviter.id),
+            INVITES_PER_PERSON_PER_DAY,
+            DAY_MS,
+        )? {
+            return fail(429, too_many);
+        }
+        if let Some(client) = client_of(req)
+            && !self.allow(
+                &format!("invite:{client}"),
+                INVITES_PER_CLIENT_PER_HOUR,
+                HOUR_MS,
+            )?
+        {
+            return fail(429, too_many);
+        }
         let already_member = self.count(
             "SELECT COUNT(*) AS n FROM members m JOIN users u ON u.id = m.user_id
              WHERE m.workspace_id = ? AND u.email = ?",
@@ -544,8 +631,21 @@ impl Directory {
             link.as_deref(),
             &host,
         );
-        // The invitation stands even if the email fails: the invitee sees it
-        // as soon as they sign in.
+        // Inviting the same address again within the hour, or an address
+        // that's had several invitations today, records the invitation
+        // without emailing it again. Either way it stands, and the invitee
+        // sees it as soon as they sign in, as they do if the email fails.
+        let emailed_lately =
+            !self.allow(&format!("invite-email:{workspace}:{email}"), 1, HOUR_MS)?;
+        if emailed_lately
+            || !self.allow(
+                &format!("invite-email:{email}"),
+                INVITE_EMAILS_PER_ADDRESS_PER_DAY,
+                DAY_MS,
+            )?
+        {
+            return json(&invite);
+        }
         if let Err(error) = self.deliver(&message, req).await {
             console_error!("sending invite email failed: {error}");
         }
@@ -810,9 +910,44 @@ impl Directory {
         Ok(self.sql.exec(query, bindings)?.one::<Count>()?.n)
     }
 
-    /// Emails `text` to `to`. Without an `EMAIL_FROM` setting there is no
-    /// sender, so the email goes to the server log instead: enough for local
-    /// development, or for an owner trying things out with `wrangler tail`.
+    // --- Limits ---
+
+    /// Counts one more `key` in its current window of `window_ms`, and says
+    /// whether that's still within `max`. A window starts with the first
+    /// count after the last one ended.
+    fn allow(&self, key: &str, max: i64, window_ms: i64) -> Api<bool> {
+        let now = now_ms();
+        let row: CountRow = self
+            .sql
+            .exec(
+                "INSERT INTO limits (key, window_start_ms, count) VALUES (?1, ?2, 1)
+                 ON CONFLICT (key) DO UPDATE SET
+                     count = CASE WHEN window_start_ms <= ?2 - ?3 THEN 1 ELSE count + 1 END,
+                     window_start_ms =
+                         CASE WHEN window_start_ms <= ?2 - ?3 THEN ?2 ELSE window_start_ms END
+                 RETURNING count",
+                vec![key.into(), now.into(), window_ms.into()],
+            )?
+            .one()?;
+        // Forget windows long over, so the table stays small.
+        self.sql.exec(
+            "DELETE FROM limits WHERE window_start_ms < ?",
+            vec![(now - 2 * DAY_MS).into()],
+        )?;
+        Ok(row.count <= max)
+    }
+
+    /// Whether `key` has already reached `max` in its current window, without
+    /// counting another.
+    fn over(&self, key: &str, max: i64, window_ms: i64) -> Api<bool> {
+        let count = self.count(
+            "SELECT COALESCE(MAX(count), 0) AS n FROM limits
+             WHERE key = ? AND window_start_ms > ?",
+            vec![key.into(), (now_ms() - window_ms).into()],
+        )?;
+        Ok(count >= max)
+    }
+
     /// Sends an email: through Cloudflare Email Service when `EMAIL_FROM`
     /// is set, into the inbox at `/dev/mail` on a development server, and
     /// otherwise only to the log, for a server that has no email yet.

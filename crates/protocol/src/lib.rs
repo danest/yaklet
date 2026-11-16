@@ -286,7 +286,10 @@ pub fn find_links(text: &str) -> Vec<std::ops::Range<usize>> {
             .map_or(text.len(), |len| start + len);
         // Sentence punctuation after a link isn't part of it; a closing
         // bracket is only when the link opened one.
-        while let Some(last) = text[start..end].chars().next_back() {
+        // Trimming never reaches into the prefix: "www." alone isn't a link.
+        while end > start + prefix_len
+            && let Some(last) = text[start..end].chars().next_back()
+        {
             let unmatched = |open: char, close: char| {
                 last == close
                     && text[start..end].matches(close).count()
@@ -303,7 +306,7 @@ pub fn find_links(text: &str) -> Vec<std::ops::Range<usize>> {
             }
         }
         // Something after the prefix that could be a site.
-        let host = &text[start + prefix_len..end];
+        let host = text.get(start + prefix_len..end).unwrap_or_default();
         if !joined && host.chars().next().is_some_and(|c| c.is_alphanumeric()) {
             links.push(start..end);
             from = end;
@@ -499,8 +502,40 @@ mod tests {
         assert_eq!(found("<https://café.fr/menü>"), ["https://café.fr/menü"]);
         assert!(found("ana@www.example.com and https:// and xhttps://a.com").is_empty());
         assert!(found("no links here").is_empty());
+        // Nothing after the prefix, or only punctuation: no link, and no panic.
+        for text in [
+            "see www.",
+            "www.,",
+            "www.)",
+            "https://",
+            "https://.",
+            "http://!?",
+            "www",
+        ] {
+            assert!(found(text).is_empty(), "{text}");
+        }
         assert_eq!(link_url("www.yaklet.app"), "https://www.yaklet.app");
         assert_eq!(link_url("http://a.com"), "http://a.com");
+    }
+
+    #[test]
+    fn finding_links_never_panics() {
+        // Every string up to five characters from the ones that matter.
+        let pieces = [
+            "w", "www.", "http", "s", "://", ".", ",", ")", "(", " ", "é", "a",
+        ];
+        let mut texts = vec![String::new()];
+        for _ in 0..5 {
+            texts = texts
+                .iter()
+                .flat_map(|text| pieces.iter().map(move |piece| format!("{text}{piece}")))
+                .collect();
+            for text in &texts {
+                for range in find_links(text) {
+                    assert!(text.get(range.clone()).is_some(), "{text:?} {range:?}");
+                }
+            }
+        }
     }
 
     #[test]

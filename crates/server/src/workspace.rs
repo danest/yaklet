@@ -30,8 +30,9 @@ use crate::{DevSeed, Identity, NewImage, dev_tools};
 const NEWEST: i64 = (1 << 53) - 1;
 /// How many messages a page of a channel's history holds.
 const HISTORY_LIMIT: i64 = 100;
-/// Widest or tallest image the server accepts, in pixels.
-const MAX_IMAGE_SIDE: u32 = 50_000;
+/// Widest or tallest image the server accepts, in pixels: what the app will
+/// decode.
+const MAX_IMAGE_SIDE: u32 = 20_000;
 
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS people (
