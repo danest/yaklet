@@ -10,10 +10,20 @@ import {
   verifyCode,
 } from "#/server/yaklet";
 
+function looksLikeEmail(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length <= 254 &&
+    /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)
+  );
+}
+
 export const Route = createFileRoute("/signin")({
   // An invitation email links here with the invited address filled in.
+  // Anything that isn't shaped like an email address is ignored, so a
+  // made-up link can't put other words on the page.
   validateSearch: (search: Record<string, unknown>): { email?: string } => ({
-    email: typeof search.email === "string" ? search.email : undefined,
+    email: looksLikeEmail(search.email) ? search.email : undefined,
   }),
   beforeLoad: ({ context, search }) => {
     if (!context.me) return;

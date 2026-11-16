@@ -135,6 +135,7 @@ mod tests {
         assert_eq!(newest(Some((14, 3))), v(15, 0));
         assert_eq!(newest(Some((11, 7))), v(13, 1));
         assert_eq!(newest(None), v(15, 1));
+        #[cfg(target_os = "macos")]
         assert!(macos_version().is_some_and(|(major, _)| major >= 11));
     }
 

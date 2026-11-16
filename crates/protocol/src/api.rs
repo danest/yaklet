@@ -163,6 +163,11 @@ pub struct Invite {
     pub workspace_name: String,
     /// Display name of the person who sent the invitation.
     pub invited_by: String,
+    /// Only in the answer to making an invitation: whether it was emailed.
+    /// An address invited several times lately isn't emailed again; they
+    /// still see the invitation when they sign in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emailed: Option<bool>,
 }
 
 /// Creates a channel. The person creating it is its first member.

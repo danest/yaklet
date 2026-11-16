@@ -101,16 +101,19 @@ function InvitePeople({
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState("");
   const [sentTo, setSentTo] = useState("");
+  const [notEmailed, setNotEmailed] = useState(false);
 
   async function invite(event: FormEvent) {
     event.preventDefault();
     setBusy(true);
     setProblem("");
     setSentTo("");
+    setNotEmailed(false);
     try {
       const result = await createInvite({ data: { workspaceId, email } });
       if (!result.ok) return setProblem(result.error);
       setSentTo(result.value.email);
+      setNotEmailed(result.value.emailed === false);
       setEmail("");
       await router.invalidate();
     } catch {
@@ -160,6 +163,8 @@ function InvitePeople({
           className="mt-2 rounded-lg bg-mint-wash px-3 py-2 text-sm font-medium text-mint"
         >
           Invited {sentTo}.
+          {notEmailed &&
+            " They weren’t emailed this time; they’ll see the invitation when they sign in with that address."}
         </p>
       )}
 

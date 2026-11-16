@@ -120,7 +120,11 @@ async fn to_workspace(
     } else if req.method() == Method::Get {
         Body::Empty
     } else {
-        Body::Json(req.text().await?)
+        // Capped here too, so the Worker never holds a huge body either.
+        match http::read_body(&mut req).await {
+            Ok(bytes) => Body::Json(String::from_utf8_lossy(&bytes).into_owned()),
+            Err(failure) => return http::failure_response(failure),
+        }
     };
     call_workspace(env, workspace, &caller, req.method(), &path, body).await
 }

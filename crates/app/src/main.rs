@@ -440,15 +440,19 @@ impl Shell {
 
     fn sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let api = self.api();
+        Sessions::set(self.session_key, None, cx);
+        // Their images shouldn't stay behind for whoever's next, but another
+        // window (in development) may still be signed in and showing them.
+        let last_out = !Sessions::anyone_signed_in(cx);
         // Best effort: the local session is forgotten either way.
         cx.background_executor()
             .spawn(async move {
+                if last_out {
+                    images::clear_cache();
+                }
                 let _ = api.logout();
-                // Their images shouldn't stay behind for whoever's next.
-                images::clear_cache();
             })
             .detach();
-        Sessions::set(self.session_key, None, cx);
         if let Some(log) = &self.log {
             log.set_who("");
         }
@@ -671,6 +675,14 @@ impl Render for Shell {
 impl Shell {
     fn render_sign_in(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let form = match &self.screen {
+            // Retrying while something's wrong, with a way out if it never
+            // comes right, such as a server that's gone.
+            Screen::Loading if self.problem.is_some() => vec![
+                note("Signing you in…".into()),
+                link_button("give-up", "Sign out")
+                    .on_click(cx.listener(|this, _, window, cx| this.sign_out(window, cx)))
+                    .into_any_element(),
+            ],
             Screen::Chat(_) | Screen::Loading => vec![note("Signing you in…".into())],
             Screen::Email => self.email_form(cx),
             Screen::Code => self.code_form(cx),

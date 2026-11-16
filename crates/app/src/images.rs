@@ -229,6 +229,18 @@ fn too_big(name: &str) -> String {
 /// keep every frame.
 pub fn decode(bytes: &[u8], content_type: &str, max: u32) -> Result<Arc<RenderImage>> {
     let failed = |_| "Couldn’t show this image.".to_string();
+    // A big picture takes hundreds of megabytes while it's decoded; one at a
+    // time, so a message of several can't take gigabytes at once.
+    let big = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()
+        .and_then(|reader| reader.into_dimensions().ok())
+        .is_some_and(|(width, height)| u64::from(width) * u64::from(height) > BIG_PIXELS);
+    let _turn = big.then(|| {
+        BIG_DECODE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    });
     let format = ImageFormat::from_mime_type(content_type)
         .or_else(|| image::guess_format(bytes).ok())
         .ok_or("Couldn’t show this image.")?;
@@ -359,6 +371,10 @@ pub fn gpui_format(content_type: &str) -> Option<gpui::ImageFormat> {
     gpui::ImageFormat::from_mime_type(content_type)
 }
 
+/// Pictures bigger than this decode one at a time; see [`decode`].
+const BIG_PIXELS: u64 = 16_000_000;
+static BIG_DECODE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 // --- Keeping fetched images ---
 
 /// Kept images not shown for this long are deleted when the app starts.
@@ -413,7 +429,9 @@ pub fn tidy_cache() {
         let used = meta.modified().unwrap_or(now);
         let unused_for = now.duration_since(used).unwrap_or_default();
         // A partial file an hour old was left by a write that never finished.
-        let abandoned = path.extension().is_some_and(|ext| ext == "partial")
+        let abandoned = path
+            .extension()
+            .is_some_and(|ext| ext.to_string_lossy().starts_with("partial"))
             && unused_for > Duration::from_secs(60 * 60);
         if abandoned || unused_for > CACHE_UNUSED_FOR {
             let _ = std::fs::remove_file(&path);
@@ -431,11 +449,19 @@ pub fn tidy_cache() {
     }
 }
 
-/// Deletes every kept image, as when signing out.
+/// Deletes every kept image, and the copies made for opening in other
+/// apps, as when signing out.
 pub fn clear_cache() {
+    CACHE_CLEARED.fetch_add(1, Ordering::SeqCst);
     if let Some(folder) = cache_folder() {
         let _ = std::fs::remove_dir_all(folder);
     }
+    let _ = std::fs::remove_dir_all(open_folder());
+}
+
+/// Where copies made for opening in other apps go.
+fn open_folder() -> PathBuf {
+    std::env::temp_dir().join("yaklet-open")
 }
 
 /// Forgets a kept copy, as when it turns out not to decode.
@@ -445,17 +471,36 @@ pub fn forget(id: &str) {
     }
 }
 
-/// Keeps an image's bytes for next time. Best effort: a failure only means
-/// fetching it again.
-pub fn keep(id: &str, bytes: &[u8]) {
+/// Counts the times the cache was cleared, so a fetch that started before
+/// signing out doesn't put its image back afterwards.
+static CACHE_CLEARED: AtomicUsize = AtomicUsize::new(0);
+/// Tells apart files being written at once.
+static PARTIALS: AtomicUsize = AtomicUsize::new(0);
+
+/// What to pass [`keep`]: taken before fetching.
+pub fn cache_generation() -> usize {
+    CACHE_CLEARED.load(Ordering::SeqCst)
+}
+
+/// Keeps an image's bytes for next time, unless the cache was cleared since
+/// `generation`. Best effort: a failure only means fetching it again.
+pub fn keep(id: &str, bytes: &[u8], generation: usize) {
+    if cache_generation() != generation {
+        return;
+    }
     let Some(path) = cache_path(id) else {
         return;
     };
     let Some(folder) = path.parent() else {
         return;
     };
-    // Written beside it and renamed, so a half-written file is never read.
-    let partial = path.with_extension("partial");
+    // Written beside it and renamed, so a half-written file is never read;
+    // each under its own name, as two windows may fetch it at once.
+    let partial = path.with_extension(format!(
+        "partial-{}-{}",
+        std::process::id(),
+        PARTIALS.fetch_add(1, Ordering::Relaxed)
+    ));
     let _ = std::fs::create_dir_all(folder)
         .and_then(|_| std::fs::write(&partial, bytes))
         .and_then(|_| std::fs::rename(&partial, &path));
@@ -512,7 +557,7 @@ pub fn copy_for_opening(id: &str, name: &str, content_type: &str) -> Option<Path
     // Checked before it's part of a path.
     cache_path(id)?;
     let bytes = kept_as(id, content_type)?;
-    let folder = std::env::temp_dir().join("yaklet-open").join(id);
+    let folder = open_folder().join(id);
     std::fs::create_dir_all(&folder).ok()?;
     let path = folder.join(file_name(name, content_type)?);
     if !path.exists() {

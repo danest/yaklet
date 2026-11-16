@@ -77,22 +77,27 @@ fn fetchable(url: &str) -> bool {
     match host.parse::<IpAddr>() {
         Ok(IpAddr::V4(ip)) => public_v4(ip),
         Ok(IpAddr::V6(ip)) => {
-            let [first, second, ..] = ip.segments();
+            let s = ip.segments();
             let octets = ip.octets();
             let embedded = Ipv4Addr::new(octets[12], octets[13], octets[14], octets[15]);
-            if let Some(v4) = ip.to_ipv4_mapped() {
-                // ::ffff:127.0.0.1 is 127.0.0.1.
+            if ip.is_loopback() || ip.is_unspecified() {
+                false
+            } else if let Some(v4) = ip.to_ipv4() {
+                // ::ffff:127.0.0.1, and the older ::127.0.0.1, are 127.0.0.1.
                 public_v4(v4)
-            } else if first == 0x64 && second == 0xff9b {
-                // NAT64 reaches the IPv4 address in its last 32 bits.
-                public_v4(embedded)
+            } else if s[0] == 0x64 && s[1] == 0xff9b {
+                // NAT64 reaches the IPv4 address in the last 32 bits. The
+                // local-use prefix, 64:ff9b:1::/48, puts it elsewhere.
+                s[2..6] == [0; 4] && public_v4(embedded)
             } else {
-                !(ip.is_loopback()
-                    || ip.is_unspecified()
-                    || first & 0xfe00 == 0xfc00
-                    || first & 0xffc0 == 0xfe80
-                    || first & 0xff00 == 0xff00
-                    || (first == 0x2001 && second == 0x0db8))
+                !(s[..4] == [0; 4]
+                    || s[0] & 0xfe00 == 0xfc00 // unique local
+                    || s[0] & 0xffc0 == 0xfe80 // link local
+                    || s[0] & 0xffc0 == 0xfec0 // site local, from before
+                    || s[0] & 0xff00 == 0xff00 // multicast
+                    || s[0] == 0x2002 // 6to4, which wraps an IPv4 address
+                    || (s[0] == 0x2001 && s[1] == 0) // Teredo, likewise
+                    || (s[0] == 0x2001 && s[1] == 0x0db8)) // documentation
             }
         }
         Err(_) => {
@@ -578,6 +583,8 @@ mod tests {
             "https://blog.rust-lang.org/2026/11/12/Rust-1.100.0/"
         ));
         assert!(fetchable("http://93.184.216.34/"));
+        assert!(fetchable("http://[2606:4700:4700::1111]/"));
+        assert!(fetchable("http://[64:ff9b::5db8:d822]/"));
         for private in [
             "http://localhost:8787/",
             "http://127.0.0.1/",
@@ -596,6 +603,12 @@ mod tests {
             "http://0.0.0.0/",
             "http://198.18.0.1/",
             "http://[ff02::1]/",
+            "http://[::127.0.0.1]/",
+            "http://[::ffff:0:7f00:1]/",
+            "http://[2002:7f00:1::]/",
+            "http://[fec0::1]/",
+            "http://[64:ff9b:1::a00:1]/",
+            "http://[2001:0:4136:e378::1]/",
         ] {
             assert!(!fetchable(private), "{private}");
         }

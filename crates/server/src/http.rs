@@ -34,9 +34,20 @@ pub struct Count {
 /// stops a huge one being read into an object's memory.
 const MAX_BODY_BYTES: usize = 64 * 1024;
 
-/// Reads a JSON body of at most [`MAX_BODY_BYTES`], stopping as soon as
-/// it's bigger, with or without a Content-Length.
+/// Reads a JSON body of at most [`MAX_BODY_BYTES`]; see [`read_body`].
 pub async fn body<T: serde::de::DeserializeOwned>(req: &mut Request) -> Api<T> {
+    let bytes = read_body(req).await?;
+    serde_json::from_slice(&bytes).map_err(|_| {
+        Failure(
+            400,
+            "The request body is not the expected JSON.".to_string(),
+        )
+    })
+}
+
+/// Reads a body of at most [`MAX_BODY_BYTES`], stopping as soon as it's
+/// bigger, with or without a Content-Length. Empty when there's none.
+pub async fn read_body(req: &mut Request) -> Api<Vec<u8>> {
     use futures_util::StreamExt;
     let too_big = || fail(413, "That request is too big.");
     let declared = req
@@ -55,12 +66,7 @@ pub async fn body<T: serde::de::DeserializeOwned>(req: &mut Request) -> Api<T> {
             }
         }
     }
-    serde_json::from_slice(&bytes).map_err(|_| {
-        Failure(
-            400,
-            "The request body is not the expected JSON.".to_string(),
-        )
-    })
+    Ok(bytes)
 }
 
 pub fn json<T: serde::Serialize>(value: &T) -> Api<Response> {

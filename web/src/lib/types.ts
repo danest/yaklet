@@ -29,6 +29,8 @@ export interface Invite {
   workspace_id: string;
   workspace_name: string;
   invited_by: string;
+  /** Only when it was just made: whether it was emailed. */
+  emailed?: boolean;
 }
 
 export interface Member {

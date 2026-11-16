@@ -127,46 +127,46 @@ pub fn is_reaction(text: &str) -> bool {
     if text.is_empty() || text.len() > 32 {
         return false;
     }
-    let keycap = text.contains('\u{20E3}');
-    let mut emoji = false;
+    // A keycap is one digit, # or * with the keycap mark, as in 1️⃣.
+    if text.contains('\u{20E3}') {
+        let mut chars = text.chars();
+        let base = chars.next();
+        let rest = chars.as_str();
+        return base.is_some_and(|c| c.is_ascii_digit() || c == '#' || c == '*')
+            && (rest == "\u{20E3}" || rest == "\u{FE0F}\u{20E3}");
+    }
+    // Tag letters belong only after a black flag, as in 🏴󠁧󠁢󠁳󠁣󠁴󠁿 (Scotland).
+    let tagged_flag = text.starts_with('\u{1F3F4}');
+    let mut pictures = 0;
     for c in text.chars() {
         let code = c as u32;
-        if c.is_whitespace() || c.is_control() || is_invisible(c) {
-            return false;
-        }
-        if c.is_ascii_alphanumeric() || c == '#' || c == '*' {
-            // Only as the base of a keycap.
-            if !(keycap && (c.is_ascii_digit() || c == '#' || c == '*')) {
-                return false;
-            }
-            continue;
-        }
-        let picture = code >= 0x1F000
-            || (0x2190..=0x2BFF).contains(&code)
-            || matches!(
-                code,
-                0x00A9
-                    | 0x00AE
-                    | 0x203C
-                    | 0x2049
-                    | 0x2122
-                    | 0x2139
-                    | 0x24C2
-                    | 0x3030
-                    | 0x303D
-                    | 0x3297
-                    | 0x3299
-            )
-            || code == 0xFE0F
-            || code == 0x20E3;
-        if picture {
-            emoji = true;
-        } else if c.is_alphanumeric() {
-            // A letter or digit that isn't part of an emoji: words.
+        if is_pictograph(code) {
+            pictures += 1;
+        } else if !(matches!(code, 0xFE0F | 0x200D)
+            || (tagged_flag && (0xE0020..=0xE007F).contains(&code)))
+        {
+            // Anything else isn't part of an emoji: letters, punctuation,
+            // invisible characters.
             return false;
         }
     }
-    emoji
+    pictures > 0
+}
+
+/// Whether a character is an emoji's picture, rather than a mark that joins
+/// pictures (U+200D), asks for the emoji style (U+FE0F), or tags a flag.
+/// The emoji blocks from U+1F000, which include skin tones and the letters
+/// of flags, and the older symbols that are emoji.
+fn is_pictograph(code: u32) -> bool {
+    matches!(code,
+        0x1F000..=0x1FAFF
+        | 0x00A9 | 0x00AE | 0x203C | 0x2049 | 0x2122 | 0x2139
+        | 0x2194..=0x2199 | 0x21A9..=0x21AA
+        | 0x231A..=0x231B | 0x2328 | 0x23CF | 0x23E9..=0x23F3 | 0x23F8..=0x23FA
+        | 0x24C2 | 0x25AA..=0x25AB | 0x25B6 | 0x25C0 | 0x25FB..=0x25FE
+        | 0x2600..=0x27BF
+        | 0x2934..=0x2935 | 0x2B05..=0x2B07 | 0x2B1B..=0x2B1C | 0x2B50 | 0x2B55
+        | 0x3030 | 0x303D | 0x3297 | 0x3299)
 }
 
 /// What a link in a message points to, as the server found it. A link
@@ -621,6 +621,56 @@ mod tests {
                     assert!(text.get(range.clone()).is_some(), "{text:?} {range:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn reactions_are_emoji_and_nothing_else() {
+        for emoji in [
+            "👍",
+            "👍🏽",
+            "❤️",
+            "❤",
+            "🏳️‍🌈",
+            "👨‍👩‍👧",
+            "🫠",
+            "⭐",
+            "▶️",
+            "⏱️",
+            "⌨️",
+            "↩️",
+            "⤴️",
+            "◻️",
+            "⚫",
+            "🀄",
+            "🅿️",
+            "🈁",
+            "1⃣",
+            "*️⃣",
+            "🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}",
+        ] {
+            assert!(is_reaction(emoji), "{emoji}");
+        }
+        for not in [
+            "\u{FE0F}",
+            "\u{200D}",
+            "\u{E0041}",
+            "👍\u{E0041}",
+            "\u{E0100}",
+            "\u{F0000}",
+            "𠀀",
+            "\u{2800}",
+            "ⓗⓘ",
+            "1234\u{20E3}",
+            "1\u{20E3}\u{20E3}",
+            "!!👍",
+            "€",
+            "•",
+            "°",
+            "∑",
+            "👍\u{FE0E}",
+        ] {
+            assert!(!is_reaction(not), "{not:?}");
         }
     }
 

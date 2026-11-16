@@ -13,7 +13,7 @@ use yaklet_protocol::api::{
     ApiError, CreateInvite, CreateWorkspace, DEV_PEOPLE, DevSignIn, Invite, Me, Member,
     RequestCode, Role, ServerInfo, Session, UpdateMe, User, VerifyCode, Workspace,
 };
-use yaklet_protocol::{MAX_NAME_CHARS, Person, visible};
+use yaklet_protocol::{MAX_NAME_CHARS, Person, is_invisible, visible};
 
 use crate::http::*;
 use crate::mail;
@@ -67,6 +67,7 @@ const SCHEMA: &str = "
         window_start_ms INTEGER NOT NULL,
         count INTEGER NOT NULL
     );
+    CREATE INDEX IF NOT EXISTS limits_by_window ON limits (window_start_ms);
     CREATE TABLE IF NOT EXISTS sessions (
         token_hash TEXT PRIMARY KEY,
         user_id TEXT NOT NULL REFERENCES users(id),
@@ -150,14 +151,20 @@ struct CountRow {
 }
 
 /// Who's asking, for limits per client: the address Cloudflare saw the
-/// request come from. The web app passes on its visitors' addresses. `None`
-/// when there's none, as in local development.
+/// request come from, which nobody can set themselves. The web app passes
+/// on its visitors' addresses. One computer can have a whole /64 of IPv6
+/// addresses, so those count as one. Local development has one too
+/// (127.0.0.1 or ::1), shared by the desktop and web apps.
 fn client_of(req: &Request) -> Option<String> {
-    req.headers()
-        .get("CF-Connecting-IP")
-        .ok()
-        .flatten()
-        .filter(|ip| !ip.is_empty())
+    let header = req.headers().get("CF-Connecting-IP").ok().flatten()?;
+    match header.trim().parse::<std::net::IpAddr>().ok()? {
+        std::net::IpAddr::V6(ip) if ip.to_ipv4_mapped().is_none() => {
+            let s = ip.segments();
+            Some(format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3]))
+        }
+        std::net::IpAddr::V6(ip) => ip.to_ipv4_mapped().map(|v4| v4.to_string()),
+        std::net::IpAddr::V4(ip) => Some(ip.to_string()),
+    }
 }
 
 /// The query string of the development inbox's pages.
@@ -222,6 +229,7 @@ struct RoleRow {
 
 #[durable_object]
 pub struct Directory {
+    state: State,
     sql: SqlStorage,
     env: Env,
 }
@@ -230,7 +238,7 @@ impl DurableObject for Directory {
     fn new(state: State, env: Env) -> Self {
         let sql = state.storage().sql();
         sql.exec(SCHEMA, None).expect("create directory tables");
-        Self { sql, env }
+        Self { state, sql, env }
     }
 
     async fn fetch(&self, req: Request) -> Result<Response> {
@@ -322,7 +330,7 @@ impl Directory {
 
         if let Some(client) = client_of(req)
             && !self.allow(
-                &format!("code:{client}"),
+                &format!("code-from:{client}"),
                 CODES_PER_CLIENT_PER_HOUR,
                 HOUR_MS,
             )?
@@ -332,18 +340,26 @@ impl Directory {
                 "Too many codes asked for from here. Try again in an hour.",
             );
         }
-        // Answer the same way whether or not the address may sign in, and
-        // whether or not a code was just sent, so the endpoint can't be used
-        // to find out who has an account.
+        // These two count every address the same way, whether or not it may
+        // sign in, so their answers don't tell anyone who has an account.
+        // Asking again within a minute is quietly ignored, so a double
+        // click doesn't spoil the code on its way.
+        if !self.allow(&format!("code-wait:{email}"), 1, CODE_RESEND_MS)? {
+            return no_content();
+        }
+        // A day's codes to one address, against guessing and mail floods.
+        // Anyone can use them up, so say so rather than seeming to send.
+        if !self.allow(
+            &format!("code-to:{email}"),
+            CODES_PER_ADDRESS_PER_DAY,
+            DAY_MS,
+        )? {
+            return fail(
+                429,
+                "Too many codes have been sent to that address today. Try again tomorrow.",
+            );
+        }
         if !self.may_sign_in(&email)? {
-            return no_content();
-        }
-        if let Some(code) = self.code_for(&email)?
-            && now - code.sent_at_ms < CODE_RESEND_MS
-        {
-            return no_content();
-        }
-        if !self.allow(&format!("code:{email}"), CODES_PER_ADDRESS_PER_DAY, DAY_MS)? {
             return no_content();
         }
 
@@ -360,7 +376,7 @@ impl Directory {
 
         let site = self.site_name(req);
         let message = mail::sign_in_code(&email, &code, site.as_deref());
-        if let Err(error) = self.deliver(&message, req).await {
+        if let Err(error) = self.deliver(&message, req) {
             console_error!("sending sign-in code failed: {error}");
             self.sql.exec(
                 "DELETE FROM login_codes WHERE email = ?",
@@ -394,7 +410,7 @@ impl Directory {
         let client = client_of(req);
         if let Some(client) = &client
             && self.over(
-                &format!("wrong-code:{client}"),
+                &format!("wrong-code-from:{client}"),
                 WRONG_CODES_PER_CLIENT_PER_HOUR,
                 HOUR_MS,
             )?
@@ -405,7 +421,7 @@ impl Directory {
         let missed = || -> Api<Response> {
             if let Some(client) = &client {
                 self.allow(
-                    &format!("wrong-code:{client}"),
+                    &format!("wrong-code-from:{client}"),
                     WRONG_CODES_PER_CLIENT_PER_HOUR,
                     HOUR_MS,
                 )?;
@@ -437,10 +453,7 @@ impl Directory {
             Some(user) => user,
             None => {
                 // New accounts start out named after the mailbox; PATCH /me changes it.
-                let name: String = email
-                    .split('@')
-                    .next()
-                    .unwrap_or_default()
+                let name: String = visible(email.split('@').next().unwrap_or_default())
                     .chars()
                     .take(MAX_NAME_CHARS)
                     .collect();
@@ -639,7 +652,7 @@ impl Directory {
         let email = clean_email(&body.email)?;
         let too_many = "That's a lot of invitations. Try again later.";
         if !self.allow(
-            &format!("invite:{}", inviter.id),
+            &format!("invite-by:{}", inviter.id),
             INVITES_PER_PERSON_PER_DAY,
             DAY_MS,
         )? {
@@ -647,7 +660,7 @@ impl Directory {
         }
         if let Some(client) = client_of(req)
             && !self.allow(
-                &format!("invite:{client}"),
+                &format!("invite-from:{client}"),
                 INVITES_PER_CLIENT_PER_HOUR,
                 HOUR_MS,
             )?
@@ -675,7 +688,7 @@ impl Directory {
                 now_ms().into(),
             ],
         )?;
-        let invite: Invite = self
+        let mut invite: Invite = self
             .sql
             .exec(
                 &format!("{INVITE_COLUMNS} WHERE i.workspace_id = ? AND i.email = ?"),
@@ -704,22 +717,28 @@ impl Directory {
         );
         // Inviting the same address again within the hour, or an address
         // that's had several invitations today, records the invitation
-        // without emailing it again. Either way it stands, and the invitee
-        // sees it as soon as they sign in, as they do if the email fails.
-        let emailed_lately =
-            !self.allow(&format!("invite-email:{workspace}:{email}"), 1, HOUR_MS)?;
-        if emailed_lately
+        // without emailing it again, and says so. Either way it stands, and
+        // the invitee sees it as soon as they sign in.
+        let emailed_lately = !self.allow(
+            &format!("invite-email-workspace:{workspace}:{email}"),
+            1,
+            HOUR_MS,
+        )?;
+        let quiet = emailed_lately
             || !self.allow(
-                &format!("invite-email:{email}"),
+                &format!("invite-email-to:{email}"),
                 INVITE_EMAILS_PER_ADDRESS_PER_DAY,
                 DAY_MS,
-            )?
-        {
-            return json(&invite);
-        }
-        if let Err(error) = self.deliver(&message, req).await {
-            console_error!("sending invite email failed: {error}");
-        }
+            )?;
+        let emailed = !quiet
+            && match self.deliver(&message, req) {
+                Ok(sent) => sent,
+                Err(error) => {
+                    console_error!("sending invite email failed: {error}");
+                    false
+                }
+            };
+        invite.emailed = Some(emailed);
         json(&invite)
     }
 
@@ -1041,7 +1060,11 @@ impl Directory {
     /// Sends an email: through Cloudflare Email Service when `EMAIL_FROM`
     /// is set, into the inbox at `/dev/mail` on a development server, and
     /// otherwise only to the log, for a server that has no email yet.
-    async fn deliver(&self, email: &mail::Email, req: &Request) -> Result<()> {
+    /// Sends `email`: to the development inbox, or through Email Service.
+    /// `Ok(false)` when there's nowhere to send it, so it's only logged.
+    /// A real send finishes after the request is answered, so how long it
+    /// takes doesn't tell anyone whether an address has an account.
+    fn deliver(&self, email: &mail::Email, req: &Request) -> Result<bool> {
         if self.dev(req) {
             let id: IdRow = self
                 .sql
@@ -1068,7 +1091,7 @@ impl Directory {
                 email.to,
                 id.id
             );
-            return Ok(());
+            return Ok(true);
         }
         let Ok(from) = self.env.var("EMAIL_FROM") else {
             console_log!(
@@ -1077,7 +1100,7 @@ impl Directory {
                 email.subject,
                 email.text
             );
-            return Ok(());
+            return Ok(false);
         };
         let from = from.to_string();
         let message = SendEmailBuilder::new(&from, &email.to, &email.subject);
@@ -1085,11 +1108,14 @@ impl Directory {
         message.set_from_with_email_address(&EmailAddress::new("yaklet", &from));
         message.set_text(&email.text);
         message.set_html(&email.html);
-        self.env
-            .send_email("EMAIL")?
-            .send_with_builder(&message)
-            .await?;
-        Ok(())
+        let sender = self.env.send_email("EMAIL")?;
+        let to = email.to.clone();
+        self.state.wait_until(async move {
+            if let Err(error) = sender.send_with_builder(&message).await {
+                console_error!("sending email to {to} failed: {error:?}");
+            }
+        });
+        Ok(true)
     }
 
     /// Where the web app is, for links in emails: `APP_URL`, or the local
@@ -1215,6 +1241,7 @@ fn clean_email(email: &str) -> Api<String> {
     let email = email.trim().to_lowercase();
     let valid = email.len() <= 254
         && !email.contains(char::is_whitespace)
+        && !email.chars().any(|c| c.is_control() || is_invisible(c))
         && matches!(email.split_once('@'), Some((local, domain))
             if !local.is_empty() && domain.contains('.') && !domain.contains('@'));
     if valid {

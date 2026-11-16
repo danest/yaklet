@@ -10,7 +10,7 @@
 //! `images.rs`). And it previews the links in messages (see `previews.rs`),
 //! keeping each preview's picture in R2 the same way.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use serde::Deserialize;
@@ -42,6 +42,11 @@ const UNSENT_KEPT_MS: i64 = 24 * 60 * 60 * 1000;
 /// Images one person can add without sending in that day. Removing an image
 /// from the box doesn't tell the server, so this is generous.
 const MAX_UNSENT_IMAGES: i64 = 200;
+/// How soon the alarm tries again when deleting bytes from R2 failed.
+const RETRY_MS: i64 = 5 * 60 * 1000;
+/// How long a signed-out session is remembered, to refuse a socket that
+/// was on its way in as it ended.
+const ENDED_KEPT_MS: i64 = 10 * 60 * 1000;
 
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS people (
@@ -115,6 +120,10 @@ const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS about (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
+    );
+    -- Images deleted whose bytes are still to delete from R2.
+    CREATE TABLE IF NOT EXISTS doomed_images (
+        id TEXT PRIMARY KEY
     );
 ";
 
@@ -294,6 +303,8 @@ pub struct Workspace {
     /// Messages whose links are being previewed right now. Each holds a
     /// picture in memory while copying it, so only a few go at once.
     previewing: Cell<usize>,
+    /// Sessions signed out lately, and when.
+    ended_sessions: RefCell<HashMap<String, i64>>,
     /// Log every socket message, on a development server.
     trace: bool,
 }
@@ -310,8 +321,9 @@ impl DurableObject for Workspace {
                 )
                 .and_then(|cursor| cursor.one::<Count>())
                 .is_ok_and(|row| row.n > 0);
-            if !present {
-                sql.exec(change, None).expect("update workspace tables");
+            if !present && let Err(error) = sql.exec(change, None) {
+                // Most likely there already, if the check above couldn't see.
+                console_error!("updating {table}.{column}: {error}");
             }
         }
         sql.exec(
@@ -325,6 +337,7 @@ impl DurableObject for Workspace {
             trace: dev_tools(&env),
             env,
             previewing: Cell::new(0),
+            ended_sessions: RefCell::default(),
         };
         if workspace.ensure_general().is_err() {
             console_error!("could not create #general");
@@ -403,6 +416,13 @@ impl DurableObject for Workspace {
             Ok(()) => {}
             Err(Failure(500, _)) => {
                 console_error!("handling a message from {} failed", sender.user_id);
+                let _ = ws.send_with_str(
+                    ServerMsg::Error {
+                        client_id: about,
+                        message: "Something went wrong on the server. Try again.".to_string(),
+                    }
+                    .to_json(),
+                );
             }
             // Refused: say why, so the app can put a message back in its box.
             Err(Failure(_, message)) => {
@@ -448,6 +468,12 @@ impl Workspace {
             // Someone signed out: close that session's sockets.
             ["internal", "close-session"] => {
                 let ended: EndedSession = body(&mut req).await?;
+                {
+                    let now = now_ms();
+                    let mut sessions = self.ended_sessions.borrow_mut();
+                    sessions.retain(|_, at| now - *at < ENDED_KEPT_MS);
+                    sessions.insert(ended.session.clone(), now);
+                }
                 let sockets = self
                     .state
                     .get_websockets_with_tag(&format!("session:{}", ended.session));
@@ -490,7 +516,9 @@ impl Workspace {
             (Method::Post, ["images"]) => {
                 let new: NewImage = body(&mut req).await?;
                 let image = self.add_image(&caller, new)?;
-                self.forget_unsent_later().await?;
+                if let Err(Failure(_, error)) = self.forget_unsent_later().await {
+                    console_error!("setting the alarm for unsent images: {error}");
+                }
                 json(&image)
             }
             // The Worker, before it hands out an image's bytes.
@@ -502,6 +530,14 @@ impl Workspace {
     fn open_socket(&self, req: &Request, caller: Identity) -> Api<Response> {
         if req.headers().get("Upgrade")?.as_deref() != Some("websocket") {
             return fail(426, "expected a WebSocket upgrade");
+        }
+        // Checked by the directory just before it was signed out.
+        if caller
+            .session
+            .as_ref()
+            .is_some_and(|session| self.ended_sessions.borrow().contains_key(session))
+        {
+            return fail(401, "Your session has ended. Sign in again.");
         }
         let pair = WebSocketPair::new()?;
         // Hibernation API: the object can be evicted from memory between
@@ -798,7 +834,7 @@ impl Workspace {
             )?;
         }
         message.images = images;
-        self.send_to_channel(&channel, &ServerMsg::Message(message.clone()).to_json());
+        self.send_message(&channel, &message);
         Ok(Some((channel, message)))
     }
 
@@ -892,7 +928,11 @@ impl Workspace {
             _ => false,
         };
         self.attach_extras(&channel.id, &mut messages)?;
-
+        for message in &mut messages {
+            if message.author_id != user_id {
+                message.client_id = None;
+            }
+        }
         ws.send_with_str(
             ServerMsg::History {
                 channel_id: channel.id,
@@ -988,7 +1028,7 @@ impl Workspace {
         on: bool,
     ) -> Api<()> {
         let channel = self.visible_channel(channel_id, user_id)?;
-        if !is_reaction(emoji) {
+        if on && !is_reaction(emoji) {
             return fail(400, "A reaction is one emoji.");
         }
         let exists = self.count(
@@ -1067,35 +1107,49 @@ impl Workspace {
         Ok(())
     }
 
-    /// Deletes images added a day ago or more and never sent, then sets the
-    /// alarm again for the next one to go.
+    /// Deletes images added a day ago or more and never sent, bytes and
+    /// all, then sets the alarm for the next to go. If deleting the bytes
+    /// fails, the alarm comes back to try again.
     async fn forget_unsent(&self) -> Api<()> {
         let cutoff = now_ms() - UNSENT_KEPT_MS;
-        let old: Vec<IdRow> = self
-            .sql
-            .exec(
-                "SELECT id FROM images WHERE message_id IS NULL AND uploaded_at_ms <= ?",
-                vec![cutoff.into()],
-            )?
-            .to_array()?;
-        // The rows go first, in the same step as reading them, so none can be
-        // sent while their bytes are being deleted.
+        // One step, with nothing else running between: the rows go, so none
+        // can be sent, and their ids wait in doomed_images until their bytes
+        // are gone too.
+        self.sql.exec(
+            "INSERT OR IGNORE INTO doomed_images (id)
+             SELECT id FROM images WHERE message_id IS NULL AND uploaded_at_ms <= ?",
+            vec![cutoff.into()],
+        )?;
         self.sql.exec(
             "DELETE FROM images WHERE message_id IS NULL AND uploaded_at_ms <= ?",
             vec![cutoff.into()],
         )?;
-        let name = self
+        let doomed: Vec<IdRow> = self
             .sql
-            .exec("SELECT value FROM about WHERE key = 'name'", None)?
-            .to_array::<ValueRow>()?
-            .pop()
-            .map(|row| row.value);
-        if let Some(name) = name {
-            let bucket = self.env.bucket("FILES")?;
-            for image in &old {
-                bucket.delete(format!("{name}/{}", image.id)).await?;
+            .exec("SELECT id FROM doomed_images LIMIT 1000", None)?
+            .to_array()?;
+        let storage = self.state.storage();
+        if !doomed.is_empty() {
+            storage.set_alarm(RETRY_MS).await?;
+            let Some(name) = self.workspace_name()? else {
+                return fail(500, "the workspace's name isn't known yet");
+            };
+            let keys: Vec<String> = doomed
+                .iter()
+                .map(|image| format!("{name}/{}", image.id))
+                .collect();
+            self.env.bucket("FILES")?.delete_multiple(keys).await?;
+            for image in &doomed {
+                self.sql.exec(
+                    "DELETE FROM doomed_images WHERE id = ?",
+                    vec![image.id.clone().into()],
+                )?;
+            }
+            if self.trace {
+                console_log!("deleted {} unsent image(s)", doomed.len());
             }
         }
+        let more = self.count("SELECT COUNT(*) AS n FROM doomed_images", vec![])? > 0;
         let next = self
             .sql
             .exec(
@@ -1105,14 +1159,29 @@ impl Workspace {
             .to_array::<MaybeCount>()?
             .pop()
             .and_then(|row| row.n);
-        if let Some(oldest) = next {
+        if more {
+            storage.set_alarm(60_000).await?;
+        } else if let Some(oldest) = next {
             let due = (oldest + UNSENT_KEPT_MS - now_ms()).max(60_000);
-            self.state.storage().set_alarm(due).await?;
-        }
-        if self.trace && !old.is_empty() {
-            console_log!("deleted {} unsent image(s)", old.len());
+            storage.set_alarm(due).await?;
+        } else if !doomed.is_empty() {
+            storage.delete_alarm().await?;
         }
         Ok(())
+    }
+
+    /// The workspace's name, which its images' keys start with. An alarm
+    /// isn't told it, so it's kept in `about` as well.
+    fn workspace_name(&self) -> Api<Option<String>> {
+        if let Some(name) = self.state.id().name() {
+            return Ok(Some(name));
+        }
+        Ok(self
+            .sql
+            .exec("SELECT value FROM about WHERE key = 'name'", None)?
+            .to_array::<ValueRow>()?
+            .pop()
+            .map(|row| row.value))
     }
 
     fn add_image(&self, caller: &Identity, new: NewImage) -> Api<ImageInfo> {
@@ -1247,14 +1316,25 @@ impl Workspace {
                 .pop();
             match row {
                 Some(row) => images.push(row.into()),
+                None if self.count(
+                    "SELECT COUNT(*) AS n FROM images WHERE id = ?",
+                    vec![id.as_str().into()],
+                )? == 0 =>
+                {
+                    return fail(
+                        400,
+                        "An image was added over a day ago and is gone. Remove it and add it again.",
+                    );
+                }
                 None => return fail(400, "That image can’t be sent here."),
             }
         }
         Ok(images)
     }
 
-    /// Sends `frame` to every open socket of everyone who can see `channel`.
-    fn send_to_channel(&self, channel: &Channel, frame: &str) {
+    /// The open sockets of everyone who can see `channel`, with who each
+    /// is; see [`Self::live`].
+    fn channel_sockets(&self, channel: &Channel) -> Vec<(WebSocket, Option<Identity>)> {
         let sockets = match channel.kind {
             ChannelKind::Public => self.state.get_websockets(),
             ChannelKind::Private | ChannelKind::Direct => channel
@@ -1263,17 +1343,67 @@ impl Workspace {
                 .flat_map(|user_id| self.state.get_websockets_with_tag(user_id))
                 .collect(),
         };
+        self.live(sockets)
+    }
+
+    /// `sockets` with who each is, closing and leaving out those whose
+    /// session has run out, which an idle app wouldn't otherwise notice.
+    fn live(&self, sockets: Vec<WebSocket>) -> Vec<(WebSocket, Option<Identity>)> {
+        let now = now_ms();
+        sockets
+            .into_iter()
+            .filter_map(|socket| {
+                let identity = socket.deserialize_attachment::<Identity>().ok().flatten();
+                let expired = identity
+                    .as_ref()
+                    .and_then(|identity| identity.expires_at_ms)
+                    .is_some_and(|expires| expires <= now);
+                if expired {
+                    let _ = socket.close(Some(4001), Some("session ended"));
+                    return None;
+                }
+                Some((socket, identity))
+            })
+            .collect()
+    }
+
+    /// Sends `frame` to every open socket of everyone who can see `channel`.
+    fn send_to_channel(&self, channel: &Channel, frame: &str) {
+        let sockets = self.channel_sockets(channel);
         if self.trace {
-            let names: Vec<String> = sockets
+            let names: Vec<&str> = sockets
                 .iter()
-                .filter_map(|socket| socket.deserialize_attachment::<Identity>().ok().flatten())
-                .map(|identity| identity.name)
+                .filter_map(|(_, identity)| identity.as_ref().map(|i| i.name.as_str()))
                 .collect();
             console_log!("socket ⇣ to [{}]: {frame}", names.join(", "));
         }
-        for socket in sockets {
+        for (socket, _) in sockets {
             // A socket that is mid-close fails to send; the others still should.
             let _ = socket.send_with_str(frame);
+        }
+    }
+
+    /// Sends a new message to everyone who can see its channel. Only the
+    /// sender's own sockets get its `client_id`: to anyone else it would
+    /// show how many messages they've sent elsewhere.
+    fn send_message(&self, channel: &Channel, message: &Message) {
+        let mine = ServerMsg::Message(message.clone()).to_json();
+        let theirs = ServerMsg::Message(Message {
+            client_id: None,
+            ..message.clone()
+        })
+        .to_json();
+        let sockets = self.channel_sockets(channel);
+        if self.trace {
+            let names: Vec<&str> = sockets
+                .iter()
+                .filter_map(|(_, identity)| identity.as_ref().map(|i| i.name.as_str()))
+                .collect();
+            console_log!("socket ⇣ to [{}]: {mine}", names.join(", "));
+        }
+        for (socket, identity) in sockets {
+            let sender = identity.is_some_and(|identity| identity.user_id == message.author_id);
+            let _ = socket.send_with_str(if sender { &mine } else { &theirs });
         }
     }
 
@@ -1291,7 +1421,7 @@ impl Workspace {
             vec![person.user_id.clone().into(), person.name.clone().into()],
         )?;
         let frame = ServerMsg::Person(person.clone()).to_json();
-        for socket in self.state.get_websockets() {
+        for (socket, _) in self.live(self.state.get_websockets()) {
             let _ = socket.send_with_str(&frame);
         }
         Ok(())

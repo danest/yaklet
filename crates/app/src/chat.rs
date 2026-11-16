@@ -259,6 +259,10 @@ pub struct Chat {
     invite_input: Entity<TextInput>,
     /// Loaded when the invite pane opens.
     roster: Option<Roster>,
+    /// Counts loads of the roster, so only the newest one is shown.
+    roster_loads: u64,
+    /// Of those just invited, any who weren't emailed.
+    not_emailed: Vec<String>,
     /// Addresses just invited, to say so.
     invited: Vec<String>,
     outgoing: async_channel::Sender<ClientMsg>,
@@ -432,6 +436,8 @@ impl Chat {
             dev_inbox,
             invite_input,
             roster: None,
+            roster_loads: 0,
+            not_emailed: Vec::new(),
             invited: Vec::new(),
             outgoing: connection.outgoing,
             connected: false,
@@ -493,7 +499,9 @@ impl Chat {
             }
             NetEvent::Disconnected => {
                 self.connected = false;
-                for sent in std::mem::take(&mut self.unconfirmed) {
+                // Each goes ahead of what's in the box, so newest first leaves
+                // them in the order they were sent.
+                for sent in std::mem::take(&mut self.unconfirmed).into_iter().rev() {
                     self.put_back(
                         sent,
                         "Your message didn’t send: the connection dropped. It’s back in the box.",
@@ -563,9 +571,9 @@ impl Chat {
                     } else {
                         // Gone while offline: open another, taking focus
                         // only if nothing else has it.
-                        let focus = self.pane == Pane::Messages
-                            && self.preview.is_none()
-                            && self.picker.is_none();
+                        // The picker closes with it, so the box takes the
+                        // focus the picker had.
+                        let focus = self.pane == Pane::Messages && self.preview.is_none();
                         self.open_channel(target, focus, window, cx);
                     }
                 }
@@ -621,8 +629,11 @@ impl Chat {
                 if !showing && !mine {
                     self.unread.insert(message.channel_id.clone());
                 }
-                if let Some(client_id) = &message.client_id {
-                    self.confirm(client_id, window);
+                match &message.client_id {
+                    Some(client_id) => self.confirm(client_id, window),
+                    // A server from before ids were echoed.
+                    None if mine => self.confirm_by_text(&message, window),
+                    None => {}
                 }
                 if let Some(stored) = self.messages.get_mut(&message.channel_id)
                     // Sent again after a reconnect, and already shown.
@@ -787,13 +798,25 @@ impl Chat {
         let body = self
             .composer
             .update(cx, |input, cx| input.take_text(window, cx));
+        // Sending a message put back in the box, unchanged, reuses its id:
+        // if it arrived after all, the server sends back the one it has
+        // instead of posting it twice.
+        let resent = self
+            .put_back
+            .iter()
+            .position(|put| {
+                put.channel_id == channel_id && !put.body.is_empty() && put.body == body
+            })
+            .map(|ix| self.put_back.remove(ix).client_id);
+        let client_id = resent.unwrap_or_else(|| {
+            self.sends += 1;
+            format!(
+                "{:x}-{:x}",
+                Local::now().timestamp_nanos_opt().unwrap_or_default(),
+                self.sends
+            )
+        });
         // Kept until the server sends it back, in case it never arrives.
-        self.sends += 1;
-        let client_id = format!(
-            "{:x}-{:x}",
-            Local::now().timestamp_nanos_opt().unwrap_or_default(),
-            self.sends
-        );
         self.unconfirmed.push(Unconfirmed {
             client_id: client_id.clone(),
             channel_id: channel_id.clone(),
@@ -849,6 +872,8 @@ impl Chat {
         let waiting = self.attachments.entry(channel_id.clone()).or_default();
         attachments.append(waiting);
         *waiting = attachments;
+        // The box now holds something to look over before it goes.
+        self.send_when_uploaded.remove(&channel_id);
         self.put_back.push(PutBack {
             client_id,
             channel_id,
@@ -875,6 +900,17 @@ impl Chat {
         }
     }
 
+    /// A message of ours arrived from a server that doesn't echo ids: the
+    /// oldest unconfirmed one in its channel with its text is it.
+    fn confirm_by_text(&mut self, message: &Message, window: &mut Window) {
+        let found = self.unconfirmed.iter().find(|sent| {
+            sent.channel_id == message.channel_id && sent.body.trim() == message.body.trim()
+        });
+        if let Some(client_id) = found.map(|sent| sent.client_id.clone()) {
+            self.confirm(&client_id, window);
+        }
+    }
+
     /// After reconnecting, a channel's history shows whether messages put
     /// back in its box arrived after all. Those that did come out of the box
     /// again, unless it's been changed since.
@@ -890,41 +926,60 @@ impl Chat {
             .into_iter()
             .partition(|put| put.channel_id == channel_id);
         self.put_back = waiting;
-        for put in settled
-            .into_iter()
-            .filter(|put| arrived.contains(&put.client_id))
-        {
-            let open = self.selected.as_deref() == Some(channel_id);
+        if settled.is_empty() {
+            return;
+        }
+        let open = self.selected.as_deref() == Some(channel_id);
+        let mut left = false;
+        for put in settled {
+            if !arrived.contains(&put.client_id) {
+                left = true;
+                continue;
+            }
             let typed = if open {
                 self.composer.read(cx).text().to_string()
             } else {
                 self.drafts.get(channel_id).cloned().unwrap_or_default()
             };
-            if let Some(rest) = typed.strip_prefix(&put.body) {
-                let rest = rest.strip_prefix('\n').unwrap_or(rest).to_string();
+            // Only where it still stands as it was put back, whole lines of
+            // it; text changed since is left for the person to sort out.
+            if let Some(rest) = without_lines(&typed, &put.body) {
                 if open {
                     self.composer
                         .update(cx, |input, cx| input.set_text(rest, window, cx));
-                    self.problem = None;
+                } else if rest.is_empty() {
+                    self.drafts.remove(channel_id);
                 } else {
-                    self.composer_notes.remove(channel_id);
-                    if rest.is_empty() {
-                        self.drafts.remove(channel_id);
-                    } else {
-                        self.drafts.insert(channel_id.to_string(), rest);
-                    }
+                    self.drafts.insert(channel_id.to_string(), rest);
                 }
             }
             if let Some(attachments) = self.attachments.get_mut(channel_id) {
-                attachments.retain(|attachment| {
-                    !attachment
-                        .uploaded
-                        .as_ref()
-                        .is_some_and(|image| put.image_ids.contains(&image.id))
-                });
+                let (gone, kept): (Vec<Attachment>, Vec<Attachment>) = std::mem::take(attachments)
+                    .into_iter()
+                    .partition(|attachment| {
+                        attachment
+                            .uploaded
+                            .as_ref()
+                            .is_some_and(|image| put.image_ids.contains(&image.id))
+                    });
+                *attachments = kept;
+                for thumbnail in gone
+                    .into_iter()
+                    .filter_map(|attachment| attachment.thumbnail)
+                {
+                    let _ = window.drop_image(thumbnail);
+                }
                 if attachments.is_empty() {
                     self.attachments.remove(channel_id);
                 }
+            }
+        }
+        // Everything put back arrived after all: no need to say it didn't.
+        if !left {
+            if open {
+                self.problem = None;
+            } else {
+                self.composer_notes.remove(channel_id);
             }
         }
         cx.notify();
@@ -1041,6 +1096,7 @@ impl Chat {
                     return;
                 }
             };
+            let generation = images::cache_generation();
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -1048,7 +1104,7 @@ impl Chat {
                         .upload_image(&workspace, &channel_id, &upload, sent)
                         .map_err(|problem| format!("Couldn’t send {}. {problem}", upload.name))?;
                     // So the message shows at once, without fetching it back.
-                    images::keep(&image.id, &upload.bytes);
+                    images::keep(&image.id, &upload.bytes, generation);
                     Ok(image)
                 })
                 .await;
@@ -1077,7 +1133,9 @@ impl Chat {
         match result {
             Ok(image) => attachments[index].uploaded = Some(image),
             Err(problem) => {
-                attachments.remove(index);
+                if let Some(thumbnail) = attachments.remove(index).thumbnail {
+                    let _ = window.drop_image(thumbnail);
+                }
                 if attachments.is_empty() {
                     self.attachments.remove(&channel_id);
                 }
@@ -2089,6 +2147,8 @@ impl Chat {
     /// Fetches who's in the workspace and who's invited. Not through
     /// [`Self::run`], so sending invites needn't wait for it.
     fn load_roster(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.roster_loads += 1;
+        let load = self.roster_loads;
         let (api, workspace) = (self.api.clone(), self.workspace_id.clone());
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
@@ -2098,6 +2158,10 @@ impl Chat {
                 })
                 .await;
             this.update_in(cx, |chat, _, cx| {
+                // Overtaken by a newer load, which knows more.
+                if chat.roster_loads != load {
+                    return;
+                }
                 match result {
                     Ok((members, invites)) => chat.roster = Some(Roster { members, invites }),
                     Err(problem) if chat.pane == Pane::Invite => chat.problem = Some(problem),
@@ -2134,11 +2198,17 @@ impl Chat {
             },
             move |chat, (results, invites), window, cx| {
                 let mut invited = Vec::new();
+                let mut not_emailed = Vec::new();
                 let mut left = Vec::new();
                 let mut problems = Vec::new();
                 for (address, result) in results {
                     match result {
-                        Ok(invite) => invited.push(invite.email),
+                        Ok(invite) => {
+                            if invite.emailed == Some(false) {
+                                not_emailed.push(invite.email.clone());
+                            }
+                            invited.push(invite.email);
+                        }
                         Err(problem) => {
                             problems.push(format!("{address}: {problem}"));
                             left.push(address);
@@ -2146,6 +2216,7 @@ impl Chat {
                     }
                 }
                 chat.invited = invited;
+                chat.not_emailed = not_emailed;
                 chat.problem = (!problems.is_empty()).then(|| problems.join("\n"));
                 // Keep only the addresses that didn't work, to fix and retry,
                 // unless more was typed while they were sent.
@@ -2156,6 +2227,8 @@ impl Chat {
                 if let (Some(roster), Ok(invites)) = (&mut chat.roster, invites) {
                     roster.invites = invites;
                 }
+                // Anything loading from before is out of date now.
+                chat.load_roster(window, cx);
             },
         );
     }
@@ -2168,11 +2241,13 @@ impl Chat {
                 api.revoke_invite(&workspace, &invite_id)?;
                 api.invites(&workspace)
             },
-            |chat, invites, _, _| {
+            |chat, invites, window, cx| {
                 chat.invited.clear();
+                chat.not_emailed.clear();
                 if let Some(roster) = &mut chat.roster {
                     roster.invites = invites;
                 }
+                chat.load_roster(window, cx);
             },
         );
     }
@@ -2184,6 +2259,7 @@ impl Chat {
         if pane == Pane::Invite && self.pane != Pane::Invite {
             window.focus(&self.invite_input.focus_handle(cx), cx);
             self.invited.clear();
+            self.not_emailed.clear();
             self.load_roster(window, cx);
         }
         self.pane = pane;
@@ -2515,7 +2591,16 @@ impl Chat {
                                 .rounded(px(8.))
                                 .bg(rgb(BLUE_WASH))
                                 .text_color(rgb(BLUE_DEEP))
-                                .child(format!("Invited {}.", and_list(&self.invited))),
+                                .child(format!("Invited {}.", and_list(&self.invited)))
+                                .when(!self.not_emailed.is_empty(), |note| {
+                                    let one = self.not_emailed.len() == 1;
+                                    note.child(format!(
+                                        " {} {} emailed this time; they’ll see the \
+                                         invitation when they sign in with that address.",
+                                        and_list(&self.not_emailed),
+                                        if one { "wasn’t" } else { "weren’t" },
+                                    ))
+                                }),
                         )
                     })
                     .children(self.problem_note()),
@@ -3830,6 +3915,7 @@ fn fetch_decoded(
     image: &ImageInfo,
     max: u32,
 ) -> Result<Arc<RenderImage>, String> {
+    let generation = images::cache_generation();
     if let Some(bytes) = images::cached(&image.id) {
         match images::decode(&bytes, &image.content_type, max) {
             Ok(decoded) => return Ok(decoded),
@@ -3838,7 +3924,7 @@ fn fetch_decoded(
     }
     let bytes = api.download_image(workspace, &image.id)?;
     let decoded = images::decode(&bytes, &image.content_type, max)?;
-    images::keep(&image.id, &bytes);
+    images::keep(&image.id, &bytes, generation);
     Ok(decoded)
 }
 
@@ -4049,6 +4135,32 @@ fn addresses_in(typed: &str) -> Vec<String> {
         }
     }
     addresses
+}
+
+/// `text` without `block` where it stands as whole lines: at the start or
+/// after a line break, and at the end or before one, with the line break
+/// that separated it. `None` if it isn't there, or `block` is empty.
+fn without_lines(text: &str, block: &str) -> Option<String> {
+    let first = block.chars().next()?;
+    let mut from = 0;
+    while let Some(found) = text[from..].find(block) {
+        let start = from + found;
+        let end = start + block.len();
+        let starts_line = start == 0 || text[..start].ends_with('\n');
+        let ends_line = end == text.len() || text[end..].starts_with('\n');
+        if starts_line && ends_line {
+            let (cut_start, cut_end) = if end < text.len() {
+                (start, end + 1)
+            } else if start > 0 {
+                (start - 1, end)
+            } else {
+                (start, end)
+            };
+            return Some(format!("{}{}", &text[..cut_start], &text[cut_end..]));
+        }
+        from = start + first.len_utf8();
+    }
+    None
 }
 
 /// "a", "a and b", "a, b and c".
@@ -4296,6 +4408,27 @@ fn day_divider(day: &DateTime<Local>, selected_day: bool) -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn put_back_text_comes_out_only_as_whole_lines() {
+        let out = |text: &str, block: &str| without_lines(text, block);
+        assert_eq!(
+            out("M1\nM2\nM3\ntyped", "M2").as_deref(),
+            Some("M1\nM3\ntyped")
+        );
+        assert_eq!(out("M1\nM2", "M2").as_deref(), Some("M1"));
+        assert_eq!(out("M1", "M1").as_deref(), Some(""));
+        assert_eq!(
+            out("line one\nline two\nmore", "line one\nline two").as_deref(),
+            Some("more")
+        );
+        // Changed since it was put back: left alone.
+        assert_eq!(out("okay thanks", "ok"), None);
+        assert_eq!(out("ok, thanks\nok", "ok").as_deref(), Some("ok, thanks"));
+        // An image-only message has no text to take out.
+        assert_eq!(out("typed", ""), None);
+        assert_eq!(out("été\nété", "été").as_deref(), Some("été"));
+    }
 
     const NOON: i64 = 1_763_035_200_000;
 
