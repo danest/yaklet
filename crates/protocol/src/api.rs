@@ -25,6 +25,7 @@
 //! | `POST /workspaces/{id}/images?…`          | image bytes         | [`ImageInfo`]    |
 //! | `GET /workspaces/{id}/images/{id}`        |                     | image bytes      |
 //! | `POST /dev/sign-in` (development only)    | [`DevSignIn`]       | [`Session`]      |
+//! | `GET /dev/mail` (development only)        |                     | the inbox, HTML  |
 //!
 //! Sharing an image takes two steps. First upload it to the channel it is
 //! for: the body is the image itself, with a `Content-Type` from
@@ -61,6 +62,10 @@ pub struct ServerInfo {
     /// sign in as one of the [`DEV_PEOPLE`] without a code.
     #[serde(default)]
     pub dev: bool,
+    /// On a development server, the page showing every email it would have
+    /// sent, such as sign-in codes and invitations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dev_inbox: Option<String>,
 }
 
 /// The made-up people a development server lets you sign in as. They share
@@ -158,6 +163,11 @@ pub struct Invite {
     pub workspace_name: String,
     /// Display name of the person who sent the invitation.
     pub invited_by: String,
+    /// Only in the answer to making an invitation: whether it was emailed.
+    /// An address invited several times lately isn't emailed again; they
+    /// still see the invitation when they sign in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emailed: Option<bool>,
 }
 
 /// Creates a channel. The person creating it is its first member.

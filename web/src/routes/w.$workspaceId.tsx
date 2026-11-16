@@ -9,6 +9,7 @@ import { useState } from "react";
 import type { FormEvent } from "react";
 import { Avatar } from "#/components/Avatar";
 import { Button, Card, Field, Page, Problem } from "#/components/ui";
+import { SOMETHING_WRONG } from "#/lib/messages";
 import type { Invite } from "#/lib/types";
 import { createInvite, getWorkspace, revokeInvite } from "#/server/yaklet";
 
@@ -100,24 +101,36 @@ function InvitePeople({
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState("");
   const [sentTo, setSentTo] = useState("");
+  const [notEmailed, setNotEmailed] = useState(false);
 
   async function invite(event: FormEvent) {
     event.preventDefault();
     setBusy(true);
     setProblem("");
     setSentTo("");
-    const result = await createInvite({ data: { workspaceId, email } });
-    setBusy(false);
-    if (!result.ok) return setProblem(result.error);
-    setSentTo(result.value.email);
-    setEmail("");
-    await router.invalidate();
+    setNotEmailed(false);
+    try {
+      const result = await createInvite({ data: { workspaceId, email } });
+      if (!result.ok) return setProblem(result.error);
+      setSentTo(result.value.email);
+      setNotEmailed(result.value.emailed === false);
+      setEmail("");
+      await router.invalidate();
+    } catch {
+      setProblem(SOMETHING_WRONG);
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function revoke(inviteId: string) {
-    const result = await revokeInvite({ data: { workspaceId, inviteId } });
-    if (!result.ok) setProblem(result.error);
-    await router.invalidate();
+    try {
+      const result = await revokeInvite({ data: { workspaceId, inviteId } });
+      if (!result.ok) setProblem(result.error);
+      await router.invalidate();
+    } catch {
+      setProblem(SOMETHING_WRONG);
+    }
   }
 
   return (
@@ -150,6 +163,8 @@ function InvitePeople({
           className="mt-2 rounded-lg bg-mint-wash px-3 py-2 text-sm font-medium text-mint"
         >
           Invited {sentTo}.
+          {notEmailed &&
+            " They weren’t emailed this time; they’ll see the invitation when they sign in with that address."}
         </p>
       )}
 

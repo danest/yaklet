@@ -172,6 +172,7 @@ impl Logger {
                     .collect();
                 format!("reactions · {}", shown.join(" "))
             }
+            Ok(ServerMsg::Error { message, .. }) => format!("refused: {message}"),
             Ok(ServerMsg::Previews { previews, .. }) => match previews.len() {
                 1 => "previews · 1 link".to_string(),
                 count => format!("previews · {count} links"),

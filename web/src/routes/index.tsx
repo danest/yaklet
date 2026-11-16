@@ -8,6 +8,7 @@ import { useState } from "react";
 import type { FormEvent } from "react";
 import { Button, Card, Field, Page, Problem } from "#/components/ui";
 import { Landing } from "#/components/Landing";
+import { SOMETHING_WRONG } from "#/lib/messages";
 import type { Invite, Me } from "#/lib/types";
 import {
   acceptInvite,
@@ -96,11 +97,18 @@ function Greeting({ name }: { name: string }) {
     event.preventDefault();
     setBusy(true);
     setProblem("");
-    const result = await updateName({ data: { name: draft } });
-    setBusy(false);
-    if (!result.ok) return setProblem(result.error);
-    setEditing(false);
-    await router.invalidate();
+    try {
+      const result = await updateName({ data: { name: draft } });
+      if (!result.ok) return setProblem(result.error);
+      // Close the form once the new name has loaded, so the old one doesn't
+      // flash back.
+      await router.invalidate();
+      setEditing(false);
+    } catch {
+      setProblem(SOMETHING_WRONG);
+    } finally {
+      setBusy(false);
+    }
   }
 
   if (!editing) {
@@ -157,16 +165,19 @@ function InviteCard({ invite }: { invite: Invite }) {
   async function join() {
     setBusy(true);
     setProblem("");
-    const result = await acceptInvite({ data: { inviteId: invite.id } });
-    if (!result.ok) {
+    try {
+      const result = await acceptInvite({ data: { inviteId: invite.id } });
+      if (!result.ok) return setProblem(result.error);
+      await router.invalidate();
+      await router.navigate({
+        to: "/w/$workspaceId",
+        params: { workspaceId: result.value.id },
+      });
+    } catch {
+      setProblem(SOMETHING_WRONG);
+    } finally {
       setBusy(false);
-      return setProblem(result.error);
     }
-    await router.invalidate();
-    await router.navigate({
-      to: "/w/$workspaceId",
-      params: { workspaceId: result.value.id },
-    });
   }
 
   return (
@@ -192,16 +203,19 @@ function CreateWorkspace({ first }: { first: boolean }) {
     event.preventDefault();
     setBusy(true);
     setProblem("");
-    const result = await createWorkspace({ data: { name } });
-    if (!result.ok) {
+    try {
+      const result = await createWorkspace({ data: { name } });
+      if (!result.ok) return setProblem(result.error);
+      await router.invalidate();
+      await router.navigate({
+        to: "/w/$workspaceId",
+        params: { workspaceId: result.value.id },
+      });
+    } catch {
+      setProblem(SOMETHING_WRONG);
+    } finally {
       setBusy(false);
-      return setProblem(result.error);
     }
-    await router.invalidate();
-    await router.navigate({
-      to: "/w/$workspaceId",
-      params: { workspaceId: result.value.id },
-    });
   }
 
   return (

@@ -207,6 +207,11 @@ impl TextInput {
             .then_some(self.selected_range.start)
     }
 
+    /// Types `text` at the cursor, in place of anything selected.
+    pub fn insert(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.replace_text_in_range(None, text, window, cx);
+    }
+
     /// Replaces the bytes in `range` with `text`, leaving the cursor after it.
     pub fn replace(
         &mut self,
@@ -238,6 +243,7 @@ impl TextInput {
     ) {
         self.reset(window, cx);
         self.content = text.into();
+        self.last_layout = None;
         let end = self.content.len();
         self.selected_range = end..end;
         self.reveal_cursor = true;
@@ -511,7 +517,19 @@ impl TextInput {
         }
     }
 
+    /// `offset`, made safe to slice the text at: no further than its end,
+    /// and on a character boundary. Positions come from the last frame's
+    /// layout, which can be of older text or the placeholder.
+    fn clamp(&self, offset: usize) -> usize {
+        let mut offset = offset.min(self.content.len());
+        while !self.content.is_char_boundary(offset) {
+            offset -= 1;
+        }
+        offset
+    }
+
     fn move_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
+        let offset = self.clamp(offset);
         self.selected_range = offset..offset;
         self.selection_reversed = false;
         self.reveal_cursor = true;
@@ -587,6 +605,7 @@ impl TextInput {
     }
 
     fn select_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
+        let offset = self.clamp(offset);
         if self.selection_reversed {
             self.selected_range.start = offset
         } else {
@@ -877,10 +896,13 @@ impl EntityInputHandler for TextInput {
             .map(|range_utf16| self.range_from_utf16(range_utf16))
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
+        let range = self.clamp(range.start)..self.clamp(range.end.max(range.start));
 
         self.content =
             (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
                 .into();
+        // Laid out for the old text: positions from it would be wrong.
+        self.last_layout = None;
         self.selected_range = range.start + new_text.len()..range.start + new_text.len();
         self.selection_reversed = false;
         self.marked_range.take();
@@ -903,10 +925,14 @@ impl EntityInputHandler for TextInput {
             .map(|range_utf16| self.range_from_utf16(range_utf16))
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
+        let range = self.clamp(range.start)..self.clamp(range.end.max(range.start));
 
         self.content =
             (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
                 .into();
+        // The old layout stays until the next frame: macOS asks right away
+        // where the text being composed is, to put its candidates beside it,
+        // and every position taken from it is clamped to the new text.
         if !new_text.is_empty() {
             self.marked_range = Some(range.start..range.start + new_text.len());
         } else {

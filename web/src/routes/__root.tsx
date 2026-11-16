@@ -6,9 +6,11 @@ import {
   useLocation,
   useRouter,
 } from "@tanstack/react-router";
+import { useState } from "react";
 import type { ReactNode } from "react";
 import { Logo } from "#/components/Logo";
 import { Page } from "#/components/ui";
+import { SOMETHING_WRONG } from "#/lib/messages";
 import { getMe, signOut } from "#/server/yaklet";
 import appCss from "../styles.css?url";
 
@@ -58,11 +60,21 @@ function TopBar() {
   const { pathname } = useLocation();
   // The signed-out homepage is wider than the app pages.
   const home = !me && pathname === "/";
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState("");
 
   async function leave() {
-    await signOut();
-    await router.invalidate();
-    await router.navigate({ to: "/signin" });
+    setBusy(true);
+    setProblem("");
+    try {
+      await signOut();
+      await router.invalidate();
+      await router.navigate({ to: "/signin" });
+    } catch {
+      setProblem(SOMETHING_WRONG);
+    } finally {
+      setBusy(false);
+    }
   }
 
   // Deep orange while developing, the same as the desktop app's development
@@ -111,13 +123,22 @@ function TopBar() {
             <button
               type="button"
               onClick={leave}
-              className="min-h-11 cursor-pointer font-medium text-white underline-offset-4 hover:underline"
+              disabled={busy}
+              className="min-h-11 cursor-pointer font-medium text-white underline-offset-4 hover:underline disabled:cursor-not-allowed disabled:opacity-60"
             >
-              Sign out
+              {busy ? "One sec…" : "Sign out"}
             </button>
           </div>
         )}
       </div>
+      {problem && (
+        <p
+          role="alert"
+          className="bg-coral-wash px-4 py-2 text-center text-sm font-medium text-coral"
+        >
+          {problem}
+        </p>
+      )}
     </header>
   );
 }

@@ -99,7 +99,7 @@ async fn upload(req: Request, env: &Env, workspace: &str, caller: &Identity) -> 
         },
     };
     let json = serde_json::to_string(&new)?;
-    let recorded = call_workspace(
+    let recorded = match call_workspace(
         env,
         workspace,
         caller,
@@ -107,7 +107,15 @@ async fn upload(req: Request, env: &Env, workspace: &str, caller: &Identity) -> 
         "images",
         Body::Json(json),
     )
-    .await?;
+    .await
+    {
+        Ok(recorded) => recorded,
+        Err(error) => {
+            // Not recorded, so nothing would ever clean it up.
+            let _ = bucket.delete(&key).await;
+            return Err(error);
+        }
+    };
     if recorded.status_code() != 200 {
         // Not someone who can post in that channel, or not a sensible image.
         bucket.delete(&key).await?;

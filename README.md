@@ -46,10 +46,11 @@ for what it gives you.
 
 ### Signing in with email
 
-You can also sign in with any email address, as on a real server. Email
-sending is not set up locally, so the 6-digit code is printed in the
-`script/dev` log. `HOSTED=false script/dev` runs the API as one team's own
-server instead of the hosted service.
+You can also sign in with any email address, as on a real server. Nothing is
+really sent in development: the email with the 6-digit code lands in the
+development inbox (see [Reading the emails](#reading-the-emails)).
+`HOSTED=false script/dev` runs the API as one team's own server instead of the
+hosted service.
 
 ### Desktop app
 
@@ -59,6 +60,9 @@ build keeps one session per window in `dev-sessions.json` beside it.
 
 `YAKLET_SERVER` (default `http://localhost:8787`) points the app at another
 server, for example `YAKLET_SERVER=https://yaklet.example.workers.dev cargo run`.
+Set while building, it becomes the app's default, which is how a bundled app
+opened from Finder finds your server:
+`YAKLET_SERVER=https://chat.example.com crates/app/bundle-macos.sh`.
 
 Drag over messages to select their text, across as many as you like; hold
 the drag above or below the list to scroll to more. Double-click takes a word,
@@ -68,6 +72,13 @@ just the text, across several each name and time comes along, and pictures
 come as their file names. The message box keeps the cursor, so you can paste
 straight into it, line breaks and all. In the box, Return sends and
 Shift-Return starts a new line; it grows to ten lines, then scrolls.
+
+A message the server hasn't confirmed isn't lost: if the connection drops
+first, or the server refuses it, its text and images go back in the box with
+a note saying why, ready to send again. Each send carries an id, so sending
+the same message twice posts it once. The app pings the server every 20
+seconds and reconnects after 45 seconds of silence, waiting a little longer
+after each failure, up to 30 seconds.
 
 A channel opens on its latest 100 messages. Scrolling up loads the 100
 before those as you near the top, keeping your place, until a note says
@@ -92,8 +103,10 @@ TIFF, BMP and ICO to PNG. SVG isn't accepted.
 The bytes go to an R2 bucket (`FILES` in `crates/server/wrangler.toml`), and
 the workspace's Durable Object records which channel each image belongs to.
 Only people who can see that channel can fetch it, and an image nobody has
-sent yet is visible only to whoever uploaded it. The app keeps fetched images
-in `~/Library/Caches/yaklet/images`.
+sent yet is visible only to whoever uploaded it; one still unsent a day later
+is deleted. The app keeps fetched images in `~/Library/Caches/yaklet/images`,
+deleting those not shown for a month, and those shown longest ago past 1 GB,
+as it starts. Signing out deletes them all.
 
 ### Links, emoji and reactions
 
@@ -107,20 +120,25 @@ from its Open Graph tags; a link straight to a picture or GIF shows the
 picture. The workspace's Durable Object does the fetching, so the sites see
 the server rather than the people reading, and it copies each picture into
 R2 beside shared images, visible to the same people. It only fetches public
-web addresses, gives up after 6 seconds, reads at most 512 KB of a page and
-copies pictures up to 10 MB.
+web addresses, follows up to 5 redirects (checking each the same way), gives
+up after 6 seconds, reads at most 512 KB of a page and copies pictures up to
+5 MB. It previews one link at a time, and two messages at once at most; in a
+burst of messages with links, the rest go without.
 
 Emoji: type `:tada:` and it becomes 🎉; after `:` and two letters, matching
 emoji are suggested above the box (↑ ↓ to choose, Return or Tab to add, Esc
-to close). The smiley button on the right of the box opens the Mac's emoji
-picker. A message of only a few emoji shows them big. Names are GitHub's, as
-most chat apps use.
+to close). The smiley on the right of the box opens yaklet's emoji picker
+beside it: search by name, the ones you've picked lately first, then every
+emoji by category, with tabs to jump between them. A message of only a few
+emoji shows them big. Names are GitHub's, as most chat apps use. Emoji newer
+than the Mac can draw aren't offered, since they'd show as a box: macOS 26.4
+draws Unicode 17's, 15.4 Unicode 16's and 14.4 Unicode 15.1's.
 
-Reactions: point at a message for six quick ones at its top right, or the
-smiley there for any emoji. Under the message each emoji shows how many
-reacted, outlined in blue when one is yours; click it to add yours or take it
-back, and point at it to see who. A message can have up to 20 different
-emoji.
+Reactions: point at a message and click the smiley at its top right to pick
+one. Under the message each emoji shows how many reacted, outlined in blue
+when one is yours; click it to add yours or take it back, point at it to see
+who, or use the smiley after them for another. A message can have up to 20
+different emoji.
 
 ### A double-clickable Mac app
 
@@ -183,6 +201,23 @@ scrolling, loading older messages and selecting cope with a big history.
 `script/seed-long-thread 3000 big` puts 3000 in `#big` instead; running it
 again adds more. Needs Node.
 
+### Reading the emails
+
+A development server never sends email. Everything it would send, such as
+sign-in codes and invitations, is kept in its inbox at
+<http://localhost:8787/dev/mail>, much like Rails' letter_opener: emails down
+the side, the chosen one as a mail app would show it, or as plain text. It
+updates by itself as emails arrive. Open it from **Mail** in the desktop app's
+title bar or from the sign-in screen; the `script/dev` log also prints a link
+for each one (`✉ “Your yaklet sign-in code is 482913” to dana@example.com`).
+<http://localhost:8787/dev/mail/previews> shows each kind of email with
+made-up details, to check a change to one without making it happen. The
+emails themselves are in `crates/server/src/mail.rs`.
+
+To try inviting someone: as Ana (an owner of Dev Team), pick **Invite people**
+in the sidebar and invite an address such as `dana@example.com`. Open another
+window, sign in with that address using the code from the inbox, and join.
+
 ### Seeing what is sent
 
 - **In the terminal.** `cargo run` prints every request and socket message,
@@ -207,7 +242,8 @@ again adds more. Needs Node.
   their message, and reactions as `↑ react 🎉` and
   `↓ reactions · 🎉 2 👍 1`. Opening a channel loads its latest page
   (`↓ history · 100 messages · more before`); scrolling up asks for the one
-  before (`↑ load history before message 1101`).
+  before (`↑ load history before message 1101`). A send the server turns
+  down comes back as `↓ refused: …`, and the message goes back in the box.
 - **In the app.** The network panel lists the same events along the bottom of
   its window, filtered to All, HTTP or Socket. Click one to see the full
   request and response, or the full message.
@@ -241,6 +277,9 @@ The next sign-in as Ana, Bob or Cara creates them and Dev Team again.
 | Windows, the Developer menu and tiling | `main` and `tile_windows` in `crates/app/src/main.rs` |
 | Remembering each window's person | `crates/app/src/session.rs`                         |
 | The orange bar           | `BAR` in `crates/app/src/theme.rs`; `bar` in `web/src/routes/__root.tsx` |
+| The development inbox    | `/dev/mail` routes and `deliver` in `crates/server/src/directory.rs`; the page and the emails in `crates/server/src/mail.rs` |
+| The **Mail** link        | `dev_inbox` in `GET /info`, read in `crates/app/src/main.rs` and `web/src/routes/signin.tsx` |
+| The long conversation    | `script/seed-long-thread`                                   |
 
 The app turns its tools on in debug builds (`devtools::ENABLED`), so a release
 build has none of them. The server offers the code-free sign-in only when
@@ -264,9 +303,28 @@ R2's free tier stores 10 GB, and downloads are never charged for.
 
 ### Sending email
 
-Until email is set up, sign-in codes and invitations are written to the API's
-log; read them with `wrangler tail` in `crates/server`. To send real email,
-follow the comments next to `EMAIL_FROM` in `crates/server/wrangler.toml`.
+yaklet sends sign-in codes and invitations with
+[Cloudflare Email Service](https://developers.cloudflare.com/email-service/),
+from a Worker binding, as HTML with a plain-text version. To turn it on:
+
+1. Onboard the domain to send from: `wrangler email sending enable
+   yourdomain.com`, or in the dashboard under Compute › Email Service › Email
+   Sending › Onboard Domain. This adds its SPF, DKIM and DMARC records;
+   allow a few minutes for them to take.
+2. In `crates/server/wrangler.toml`, uncomment `EMAIL_FROM` with an address on
+   that domain, and the `[[send_email]]` binding below it.
+3. Set `APP_URL` there to where the web app lives, so invitations get a Join
+   button.
+4. `wrangler deploy`.
+
+Until then, the emails are written to the API's log instead; read them with
+`wrangler tail` in `crates/server`. It shows only what's logged while it runs,
+so start it before asking for a code, or turn on
+[Workers Logs](https://developers.cloudflare.com/workers/observability/logs/workers-logs/)
+(`[observability] enabled = true` in `wrangler.toml`) to find them in the
+dashboard later. To try real sending from `wrangler dev`,
+add `remote = true` to the binding and run it without `DEV_TOOLS`; with
+`script/dev`, emails always go to the development inbox.
 
 ## API
 

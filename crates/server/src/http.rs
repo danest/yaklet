@@ -30,11 +30,43 @@ pub struct Count {
     pub n: i64,
 }
 
+/// The largest JSON body read. Every body the API takes is small; this
+/// stops a huge one being read into an object's memory.
+const MAX_BODY_BYTES: usize = 64 * 1024;
+
+/// Reads a JSON body of at most [`MAX_BODY_BYTES`]; see [`read_body`].
 pub async fn body<T: serde::de::DeserializeOwned>(req: &mut Request) -> Api<T> {
-    match req.json().await {
-        Ok(body) => Ok(body),
-        Err(_) => fail(400, "The request body is not the expected JSON."),
+    let bytes = read_body(req).await?;
+    serde_json::from_slice(&bytes).map_err(|_| {
+        Failure(
+            400,
+            "The request body is not the expected JSON.".to_string(),
+        )
+    })
+}
+
+/// Reads a body of at most [`MAX_BODY_BYTES`], stopping as soon as it's
+/// bigger, with or without a Content-Length. Empty when there's none.
+pub async fn read_body(req: &mut Request) -> Api<Vec<u8>> {
+    use futures_util::StreamExt;
+    let too_big = || fail(413, "That request is too big.");
+    let declared = req
+        .headers()
+        .get("Content-Length")?
+        .and_then(|length| length.parse::<usize>().ok());
+    if declared.is_some_and(|length| length > MAX_BODY_BYTES) {
+        return too_big();
     }
+    let mut bytes = Vec::new();
+    if let Ok(mut stream) = req.stream() {
+        while let Some(chunk) = stream.next().await {
+            bytes.extend_from_slice(&chunk?);
+            if bytes.len() > MAX_BODY_BYTES {
+                return too_big();
+            }
+        }
+    }
+    Ok(bytes)
 }
 
 pub fn json<T: serde::Serialize>(value: &T) -> Api<Response> {

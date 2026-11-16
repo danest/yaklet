@@ -13,9 +13,10 @@ use yaklet_protocol::api::{
     ApiError, CreateInvite, CreateWorkspace, DEV_PEOPLE, DevSignIn, Invite, Me, Member,
     RequestCode, Role, ServerInfo, Session, UpdateMe, User, VerifyCode, Workspace,
 };
-use yaklet_protocol::{MAX_NAME_CHARS, Person};
+use yaklet_protocol::{MAX_NAME_CHARS, Person, is_invisible, visible};
 
 use crate::http::*;
+use crate::mail;
 use crate::{DevSeed, Identity, SeedChannel, dev_tools};
 
 /// The workspace the [`DEV_PEOPLE`] share on a development server.
@@ -30,6 +31,20 @@ const CODE_TTL_MS: i64 = 10 * MINUTE_MS;
 const CODE_RESEND_MS: i64 = MINUTE_MS;
 /// Wrong guesses allowed before a code is thrown away.
 const CODE_MAX_ATTEMPTS: i64 = 5;
+const HOUR_MS: i64 = 60 * MINUTE_MS;
+/// Codes one address can be sent in a day. With five guesses each, that's
+/// 50 guesses a day at a code with a million possibilities.
+const CODES_PER_ADDRESS_PER_DAY: i64 = 10;
+/// Codes asked for, and wrong codes tried, from one client in an hour, so
+/// one person can't flood addresses with email or spoil others' codes.
+const CODES_PER_CLIENT_PER_HOUR: i64 = 20;
+const WRONG_CODES_PER_CLIENT_PER_HOUR: i64 = 30;
+/// Invitations one person, or one client, can send. On a hosted server
+/// anyone can make a workspace, so these stop it being used to send email.
+const INVITES_PER_PERSON_PER_DAY: i64 = 50;
+const INVITES_PER_CLIENT_PER_HOUR: i64 = 60;
+/// Invitation emails one address gets in a day, from every workspace.
+const INVITE_EMAILS_PER_ADDRESS_PER_DAY: i64 = 5;
 const SESSION_TTL_MS: i64 = 90 * DAY_MS;
 
 const SCHEMA: &str = "
@@ -45,6 +60,14 @@ const SCHEMA: &str = "
         sent_at_ms INTEGER NOT NULL,
         attempts INTEGER NOT NULL DEFAULT 0
     );
+    -- How often something has happened lately, for the limits on sign-in codes
+    -- and invitations. Keys are like 'code:<email>' or 'wrong-code:<ip>'.
+    CREATE TABLE IF NOT EXISTS limits (
+        key TEXT PRIMARY KEY,
+        window_start_ms INTEGER NOT NULL,
+        count INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS limits_by_window ON limits (window_start_ms);
     CREATE TABLE IF NOT EXISTS sessions (
         token_hash TEXT PRIMARY KEY,
         user_id TEXT NOT NULL REFERENCES users(id),
@@ -70,7 +93,20 @@ const SCHEMA: &str = "
         created_at_ms INTEGER NOT NULL,
         UNIQUE (workspace_id, email)
     );
+    -- Development servers keep every email here instead of sending it; see
+    -- /dev/mail.
+    CREATE TABLE IF NOT EXISTS dev_mail (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        to_address TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        text_body TEXT NOT NULL,
+        html_body TEXT NOT NULL,
+        sent_at_ms INTEGER NOT NULL
+    );
 ";
+
+/// How many emails the development inbox keeps.
+const DEV_MAIL_KEPT: i64 = 200;
 
 const INVITE_COLUMNS: &str = "
     SELECT i.id, i.email, i.workspace_id, w.name AS workspace_name, u.name AS invited_by
@@ -86,6 +122,102 @@ struct CodeRow {
 }
 
 #[derive(Deserialize)]
+struct UserSessionRow {
+    id: String,
+    email: String,
+    name: String,
+    expires_at_ms: i64,
+}
+
+#[derive(Deserialize)]
+struct UserIdRow {
+    user_id: String,
+}
+
+/// A session as workspaces know it.
+struct SessionRow {
+    id: String,
+    expires_at_ms: i64,
+}
+
+/// What workspaces call a session: the start of its token's hash.
+fn session_id(token_hash: &str) -> String {
+    token_hash.chars().take(32).collect()
+}
+
+#[derive(Deserialize)]
+struct CountRow {
+    count: i64,
+}
+
+/// Who's asking, for limits per client: the address Cloudflare saw the
+/// request come from, which nobody can set themselves. The web app passes
+/// on its visitors' addresses. One computer can have a whole /64 of IPv6
+/// addresses, so those count as one. Local development has one too
+/// (127.0.0.1 or ::1), shared by the desktop and web apps.
+fn client_of(req: &Request) -> Option<String> {
+    let header = req.headers().get("CF-Connecting-IP").ok().flatten()?;
+    match header.trim().parse::<std::net::IpAddr>().ok()? {
+        std::net::IpAddr::V6(ip) if ip.to_ipv4_mapped().is_none() => {
+            let s = ip.segments();
+            Some(format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3]))
+        }
+        std::net::IpAddr::V6(ip) => ip.to_ipv4_mapped().map(|v4| v4.to_string()),
+        std::net::IpAddr::V4(ip) => Some(ip.to_string()),
+    }
+}
+
+/// The query string of the development inbox's pages.
+#[derive(Deserialize, Default)]
+struct InboxQuery {
+    id: Option<i64>,
+    view: Option<String>,
+    name: Option<String>,
+    after: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct IdRow {
+    id: i64,
+}
+
+#[derive(Deserialize)]
+struct DevMailRow {
+    id: i64,
+    to_address: String,
+    subject: String,
+    text_body: String,
+    html_body: String,
+    sent_at_ms: i64,
+}
+
+impl From<DevMailRow> for mail::Caught {
+    fn from(row: DevMailRow) -> Self {
+        mail::Caught {
+            id: row.id,
+            email: mail::Email {
+                to: row.to_address,
+                subject: row.subject,
+                text: row.text_body,
+                html: row.html_body,
+            },
+            sent_at_ms: row.sent_at_ms,
+        }
+    }
+}
+
+/// "just now", "4 min ago", "2 h ago" or "3 days ago".
+fn ago(ms: i64) -> String {
+    let minutes = ms / MINUTE_MS;
+    match minutes {
+        0 => "just now".to_string(),
+        1..=59 => format!("{minutes} min ago"),
+        60..=1439 => format!("{} h ago", minutes / 60),
+        _ => format!("{} days ago", minutes / 1440),
+    }
+}
+
+#[derive(Deserialize)]
 struct WorkspaceId {
     workspace_id: String,
 }
@@ -97,6 +229,7 @@ struct RoleRow {
 
 #[durable_object]
 pub struct Directory {
+    state: State,
     sql: SqlStorage,
     env: Env,
 }
@@ -105,7 +238,7 @@ impl DurableObject for Directory {
     fn new(state: State, env: Env) -> Self {
         let sql = state.storage().sql();
         sql.exec(SCHEMA, None).expect("create directory tables");
-        Self { sql, env }
+        Self { state, sql, env }
     }
 
     async fn fetch(&self, req: Request) -> Result<Response> {
@@ -126,23 +259,45 @@ impl Directory {
         match (req.method(), segments.as_slice()) {
             (Method::Get, ["info"]) => json(&ServerInfo {
                 hosted: self.hosted(),
-                sends_email: self.env.var("EMAIL_FROM").is_ok(),
+                // A development server "sends" to its inbox.
+                sends_email: self.dev(&req) || self.env.var("EMAIL_FROM").is_ok(),
                 can_create_workspace: self.may_create_workspace()?,
                 dev: self.dev(&req),
+                dev_inbox: if self.dev(&req) {
+                    Some(format!(
+                        "{}/dev/mail",
+                        req.url()?.origin().ascii_serialization()
+                    ))
+                } else {
+                    None
+                },
             }),
             (Method::Post, ["dev", "sign-in"]) if self.dev(&req) => {
                 let body = body(&mut req).await?;
                 self.dev_sign_in(body).await
             }
+            (Method::Get, ["dev", "mail"]) if self.dev(&req) => self.dev_inbox(&req),
+            (Method::Get, ["dev", "mail", "latest"]) if self.dev(&req) => {
+                let query: InboxQuery = req.query().unwrap_or_default();
+                json(&serde_json::json!({ "id": self.wait_for_mail(query.after).await? }))
+            }
+            (Method::Post, ["dev", "mail", "clear"]) if self.dev(&req) => {
+                self.sql.exec("DELETE FROM dev_mail", None)?;
+                let mut inbox = req.url()?;
+                inbox.set_path("/dev/mail");
+                inbox.set_query(None);
+                Ok(Response::redirect_with_status(inbox, 303)?)
+            }
+            (Method::Get, ["dev", "mail", "previews"]) if self.dev(&req) => self.dev_previews(&req),
             (Method::Post, ["auth", "code"]) => {
                 let body = body(&mut req).await?;
                 self.request_code(body, &req).await
             }
             (Method::Post, ["auth", "verify"]) => {
                 let body = body(&mut req).await?;
-                self.verify_code(body)
+                self.verify_code(body, &req)
             }
-            (Method::Post, ["auth", "logout"]) => self.logout(&req),
+            (Method::Post, ["auth", "logout"]) => self.logout(&req).await,
             (Method::Get, ["me"]) => self.me(&req),
             (Method::Patch, ["me"]) => {
                 let body = body(&mut req).await?;
@@ -173,18 +328,39 @@ impl Directory {
         let email = clean_email(&body.email)?;
         let now = now_ms();
 
-        // Answer the same way whether or not the address may sign in, so the
-        // endpoint cannot be used to find out who has an account.
-        if !self.may_sign_in(&email)? {
-            return no_content();
-        }
-        if let Some(code) = self.code_for(&email)?
-            && now - code.sent_at_ms < CODE_RESEND_MS
+        if let Some(client) = client_of(req)
+            && !self.allow(
+                &format!("code-from:{client}"),
+                CODES_PER_CLIENT_PER_HOUR,
+                HOUR_MS,
+            )?
         {
             return fail(
                 429,
-                "A code was just sent. Wait a minute before asking again.",
+                "Too many codes asked for from here. Try again in an hour.",
             );
+        }
+        // These two count every address the same way, whether or not it may
+        // sign in, so their answers don't tell anyone who has an account.
+        // Asking again within a minute is quietly ignored, so a double
+        // click doesn't spoil the code on its way.
+        if !self.allow(&format!("code-wait:{email}"), 1, CODE_RESEND_MS)? {
+            return no_content();
+        }
+        // A day's codes to one address, against guessing and mail floods.
+        // Anyone can use them up, so say so rather than seeming to send.
+        if !self.allow(
+            &format!("code-to:{email}"),
+            CODES_PER_ADDRESS_PER_DAY,
+            DAY_MS,
+        )? {
+            return fail(
+                429,
+                "Too many codes have been sent to that address today. Try again tomorrow.",
+            );
+        }
+        if !self.may_sign_in(&email)? {
+            return no_content();
         }
 
         let code = format!("{:06}", random_u32()? % 1_000_000);
@@ -198,15 +374,9 @@ impl Directory {
             ],
         )?;
 
-        let host = req.url()?.host_str().unwrap_or("yaklet").to_string();
-        let text = format!(
-            "Your yaklet sign-in code is {code}\n\n\
-             It works for 10 minutes on {host}. If you did not ask for it, ignore this email."
-        );
-        if let Err(error) = self
-            .send_email(&email, "Your yaklet sign-in code", &text)
-            .await
-        {
+        let site = self.site_name(req);
+        let message = mail::sign_in_code(&email, &code, site.as_deref());
+        if let Err(error) = self.deliver(&message, req) {
             console_error!("sending sign-in code failed: {error}");
             self.sql.exec(
                 "DELETE FROM login_codes WHERE email = ?",
@@ -234,25 +404,45 @@ impl Directory {
         Ok(known > 0)
     }
 
-    fn verify_code(&self, body: VerifyCode) -> Api<Response> {
+    fn verify_code(&self, body: VerifyCode, req: &Request) -> Api<Response> {
         let email = clean_email(&body.email)?;
         let wrong = "That code is wrong or has expired.";
-        let Some(code) = self.code_for(&email)? else {
-            return fail(401, wrong);
+        let client = client_of(req);
+        if let Some(client) = &client
+            && self.over(
+                &format!("wrong-code-from:{client}"),
+                WRONG_CODES_PER_CLIENT_PER_HOUR,
+                HOUR_MS,
+            )?
+        {
+            return fail(429, "Too many wrong codes from here. Try again in an hour.");
+        }
+        // Every miss counts against the client, wherever it was aimed.
+        let missed = || -> Api<Response> {
+            if let Some(client) = &client {
+                self.allow(
+                    &format!("wrong-code-from:{client}"),
+                    WRONG_CODES_PER_CLIENT_PER_HOUR,
+                    HOUR_MS,
+                )?;
+            }
+            fail(401, wrong)
         };
+        let Some(code) = self.code_for(&email)? else {
+            return missed();
+        };
+        // A code that's expired or been guessed at too often stays, used up,
+        // until a new one replaces it: deleting it would let the next code be
+        // asked for at once, and the guessing start over.
         if now_ms() - code.sent_at_ms > CODE_TTL_MS || code.attempts >= CODE_MAX_ATTEMPTS {
-            self.sql.exec(
-                "DELETE FROM login_codes WHERE email = ?",
-                vec![email.into()],
-            )?;
-            return fail(401, wrong);
+            return missed();
         }
         if hash_code(&email, body.code.trim()) != code.code_hash {
             self.sql.exec(
                 "UPDATE login_codes SET attempts = attempts + 1 WHERE email = ?",
                 vec![email.into()],
             )?;
-            return fail(401, wrong);
+            return missed();
         }
         self.sql.exec(
             "DELETE FROM login_codes WHERE email = ?",
@@ -263,10 +453,7 @@ impl Directory {
             Some(user) => user,
             None => {
                 // New accounts start out named after the mailbox; PATCH /me changes it.
-                let name: String = email
-                    .split('@')
-                    .next()
-                    .unwrap_or_default()
+                let name: String = visible(email.split('@').next().unwrap_or_default())
                     .chars()
                     .take(MAX_NAME_CHARS)
                     .collect();
@@ -309,12 +496,43 @@ impl Directory {
         Ok(token)
     }
 
-    fn logout(&self, req: &Request) -> Api<Response> {
-        if let Some(token) = bearer_token(req) {
-            self.sql.exec(
-                "DELETE FROM sessions WHERE token_hash = ?",
-                vec![sha256_hex(&token).into()],
-            )?;
+    async fn logout(&self, req: &Request) -> Api<Response> {
+        let Some(token) = bearer_token(req) else {
+            return no_content();
+        };
+        let hash = sha256_hex(&token);
+        let user_id = self
+            .sql
+            .exec(
+                "SELECT user_id FROM sessions WHERE token_hash = ?",
+                vec![hash.clone().into()],
+            )?
+            .to_array::<UserIdRow>()?
+            .pop()
+            .map(|row| row.user_id);
+        self.sql.exec(
+            "DELETE FROM sessions WHERE token_hash = ?",
+            vec![hash.clone().into()],
+        )?;
+        // Its open chat connections close too, in every workspace; the same
+        // person's other devices stay connected.
+        if let Some(user_id) = user_id {
+            let workspaces: Vec<WorkspaceId> = self
+                .sql
+                .exec(
+                    "SELECT workspace_id FROM members WHERE user_id = ?",
+                    vec![user_id.into()],
+                )?
+                .to_array()?;
+            let session = serde_json::json!({ "session": session_id(&hash) });
+            for workspace in workspaces {
+                if let Err(error) = self
+                    .post_to_workspace(&workspace.workspace_id, "close-session", &session)
+                    .await
+                {
+                    console_error!("closing sockets in {}: {error}", workspace.workspace_id);
+                }
+            }
         }
         no_content()
     }
@@ -432,6 +650,23 @@ impl Directory {
     ) -> Api<Response> {
         let inviter = self.owner(req, workspace)?;
         let email = clean_email(&body.email)?;
+        let too_many = "That's a lot of invitations. Try again later.";
+        if !self.allow(
+            &format!("invite-by:{}", inviter.id),
+            INVITES_PER_PERSON_PER_DAY,
+            DAY_MS,
+        )? {
+            return fail(429, too_many);
+        }
+        if let Some(client) = client_of(req)
+            && !self.allow(
+                &format!("invite-from:{client}"),
+                INVITES_PER_CLIENT_PER_HOUR,
+                HOUR_MS,
+            )?
+        {
+            return fail(429, too_many);
+        }
         let already_member = self.count(
             "SELECT COUNT(*) AS n FROM members m JOIN users u ON u.id = m.user_id
              WHERE m.workspace_id = ? AND u.email = ?",
@@ -453,7 +688,7 @@ impl Directory {
                 now_ms().into(),
             ],
         )?;
-        let invite: Invite = self
+        let mut invite: Invite = self
             .sql
             .exec(
                 &format!("{INVITE_COLUMNS} WHERE i.workspace_id = ? AND i.email = ?"),
@@ -461,21 +696,49 @@ impl Directory {
             )?
             .one()?;
 
-        let host = req.url()?.host_str().unwrap_or("yaklet").to_string();
-        let subject = format!(
-            "{} invited you to {} on yaklet",
-            invite.invited_by, invite.workspace_name
+        let site = self.site_name(req);
+        let link = self.web_app(req).map(|mut app| {
+            // Under any path APP_URL has: "https://example.com/chat/" signs in
+            // at "/chat/signin".
+            if !app.path().ends_with('/') {
+                let path = format!("{}/", app.path());
+                app.set_path(&path);
+            }
+            let mut link = app.join("signin").unwrap_or(app);
+            link.query_pairs_mut().append_pair("email", &email);
+            link.to_string()
+        });
+        let message = mail::invitation(
+            &email,
+            &invite.invited_by,
+            &invite.workspace_name,
+            link.as_deref(),
+            site.as_deref(),
         );
-        let text = format!(
-            "{} invited you to join the {} workspace on yaklet.\n\n\
-             To accept, sign in to {host} with this email address ({email}).",
-            invite.invited_by, invite.workspace_name
-        );
-        // The invitation stands even if the email fails: the invitee sees it
-        // as soon as they sign in.
-        if let Err(error) = self.send_email(&email, &subject, &text).await {
-            console_error!("sending invite email failed: {error}");
-        }
+        // Inviting the same address again within the hour, or an address
+        // that's had several invitations today, records the invitation
+        // without emailing it again, and says so. Either way it stands, and
+        // the invitee sees it as soon as they sign in.
+        let emailed_lately = !self.allow(
+            &format!("invite-email-workspace:{workspace}:{email}"),
+            1,
+            HOUR_MS,
+        )?;
+        let quiet = emailed_lately
+            || !self.allow(
+                &format!("invite-email-to:{email}"),
+                INVITE_EMAILS_PER_ADDRESS_PER_DAY,
+                DAY_MS,
+            )?;
+        let emailed = !quiet
+            && match self.deliver(&message, req) {
+                Ok(sent) => sent,
+                Err(error) => {
+                    console_error!("sending invite email failed: {error}");
+                    false
+                }
+            };
+        invite.emailed = Some(emailed);
         json(&invite)
     }
 
@@ -589,11 +852,13 @@ impl Directory {
 
     /// Tells the Worker who is opening a WebSocket, if they belong to `workspace`.
     fn authorize(&self, req: &Request, workspace: &str) -> Api<Response> {
-        let user = self.user(req)?;
+        let (user, session) = self.session(req)?;
         self.role(workspace, &user.id)?;
         json(&Identity {
             user_id: user.id,
             name: user.name,
+            session: Some(session.id),
+            expires_at_ms: Some(session.expires_at_ms),
         })
     }
 
@@ -611,24 +876,41 @@ impl Directory {
             .is_ok_and(|value| value.to_string() == "true")
     }
 
-    /// The user the request's bearer token belongs to.
-    fn user(&self, req: &Request) -> Api<User> {
+    /// The user the request's bearer token belongs to, with that session.
+    fn session(&self, req: &Request) -> Api<(User, SessionRow)> {
         let Some(token) = bearer_token(req) else {
             return fail(401, "Sign in first.");
         };
-        let user = self
+        let hash = sha256_hex(&token);
+        let row = self
             .sql
             .exec(
-                "SELECT u.id, u.email, u.name FROM sessions s JOIN users u ON u.id = s.user_id
+                "SELECT u.id, u.email, u.name, s.expires_at_ms FROM sessions s
+                 JOIN users u ON u.id = s.user_id
                  WHERE s.token_hash = ? AND s.expires_at_ms > ?",
-                vec![sha256_hex(&token).into(), now_ms().into()],
+                vec![hash.clone().into(), now_ms().into()],
             )?
-            .to_array::<User>()?
+            .to_array::<UserSessionRow>()?
             .pop();
-        match user {
-            Some(user) => Ok(user),
+        match row {
+            Some(row) => Ok((
+                User {
+                    id: row.id,
+                    email: row.email,
+                    name: row.name,
+                },
+                SessionRow {
+                    id: session_id(&hash),
+                    expires_at_ms: row.expires_at_ms,
+                },
+            )),
             None => fail(401, "Your session has ended. Sign in again."),
         }
+    }
+
+    /// The user the request's bearer token belongs to.
+    fn user(&self, req: &Request) -> Api<User> {
+        Ok(self.session(req)?.0)
     }
 
     /// The user's role in the workspace. Fails the same way for a workspace
@@ -737,21 +1019,214 @@ impl Directory {
         Ok(self.sql.exec(query, bindings)?.one::<Count>()?.n)
     }
 
-    /// Emails `text` to `to`. Without an `EMAIL_FROM` setting there is no
-    /// sender, so the email goes to the server log instead: enough for local
-    /// development, or for an owner trying things out with `wrangler tail`.
-    async fn send_email(&self, to: &str, subject: &str, text: &str) -> Result<()> {
+    // --- Limits ---
+
+    /// Counts one more `key` in its current window of `window_ms`, and says
+    /// whether that's still within `max`. A window starts with the first
+    /// count after the last one ended.
+    fn allow(&self, key: &str, max: i64, window_ms: i64) -> Api<bool> {
+        let now = now_ms();
+        let row: CountRow = self
+            .sql
+            .exec(
+                "INSERT INTO limits (key, window_start_ms, count) VALUES (?1, ?2, 1)
+                 ON CONFLICT (key) DO UPDATE SET
+                     count = CASE WHEN window_start_ms <= ?2 - ?3 THEN 1 ELSE count + 1 END,
+                     window_start_ms =
+                         CASE WHEN window_start_ms <= ?2 - ?3 THEN ?2 ELSE window_start_ms END
+                 RETURNING count",
+                vec![key.into(), now.into(), window_ms.into()],
+            )?
+            .one()?;
+        // Forget windows long over, so the table stays small.
+        self.sql.exec(
+            "DELETE FROM limits WHERE window_start_ms < ?",
+            vec![(now - 2 * DAY_MS).into()],
+        )?;
+        Ok(row.count <= max)
+    }
+
+    /// Whether `key` has already reached `max` in its current window, without
+    /// counting another.
+    fn over(&self, key: &str, max: i64, window_ms: i64) -> Api<bool> {
+        let count = self.count(
+            "SELECT COALESCE(MAX(count), 0) AS n FROM limits
+             WHERE key = ? AND window_start_ms > ?",
+            vec![key.into(), (now_ms() - window_ms).into()],
+        )?;
+        Ok(count >= max)
+    }
+
+    /// Sends an email: through Cloudflare Email Service when `EMAIL_FROM`
+    /// is set, into the inbox at `/dev/mail` on a development server, and
+    /// otherwise only to the log, for a server that has no email yet.
+    /// Sends `email`: to the development inbox, or through Email Service.
+    /// `Ok(false)` when there's nowhere to send it, so it's only logged.
+    /// A real send finishes after the request is answered, so how long it
+    /// takes doesn't tell anyone whether an address has an account.
+    fn deliver(&self, email: &mail::Email, req: &Request) -> Result<bool> {
+        if self.dev(req) {
+            let id: IdRow = self
+                .sql
+                .exec(
+                    "INSERT INTO dev_mail (to_address, subject, text_body, html_body, sent_at_ms)
+                     VALUES (?, ?, ?, ?, ?) RETURNING id",
+                    vec![
+                        email.to.clone().into(),
+                        email.subject.clone().into(),
+                        email.text.clone().into(),
+                        email.html.clone().into(),
+                        now_ms().into(),
+                    ],
+                )?
+                .one()?;
+            self.sql.exec(
+                "DELETE FROM dev_mail WHERE id <= ?",
+                vec![(id.id - DEV_MAIL_KEPT).into()],
+            )?;
+            let origin = req.url()?.origin().ascii_serialization();
+            console_log!(
+                "✉ “{}” to {} — see it at {origin}/dev/mail?id={}",
+                email.subject,
+                email.to,
+                id.id
+            );
+            return Ok(true);
+        }
         let Ok(from) = self.env.var("EMAIL_FROM") else {
-            console_log!("[email not sent: EMAIL_FROM is unset] to {to}: {subject}\n{text}");
-            return Ok(());
+            console_log!(
+                "[email not sent: EMAIL_FROM is unset] to {}: {}\n{}",
+                email.to,
+                email.subject,
+                email.text
+            );
+            return Ok(false);
         };
-        let message = SendEmailBuilder::new(&from.to_string(), to, subject);
-        message.set_text(text);
-        self.env
-            .send_email("EMAIL")?
-            .send_with_builder(&message)
-            .await?;
-        Ok(())
+        let from = from.to_string();
+        let message = SendEmailBuilder::new(&from, &email.to, &email.subject);
+        // Shown as "yaklet <EMAIL_FROM>" in mail apps.
+        message.set_from_with_email_address(&EmailAddress::new("yaklet", &from));
+        message.set_text(&email.text);
+        message.set_html(&email.html);
+        let sender = self.env.send_email("EMAIL")?;
+        let to = email.to.clone();
+        self.state.wait_until(async move {
+            if let Err(error) = sender.send_with_builder(&message).await {
+                console_error!("sending email to {to} failed: {error:?}");
+            }
+        });
+        Ok(true)
+    }
+
+    /// Where the web app is, for links in emails: `APP_URL`, or the local
+    /// one on a development server.
+    fn web_app(&self, req: &Request) -> Option<Url> {
+        // A development server links to the local web app even when APP_URL
+        // is set for production.
+        if self.dev(req) {
+            return Url::parse("http://localhost:3000").ok();
+        }
+        Url::parse(&self.env.var("APP_URL").ok()?.to_string()).ok()
+    }
+
+    /// What to call this server in emails: the web app's address, or the
+    /// one asked, but not "api", the web app's name for the API over its
+    /// service binding. `None` when there's nothing better.
+    fn site_name(&self, req: &Request) -> Option<String> {
+        if let Some(app) = self.web_app(req) {
+            return app.host_str().map(str::to_string);
+        }
+        let url = req.url().ok()?;
+        let host = url.host_str()?;
+        (host.contains('.') || host == "localhost").then(|| host.to_string())
+    }
+
+    // --- The development inbox ---
+
+    fn latest_dev_mail(&self) -> Api<i64> {
+        self.count("SELECT COALESCE(MAX(id), 0) AS n FROM dev_mail", vec![])
+    }
+
+    /// The newest email's id, once it's newer than `after`, or after 25
+    /// seconds either way. The inbox page waits on this instead of asking
+    /// every second, which filled the log.
+    async fn wait_for_mail(&self, after: Option<i64>) -> Api<i64> {
+        let after = after.unwrap_or(-1);
+        for _ in 0..50 {
+            let latest = self.latest_dev_mail()?;
+            if latest != after {
+                return Ok(latest);
+            }
+            Delay::from(std::time::Duration::from_millis(500)).await;
+        }
+        self.latest_dev_mail()
+    }
+
+    /// Every email the server would have sent, newest first, with the one
+    /// asked for (`?id=`, or the newest) open beside them.
+    fn dev_inbox(&self, req: &Request) -> Api<Response> {
+        let query: InboxQuery = req.query().unwrap_or_default();
+        let rows: Vec<DevMailRow> = self
+            .sql
+            .exec(
+                "SELECT id, to_address, subject, text_body, html_body, sent_at_ms
+                 FROM dev_mail ORDER BY id DESC",
+                None,
+            )?
+            .to_array()?;
+        let caught: Vec<mail::Caught> = rows.into_iter().map(Into::into).collect();
+        let newest = caught.first().map_or(0, |caught| caught.id);
+        let wanted = query.id.or(caught.first().map(|caught| caught.id));
+        let now = now_ms();
+        let items: Vec<mail::Item> = caught
+            .iter()
+            .map(|caught| mail::Item {
+                title: caught.email.subject.clone(),
+                detail: format!("{} · {}", caught.email.to, ago(now - caught.sent_at_ms)),
+                href: format!("/dev/mail?id={}", caught.id),
+                chosen: Some(caught.id) == wanted,
+            })
+            .collect();
+        let shown = caught.iter().find(|caught| Some(caught.id) == wanted);
+        let page = mail::inbox_page(
+            "Development inbox",
+            ("/dev/mail/previews", "Previews of every email"),
+            &items,
+            shown.map(|caught| &caught.email),
+            query.view.as_deref() == Some("text"),
+            &shown.map_or("/dev/mail".to_string(), |caught| {
+                format!("/dev/mail?id={}", caught.id)
+            }),
+            Some(newest),
+        );
+        Ok(Response::from_html(page)?)
+    }
+
+    /// Each kind of email with made-up details, to see how they look.
+    fn dev_previews(&self, req: &Request) -> Api<Response> {
+        let query: InboxQuery = req.query().unwrap_or_default();
+        let previews = mail::previews();
+        let wanted = query.name.unwrap_or_else(|| previews[0].0.to_string());
+        let items: Vec<mail::Item> = previews
+            .iter()
+            .map(|(name, email)| mail::Item {
+                title: name.replace('-', " "),
+                detail: email.subject.clone(),
+                href: format!("/dev/mail/previews?name={name}"),
+                chosen: *name == wanted,
+            })
+            .collect();
+        let shown = previews.iter().find(|(name, _)| *name == wanted);
+        let page = mail::inbox_page(
+            "Email previews",
+            ("/dev/mail", "Back to the inbox"),
+            &items,
+            shown.map(|(_, email)| email),
+            query.view.as_deref() == Some("text"),
+            &format!("/dev/mail/previews?name={wanted}"),
+            None,
+        );
+        Ok(Response::from_html(page)?)
     }
 }
 
@@ -766,6 +1241,7 @@ fn clean_email(email: &str) -> Api<String> {
     let email = email.trim().to_lowercase();
     let valid = email.len() <= 254
         && !email.contains(char::is_whitespace)
+        && !email.chars().any(|c| c.is_control() || is_invisible(c))
         && matches!(email.split_once('@'), Some((local, domain))
             if !local.is_empty() && domain.contains('.') && !domain.contains('@'));
     if valid {
@@ -776,6 +1252,9 @@ fn clean_email(email: &str) -> Api<String> {
 }
 
 fn clean_name(name: &str) -> Api<String> {
+    // No hidden characters, as a direction override would turn the text
+    // after it around in everyone's lists and in invitation subjects.
+    let name = visible(name);
     let name: String = name.trim().chars().take(MAX_NAME_CHARS).collect();
     if name.is_empty() {
         fail(400, "A name is required.")

@@ -81,6 +81,10 @@ pub struct Message {
     /// Emoji people reacted with, in the order they were first used.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reactions: Vec<Reaction>,
+    /// The id the sender's app gave it in [`ClientMsg::Send`], so the app
+    /// knows it arrived.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
 }
 
 /// One emoji on a message, and who reacted with it.
@@ -91,15 +95,78 @@ pub struct Reaction {
     pub user_ids: Vec<String>,
 }
 
-/// Whether `text` can be a reaction: one short emoji-like thing, with no
-/// letters, digits or spaces.
+/// Whether `c` takes no space and draws nothing, so it can hide in a name:
+/// zero-width spaces, direction overrides and the like. The joiner (U+200D)
+/// isn't counted, as emoji are built with it.
+pub fn is_invisible(c: char) -> bool {
+    matches!(c as u32,
+        0x00AD | 0x061C | 0x115F | 0x1160 | 0x180E | 0x200B..=0x200C | 0x200E..=0x200F
+        | 0x202A..=0x202E | 0x2060..=0x206F | 0x3164 | 0xFEFF | 0xFFA0 | 0xFFF0..=0xFFFB)
+}
+
+/// `text` without control or invisible characters, with line breaks and
+/// tabs as spaces: what's safe to show as a name on one line.
+pub fn visible(text: &str) -> String {
+    text.chars()
+        .filter_map(|c| match c {
+            '\n' | '\r' | '\t' => Some(' '),
+            c if c.is_control() || is_invisible(c) => None,
+            c => Some(c),
+        })
+        .collect()
+}
+
+/// Whether `text` can be a reaction: one short emoji, not words, and no
+/// invisible characters.
+///
+/// The server has no list of every emoji, so this goes by what emoji are
+/// made of: a pictograph, the emoji variation selector (U+FE0F) or a keycap
+/// (U+20E3), with joiners (U+200D) and tag characters for flags allowed in
+/// between. Letters never are, nor digits outside a keycap like 1️⃣.
 pub fn is_reaction(text: &str) -> bool {
-    !text.is_empty()
-        && text.len() <= 32
-        && !text.is_ascii()
-        && !text
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || c.is_alphanumeric())
+    if text.is_empty() || text.len() > 32 {
+        return false;
+    }
+    // A keycap is one digit, # or * with the keycap mark, as in 1️⃣.
+    if text.contains('\u{20E3}') {
+        let mut chars = text.chars();
+        let base = chars.next();
+        let rest = chars.as_str();
+        return base.is_some_and(|c| c.is_ascii_digit() || c == '#' || c == '*')
+            && (rest == "\u{20E3}" || rest == "\u{FE0F}\u{20E3}");
+    }
+    // Tag letters belong only after a black flag, as in 🏴󠁧󠁢󠁳󠁣󠁴󠁿 (Scotland).
+    let tagged_flag = text.starts_with('\u{1F3F4}');
+    let mut pictures = 0;
+    for c in text.chars() {
+        let code = c as u32;
+        if is_pictograph(code) {
+            pictures += 1;
+        } else if !(matches!(code, 0xFE0F | 0x200D)
+            || (tagged_flag && (0xE0020..=0xE007F).contains(&code)))
+        {
+            // Anything else isn't part of an emoji: letters, punctuation,
+            // invisible characters.
+            return false;
+        }
+    }
+    pictures > 0
+}
+
+/// Whether a character is an emoji's picture, rather than a mark that joins
+/// pictures (U+200D), asks for the emoji style (U+FE0F), or tags a flag.
+/// The emoji blocks from U+1F000, which include skin tones and the letters
+/// of flags, and the older symbols that are emoji.
+fn is_pictograph(code: u32) -> bool {
+    matches!(code,
+        0x1F000..=0x1FAFF
+        | 0x00A9 | 0x00AE | 0x203C | 0x2049 | 0x2122 | 0x2139
+        | 0x2194..=0x2199 | 0x21A9..=0x21AA
+        | 0x231A..=0x231B | 0x2328 | 0x23CF | 0x23E9..=0x23F3 | 0x23F8..=0x23FA
+        | 0x24C2 | 0x25AA..=0x25AB | 0x25B6 | 0x25C0 | 0x25FB..=0x25FE
+        | 0x2600..=0x27BF
+        | 0x2934..=0x2935 | 0x2B05..=0x2B07 | 0x2B1B..=0x2B1C | 0x2B50 | 0x2B55
+        | 0x3030 | 0x303D | 0x3297 | 0x3299)
 }
 
 /// What a link in a message points to, as the server found it. A link
@@ -160,6 +227,11 @@ pub enum ClientMsg {
         /// channel by the sender and not yet sent.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         image_ids: Vec<String>,
+        /// A unique id the app makes up, sent back on the posted message
+        /// (or an [`ServerMsg::Error`]). Sending the same id twice posts it
+        /// once, so an app unsure whether it arrived can send it again.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_id: Option<String>,
     },
     /// Asks for a page of a channel's messages; answered with
     /// [`ServerMsg::History`].
@@ -219,6 +291,14 @@ pub enum ServerMsg {
         message_id: i64,
         reactions: Vec<Reaction>,
     },
+    /// Something this app asked for that the server refused, such as a
+    /// message it couldn't post. Sent only to the socket that asked.
+    Error {
+        /// The [`ClientMsg::Send`] it's about, if it's about one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_id: Option<String>,
+        message: String,
+    },
 }
 
 impl ClientMsg {
@@ -238,7 +318,7 @@ impl ServerMsg {
 /// extension when it has to shorten it.
 pub fn image_name(raw: &str) -> String {
     let base = raw.rsplit(['/', '\\']).next().unwrap_or_default();
-    let clean: String = base.chars().filter(|c| !c.is_control()).collect();
+    let clean = visible(base);
     let clean = clean.trim();
     if clean.is_empty() {
         return "image".to_string();
@@ -286,7 +366,10 @@ pub fn find_links(text: &str) -> Vec<std::ops::Range<usize>> {
             .map_or(text.len(), |len| start + len);
         // Sentence punctuation after a link isn't part of it; a closing
         // bracket is only when the link opened one.
-        while let Some(last) = text[start..end].chars().next_back() {
+        // Trimming never reaches into the prefix: "www." alone isn't a link.
+        while end > start + prefix_len
+            && let Some(last) = text[start..end].chars().next_back()
+        {
             let unmatched = |open: char, close: char| {
                 last == close
                     && text[start..end].matches(close).count()
@@ -303,7 +386,7 @@ pub fn find_links(text: &str) -> Vec<std::ops::Range<usize>> {
             }
         }
         // Something after the prefix that could be a site.
-        let host = &text[start + prefix_len..end];
+        let host = text.get(start + prefix_len..end).unwrap_or_default();
         if !joined && host.chars().next().is_some_and(|c| c.is_alphanumeric()) {
             links.push(start..end);
             from = end;
@@ -363,6 +446,7 @@ mod tests {
                 channel_id: "c1".into(),
                 body: "hi".into(),
                 image_ids: vec![],
+                client_id: None,
             }
             .to_json(),
             r#"{"type":"send","channel_id":"c1","body":"hi"}"#
@@ -377,6 +461,7 @@ mod tests {
             images: vec![],
             previews: vec![],
             reactions: vec![],
+            client_id: None,
         };
         assert_eq!(
             ServerMsg::Message(msg.clone()).to_json(),
@@ -416,6 +501,7 @@ mod tests {
             channel_id: "c1".into(),
             body: String::new(),
             image_ids: vec!["f1".into()],
+            client_id: None,
         };
         assert_eq!(
             send.to_json(),
@@ -439,6 +525,7 @@ mod tests {
             }],
             previews: vec![],
             reactions: vec![],
+            client_id: None,
         });
         let json = message.to_json();
         assert!(json.ends_with(
@@ -464,6 +551,8 @@ mod tests {
             "receipt.jpg"
         );
         assert_eq!(image_name("  sun\u{0}set.png "), "sunset.png");
+        assert_eq!(image_name("in\u{202E}gnp.exe"), "ingnp.exe");
+        assert_eq!(visible("Ana\u{200B}\nB\u{202E}ob"), "Ana Bob");
         assert_eq!(image_name(""), "image");
         assert_eq!(image_name("folder/"), "image");
         let long = image_name(&format!("{}.jpeg", "x".repeat(300)));
@@ -499,20 +588,125 @@ mod tests {
         assert_eq!(found("<https://café.fr/menü>"), ["https://café.fr/menü"]);
         assert!(found("ana@www.example.com and https:// and xhttps://a.com").is_empty());
         assert!(found("no links here").is_empty());
+        // Nothing after the prefix, or only punctuation: no link, and no panic.
+        for text in [
+            "see www.",
+            "www.,",
+            "www.)",
+            "https://",
+            "https://.",
+            "http://!?",
+            "www",
+        ] {
+            assert!(found(text).is_empty(), "{text}");
+        }
         assert_eq!(link_url("www.yaklet.app"), "https://www.yaklet.app");
         assert_eq!(link_url("http://a.com"), "http://a.com");
     }
 
     #[test]
+    fn finding_links_never_panics() {
+        // Every string up to five characters from the ones that matter.
+        let pieces = [
+            "w", "www.", "http", "s", "://", ".", ",", ")", "(", " ", "é", "a",
+        ];
+        let mut texts = vec![String::new()];
+        for _ in 0..5 {
+            texts = texts
+                .iter()
+                .flat_map(|text| pieces.iter().map(move |piece| format!("{text}{piece}")))
+                .collect();
+            for text in &texts {
+                for range in find_links(text) {
+                    assert!(text.get(range.clone()).is_some(), "{text:?} {range:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reactions_are_emoji_and_nothing_else() {
+        for emoji in [
+            "👍",
+            "👍🏽",
+            "❤️",
+            "❤",
+            "🏳️‍🌈",
+            "👨‍👩‍👧",
+            "🫠",
+            "⭐",
+            "▶️",
+            "⏱️",
+            "⌨️",
+            "↩️",
+            "⤴️",
+            "◻️",
+            "⚫",
+            "🀄",
+            "🅿️",
+            "🈁",
+            "1⃣",
+            "*️⃣",
+            "🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}",
+        ] {
+            assert!(is_reaction(emoji), "{emoji}");
+        }
+        for not in [
+            "\u{FE0F}",
+            "\u{200D}",
+            "\u{E0041}",
+            "👍\u{E0041}",
+            "\u{E0100}",
+            "\u{F0000}",
+            "𠀀",
+            "\u{2800}",
+            "ⓗⓘ",
+            "1234\u{20E3}",
+            "1\u{20E3}\u{20E3}",
+            "!!👍",
+            "€",
+            "•",
+            "°",
+            "∑",
+            "👍\u{FE0E}",
+        ] {
+            assert!(!is_reaction(not), "{not:?}");
+        }
+    }
+
+    #[test]
     fn reactions_are_single_emoji() {
-        assert!(is_reaction("👍"));
-        assert!(is_reaction("👍🏽"));
-        assert!(is_reaction("❤️"));
-        assert!(is_reaction("🧑‍💻"));
-        assert!(!is_reaction(""));
-        assert!(!is_reaction("ok"));
-        assert!(!is_reaction("👍 👍"));
-        assert!(!is_reaction("é"));
+        for emoji in [
+            "👍",
+            "👍🏽",
+            "❤️",
+            "🧑‍💻",
+            "🇩🇪",
+            "🏴󠁧󠁢󠁳󠁣󠁴󠁿",
+            "1️⃣",
+            "#️⃣",
+            "🅰️",
+            "ℹ️",
+            "Ⓜ️",
+            "©️",
+            "™️",
+            "↗️",
+        ] {
+            assert!(is_reaction(emoji), "{emoji}");
+        }
+        for text in [
+            "",
+            "ok",
+            "1",
+            "#",
+            "👍 👍",
+            "é",
+            "a👍",
+            "\u{200B}",
+            "👍\u{202E}",
+        ] {
+            assert!(!is_reaction(text), "{text:?}");
+        }
         assert!(!is_reaction(&"🎉".repeat(10)));
     }
 

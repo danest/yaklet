@@ -3,6 +3,7 @@ mod assets;
 mod chat;
 mod devtools;
 mod emoji;
+mod emoji_picker;
 mod images;
 mod net;
 mod selectable_text;
@@ -39,7 +40,13 @@ actions!(
     ]
 );
 
-const DEFAULT_SERVER: &str = "http://localhost:8787";
+/// The server to use when `YAKLET_SERVER` isn't set as the app starts: the
+/// one it was set to when the app was built, so an app opened from Finder
+/// finds its server, or else a local development server.
+const DEFAULT_SERVER: &str = match option_env!("YAKLET_SERVER") {
+    Some(server) => server,
+    None => "http://localhost:8787",
+};
 
 enum Screen {
     /// Checking a saved session.
@@ -269,10 +276,17 @@ impl Shell {
                 match result {
                     Ok(value) => done(this, value, window, cx),
                     Err(problem) if matches!(this.screen, Screen::Loading) => {
-                        if problem == api::UNREACHABLE {
+                        // Only a 401 means the session is over. Anything
+                        // else (a server error, a Wi-Fi login page) is
+                        // waited out, keeping the session.
+                        if problem != api::SIGNED_OUT {
                             // Keep the session and try again: the server may
                             // not have started yet.
-                            this.problem = Some(this.unreachable_note());
+                            this.problem = Some(if problem == api::UNREACHABLE {
+                                this.unreachable_note()
+                            } else {
+                                problem
+                            });
                             cx.spawn_in(window, async move |this, cx| {
                                 cx.background_executor()
                                     .timer(std::time::Duration::from_secs(2))
@@ -391,8 +405,8 @@ impl Shell {
             workspace.id
         );
         let api = self.api();
-        let chat =
-            cx.new(|cx| Chat::new(api, url, token, workspace.id, workspace.name, window, cx));
+        let dev_inbox = self.info.as_ref().and_then(|info| info.dev_inbox.clone());
+        let chat = cx.new(|cx| Chat::new(api, url, token, workspace, dev_inbox, window, cx));
         cx.subscribe_in(&chat, window, |this, _, _: &SignOut, window, cx| {
             this.sign_out(window, cx)
         })
@@ -426,13 +440,19 @@ impl Shell {
 
     fn sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let api = self.api();
+        Sessions::set(self.session_key, None, cx);
+        // Their images shouldn't stay behind for whoever's next, but another
+        // window (in development) may still be signed in and showing them.
+        let last_out = !Sessions::anyone_signed_in(cx);
         // Best effort: the local session is forgotten either way.
         cx.background_executor()
             .spawn(async move {
+                if last_out {
+                    images::clear_cache();
+                }
                 let _ = api.logout();
             })
             .detach();
-        Sessions::set(self.session_key, None, cx);
         if let Some(log) = &self.log {
             log.set_who("");
         }
@@ -528,6 +548,7 @@ impl Shell {
                 "If {} can sign in here, a 6-digit code is on its way. It works for 10 minutes.",
                 self.email
             )),
+            self.dev_inbox_link(),
             Self::label("6-digit code").into_any_element(),
             Self::field(&self.code_input).into_any_element(),
             primary_button("sign-in", self.busy_label("Sign in"))
@@ -540,6 +561,16 @@ impl Shell {
                 }))
                 .into_any_element(),
         ]
+    }
+
+    /// On a development server, where its emails go instead of being sent.
+    fn dev_inbox_link(&self) -> gpui::AnyElement {
+        match self.info.as_ref().and_then(|info| info.dev_inbox.clone()) {
+            Some(inbox) => link_button("dev-inbox", "Development server: open its inbox")
+                .on_click(move |_, _, cx| cx.open_url(&inbox))
+                .into_any_element(),
+            None => div().into_any_element(),
+        }
     }
 
     fn setup_form(&self, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
@@ -571,7 +602,8 @@ impl Shell {
         } else if may_create {
             form.push(heading("Name your workspace"));
             form.push(note(
-                "A workspace is your team’s home. You can invite people from the web app.".into(),
+                "A workspace is your team’s home. Once it’s made, invite people from its sidebar."
+                    .into(),
             ));
             form.push(Self::label("Workspace name").into_any_element());
             form.push(Self::field(&self.name_input).into_any_element());
@@ -643,6 +675,14 @@ impl Render for Shell {
 impl Shell {
     fn render_sign_in(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let form = match &self.screen {
+            // Retrying while something's wrong, with a way out if it never
+            // comes right, such as a server that's gone.
+            Screen::Loading if self.problem.is_some() => vec![
+                note("Signing you in…".into()),
+                link_button("give-up", "Sign out")
+                    .on_click(cx.listener(|this, _, window, cx| this.sign_out(window, cx)))
+                    .into_any_element(),
+            ],
             Screen::Chat(_) | Screen::Loading => vec![note("Signing you in…".into())],
             Screen::Email => self.email_form(cx),
             Screen::Code => self.code_form(cx),
@@ -701,6 +741,7 @@ fn main() {
         .run(move |cx: &mut App| {
             #[cfg(target_os = "macos")]
             set_dock_icon();
+            std::thread::spawn(images::tidy_cache);
             TextInput::bind_keys(cx);
             cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
             cx.on_action(|_: &Quit, cx| cx.quit());

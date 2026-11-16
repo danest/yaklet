@@ -8,9 +8,11 @@ import { createServerFn } from "@tanstack/react-start";
 import {
   deleteCookie,
   getCookie,
+  getRequestHeader,
   setCookie,
 } from "@tanstack/react-start/server";
 import { env } from "cloudflare:workers";
+import { SOMETHING_WRONG, UNREACHABLE } from "#/lib/messages";
 import type {
   Invite,
   Me,
@@ -38,23 +40,38 @@ function callApi(path: string, init: RequestInit): Promise<Response> {
   return env.API.fetch(`https://api${path}`, init);
 }
 
+/** Sends one request to the API on behalf of the visitor. */
+async function send(
+  method: string,
+  path: string,
+  body?: unknown,
+): Promise<Response> {
+  const headers = new Headers();
+  const token = getCookie(COOKIE);
+  if (token) headers.set("Authorization", `Bearer ${token}`);
+  if (body !== undefined) headers.set("Content-Type", "application/json");
+  // The API limits sign-in attempts per visitor address. A request over the
+  // service binding doesn't carry that address, so pass it on. Local
+  // development has no such header, so it is left out there.
+  const ip = getRequestHeader("CF-Connecting-IP");
+  if (ip) headers.set("CF-Connecting-IP", ip);
+
+  return callApi(path, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+}
+
+/** Runs an action and turns any failure into a message to show. */
 async function api<T>(
   method: string,
   path: string,
   body?: unknown,
 ): Promise<Result<T>> {
-  const headers = new Headers();
-  const token = getCookie(COOKIE);
-  if (token) headers.set("Authorization", `Bearer ${token}`);
-  if (body !== undefined) headers.set("Content-Type", "application/json");
-
   let response: Response;
   try {
-    response = await callApi(path, {
-      method,
-      headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
+    response = await send(method, path, body);
   } catch {
     return {
       ok: false,
@@ -65,31 +82,51 @@ async function api<T>(
   if (response.status === 204) return { ok: true, value: undefined as T };
   const data = (await response.json().catch(() => null)) as any;
   if (!response.ok) {
-    return {
-      ok: false,
-      error: data?.error ?? "Something went wrong. Try again.",
-    };
+    return { ok: false, error: data?.error ?? SOMETHING_WRONG };
   }
   return { ok: true, value: data as T };
+}
+
+/**
+ * Reads something a page needs before it can show anything. A success or a
+ * refusal (4xx) comes back. Anything else, such as no answer at all or a 5xx
+ * during a deploy, is thrown, and the page says the server can't be reached.
+ */
+async function read<T>(
+  path: string,
+): Promise<{ ok: true; value: T } | { ok: false; status: number }> {
+  const response = await send("GET", path).catch(() => null);
+  if (!response || response.status >= 500) throw new Error(UNREACHABLE);
+  if (!response.ok) return { ok: false, status: response.status };
+  const value = await response.json().catch(() => undefined);
+  if (value === undefined) throw new Error(UNREACHABLE);
+  return { ok: true, value: value as T };
 }
 
 const text = (value: unknown) => (typeof value === "string" ? value : "");
 
 export const getServerInfo = createServerFn({ method: "GET" }).handler(
   async (): Promise<ServerInfo> => {
-    const info = await api<ServerInfo>("GET", "/info");
-    return info.ok
-      ? info.value
-      : { hosted: false, sends_email: true, can_create_workspace: false };
+    const info = await read<ServerInfo>("/info");
+    // The API never refuses this, so a refusal means something is wrong.
+    if (!info.ok) throw new Error(UNREACHABLE);
+    return info.value;
   },
 );
 
-/** The signed-in person with their workspaces and invites, or null. */
+/**
+ * The signed-in person with their workspaces and invites, or null when
+ * nobody is signed in. Throws when the API can't tell, so an outage or a
+ * deploy never looks like being signed out.
+ */
 export const getMe = createServerFn({ method: "GET" }).handler(
   async (): Promise<Me | null> => {
     if (!getCookie(COOKIE)) return null;
-    const me = await api<Me>("GET", "/me");
-    return me.ok ? me.value : null;
+    const me = await read<Me>("/me");
+    if (me.ok) return me.value;
+    // Only a 401 means the session is over.
+    if (me.status === 401) return null;
+    throw new Error(UNREACHABLE);
   },
 );
 
@@ -153,10 +190,10 @@ export const getWorkspace = createServerFn({ method: "GET" })
       data,
     }): Promise<{ members: Member[]; invites: Invite[] } | null> => {
       const id = encodeURIComponent(data.workspaceId);
-      const members = await api<Member[]>("GET", `/workspaces/${id}/members`);
+      const members = await read<Member[]>(`/workspaces/${id}/members`);
       if (!members.ok) return null;
-      // Only owners may list invites; for everyone else this simply fails.
-      const invites = await api<Invite[]>("GET", `/workspaces/${id}/invites`);
+      // Only owners may list invites; everyone else is refused.
+      const invites = await read<Invite[]>(`/workspaces/${id}/invites`);
       return {
         members: members.value,
         invites: invites.ok ? invites.value : [],

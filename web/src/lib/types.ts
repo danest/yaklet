@@ -6,6 +6,9 @@ export interface ServerInfo {
   hosted: boolean;
   sends_email: boolean;
   can_create_workspace: boolean;
+  dev?: boolean;
+  /** On a development server, the page showing every email it would have sent. */
+  dev_inbox?: string;
 }
 
 export interface User {
@@ -26,6 +29,8 @@ export interface Invite {
   workspace_id: string;
   workspace_name: string;
   invited_by: string;
+  /** Only when it was just made: whether it was emailed. */
+  emailed?: boolean;
 }
 
 export interface Member {

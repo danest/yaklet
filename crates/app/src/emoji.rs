@@ -3,12 +3,49 @@
 //! chat apps use.
 
 use std::ops::Range;
+use std::sync::OnceLock;
 
 use emojis::Emoji;
 use unicode_segmentation::UnicodeSegmentation;
 
 /// Most suggestions shown at once.
 pub const MAX_SUGGESTIONS: usize = 8;
+
+/// Whether the Mac can draw `emoji`. Newer ones come out as a box with a
+/// question mark until the system's emoji font catches up.
+pub fn drawable(emoji: &Emoji) -> bool {
+    static NEWEST: OnceLock<emojis::UnicodeVersion> = OnceLock::new();
+    let newest = *NEWEST.get_or_init(|| newest_emoji_for(macos_version()));
+    emoji.unicode_version() <= newest
+}
+
+/// The newest emoji a version of macOS draws: Apple adds each year's in the
+/// spring update.
+fn newest_emoji_for(macos: Option<(u32, u32)>) -> emojis::UnicodeVersion {
+    let (major, minor) = match macos {
+        Some(version) if version >= (26, 4) => (17, 0),
+        Some(version) if version >= (15, 4) => (16, 0),
+        Some(version) if version >= (14, 4) => (15, 1),
+        Some(version) if version >= (13, 3) => (15, 0),
+        Some(version) if version >= (12, 3) => (14, 0),
+        Some(_) => (13, 1),
+        // Not a Mac, or the version can't be read: what most draw today.
+        None => (15, 1),
+    };
+    emojis::UnicodeVersion::new(major, minor)
+}
+
+/// The macOS version, as (major, minor), from the file the system keeps it in.
+fn macos_version() -> Option<(u32, u32)> {
+    let plist = std::fs::read_to_string("/System/Library/CoreServices/SystemVersion.plist").ok()?;
+    let after = plist.split("<key>ProductVersion</key>").nth(1)?;
+    let version = after.split("<string>").nth(1)?.split("</string>").next()?;
+    let mut parts = version
+        .trim()
+        .split('.')
+        .map(|part| part.parse::<u32>().ok());
+    Some((parts.next()??, parts.next().flatten().unwrap_or(0)))
+}
 
 /// A name being typed just before `cursor`: from a `:` at the start of a
 /// word, at least two letters long. The range covers the `:` and the name.
@@ -37,24 +74,33 @@ pub fn typed_shortcode(text: &str, cursor: usize) -> Option<(Range<usize>, &'sta
     Some((range.start..cursor, emoji))
 }
 
-/// Emoji whose names start with `query`, then ones that contain it.
-pub fn suggestions(query: &str) -> Vec<&'static Emoji> {
-    let query = query.to_ascii_lowercase();
+/// Every emoji the Mac can draw whose shortcode or name starts with `query`,
+/// then those that contain it, ignoring case. "thumbs up", "thumbsup" and
+/// "+1" all find 👍; "germany" finds 🇩🇪.
+pub fn search(query: &str) -> Vec<&'static Emoji> {
+    let query = query.trim().to_lowercase().replace(' ', "_");
+    if query.is_empty() {
+        return Vec::new();
+    }
     let mut starting = Vec::new();
     let mut containing = Vec::new();
-    for emoji in emojis::iter() {
-        if emoji.shortcodes().any(|code| code.starts_with(&query)) {
+    for emoji in emojis::iter().filter(|emoji| drawable(emoji)) {
+        let name = emoji.name().to_lowercase().replace(' ', "_");
+        if emoji.shortcodes().any(|code| code.starts_with(&query)) || name.starts_with(&query) {
             starting.push(emoji);
-        } else if emoji.shortcodes().any(|code| code.contains(&query)) {
+        } else if emoji.shortcodes().any(|code| code.contains(&query)) || name.contains(&query) {
             containing.push(emoji);
-        }
-        if starting.len() >= MAX_SUGGESTIONS {
-            break;
         }
     }
     starting.extend(containing);
-    starting.truncate(MAX_SUGGESTIONS);
     starting
+}
+
+/// The first few of [`search`], for suggestions while a `:name` is typed.
+pub fn suggestions(query: &str) -> Vec<&'static Emoji> {
+    let mut found = search(query);
+    found.truncate(MAX_SUGGESTIONS);
+    found
 }
 
 /// How many emoji `text` is, when it's nothing but a few of them, to show
@@ -77,6 +123,21 @@ pub fn only_emoji(text: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn newer_macs_draw_newer_emoji() {
+        let newest = |version| newest_emoji_for(version);
+        let v = emojis::UnicodeVersion::new;
+        assert_eq!(newest(Some((26, 5))), v(17, 0));
+        assert_eq!(newest(Some((26, 1))), v(16, 0));
+        assert_eq!(newest(Some((15, 4))), v(16, 0));
+        assert_eq!(newest(Some((15, 0))), v(15, 1));
+        assert_eq!(newest(Some((14, 3))), v(15, 0));
+        assert_eq!(newest(Some((11, 7))), v(13, 1));
+        assert_eq!(newest(None), v(15, 1));
+        #[cfg(target_os = "macos")]
+        assert!(macos_version().is_some_and(|(major, _)| major >= 11));
+    }
 
     #[test]
     fn names_are_recognised_as_they_are_typed() {
@@ -105,6 +166,24 @@ mod tests {
         assert!(found.len() <= MAX_SUGGESTIONS);
         let pizza = suggestions("pizz");
         assert_eq!(pizza.first().map(|emoji| emoji.as_str()), Some("🍕"));
+    }
+
+    #[test]
+    fn search_ignores_case_and_spaces() {
+        assert!(search("germany").iter().any(|emoji| emoji.as_str() == "🇩🇪"));
+        assert!(
+            search("Thumbs Up")
+                .iter()
+                .any(|emoji| emoji.as_str() == "👍")
+        );
+        assert!(search("   ").is_empty());
+    }
+
+    #[test]
+    fn emoji_too_new_for_the_mac_are_left_out() {
+        assert!(drawable(emojis::get("🫠").unwrap()));
+        assert!(!drawable(emojis::get("🫫").unwrap()));
+        assert!(suggestions("cracking").is_empty());
     }
 
     #[test]

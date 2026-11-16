@@ -11,10 +11,17 @@ command = "cargo install -q \"worker-build@^0.9\" && worker-build --release"
 # "true":  a hosted service. Anyone can sign up and create workspaces.
 HOSTED = "false"
 
-# Sign-in codes and invitations are sent by email. Until you set this up they
-# are written to the server log instead (see them with `wrangler tail`).
-# To send real email:
-#   1. wrangler email sending enable yourdomain.com
+# Where the web app is, for the "Join" button in invitation emails, such as
+# "https://chat.yourdomain.com". Without it the email says how to sign in.
+# APP_URL = "https://chat.yourdomain.com"
+
+# Sign-in codes and invitations are sent by email, through Cloudflare Email
+# Service. Until you set this up they are written to the server log instead
+# (see them with `wrangler tail`). `script/dev` never sends: its emails go to
+# the inbox at http://localhost:8787/dev/mail. To send real email:
+#   1. Onboard your domain for sending: `wrangler email sending enable
+#      yourdomain.com`, or in the dashboard under Compute > Email Service >
+#      Email Sending > Onboard Domain. It adds the SPF, DKIM and DMARC records.
 #   2. Uncomment the lines below, using an address on that domain.
 # EMAIL_FROM = "yaklet@yourdomain.com"
 #

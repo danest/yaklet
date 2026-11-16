@@ -6,11 +6,11 @@
 //! to shared images and served the same way, to the same people.
 
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use futures_util::future::{Either, join_all, select};
+use futures_util::future::{Either, select};
 use worker::*;
 use yaklet_protocol::{IMAGE_TYPES, ImageInfo, LinkPreview, find_links, image_name, link_url};
 
@@ -22,17 +22,25 @@ const MAX_LINKS: usize = 3;
 const TIMEOUT: Duration = Duration::from_secs(6);
 /// How much of a page is read: enough for its `<head>`.
 const MAX_PAGE_BYTES: usize = 512 * 1024;
-/// Largest picture copied. GIFs run big; most pages' pictures are far less.
-const MAX_PICTURE_BYTES: usize = 10 * 1024 * 1024;
+/// Largest picture copied. Most pages' pictures are far less; a picture is
+/// held in memory while it's copied, so this stays small.
+const MAX_PICTURE_BYTES: usize = 5 * 1024 * 1024;
+/// Redirects followed, each checked like the address it came from.
+const MAX_REDIRECTS: usize = 5;
 /// Widest or tallest picture kept, in pixels.
 const MAX_PICTURE_SIDE: usize = 20_000;
 const USER_AGENT: &str = "Mozilla/5.0 (compatible; yaklet link preview)";
 
 /// Previews of the links in `body` that have something to show, in order.
+/// One at a time, so a message's pictures are never all in memory at once.
 pub async fn previews_for(bucket: &Bucket, workspace: &str, body: &str) -> Vec<LinkPreview> {
-    let urls = links_to_preview(body);
-    let found = join_all(urls.iter().map(|url| preview(bucket, workspace, url))).await;
-    found.into_iter().flatten().collect()
+    let mut found = Vec::new();
+    for url in links_to_preview(body) {
+        if let Some(preview) = preview(bucket, workspace, &url).await {
+            found.push(preview);
+        }
+    }
+    found
 }
 
 /// The addresses in `body` worth previewing: the first few, once each.
@@ -61,22 +69,36 @@ fn fetchable(url: &str) -> bool {
     let Some(host) = url.host_str() else {
         return false;
     };
-    let host = host.trim_start_matches('[').trim_end_matches(']');
+    // "localhost." is localhost.
+    let host = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
     match host.parse::<IpAddr>() {
-        Ok(IpAddr::V4(ip)) => {
-            !(ip.is_private()
-                || ip.is_loopback()
-                || ip.is_link_local()
-                || ip.is_unspecified()
-                || ip.is_broadcast()
-                || ip.is_documentation())
-        }
+        Ok(IpAddr::V4(ip)) => public_v4(ip),
         Ok(IpAddr::V6(ip)) => {
-            let first = ip.segments()[0];
-            !(ip.is_loopback()
-                || ip.is_unspecified()
-                || first & 0xfe00 == 0xfc00
-                || first & 0xffc0 == 0xfe80)
+            let s = ip.segments();
+            let octets = ip.octets();
+            let embedded = Ipv4Addr::new(octets[12], octets[13], octets[14], octets[15]);
+            if ip.is_loopback() || ip.is_unspecified() {
+                false
+            } else if let Some(v4) = ip.to_ipv4() {
+                // ::ffff:127.0.0.1, and the older ::127.0.0.1, are 127.0.0.1.
+                public_v4(v4)
+            } else if s[0] == 0x64 && s[1] == 0xff9b {
+                // NAT64 reaches the IPv4 address in the last 32 bits. The
+                // local-use prefix, 64:ff9b:1::/48, puts it elsewhere.
+                s[2..6] == [0; 4] && public_v4(embedded)
+            } else {
+                !(s[..4] == [0; 4]
+                    || s[0] & 0xfe00 == 0xfc00 // unique local
+                    || s[0] & 0xffc0 == 0xfe80 // link local
+                    || s[0] & 0xffc0 == 0xfec0 // site local, from before
+                    || s[0] & 0xff00 == 0xff00 // multicast
+                    || s[0] == 0x2002 // 6to4, which wraps an IPv4 address
+                    || (s[0] == 0x2001 && s[1] == 0) // Teredo, likewise
+                    || (s[0] == 0x2001 && s[1] == 0x0db8)) // documentation
+            }
         }
         Err(_) => {
             let host = host.to_ascii_lowercase();
@@ -88,6 +110,23 @@ fn fetchable(url: &str) -> bool {
                     })
         }
     }
+}
+
+/// Whether an IPv4 address is out on the internet, not this machine, a
+/// private or carrier network, or a range set aside.
+fn public_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    !(ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_multicast()
+        || a == 0
+        || a >= 240
+        || (a == 100 && (64..128).contains(&b))
+        || (a == 192 && b == 0 && c == 0)
+        || (a == 198 && (18..20).contains(&b)))
 }
 
 /// What `url` points to, or `None` if it can't be fetched in time or has
@@ -108,7 +147,7 @@ async fn preview(bucket: &Bucket, workspace: &str, url: &str) -> Option<LinkPrev
     let picture = page
         .image
         .as_deref()
-        .and_then(|src| Url::parse(url).ok()?.join(src).ok())
+        .and_then(|src| fetched.url.join(src).ok())
         .filter(|src| fetchable(src.as_str()));
     let image = match picture {
         Some(src) => match fetch(src.as_str()).await {
@@ -134,6 +173,8 @@ async fn preview(bucket: &Bucket, workspace: &str, url: &str) -> Option<LinkPrev
 struct Fetched {
     content_type: String,
     bytes: Vec<u8>,
+    /// Where it was fetched from in the end, after any redirects.
+    url: Url,
 }
 
 impl Fetched {
@@ -158,11 +199,27 @@ async fn fetch(url: &str) -> Option<Fetched> {
             .ok()?;
         let mut init = RequestInit::new();
         init.with_headers(headers);
-        let request = Request::new_with_init(url, &init).ok()?;
-        let mut response = Fetch::Request(request)
-            .send_with_signal(&signal)
-            .await
-            .ok()?;
+        // Each redirect is checked like the first address, so a public page
+        // can't send the server on to a private one.
+        init.with_redirect(RequestRedirect::Manual);
+        let mut at = Url::parse(url).ok()?;
+        let mut redirects = 0;
+        let mut response = loop {
+            let request = Request::new_with_init(at.as_str(), &init).ok()?;
+            let response = Fetch::Request(request)
+                .send_with_signal(&signal)
+                .await
+                .ok()?;
+            if !(300..400).contains(&response.status_code()) {
+                break response;
+            }
+            redirects += 1;
+            let next = response.headers().get("Location").ok()??;
+            at = at.join(&next).ok()?;
+            if redirects > MAX_REDIRECTS || !fetchable(at.as_str()) {
+                return None;
+            }
+        };
         if !(200..300).contains(&response.status_code()) {
             return None;
         }
@@ -206,6 +263,7 @@ async fn fetch(url: &str) -> Option<Fetched> {
         Some(Fetched {
             content_type,
             bytes,
+            url: at,
         })
     };
     let work = std::pin::pin!(work);
@@ -214,10 +272,9 @@ async fn fetch(url: &str) -> Option<Fetched> {
         Either::Left((fetched, _)) => fetched,
         Either::Right(_) => None,
     };
-    if fetched.is_none() {
-        // Stop a fetch still under way.
-        controller.abort();
-    }
+    // Stop anything still coming: a page read only as far as its head, or
+    // a fetch that ran out of time.
+    controller.abort();
     fetched
 }
 
@@ -526,6 +583,8 @@ mod tests {
             "https://blog.rust-lang.org/2026/11/12/Rust-1.100.0/"
         ));
         assert!(fetchable("http://93.184.216.34/"));
+        assert!(fetchable("http://[2606:4700:4700::1111]/"));
+        assert!(fetchable("http://[64:ff9b::5db8:d822]/"));
         for private in [
             "http://localhost:8787/",
             "http://127.0.0.1/",
@@ -536,6 +595,20 @@ mod tests {
             "http://printer.local/",
             "http://intranet/",
             "ftp://example.com/",
+            "http://localhost.:8787/dev/mail",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[::ffff:169.254.169.254]/",
+            "http://[64:ff9b::a00:1]/",
+            "http://100.64.0.1/",
+            "http://0.0.0.0/",
+            "http://198.18.0.1/",
+            "http://[ff02::1]/",
+            "http://[::127.0.0.1]/",
+            "http://[::ffff:0:7f00:1]/",
+            "http://[2002:7f00:1::]/",
+            "http://[fec0::1]/",
+            "http://[64:ff9b:1::a00:1]/",
+            "http://[2001:0:4136:e378::1]/",
         ] {
             assert!(!fetchable(private), "{private}");
         }
