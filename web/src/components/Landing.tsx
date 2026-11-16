@@ -242,7 +242,7 @@ function Pricing() {
         >
           <pre className="overflow-x-auto rounded-lg bg-ink px-3 py-2.5 text-[13px] leading-relaxed text-white">
             <code>{`cd crates/server && wrangler deploy
-cd web && npm install && npm run deploy`}</code>
+cd ../../web && npm install && npm run deploy`}</code>
           </pre>
           <p className="mt-2 text-sm leading-snug text-ink-soft">
             The first person to sign in creates the workspace. After that, only

@@ -9,6 +9,7 @@ import { useState } from "react";
 import type { FormEvent } from "react";
 import { Avatar } from "#/components/Avatar";
 import { Button, Card, Field, Page, Problem } from "#/components/ui";
+import { SOMETHING_WRONG } from "#/lib/messages";
 import type { Invite } from "#/lib/types";
 import { createInvite, getWorkspace, revokeInvite } from "#/server/yaklet";
 
@@ -106,18 +107,27 @@ function InvitePeople({
     setBusy(true);
     setProblem("");
     setSentTo("");
-    const result = await createInvite({ data: { workspaceId, email } });
-    setBusy(false);
-    if (!result.ok) return setProblem(result.error);
-    setSentTo(result.value.email);
-    setEmail("");
-    await router.invalidate();
+    try {
+      const result = await createInvite({ data: { workspaceId, email } });
+      if (!result.ok) return setProblem(result.error);
+      setSentTo(result.value.email);
+      setEmail("");
+      await router.invalidate();
+    } catch {
+      setProblem(SOMETHING_WRONG);
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function revoke(inviteId: string) {
-    const result = await revokeInvite({ data: { workspaceId, inviteId } });
-    if (!result.ok) setProblem(result.error);
-    await router.invalidate();
+    try {
+      const result = await revokeInvite({ data: { workspaceId, inviteId } });
+      if (!result.ok) setProblem(result.error);
+      await router.invalidate();
+    } catch {
+      setProblem(SOMETHING_WRONG);
+    }
   }
 
   return (

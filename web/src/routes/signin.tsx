@@ -2,23 +2,85 @@ import { createFileRoute, redirect, useRouter } from "@tanstack/react-router";
 import { useState } from "react";
 import type { FormEvent } from "react";
 import { Button, Card, Field, Page, Problem } from "#/components/ui";
-import { getServerInfo, requestCode, verifyCode } from "#/server/yaklet";
+import { SOMETHING_WRONG } from "#/lib/messages";
+import {
+  getServerInfo,
+  requestCode,
+  signOut,
+  verifyCode,
+} from "#/server/yaklet";
 
 export const Route = createFileRoute("/signin")({
   // An invitation email links here with the invited address filled in.
   validateSearch: (search: Record<string, unknown>): { email?: string } => ({
     email: typeof search.email === "string" ? search.email : undefined,
   }),
-  beforeLoad: ({ context }) => {
-    if (context.me) throw redirect({ to: "/" });
+  beforeLoad: ({ context, search }) => {
+    if (!context.me) return;
+    // Someone already signed in has nothing to do here, unless they followed
+    // an invitation for a different address. Then the page offers to sign out.
+    const invited = search.email?.toLowerCase();
+    if (!invited || invited === context.me.user.email.toLowerCase()) {
+      throw redirect({ to: "/" });
+    }
   },
   loader: () => getServerInfo(),
   component: SignIn,
 });
 
 function SignIn() {
-  const info = Route.useLoaderData();
+  const { me } = Route.useRouteContext();
   const invited = Route.useSearch().email;
+  if (me && invited) {
+    return <SignOutFirst invited={invited} current={me.user.email} />;
+  }
+  return <SignInForm invited={invited} />;
+}
+
+function SignOutFirst({
+  invited,
+  current,
+}: {
+  invited: string;
+  current: string;
+}) {
+  const router = useRouter();
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState("");
+
+  async function leave() {
+    setBusy(true);
+    setProblem("");
+    try {
+      await signOut();
+      // Nobody is signed in now, so this page shows the sign-in form with
+      // the invited address filled in.
+      await router.invalidate();
+    } catch {
+      setProblem(SOMETHING_WRONG);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Page centered>
+      <Card className="mx-auto max-w-sm">
+        <p className="text-[15px]">
+          This invitation is for <strong>{invited}</strong>, but you’re signed
+          in as <strong>{current}</strong>. Sign out to continue.
+        </p>
+        <Button busy={busy} onClick={leave} className="mt-4 w-full">
+          Sign out
+        </Button>
+        <Problem>{problem}</Problem>
+      </Card>
+    </Page>
+  );
+}
+
+function SignInForm({ invited }: { invited?: string }) {
+  const info = Route.useLoaderData();
   const router = useRouter();
   const [email, setEmail] = useState(invited ?? "");
   const [code, setCode] = useState("");
@@ -30,24 +92,33 @@ function SignIn() {
     event.preventDefault();
     setBusy(true);
     setProblem("");
-    const result = await requestCode({ data: { email } });
-    setBusy(false);
-    if (result.ok) setCodeSent(true);
-    else setProblem(result.error);
+    try {
+      const result = await requestCode({ data: { email } });
+      if (result.ok) setCodeSent(true);
+      else setProblem(result.error);
+    } catch {
+      setProblem(SOMETHING_WRONG);
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function checkCode(event: FormEvent) {
     event.preventDefault();
     setBusy(true);
     setProblem("");
-    const result = await verifyCode({ data: { email, code } });
-    if (!result.ok) {
+    try {
+      const result = await verifyCode({ data: { email, code } });
+      if (!result.ok) return setProblem(result.error);
+      // Going home asks the server again who is signed in. It goes straight
+      // there rather than reloading this page first, which would briefly
+      // show "sign out first" if they signed in as someone not invited.
+      await router.navigate({ to: "/" });
+    } catch {
+      setProblem(SOMETHING_WRONG);
+    } finally {
       setBusy(false);
-      setProblem(result.error);
-      return;
     }
-    await router.invalidate();
-    await router.navigate({ to: "/" });
   }
 
   if (!codeSent) {
