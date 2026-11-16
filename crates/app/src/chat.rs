@@ -77,9 +77,19 @@ enum PickerTarget {
 struct OpenPicker {
     view: Entity<EmojiPicker>,
     target: PickerTarget,
-    /// The button that opened it.
-    opener: Bounds<Pixels>,
+    /// Where the button that opened it is, kept up to date as it moves.
+    opener: Rc<Cell<Bounds<Pixels>>>,
     _events: Subscription,
+}
+
+/// Where the buttons that open pickers were last drawn, so a picker can
+/// open beside one and follow it as the messages move.
+#[derive(Default)]
+struct Anchors {
+    /// By name: the frame each was drawn in, and where.
+    drawn: HashMap<String, (u64, Bounds<Pixels>)>,
+    /// The open picker's button, and where the picker is told it is.
+    followed: Option<(String, Rc<Cell<Bounds<Pixels>>>)>,
 }
 
 /// A message sent and not yet heard back about. It goes back in the box if
@@ -314,7 +324,7 @@ pub struct Chat {
     /// Emoji picked lately, most recent first, shown first in the picker.
     recent_emoji: Vec<String>,
     /// Where each button that opens the picker was drawn, to open it there.
-    anchors: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+    anchors: Rc<RefCell<Anchors>>,
     pane: Pane,
     list: ListState,
     composer: Entity<TextInput>,
@@ -322,6 +332,9 @@ pub struct Chat {
     new_channel_private: bool,
     busy: bool,
     problem: Option<String>,
+    /// What went wrong sending or uploading in channels that aren't open,
+    /// shown under the box when they are.
+    composer_notes: HashMap<String, String>,
     /// See [`title_bar`].
     moving: Rc<Cell<bool>>,
 }
@@ -379,6 +392,8 @@ impl Chat {
         cx.observe(&channel_name_input, |_, _, cx| cx.notify())
             .detach();
         let invite_input = cx.new(|cx| TextInput::new("name@company.com", input_colors(), cx));
+        // The button says "Send invites" once there are several addresses.
+        cx.observe(&invite_input, |_, _, cx| cx.notify()).detach();
         cx.subscribe_in(
             &invite_input,
             window,
@@ -461,6 +476,7 @@ impl Chat {
             new_channel_private: false,
             busy: false,
             problem: None,
+            composer_notes: HashMap::new(),
             moving: Rc::default(),
         }
     }
@@ -722,8 +738,8 @@ impl Chat {
                 });
             }
         }
+        self.problem = self.composer_notes.remove(&channel_id);
         self.selected = Some(channel_id);
-        self.problem = None;
         self.text_selection = None;
         self.drag_pointer = None;
         if focus {
@@ -823,6 +839,8 @@ impl Chat {
         } else {
             let typed = self.drafts.remove(&channel_id).unwrap_or_default();
             self.drafts.insert(channel_id.clone(), combine(&typed));
+            self.composer_notes
+                .insert(channel_id.clone(), note.to_string());
         }
         let image_ids = attachments
             .iter()
@@ -888,10 +906,13 @@ impl Chat {
                     self.composer
                         .update(cx, |input, cx| input.set_text(rest, window, cx));
                     self.problem = None;
-                } else if rest.is_empty() {
-                    self.drafts.remove(channel_id);
                 } else {
-                    self.drafts.insert(channel_id.to_string(), rest);
+                    self.composer_notes.remove(channel_id);
+                    if rest.is_empty() {
+                        self.drafts.remove(channel_id);
+                    } else {
+                        self.drafts.insert(channel_id.to_string(), rest);
+                    }
                 }
             }
             if let Some(attachments) = self.attachments.get_mut(channel_id) {
@@ -1062,7 +1083,11 @@ impl Chat {
                 }
                 // Don't send the message without it.
                 self.send_when_uploaded.remove(&channel_id);
-                self.problem = Some(problem);
+                if self.selected.as_deref() == Some(channel_id.as_str()) {
+                    self.problem = Some(problem);
+                } else {
+                    self.composer_notes.insert(channel_id.clone(), problem);
+                }
             }
         }
         self.send_if_uploaded(&channel_id, window, cx);
@@ -1354,13 +1379,17 @@ impl Chat {
         {
             return self.close_picker(window, cx);
         }
-        let Some(opener) = self.anchors.borrow().get(anchor).copied() else {
+        let Some((_, bounds)) = self.anchors.borrow().drawn.get(anchor).copied() else {
             return;
         };
+        let opener = Rc::new(Cell::new(bounds));
+        self.anchors.borrow_mut().followed = Some((anchor.to_string(), opener.clone()));
         let recent = self.recent_emoji.clone();
         let for_reaction = matches!(target, PickerTarget::Reaction(_));
-        let view =
-            cx.new(|cx| EmojiPicker::new(recent, opener, for_reaction, input_colors(), window, cx));
+        let view = {
+            let opener = opener.clone();
+            cx.new(|cx| EmojiPicker::new(recent, opener, for_reaction, input_colors(), window, cx))
+        };
         let events = cx.subscribe_in(&view, window, |chat, _, event, window, cx| match event {
             PickerEvent::Picked(emoji) => chat.picked(emoji.clone(), window, cx),
             PickerEvent::Dismissed => chat.close_picker(window, cx),
@@ -1459,12 +1488,7 @@ impl Chat {
                 }
             })
             .collect();
-        let who = match names.as_slice() {
-            [] => String::new(),
-            [one] => one.clone(),
-            [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
-        };
-        format!("{who} reacted with {}", reaction.emoji)
+        format!("{} reacted with {}", and_list(&names), reaction.emoji)
     }
 
     /// The emoji under a message: one pill each, with how many reacted,
@@ -1518,7 +1542,7 @@ impl Chat {
             .cursor_pointer()
             .hover(|style| style.border_color(rgb(FIELD)))
             .child(icon("smile", 14.).text_color(rgb(INK_SOFT)))
-            .child(remember_bounds(&self.anchors, anchor.clone()))
+            .child(remember_bounds(&self.anchors, anchor.clone(), self.frame))
             .on_click(cx.listener(move |chat, _, window, cx| {
                 chat.toggle_picker(PickerTarget::Reaction(id), &anchor, window, cx)
             }));
@@ -1564,7 +1588,7 @@ impl Chat {
                     .when(open, |button| button.bg(rgb(BLUE_WASH)))
                     .hover(|style| style.bg(rgb(BLUE_TINT)))
                     .child(icon("smile", 16.).text_color(rgb(INK_SOFT)))
-                    .child(remember_bounds(&self.anchors, anchor.clone()))
+                    .child(remember_bounds(&self.anchors, anchor.clone(), self.frame))
                     .on_click(cx.listener(move |chat, _, window, cx| {
                         chat.toggle_picker(PickerTarget::Reaction(message_id), &anchor, window, cx)
                     })),
@@ -1723,6 +1747,11 @@ impl Chat {
         self.list
             .scroll_by(px((f32::from(beyond) / 3.).clamp(-40., 40.)));
         let after = self.list.logical_scroll_top();
+        // Selecting upward past what's loaded: fetch the page before, as
+        // scrolling there would.
+        if beyond < px(0.) && after.item_ix < LOAD_OLDER_WITHIN {
+            self.load_older(cx);
+        }
         if (before.item_ix, before.offset_in_item) != (after.item_ix, after.offset_in_item) {
             // Messages drawn last frame have moved; the next frame moves
             // the end of the selection onto what's now at the pointer.
@@ -1736,8 +1765,17 @@ impl Chat {
         true
     }
 
+    /// Whether the channel's messages are what's in front of you: not
+    /// another pane, and no picker open over them.
+    fn messages_in_front(&self) -> bool {
+        matches!(self.pane, Pane::Messages) && self.picker.is_none()
+    }
+
     /// Select All with nothing typed: every message loaded in the channel.
     fn select_all_messages(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.messages_in_front() {
+            return cx.propagate();
+        }
         let Some(messages) = self.selected.as_ref().and_then(|id| self.messages.get(id)) else {
             return cx.propagate();
         };
@@ -1759,6 +1797,9 @@ impl Chat {
     }
 
     fn copy_text(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.messages_in_front() {
+            return cx.propagate();
+        }
         match self.selected_text() {
             Some(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
             None => cx.propagate(),
@@ -2045,15 +2086,28 @@ impl Chat {
 
     // --- Inviting people ---
 
+    /// Fetches who's in the workspace and who's invited. Not through
+    /// [`Self::run`], so sending invites needn't wait for it.
     fn load_roster(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.run(
-            window,
-            cx,
-            |api, workspace| Ok((api.members(&workspace)?, api.invites(&workspace)?)),
-            |chat, (members, invites), _, _| {
-                chat.roster = Some(Roster { members, invites });
-            },
-        );
+        let (api, workspace) = (self.api.clone(), self.workspace_id.clone());
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    api::Result::Ok((api.members(&workspace)?, api.invites(&workspace)?))
+                })
+                .await;
+            this.update_in(cx, |chat, _, cx| {
+                match result {
+                    Ok((members, invites)) => chat.roster = Some(Roster { members, invites }),
+                    Err(problem) if chat.pane == Pane::Invite => chat.problem = Some(problem),
+                    Err(_) => {}
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Invites every address typed in the box, which can hold several.
@@ -2078,7 +2132,7 @@ impl Chat {
                     .collect();
                 Ok((results, api.invites(&workspace)))
             },
-            |chat, (results, invites), window, cx| {
+            move |chat, (results, invites), window, cx| {
                 let mut invited = Vec::new();
                 let mut left = Vec::new();
                 let mut problems = Vec::new();
@@ -2093,9 +2147,12 @@ impl Chat {
                 }
                 chat.invited = invited;
                 chat.problem = (!problems.is_empty()).then(|| problems.join("\n"));
-                // Keep only the addresses that didn't work, to fix and retry.
-                chat.invite_input
-                    .update(cx, |input, cx| input.set_text(left.join(", "), window, cx));
+                // Keep only the addresses that didn't work, to fix and retry,
+                // unless more was typed while they were sent.
+                if chat.invite_input.read(cx).text() == typed.as_str() {
+                    chat.invite_input
+                        .update(cx, |input, cx| input.set_text(left.join(", "), window, cx));
+                }
                 if let (Some(roster), Ok(invites)) = (&mut chat.roster, invites) {
                     roster.invites = invites;
                 }
@@ -2743,7 +2800,11 @@ impl Chat {
                         .child(
                             composer_button("emoji", "smile")
                                 .relative()
-                                .child(remember_bounds(&self.anchors, "composer-emoji".into()))
+                                .child(remember_bounds(
+                                    &self.anchors,
+                                    "composer-emoji".into(),
+                                    self.frame,
+                                ))
                                 .on_click(cx.listener(|chat, _, window, cx| {
                                     chat.toggle_picker(
                                         PickerTarget::Composer,
@@ -3444,8 +3505,15 @@ impl Chat {
         let pane = if others.is_empty() {
             pane.child(
                 div()
+                    .flex()
+                    .gap(px(4.))
                     .text_color(rgb(INK_SOFT))
-                    .child("Nobody else is here yet. Invite people from the web app."),
+                    .child("Nobody else is here yet.")
+                    .when(self.role == Role::Owner, |note| {
+                        note.child(link_button("invite-from-direct", "Invite people").on_click(
+                            cx.listener(|chat, _, window, cx| chat.show(Pane::Invite, window, cx)),
+                        ))
+                    }),
             )
         } else {
             pane.child(div().w_full().max_w(px(400.)).flex().flex_col().children(
@@ -3816,6 +3884,19 @@ impl Render for Chat {
         self.painted.borrow_mut().clear();
         self.frame += 1;
         self.let_go_of_images(window);
+        {
+            // Forget buttons not drawn last frame, but the open picker's:
+            // scrolled away, it stays where it was last seen.
+            let mut anchors = self.anchors.borrow_mut();
+            if self.picker.is_none() {
+                anchors.followed = None;
+            }
+            let frame = self.frame;
+            let Anchors { drawn, followed } = &mut *anchors;
+            drawn.retain(|key, (drawn_in, _)| {
+                *drawn_in + 1 >= frame || followed.as_ref().is_some_and(|(open, _)| open == key)
+            });
+        }
         let preview = self.render_preview(window, cx);
         // Only worth saying when something's wrong.
         let status = match (self.connected, self.me.is_some()) {
@@ -3939,7 +4020,7 @@ impl Render for Chat {
                 deferred(
                     anchored()
                         .anchor(anchor)
-                        .attach(open.opener, corner)
+                        .attach(open.opener.get(), corner)
                         .offset(point(px(0.), gap))
                         .child(open.view.clone()),
                 )
@@ -4118,16 +4199,23 @@ fn shown_images(message: &Message) -> Vec<ImageInfo> {
         .collect()
 }
 
-/// Notes where the element it's in was drawn, under `key`, so a popover can
-/// open beside it.
-fn remember_bounds(
-    anchors: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
-    key: String,
-) -> impl IntoElement {
+/// Notes where the element it's in was drawn, under `key`, so a picker can
+/// open beside it. If the open picker's button has moved, as when a message
+/// arrives below it, draws again so the picker follows.
+fn remember_bounds(anchors: &Rc<RefCell<Anchors>>, key: String, frame: u64) -> impl IntoElement {
     let anchors = anchors.clone();
     canvas(
-        move |bounds, _, _| {
-            anchors.borrow_mut().insert(key, bounds);
+        move |bounds, window, _| {
+            let mut anchors = anchors.borrow_mut();
+            if let Some((followed, opener)) = &anchors.followed
+                && *followed == key
+                && opener.get() != bounds
+            {
+                opener.set(bounds);
+                // Too late to redraw this frame.
+                window.on_next_frame(|window, _| window.refresh());
+            }
+            anchors.drawn.insert(key, (frame, bounds));
         },
         |_, _, _, _| {},
     )

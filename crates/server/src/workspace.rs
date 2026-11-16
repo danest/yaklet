@@ -36,6 +36,12 @@ const HISTORY_LIMIT: i64 = 100;
 /// Widest or tallest image the server accepts, in pixels: what the app will
 /// decode.
 const MAX_IMAGE_SIDE: u32 = 20_000;
+/// Images added to the box but never sent are deleted after a day, bytes
+/// and all.
+const UNSENT_KEPT_MS: i64 = 24 * 60 * 60 * 1000;
+/// Images one person can add without sending in that day. Removing an image
+/// from the box doesn't tell the server, so this is generous.
+const MAX_UNSENT_IMAGES: i64 = 200;
 
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS people (
@@ -103,6 +109,12 @@ const SCHEMA: &str = "
         user_id TEXT NOT NULL,
         reacted_at_ms INTEGER NOT NULL,
         PRIMARY KEY (message_id, emoji, user_id)
+    );
+    -- What the object knows about itself, such as its name, which an alarm
+    -- isn't told.
+    CREATE TABLE IF NOT EXISTS about (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
     );
 ";
 
@@ -259,6 +271,17 @@ struct NameRow {
 }
 
 #[derive(Deserialize)]
+struct ValueRow {
+    value: String,
+}
+
+/// A `SELECT MIN(…) AS n` row, which is null when there are no rows.
+#[derive(Deserialize)]
+struct MaybeCount {
+    n: Option<i64>,
+}
+
+#[derive(Deserialize)]
 struct IdRow {
     id: String,
 }
@@ -314,6 +337,14 @@ impl DurableObject for Workspace {
             Ok(response) => Ok(response),
             Err(failure) => failure_response(failure),
         }
+    }
+
+    /// Set when an image is added: deletes the images nobody sent.
+    async fn alarm(&self) -> Result<Response> {
+        if let Err(Failure(_, error)) = self.forget_unsent().await {
+            console_error!("deleting unsent images: {error}");
+        }
+        Response::empty()
     }
 
     async fn websocket_message(&self, ws: WebSocket, msg: WebSocketIncomingMessage) -> Result<()> {
@@ -458,7 +489,9 @@ impl Workspace {
             // The Worker, once it has stored an image's bytes.
             (Method::Post, ["images"]) => {
                 let new: NewImage = body(&mut req).await?;
-                json(&self.add_image(&caller, new)?)
+                let image = self.add_image(&caller, new)?;
+                self.forget_unsent_later().await?;
+                json(&image)
             }
             // The Worker, before it hands out an image's bytes.
             (Method::Get, ["images", id]) => json(&self.image_for(&caller, id)?),
@@ -1017,8 +1050,91 @@ impl Workspace {
 
     /// Records an image the Worker stored for `caller`, if they can post in
     /// its channel.
+    /// Makes sure the alarm that deletes unsent images is set, and that the
+    /// alarm will know where their bytes are.
+    async fn forget_unsent_later(&self) -> Api<()> {
+        if let Some(name) = self.state.id().name() {
+            self.sql.exec(
+                "INSERT INTO about (key, value) VALUES ('name', ?)
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                vec![name.into()],
+            )?;
+        }
+        let storage = self.state.storage();
+        if storage.get_alarm().await?.is_none() {
+            storage.set_alarm(UNSENT_KEPT_MS).await?;
+        }
+        Ok(())
+    }
+
+    /// Deletes images added a day ago or more and never sent, then sets the
+    /// alarm again for the next one to go.
+    async fn forget_unsent(&self) -> Api<()> {
+        let cutoff = now_ms() - UNSENT_KEPT_MS;
+        let old: Vec<IdRow> = self
+            .sql
+            .exec(
+                "SELECT id FROM images WHERE message_id IS NULL AND uploaded_at_ms <= ?",
+                vec![cutoff.into()],
+            )?
+            .to_array()?;
+        // The rows go first, in the same step as reading them, so none can be
+        // sent while their bytes are being deleted.
+        self.sql.exec(
+            "DELETE FROM images WHERE message_id IS NULL AND uploaded_at_ms <= ?",
+            vec![cutoff.into()],
+        )?;
+        let name = self
+            .sql
+            .exec("SELECT value FROM about WHERE key = 'name'", None)?
+            .to_array::<ValueRow>()?
+            .pop()
+            .map(|row| row.value);
+        if let Some(name) = name {
+            let bucket = self.env.bucket("FILES")?;
+            for image in &old {
+                bucket.delete(format!("{name}/{}", image.id)).await?;
+            }
+        }
+        let next = self
+            .sql
+            .exec(
+                "SELECT MIN(uploaded_at_ms) AS n FROM images WHERE message_id IS NULL",
+                None,
+            )?
+            .to_array::<MaybeCount>()?
+            .pop()
+            .and_then(|row| row.n);
+        if let Some(oldest) = next {
+            let due = (oldest + UNSENT_KEPT_MS - now_ms()).max(60_000);
+            self.state.storage().set_alarm(due).await?;
+        }
+        if self.trace && !old.is_empty() {
+            console_log!("deleted {} unsent image(s)", old.len());
+        }
+        Ok(())
+    }
+
     fn add_image(&self, caller: &Identity, new: NewImage) -> Api<ImageInfo> {
         let channel = self.visible_channel(&new.channel_id, &caller.user_id)?;
+        let unsent = self
+            .sql
+            .exec(
+                "SELECT COUNT(*) AS n FROM images
+                 WHERE uploader_id = ? AND message_id IS NULL AND uploaded_at_ms > ?",
+                vec![
+                    caller.user_id.clone().into(),
+                    (now_ms() - UNSENT_KEPT_MS).into(),
+                ],
+            )?
+            .one::<Count>()?
+            .n;
+        if unsent >= MAX_UNSENT_IMAGES {
+            return fail(
+                429,
+                "You’ve added a lot of images without sending them. Try again tomorrow.",
+            );
+        }
         let mut image = new.image;
         image.name = image_name(&image.name);
         let sensible = 1..=MAX_IMAGE_SIDE;

@@ -40,7 +40,13 @@ actions!(
     ]
 );
 
-const DEFAULT_SERVER: &str = "http://localhost:8787";
+/// The server to use when `YAKLET_SERVER` isn't set as the app starts: the
+/// one it was set to when the app was built, so an app opened from Finder
+/// finds its server, or else a local development server.
+const DEFAULT_SERVER: &str = match option_env!("YAKLET_SERVER") {
+    Some(server) => server,
+    None => "http://localhost:8787",
+};
 
 enum Screen {
     /// Checking a saved session.
@@ -438,6 +444,8 @@ impl Shell {
         cx.background_executor()
             .spawn(async move {
                 let _ = api.logout();
+                // Their images shouldn't stay behind for whoever's next.
+                images::clear_cache();
             })
             .detach();
         Sessions::set(self.session_key, None, cx);
@@ -721,6 +729,7 @@ fn main() {
         .run(move |cx: &mut App| {
             #[cfg(target_os = "macos")]
             set_dock_icon();
+            std::thread::spawn(images::tidy_cache);
             TextInput::bind_keys(cx);
             cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
             cx.on_action(|_: &Quit, cx| cx.quit());

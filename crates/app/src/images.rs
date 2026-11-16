@@ -6,10 +6,11 @@
 //! HEIC and AVIF photos, which iPhones and Macs make, become JPEG through
 //! macOS's own `sips`; TIFF, BMP and ICO become PNG, losing nothing.
 
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime};
 
 use gpui::RenderImage;
 use image::codecs::gif::GifDecoder;
@@ -360,18 +361,81 @@ pub fn gpui_format(content_type: &str) -> Option<gpui::ImageFormat> {
 
 // --- Keeping fetched images ---
 
+/// Kept images not shown for this long are deleted when the app starts.
+const CACHE_UNUSED_FOR: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// The most kept images take up; those shown longest ago go first.
+const CACHE_MAX_BYTES: u64 = 1024 * 1024 * 1024;
+
+fn cache_folder() -> Option<PathBuf> {
+    Some(dirs::cache_dir()?.join("yaklet").join("images"))
+}
+
 /// Where a fetched image is kept. Image ids are random and an image never
 /// changes, so a kept one never goes stale.
 fn cache_path(id: &str) -> Option<PathBuf> {
     if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric()) {
         return None;
     }
-    Some(dirs::cache_dir()?.join("yaklet").join("images").join(id))
+    Some(cache_folder()?.join(id))
 }
 
-/// The image's bytes, if they were kept.
+/// The image's bytes, if they were kept. Marks it as just used, so it's
+/// kept longest.
 pub fn cached(id: &str) -> Option<Vec<u8>> {
-    std::fs::read(cache_path(id)?).ok()
+    let mut file = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(cache_path(id)?)
+        .ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    let _ = file.set_modified(SystemTime::now());
+    Some(bytes)
+}
+
+/// Deletes kept images not shown in a month, and those shown longest ago
+/// while they take more than [`CACHE_MAX_BYTES`]. Run at startup, off the
+/// main thread.
+pub fn tidy_cache() {
+    let Some(entries) = cache_folder().and_then(|folder| std::fs::read_dir(folder).ok()) else {
+        return;
+    };
+    let now = SystemTime::now();
+    let mut kept = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let used = meta.modified().unwrap_or(now);
+        let unused_for = now.duration_since(used).unwrap_or_default();
+        // A partial file an hour old was left by a write that never finished.
+        let abandoned = path.extension().is_some_and(|ext| ext == "partial")
+            && unused_for > Duration::from_secs(60 * 60);
+        if abandoned || unused_for > CACHE_UNUSED_FOR {
+            let _ = std::fs::remove_file(&path);
+        } else {
+            kept.push((used, meta.len(), path));
+        }
+    }
+    kept.sort_by_key(|(used, ..)| std::cmp::Reverse(*used));
+    let mut total = 0;
+    for (_, size, path) in kept {
+        total += size;
+        if total > CACHE_MAX_BYTES {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Deletes every kept image, as when signing out.
+pub fn clear_cache() {
+    if let Some(folder) = cache_folder() {
+        let _ = std::fs::remove_dir_all(folder);
+    }
 }
 
 /// Forgets a kept copy, as when it turns out not to decode.

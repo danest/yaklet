@@ -762,8 +762,18 @@ impl Lines {
         for line in &self.lines {
             let end = start + line.len();
             if index <= end {
+                let within = index - start;
+                // Where a line wraps, the caret goes at the start of the next
+                // row, where what's typed appears, not after the row before.
+                let wrapped_before = line.wrap_boundaries().iter().position(|boundary| {
+                    line.unwrapped_layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix].index
+                        == within
+                });
+                if let Some(row) = wrapped_before {
+                    return point(px(0.), y + self.line_height * (row + 1) as f32);
+                }
                 let at = line
-                    .position_for_index(index - start, self.line_height)
+                    .position_for_index(within, self.line_height)
                     .unwrap_or_default();
                 return point(at.x, y + at.y);
             }

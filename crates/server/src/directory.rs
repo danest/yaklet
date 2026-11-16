@@ -13,7 +13,7 @@ use yaklet_protocol::api::{
     ApiError, CreateInvite, CreateWorkspace, DEV_PEOPLE, DevSignIn, Invite, Me, Member,
     RequestCode, Role, ServerInfo, Session, UpdateMe, User, VerifyCode, Workspace,
 };
-use yaklet_protocol::{MAX_NAME_CHARS, Person};
+use yaklet_protocol::{MAX_NAME_CHARS, Person, visible};
 
 use crate::http::*;
 use crate::mail;
@@ -160,6 +160,15 @@ fn client_of(req: &Request) -> Option<String> {
         .filter(|ip| !ip.is_empty())
 }
 
+/// The query string of the development inbox's pages.
+#[derive(Deserialize, Default)]
+struct InboxQuery {
+    id: Option<i64>,
+    view: Option<String>,
+    name: Option<String>,
+    after: Option<i64>,
+}
+
 #[derive(Deserialize)]
 struct IdRow {
     id: i64,
@@ -261,7 +270,8 @@ impl Directory {
             }
             (Method::Get, ["dev", "mail"]) if self.dev(&req) => self.dev_inbox(&req),
             (Method::Get, ["dev", "mail", "latest"]) if self.dev(&req) => {
-                json(&serde_json::json!({ "id": self.latest_dev_mail()? }))
+                let query: InboxQuery = req.query().unwrap_or_default();
+                json(&serde_json::json!({ "id": self.wait_for_mail(query.after).await? }))
             }
             (Method::Post, ["dev", "mail", "clear"]) if self.dev(&req) => {
                 self.sql.exec("DELETE FROM dev_mail", None)?;
@@ -1111,15 +1121,25 @@ impl Directory {
         self.count("SELECT COALESCE(MAX(id), 0) AS n FROM dev_mail", vec![])
     }
 
+    /// The newest email's id, once it's newer than `after`, or after 25
+    /// seconds either way. The inbox page waits on this instead of asking
+    /// every second, which filled the log.
+    async fn wait_for_mail(&self, after: Option<i64>) -> Api<i64> {
+        let after = after.unwrap_or(-1);
+        for _ in 0..50 {
+            let latest = self.latest_dev_mail()?;
+            if latest != after {
+                return Ok(latest);
+            }
+            Delay::from(std::time::Duration::from_millis(500)).await;
+        }
+        self.latest_dev_mail()
+    }
+
     /// Every email the server would have sent, newest first, with the one
     /// asked for (`?id=`, or the newest) open beside them.
     fn dev_inbox(&self, req: &Request) -> Api<Response> {
-        let url = req.url()?;
-        let query = |name: &str| {
-            url.query_pairs()
-                .find(|(key, _)| key == name)
-                .map(|(_, value)| value.into_owned())
-        };
+        let query: InboxQuery = req.query().unwrap_or_default();
         let rows: Vec<DevMailRow> = self
             .sql
             .exec(
@@ -1129,9 +1149,8 @@ impl Directory {
             )?
             .to_array()?;
         let caught: Vec<mail::Caught> = rows.into_iter().map(Into::into).collect();
-        let wanted = query("id")
-            .and_then(|id| id.parse::<i64>().ok())
-            .or(caught.first().map(|caught| caught.id));
+        let newest = caught.first().map_or(0, |caught| caught.id);
+        let wanted = query.id.or(caught.first().map(|caught| caught.id));
         let now = now_ms();
         let items: Vec<mail::Item> = caught
             .iter()
@@ -1148,25 +1167,20 @@ impl Directory {
             ("/dev/mail/previews", "Previews of every email"),
             &items,
             shown.map(|caught| &caught.email),
-            query("view").as_deref() == Some("text"),
+            query.view.as_deref() == Some("text"),
             &shown.map_or("/dev/mail".to_string(), |caught| {
                 format!("/dev/mail?id={}", caught.id)
             }),
-            Some(self.latest_dev_mail()?),
+            Some(newest),
         );
         Ok(Response::from_html(page)?)
     }
 
     /// Each kind of email with made-up details, to see how they look.
     fn dev_previews(&self, req: &Request) -> Api<Response> {
-        let url = req.url()?;
-        let query = |name: &str| {
-            url.query_pairs()
-                .find(|(key, _)| key == name)
-                .map(|(_, value)| value.into_owned())
-        };
+        let query: InboxQuery = req.query().unwrap_or_default();
         let previews = mail::previews();
-        let wanted = query("name").unwrap_or_else(|| previews[0].0.to_string());
+        let wanted = query.name.unwrap_or_else(|| previews[0].0.to_string());
         let items: Vec<mail::Item> = previews
             .iter()
             .map(|(name, email)| mail::Item {
@@ -1182,7 +1196,7 @@ impl Directory {
             ("/dev/mail", "Back to the inbox"),
             &items,
             shown.map(|(_, email)| email),
-            query("view").as_deref() == Some("text"),
+            query.view.as_deref() == Some("text"),
             &format!("/dev/mail/previews?name={wanted}"),
             None,
         );
@@ -1211,6 +1225,9 @@ fn clean_email(email: &str) -> Api<String> {
 }
 
 fn clean_name(name: &str) -> Api<String> {
+    // No hidden characters, as a direction override would turn the text
+    // after it around in everyone's lists and in invitation subjects.
+    let name = visible(name);
     let name: String = name.trim().chars().take(MAX_NAME_CHARS).collect();
     if name.is_empty() {
         fail(400, "A name is required.")

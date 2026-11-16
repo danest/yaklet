@@ -3,6 +3,7 @@
 //! chat apps use.
 
 use std::ops::Range;
+use std::sync::OnceLock;
 
 use emojis::Emoji;
 use unicode_segmentation::UnicodeSegmentation;
@@ -11,10 +12,39 @@ use unicode_segmentation::UnicodeSegmentation;
 pub const MAX_SUGGESTIONS: usize = 8;
 
 /// Whether the Mac can draw `emoji`. Newer ones come out as a box with a
-/// question mark until the system's emoji font catches up; Unicode 15.1's
-/// are in macOS 14.4 and later.
+/// question mark until the system's emoji font catches up.
 pub fn drawable(emoji: &Emoji) -> bool {
-    emoji.unicode_version() <= emojis::UnicodeVersion::new(15, 1)
+    static NEWEST: OnceLock<emojis::UnicodeVersion> = OnceLock::new();
+    let newest = *NEWEST.get_or_init(|| newest_emoji_for(macos_version()));
+    emoji.unicode_version() <= newest
+}
+
+/// The newest emoji a version of macOS draws: Apple adds each year's in the
+/// spring update.
+fn newest_emoji_for(macos: Option<(u32, u32)>) -> emojis::UnicodeVersion {
+    let (major, minor) = match macos {
+        Some(version) if version >= (26, 4) => (17, 0),
+        Some(version) if version >= (15, 4) => (16, 0),
+        Some(version) if version >= (14, 4) => (15, 1),
+        Some(version) if version >= (13, 3) => (15, 0),
+        Some(version) if version >= (12, 3) => (14, 0),
+        Some(_) => (13, 1),
+        // Not a Mac, or the version can't be read: what most draw today.
+        None => (15, 1),
+    };
+    emojis::UnicodeVersion::new(major, minor)
+}
+
+/// The macOS version, as (major, minor), from the file the system keeps it in.
+fn macos_version() -> Option<(u32, u32)> {
+    let plist = std::fs::read_to_string("/System/Library/CoreServices/SystemVersion.plist").ok()?;
+    let after = plist.split("<key>ProductVersion</key>").nth(1)?;
+    let version = after.split("<string>").nth(1)?.split("</string>").next()?;
+    let mut parts = version
+        .trim()
+        .split('.')
+        .map(|part| part.parse::<u32>().ok());
+    Some((parts.next()??, parts.next().flatten().unwrap_or(0)))
 }
 
 /// A name being typed just before `cursor`: from a `:` at the start of a
@@ -93,6 +123,20 @@ pub fn only_emoji(text: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn newer_macs_draw_newer_emoji() {
+        let newest = |version| newest_emoji_for(version);
+        let v = emojis::UnicodeVersion::new;
+        assert_eq!(newest(Some((26, 5))), v(17, 0));
+        assert_eq!(newest(Some((26, 1))), v(16, 0));
+        assert_eq!(newest(Some((15, 4))), v(16, 0));
+        assert_eq!(newest(Some((15, 0))), v(15, 1));
+        assert_eq!(newest(Some((14, 3))), v(15, 0));
+        assert_eq!(newest(Some((11, 7))), v(13, 1));
+        assert_eq!(newest(None), v(15, 1));
+        assert!(macos_version().is_some_and(|(major, _)| major >= 11));
+    }
 
     #[test]
     fn names_are_recognised_as_they_are_typed() {

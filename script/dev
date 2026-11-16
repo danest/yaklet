@@ -29,11 +29,17 @@ trap 'trap - EXIT; kill 0' INT TERM EXIT
   $wrangler dev --port 8787 --var DEV_TOOLS:true --var "HOSTED:$hosted" 2>&1 |
     sed -u 's/^/api │ /'
 ) &
+api=$!
 
 (
   cd "$root/web"
   [ -d node_modules ] || npm install
   npm run dev 2>&1 | sed -u 's/^/web │ /'
 ) &
+web=$!
 
-wait
+# Until either stops. (macOS's sh has no `wait -n` to do this.)
+while kill -0 "$api" 2>/dev/null && kill -0 "$web" 2>/dev/null; do
+  sleep 1
+done
+echo "A server stopped, so the other is stopping too." >&2

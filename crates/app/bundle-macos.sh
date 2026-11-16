@@ -2,9 +2,18 @@
 # Builds yaklet.app, a double-clickable macOS app with its icon, into
 # target/release/yaklet.app.
 #
-# The app connects to $YAKLET_SERVER when started from a terminal; opened
-# from Finder it uses the default server baked into the build.
+# Bake in your server by setting YAKLET_SERVER as you run it:
+#
+#     YAKLET_SERVER=https://chat.example.com crates/app/bundle-macos.sh
+#
+# Opened from Finder, the app connects to that server. Started from a
+# terminal, YAKLET_SERVER set then wins. Without it, the app looks for a
+# development server on localhost:8787.
 set -eu
+
+if [ -z "${YAKLET_SERVER:-}" ]; then
+  echo "note: YAKLET_SERVER isn't set, so this app will look for a server on localhost:8787." >&2
+fi
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$root"

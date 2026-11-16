@@ -3,6 +3,9 @@
 //! one pointed at along the bottom. Opens beside the button that asked for
 //! it, for a reaction or for the message box.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use emojis::{Emoji, Group};
 use gpui::{
     App, Bounds, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
@@ -48,6 +51,9 @@ struct Section {
 
 pub struct EmojiPicker {
     search: Entity<TextInput>,
+    /// What the rows were arranged for, so moving the caret in the search
+    /// field doesn't arrange them again.
+    query: String,
     rows: Vec<Row>,
     sections: Vec<Section>,
     /// What Return picks: the first emoji shown.
@@ -55,9 +61,9 @@ pub struct EmojiPicker {
     hovered: Option<&'static Emoji>,
     recent: Vec<String>,
     scroll: UniformListScrollHandle,
-    /// The button it opened from. A press there is left to the button,
-    /// which closes it, rather than closing and reopening it.
-    opener: Bounds<Pixels>,
+    /// Where the button it opened from is now. A press there is left to the
+    /// button, which closes it, rather than closing and reopening it.
+    opener: Rc<Cell<Bounds<Pixels>>>,
     /// Offers only emoji the server takes as reactions.
     for_reaction: bool,
 }
@@ -66,7 +72,7 @@ impl EmojiPicker {
     /// `for_reaction` offers only emoji the server takes as reactions.
     pub fn new(
         recent: Vec<String>,
-        opener: Bounds<Pixels>,
+        opener: Rc<Cell<Bounds<Pixels>>>,
         for_reaction: bool,
         colors: TextInputColors,
         window: &mut Window,
@@ -84,6 +90,7 @@ impl EmojiPicker {
         window.focus(&search.focus_handle(cx), cx);
         let mut picker = Self {
             search,
+            query: String::new(),
             rows: Vec::new(),
             sections: Vec::new(),
             first: None,
@@ -99,7 +106,11 @@ impl EmojiPicker {
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {
         let query = self.search.read(cx).text().trim().to_lowercase();
+        if query == self.query {
+            return;
+        }
         self.build(&query);
+        self.query = query;
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         cx.notify();
     }
@@ -118,7 +129,12 @@ impl EmojiPicker {
             let state = self.scroll.0.borrow();
             match &state.deferred_scroll_to_item {
                 Some(deferred) => deferred.item_index,
-                None => state.base_handle.logical_scroll_top().0,
+                // Every row is a cell tall, so the scroll offset says which
+                // is at the top. A hair's leeway for rounding.
+                None => {
+                    let scrolled = -f32::from(state.base_handle.offset().y);
+                    ((scrolled + 1.) / CELL).max(0.) as usize
+                }
             }
         };
         self.sections.iter().rposition(|section| section.row <= top)
@@ -146,9 +162,12 @@ impl EmojiPicker {
                     Row::Emoji(emoji) => div()
                         .h(px(CELL))
                         .flex()
-                        .children(emoji.iter().map(|&emoji| {
+                        .children(emoji.iter().enumerate().map(|(column, &emoji)| {
+                            // By place, not by emoji: one used often is shown
+                            // twice, at the top and in its category.
+                            let cell = ix * COLUMNS + column;
                             div()
-                                .id(ElementId::Name(format!("emoji-{}", emoji.as_str()).into()))
+                                .id(ElementId::NamedInteger("emoji".into(), cell as u64))
                                 .size(px(CELL))
                                 .flex()
                                 .items_center()
@@ -253,7 +272,7 @@ impl EmojiPicker {
 
 impl Render for EmojiPicker {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let opener = self.opener;
+        let opener = self.opener.clone();
         let grid = if self.rows.is_empty() {
             div()
                 .h(px(GRID_HEIGHT))
@@ -295,7 +314,7 @@ impl Render for EmojiPicker {
                 }
             }))
             .on_mouse_down_out(cx.listener(move |_, event: &MouseDownEvent, _, cx| {
-                if !opener.contains(&event.position) {
+                if !opener.get().contains(&event.position) {
                     cx.emit(PickerEvent::Dismissed);
                 }
             }))

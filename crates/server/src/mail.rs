@@ -220,9 +220,15 @@ pub fn inbox_page(
             let content = if as_text {
                 format!("<pre>{}</pre>", escape(&email.text))
             } else {
+                // Links in the email open in a new tab, out of the sandbox:
+                // the invitation's Join button can't work inside the frame.
+                let html = email
+                    .html
+                    .replacen("<head>", "<head><base target=\"_blank\">", 1);
                 format!(
-                    "<iframe sandbox title=\"The email\" srcdoc=\"{}\"></iframe>",
-                    escape(&email.html)
+                    "<iframe sandbox=\"allow-popups allow-popups-to-escape-sandbox\" \
+                     title=\"The email\" srcdoc=\"{}\"></iframe>",
+                    escape(&html)
                 )
             };
             format!(
@@ -238,14 +244,19 @@ pub fn inbox_page(
         }
         None => String::new(),
     };
-    // Reloads when a new email arrives, so the page can stay open.
+    // Reloads when a new email arrives, so the page can stay open. The
+    // server holds each check until there's news or 25 seconds pass.
     let refresh = match latest {
         Some(latest) => format!(
-            "<script>setInterval(async () => {{\
-               const r = await fetch('/dev/mail/latest');\
-               const {{ id }} = await r.json();\
-               if (id !== {latest}) location.href = '/dev/mail';\
-             }}, 1500);</script>"
+            "<script>(async () => {{\
+               for (;;) {{\
+                 try {{\
+                   const r = await fetch('/dev/mail/latest?after={latest}');\
+                   const {{ id }} = await r.json();\
+                   if (id !== {latest}) {{ location.href = '/dev/mail'; return; }}\
+                 }} catch {{ await new Promise((done) => setTimeout(done, 5000)); }}\
+               }}\
+             }})();</script>"
         ),
         None => String::new(),
     };
@@ -382,7 +393,8 @@ mod tests {
             Some(1),
         );
         // The email sits in a sandboxed frame, escaped into its attribute.
-        assert!(page.contains("<iframe sandbox"));
+        assert!(page.contains("<iframe sandbox=\"allow-popups allow-popups-to-escape-sandbox\""));
+        assert!(page.contains("&lt;base target=&quot;_blank&quot;&gt;"));
         assert!(page.contains("srcdoc=\"&lt;!doctype html&gt;"));
         assert!(page.contains("href=\"/dev/mail?id=1&amp;view=text\""));
     }

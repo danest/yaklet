@@ -95,6 +95,27 @@ pub struct Reaction {
     pub user_ids: Vec<String>,
 }
 
+/// Whether `c` takes no space and draws nothing, so it can hide in a name:
+/// zero-width spaces, direction overrides and the like. The joiner (U+200D)
+/// isn't counted, as emoji are built with it.
+pub fn is_invisible(c: char) -> bool {
+    matches!(c as u32,
+        0x00AD | 0x061C | 0x115F | 0x1160 | 0x180E | 0x200B..=0x200C | 0x200E..=0x200F
+        | 0x202A..=0x202E | 0x2060..=0x206F | 0x3164 | 0xFEFF | 0xFFA0 | 0xFFF0..=0xFFFB)
+}
+
+/// `text` without control or invisible characters, with line breaks and
+/// tabs as spaces: what's safe to show as a name on one line.
+pub fn visible(text: &str) -> String {
+    text.chars()
+        .filter_map(|c| match c {
+            '\n' | '\r' | '\t' => Some(' '),
+            c if c.is_control() || is_invisible(c) => None,
+            c => Some(c),
+        })
+        .collect()
+}
+
 /// Whether `text` can be a reaction: one short emoji, not words, and no
 /// invisible characters.
 ///
@@ -110,10 +131,7 @@ pub fn is_reaction(text: &str) -> bool {
     let mut emoji = false;
     for c in text.chars() {
         let code = c as u32;
-        let invisible = matches!(code,
-            0x00AD | 0x061C | 0x115F | 0x1160 | 0x180E | 0x200B..=0x200C | 0x200E..=0x200F
-            | 0x202A..=0x202E | 0x2060..=0x206F | 0x3164 | 0xFEFF | 0xFFA0 | 0xFFF0..=0xFFFB);
-        if c.is_whitespace() || c.is_control() || invisible {
+        if c.is_whitespace() || c.is_control() || is_invisible(c) {
             return false;
         }
         if c.is_ascii_alphanumeric() || c == '#' || c == '*' {
@@ -300,7 +318,7 @@ impl ServerMsg {
 /// extension when it has to shorten it.
 pub fn image_name(raw: &str) -> String {
     let base = raw.rsplit(['/', '\\']).next().unwrap_or_default();
-    let clean: String = base.chars().filter(|c| !c.is_control()).collect();
+    let clean = visible(base);
     let clean = clean.trim();
     if clean.is_empty() {
         return "image".to_string();
@@ -533,6 +551,8 @@ mod tests {
             "receipt.jpg"
         );
         assert_eq!(image_name("  sun\u{0}set.png "), "sunset.png");
+        assert_eq!(image_name("in\u{202E}gnp.exe"), "ingnp.exe");
+        assert_eq!(visible("Ana\u{200B}\nB\u{202E}ob"), "Ana Bob");
         assert_eq!(image_name(""), "image");
         assert_eq!(image_name("folder/"), "image");
         let long = image_name(&format!("{}.jpeg", "x".repeat(300)));
