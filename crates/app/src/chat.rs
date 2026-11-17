@@ -848,10 +848,16 @@ impl Chat {
                     None => {
                         if showing {
                             self.list.reset(messages.len());
-                            // Opened with nothing unread: all of these are read.
+                            // Opened before any were loaded: read up to where the
+                            // server says, if something came meanwhile, or else
+                            // all of these.
                             if self.fresh_after.is_none() {
-                                self.fresh_after =
-                                    Some(messages.last().map_or(0, |message| message.id));
+                                let newest = messages.last().map_or(0, |message| message.id);
+                                self.fresh_after = Some(
+                                    self.unread
+                                        .get(&channel_id)
+                                        .map_or(newest, |unseen| unseen.after.min(newest)),
+                                );
                             }
                         }
                         self.messages.insert(channel_id.clone(), messages);
@@ -899,6 +905,11 @@ impl Chat {
                 let showing = self.selected.as_deref() == Some(message.channel_id.as_str());
                 let mine = self.me.as_deref() == Some(message.author_id.as_str());
                 let seen = self.looking_at(&message.channel_id);
+                // New since the open channel was opened, before its history
+                // came: everything before it was read.
+                if showing && self.fresh_after.is_none() {
+                    self.fresh_after = Some(message.id - 1);
+                }
                 if mine {
                     // The server counts it read for whoever sent it.
                     let sent = self
@@ -1049,12 +1060,12 @@ impl Chat {
             self.people_open = false;
             self.fresh_after = match self.unread.get(&channel_id) {
                 Some(unseen) => Some(unseen.after),
-                // Everything here is read.
+                // Everything here is read: everything loaded, even if that's
+                // nothing yet, or else all that loads.
                 None => self
                     .messages
                     .get(&channel_id)
-                    .and_then(|messages| messages.last())
-                    .map(|message| message.id),
+                    .map(|messages| messages.last().map_or(0, |message| message.id)),
             };
         }
         if let Some(previous) = self.selected.take() {
