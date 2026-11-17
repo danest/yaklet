@@ -103,6 +103,12 @@ pub fn forget(thread: &Thread, message_id: i64) {
     remove_where(move |shown, shown_message| *shown == thread && shown_message <= message_id);
 }
 
+/// Takes away the notification about a message, which was deleted.
+pub fn forget_message(thread: &Thread, message_id: i64) {
+    let thread = thread.clone();
+    remove_where(move |shown, shown_message| *shown == thread && shown_message == message_id);
+}
+
 /// Takes away `user_id`'s notifications in `workspace_id` about channels
 /// with nothing unread any more, read elsewhere while the app was closed.
 pub fn tidy(user_id: &str, workspace_id: &str, unread: HashSet<String>) {

@@ -141,6 +141,8 @@ pub struct TextColors {
     /// Yours.
     pub you: Hsla,
     pub you_wash: Hsla,
+    /// A note after the text, such as "(edited)".
+    pub soft: Hsla,
 }
 
 type HoverListener = Rc<dyn Fn(Option<usize>, &mut Window, &mut App)>;
@@ -158,13 +160,15 @@ pub struct SelectableText {
 }
 
 impl SelectableText {
-    /// `links` are byte ranges of the text with the address each opens.
-    /// `mentions` are byte ranges of names mentioned, each with whether
-    /// it's you. `on_hover` hears the start of the link the mouse moves
-    /// onto, or `None` as it leaves one, to underline it.
+    /// `suffix` follows the text in a quieter color, and can't be
+    /// selected. `links` are byte ranges of the text with the address each
+    /// opens. `mentions` are byte ranges of names mentioned, each with
+    /// whether it's you. `on_hover` hears the start of the link the mouse
+    /// moves onto, or `None` as it leaves one, to underline it.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         text: impl Into<SharedString>,
+        suffix: Option<&str>,
         selected: Option<Range<usize>>,
         links: Vec<(Range<usize>, String)>,
         mentions: Vec<(Range<usize>, bool)>,
@@ -245,7 +249,22 @@ impl SelectableText {
                 },
             ))
         });
-        let highlights: Vec<_> = highlights.collect();
+        let mut highlights: Vec<_> = highlights.collect();
+        // Selecting stops where the text does (see `TextSelection::covers`),
+        // so the suffix is never copied.
+        let text = match suffix {
+            Some(suffix) => {
+                highlights.push((
+                    text.len()..text.len() + suffix.len(),
+                    HighlightStyle {
+                        color: Some(colors.soft),
+                        ..Default::default()
+                    },
+                ));
+                SharedString::from(format!("{text}{suffix}"))
+            }
+            None => text,
+        };
         Self {
             text: StyledText::new(text).with_highlights(highlights),
             message_id,

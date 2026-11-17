@@ -6,9 +6,9 @@ that fits in Cloudflare's free plan.
 
 **Status: early.** You can sign in by email, create a workspace, invite people,
 and chat in public channels, private channels and direct messages from the
-desktop app, sharing images and GIFs as you go, with Mac notifications for
-direct messages and @mentions. No other files yet, and no chat in the
-browser.
+desktop app, sharing images and GIFs as you go and editing or deleting what
+you sent, with Mac notifications for direct messages and @mentions. No other
+files yet, and no chat in the browser.
 
 ## Layout
 
@@ -143,6 +143,20 @@ one. Under the message each emoji shows how many reacted, outlined in blue
 when one is yours; click it to add yours or take it back, point at it to see
 who, or use the smiley after them for another. A message can have up to 20
 different emoji.
+
+### Editing and deleting messages
+
+Point at a message you sent for a pencil and a bin beside the smiley. The
+pencil opens it for changing in place: Return saves, Shift-Return starts a new
+line and Escape leaves it as it was. Up in an empty box does the same for your
+latest message in the channel. Everyone sees the change, marked "(edited)";
+mentions are found again, and if its links changed they're previewed again.
+Saving it empty asks whether to delete it instead.
+
+The bin asks first, then deletes the message for everyone, with its images
+and link previews (their bytes leave R2 a moment later). It stops counting
+as unread, and anyone notified about it has the notification taken away. Only
+whoever sent a message can change or delete it.
 
 ### Mentions, unread messages and notifications
 
@@ -296,6 +310,8 @@ window, sign in with that address using the code from the inbox, and join.
   (`↓ history · 100 messages · more before`); scrolling up asks for the one
   before (`↑ load history before message 1101`). A send the server turns
   down comes back as `↓ refused: …`, and the message goes back in the box.
+  Editing shows as `↑ edit message 1203 to “…”` and `↓ edited message 1203 to
+  “…”`, deleting as `↑ delete message 1203` and `↓ deleted message 1203`.
   The hello says how many channels have something unread; a message that
   mentions people ends in `· mentions 2`. Reading a channel sends
   `↑ read up to message 1203`, and the server tells that person's other

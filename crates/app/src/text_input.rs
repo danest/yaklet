@@ -45,6 +45,8 @@ actions!(
         Copy,
         Enter,
         Newline,
+        /// Escape: emits [`Cancelled`].
+        Cancel,
         /// While [suggesting](TextInput::set_suggesting): the one above.
         SuggestionUp,
         /// The one below.
@@ -60,6 +62,17 @@ actions!(
 pub struct Submitted;
 
 impl EventEmitter<Submitted> for TextInput {}
+
+/// Emitted when the user presses Escape.
+pub struct Cancelled;
+
+impl EventEmitter<Cancelled> for TextInput {}
+
+/// Emitted when the user presses Up with nothing typed, where there's no
+/// line to move up to.
+pub struct UpWhenEmpty;
+
+impl EventEmitter<UpWhenEmpty> for TextInput {}
 
 /// Emitted instead of pasting text when the clipboard holds images or files
 /// and the input [accepts files](TextInput::accept_files).
@@ -178,6 +191,7 @@ impl TextInput {
             KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, context),
             KeyBinding::new("enter", Enter, context),
             KeyBinding::new("shift-enter", Newline, context),
+            KeyBinding::new("escape", Cancel, context),
         ]);
         // Added after the keys above so they win while suggesting. The
         // input doesn't handle these; the view showing suggestions does.
@@ -278,6 +292,10 @@ impl TextInput {
         cx.emit(Submitted);
     }
 
+    fn cancel(&mut self, _: &Cancel, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(Cancelled);
+    }
+
     fn newline(&mut self, _: &Newline, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_multiline() {
             self.replace_text_in_range(None, "\n", window, cx);
@@ -303,6 +321,10 @@ impl TextInput {
     }
 
     fn up(&mut self, _: &Up, window: &mut Window, cx: &mut Context<Self>) {
+        if self.content.is_empty() {
+            cx.emit(UpWhenEmpty);
+            return;
+        }
         let from = if self.selected_range.is_empty() {
             self.cursor_offset()
         } else {
@@ -1223,6 +1245,7 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::enter))
             .on_action(cx.listener(Self::newline))
+            .on_action(cx.listener(Self::cancel))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
