@@ -117,10 +117,24 @@ impl Logger {
             ClientMsg::Send {
                 body, image_ids, ..
             } => format!("send {}{}", quote(body), images(image_ids.len())),
-            ClientMsg::LoadHistory { before: None, .. } => "load history".to_string(),
+            ClientMsg::LoadHistory {
+                around: Some(id), ..
+            } => format!("load history around message {id}"),
+            ClientMsg::LoadHistory {
+                after: Some(id), ..
+            } => format!("load history after message {id}"),
             ClientMsg::LoadHistory {
                 before: Some(id), ..
             } => format!("load history before message {id}"),
+            ClientMsg::LoadHistory { .. } => "load history".to_string(),
+            ClientMsg::Search {
+                query,
+                before: None,
+            } => format!("search {}", quote(query)),
+            ClientMsg::Search {
+                query,
+                before: Some(id),
+            } => format!("search {} before message {id}", quote(query)),
             ClientMsg::React {
                 emoji, on: true, ..
             } => format!("react {emoji}"),
@@ -158,10 +172,21 @@ impl Logger {
                 people.len(),
                 unread.len()
             ),
-            Ok(ServerMsg::History { messages, more, .. }) => format!(
-                "history · {} messages{}",
+            Ok(ServerMsg::History {
+                messages,
+                more,
+                newer,
+                ..
+            }) => format!(
+                "history · {} messages{}{}",
                 messages.len(),
-                if more { " · more before" } else { "" }
+                if more { " · more before" } else { "" },
+                if newer { " · more after" } else { "" }
+            ),
+            Ok(ServerMsg::SearchResults { messages, more, .. }) => format!(
+                "search results · {} messages{}",
+                messages.len(),
+                if more { " · more" } else { "" }
             ),
             Ok(ServerMsg::Message(message)) => format!(
                 "message from {} {}{}{}",

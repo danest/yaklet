@@ -206,6 +206,37 @@ them with each person, and the picture's bytes in R2 like an image's.
 Replacing a picture deletes the old one's bytes, and anyone in the workspace
 can fetch the current one.
 
+### Search
+
+Search every channel and direct message you can see with the box in the bar
+along the top (⌘F or ⌘K). Results come as you type, newest first, each with
+where and when it was said and what it matched lit up. ↑ ↓ choose one and
+Return opens it, or click it: its channel opens at that message, lit up for
+a moment, with the messages around it. If those stop short of the newest,
+scrolling down loads more, and Jump to recent messages goes straight back.
+Esc goes back to the channel, and the search stays in the box for next time.
+
+A word finds messages with a word starting with it, in any case and ignoring
+accents, so "inv" finds "Invoice" and "cafe" finds "café". Every word has to
+be there. The names of files sent with a message count too, so "report"
+finds report.pdf.
+- `"exact words"` finds those words together, in that order.
+- `in:#sales` (or `in:sales`) looks only in channels whose name starts with
+  that, and `in:@ana` only in your direct message with Ana.
+- `from:ana` (or `from:@ana`) looks only at messages from people with a name,
+  first or last, starting with that, and `from:me` at your own.
+
+They work without words too: `from:bob in:#sales` is everything Bob said in
+#sales.
+
+The server keeps a full-text index of every message (SQLite's FTS5, in each
+workspace's Durable Object) and only ever looks in channels the person
+searching can see. Messages sent before search came in, or while an older
+version of the server ran, are added to it when the workspace next starts.
+Opening a result doesn't count as reading its channel: that waits until its
+newest messages are in front of you. The app shows the box only when its
+server can search.
+
 ### Mentions, unread messages and notifications
 
 Type `@` in the box and the people who can see the channel are suggested
