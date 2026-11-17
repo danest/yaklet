@@ -87,8 +87,6 @@ struct Unseen {
     mentions: u32,
     /// The newest of them.
     newest: i64,
-    /// How far you'd read: they're the messages after this one.
-    after: i64,
 }
 
 /// Longest a notification's text gets, in characters.
@@ -453,7 +451,11 @@ impl Chat {
         })
         .detach();
         // Changing a message you sent: Return saves, Escape doesn't.
-        let edit_input = cx.new(|cx| TextInput::new("", input_colors(), cx).multiline(10));
+        let edit_input = cx.new(|cx| {
+            TextInput::new("", input_colors(), cx)
+                .multiline(10)
+                .cancellable()
+        });
         cx.subscribe_in(&edit_input, window, |chat, _, _: &Submitted, window, cx| {
             chat.save_edit(window, cx)
         })
@@ -629,7 +631,6 @@ impl Chat {
                             messages: unread.messages,
                             mentions: unread.mentions,
                             newest: unread.newest,
-                            after: unread.after,
                         };
                         (unread.channel_id, unseen)
                     })
@@ -700,6 +701,11 @@ impl Chat {
                             return;
                         };
                         if stored.first().map(|message| message.id) != Some(before) {
+                            // Its first message was deleted meanwhile, say:
+                            // ask again from the one that's first now.
+                            if let Some(history) = self.history.get_mut(&channel_id) {
+                                history.loading = false;
+                            }
                             return;
                         }
                         let count = messages.len();
@@ -773,7 +779,6 @@ impl Chat {
                             messages: unread.messages,
                             mentions: unread.mentions,
                             newest: unread.newest,
-                            after: unread.after,
                         },
                     ),
                     None => self.unread.remove(&channel_id),
@@ -798,12 +803,11 @@ impl Chat {
                     }
                 }
             }
+            // Its unread counts come separately, with a read.
             NetEvent::Server(ServerMsg::Deleted {
                 channel_id,
                 message_id,
-                author_id,
-                mentions,
-            }) => self.remove_message(&channel_id, message_id, &author_id, &mentions, window, cx),
+            }) => self.remove_message(&channel_id, message_id, window, cx),
             NetEvent::Server(ServerMsg::Previews {
                 channel_id,
                 message_id,
@@ -974,13 +978,7 @@ impl Chat {
             .me
             .as_ref()
             .is_some_and(|me| message.mentions.contains(me));
-        let unseen = self
-            .unread
-            .entry(message.channel_id.clone())
-            .or_insert_with(|| Unseen {
-                after: message.id - 1,
-                ..Unseen::default()
-            });
+        let unseen = self.unread.entry(message.channel_id.clone()).or_default();
         if message.id <= unseen.newest {
             return;
         }
@@ -1844,19 +1842,21 @@ impl Chat {
 
     /// Opens a message of yours in the open channel for changing, in place.
     fn start_editing(&mut self, message_id: i64, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(ix) = self.position_of(message_id) else {
-            return;
-        };
-        let Some(message) = self
+        let Some((ix, body)) = self
             .selected
             .as_ref()
             .and_then(|id| self.messages.get(id))
-            .and_then(|messages| messages.get(ix))
-            .filter(|message| self.sent_by_me(message))
+            .and_then(|messages| {
+                messages
+                    .iter()
+                    .enumerate()
+                    .find(|(_, message)| message.id == message_id)
+            })
+            .filter(|(_, message)| self.sent_by_me(message))
+            .map(|(ix, message)| (ix, message.body.clone()))
         else {
             return;
         };
-        let body = message.body.clone();
         if let Some(other) = self.editing.and_then(|id| self.position_of(id)) {
             self.list.remeasure_items(other..other + 1);
         }
@@ -1970,14 +1970,12 @@ impl Chat {
         .detach();
     }
 
-    /// Takes away a message its author deleted, and anything open on it.
-    /// It no longer counts as unread, and its notification goes.
+    /// Takes away a message its author deleted, anything open on it, and
+    /// its notification.
     fn remove_message(
         &mut self,
         channel_id: &str,
         message_id: i64,
-        author_id: &str,
-        mentions: &[String],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2021,21 +2019,6 @@ impl Chat {
                     self.list.remeasure_items(ix..ix + 1);
                 }
             }
-        }
-        let me = self.me.clone().unwrap_or_default();
-        if author_id != me
-            && let Some(unseen) = self.unread.get_mut(channel_id)
-            && unseen.after < message_id
-            && message_id <= unseen.newest
-        {
-            unseen.messages = unseen.messages.saturating_sub(1);
-            if mentions.contains(&me) {
-                unseen.mentions = unseen.mentions.saturating_sub(1);
-            }
-            if unseen.messages == 0 {
-                self.unread.remove(channel_id);
-            }
-            self.update_badge();
         }
         if let Some(thread) = self.thread(channel_id) {
             notify::forget_message(&thread, message_id);
@@ -3955,6 +3938,8 @@ impl Chat {
         let id = message.id;
         let editing = self.editing == Some(id);
         let mine = self.sent_by_me(&message);
+        // A few emoji on their own are shown big.
+        let big = emoji::only_emoji(&message.body).is_some_and(|count| count <= 8);
         let row = div()
             .id(ElementId::NamedInteger("message".into(), id as u64))
             .on_hover(
@@ -4026,14 +4011,12 @@ impl Chat {
                             .collect();
                         let id = message.id;
                         let chat = cx.entity().downgrade();
-                        // A few emoji on their own are shown big.
-                        let big = emoji::only_emoji(&message.body).is_some_and(|count| count <= 8);
                         column.child(
                             div()
                                 .when(big, |text| text.text_size(px(32.)).line_height(px(42.)))
                                 .child(SelectableText::new(
                                     message.body.clone(),
-                                    message.edited_at_ms.map(|_| " (edited)"),
+                                    message.edited_at_ms.filter(|_| !big).map(|_| " (edited)"),
                                     text_selected,
                                     links,
                                     mentions,
@@ -4058,6 +4041,21 @@ impl Chat {
                                 )),
                         )
                     })
+                    // "(edited)" goes after the text, unless there's none or
+                    // it's big emoji, when it goes under.
+                    .when(
+                        !editing
+                            && message.edited_at_ms.is_some()
+                            && (big || message.body.is_empty()),
+                        |column| {
+                            column.child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(INK_SOFT))
+                                    .child("(edited)"),
+                            )
+                        },
+                    )
                     .when(!message.images.is_empty(), |column| {
                         column.child(self.render_images(&message, images_selected, cx))
                     })

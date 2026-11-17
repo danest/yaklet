@@ -119,10 +119,6 @@ pub struct Unread {
     pub mentions: u32,
     /// The id of the newest of them.
     pub newest: i64,
-    /// How far you'd read: these are the messages after this one, so a
-    /// [`ServerMsg::Deleted`] can tell whether it was one of them.
-    #[serde(default)]
-    pub after: i64,
 }
 
 /// One emoji on a message, and who reacted with it.
@@ -358,15 +354,10 @@ pub enum ServerMsg {
     /// A message its author changed, as it is now. Its link previews come
     /// afterwards with [`ServerMsg::Previews`] if its links changed.
     Edited(Message),
-    /// A message its author deleted.
-    Deleted {
-        channel_id: String,
-        message_id: i64,
-        author_id: String,
-        /// Who it mentioned, so their unread counts can drop.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        mentions: Vec<String>,
-    },
+    /// A message its author deleted. Anyone who hadn't read it also gets a
+    /// [`ServerMsg::Read`] with what's unread now; the same goes for an
+    /// edit that changes who a message mentions.
+    Deleted { channel_id: String, message_id: i64 },
     /// Something this app asked for that the server refused, such as a
     /// message it couldn't post. Sent only to the socket that asked.
     Error {
@@ -716,12 +707,11 @@ mod tests {
                 messages: 3,
                 mentions: 1,
                 newest: 12,
-                after: 8,
             }],
         };
         assert_eq!(
             hello.to_json(),
-            r#"{"type":"hello","user_id":"u1","channels":[],"people":[],"unread":[{"channel_id":"c1","messages":3,"mentions":1,"newest":12,"after":8}]}"#
+            r#"{"type":"hello","user_id":"u1","channels":[],"people":[],"unread":[{"channel_id":"c1","messages":3,"mentions":1,"newest":12}]}"#
         );
         let message: Message = serde_json::from_str(
             r#"{"id":1,"channel_id":"c1","author_id":"u1","author":"Ana","body":"@Bob hi","sent_at_ms":5,"mentions":["u2"]}"#,
@@ -779,11 +769,9 @@ mod tests {
             ServerMsg::Deleted {
                 channel_id: "c1".into(),
                 message_id: 4,
-                author_id: "u1".into(),
-                mentions: vec![],
             }
             .to_json(),
-            r#"{"type":"deleted","channel_id":"c1","message_id":4,"author_id":"u1"}"#
+            r#"{"type":"deleted","channel_id":"c1","message_id":4}"#
         );
     }
 

@@ -45,7 +45,8 @@ actions!(
         Copy,
         Enter,
         Newline,
-        /// Escape: emits [`Cancelled`].
+        /// Escape, in an input [that can be cancelled](TextInput::cancellable):
+        /// emits [`Cancelled`].
         Cancel,
         /// While [suggesting](TextInput::set_suggesting): the one above.
         SuggestionUp,
@@ -63,7 +64,8 @@ pub struct Submitted;
 
 impl EventEmitter<Submitted> for TextInput {}
 
-/// Emitted when the user presses Escape.
+/// Emitted when the user presses Escape in an input that
+/// [can be cancelled](TextInput::cancellable).
 pub struct Cancelled;
 
 impl EventEmitter<Cancelled> for TextInput {}
@@ -118,6 +120,9 @@ pub struct TextInput {
     /// Whether the view around it is showing suggestions, which take the
     /// arrow keys, Return, Tab and Escape.
     suggesting: bool,
+    /// Whether Escape emits [`Cancelled`]. Otherwise it's left to whatever
+    /// holds the input, such as the emoji picker, which closes.
+    cancellable: bool,
 }
 
 impl TextInput {
@@ -143,7 +148,14 @@ impl TextInput {
             reveal_cursor: false,
             goal_x: None,
             suggesting: false,
+            cancellable: false,
         }
+    }
+
+    /// Escape emits [`Cancelled`], as when editing a message.
+    pub fn cancellable(mut self) -> Self {
+        self.cancellable = true;
+        self
     }
 
     /// Pasting images or files emits [`PastedFiles`] rather than pasting
@@ -191,7 +203,7 @@ impl TextInput {
             KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, context),
             KeyBinding::new("enter", Enter, context),
             KeyBinding::new("shift-enter", Newline, context),
-            KeyBinding::new("escape", Cancel, context),
+            KeyBinding::new("escape", Cancel, Some("TextInput && cancellable")),
         ]);
         // Added after the keys above so they win while suggesting. The
         // input doesn't handle these; the view showing suggestions does.
@@ -1218,6 +1230,9 @@ impl Render for TextInput {
         context.add(KEY_CONTEXT);
         if self.suggesting {
             context.add("suggesting");
+        }
+        if self.cancellable {
+            context.add("cancellable");
         }
         div()
             .flex()
