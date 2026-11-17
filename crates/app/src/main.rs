@@ -9,6 +9,7 @@ mod images;
 mod mention;
 mod net;
 mod notify;
+mod pdf;
 mod selectable_text;
 mod session;
 mod text_input;

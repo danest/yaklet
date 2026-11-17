@@ -271,6 +271,10 @@ pub struct FileInfo {
     pub content_type: String,
     /// In bytes.
     pub size: u64,
+    /// A picture of it, such as its first page, made by the sender's app,
+    /// to show in the message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<ImageInfo>,
 }
 
 /// A file's type as the server keeps it: `type/subtype` in lowercase, from
@@ -848,6 +852,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(message.files[0].name, "invoice.pdf");
+        assert_eq!(message.files[0].preview, None);
     }
 
     #[test]

@@ -15,19 +15,21 @@ use crate::http::{Failure, failure_response, random_hex};
 use crate::{Body, Identity, NewFile, NewImage, UploadCheck, authorize, call_workspace};
 
 /// What's shared: images, shown in messages, or any other file, which is
-/// only ever downloaded. The workspace keeps both in its images table, told
-/// apart by [`Kind::as_str`].
+/// only ever downloaded, and pictures of such files. The workspace keeps
+/// them all in its images table, told apart by [`Kind::as_str`].
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind {
     Image,
     File,
+    /// A picture of a file, uploaded as an image and then tied to it.
+    Preview,
 }
 
 impl Kind {
     /// Its routes, in the API and in the workspace's object.
     pub fn route(self) -> &'static str {
         match self {
-            Kind::Image => "images",
+            Kind::Image | Kind::Preview => "images",
             Kind::File => "files",
         }
     }
@@ -37,6 +39,7 @@ impl Kind {
         match self {
             Kind::Image => "image",
             Kind::File => "file",
+            Kind::Preview => "preview",
         }
     }
 }
@@ -78,6 +81,9 @@ struct Upload {
 struct FileUpload {
     channel_id: String,
     name: String,
+    /// An image uploaded just before, to show as a picture of it.
+    #[serde(default)]
+    preview_id: Option<String>,
 }
 
 async fn upload(
@@ -101,7 +107,7 @@ async fn upload(
         return refuse(411, "An upload needs a Content-Length.");
     };
     let (empty, limit, too_big) = match kind {
-        Kind::Image => (
+        Kind::Image | Kind::Preview => (
             "That image is empty.",
             MAX_IMAGE_BYTES,
             "Images can be up to 25 MB.",
@@ -120,7 +126,7 @@ async fn upload(
     }
     // Checked before anything is stored.
     let record = match kind {
-        Kind::Image => match req.query::<Upload>() {
+        Kind::Image | Kind::Preview => match req.query::<Upload>() {
             Ok(upload) => Record::Image(upload),
             Err(_) => return refuse(400, "An upload needs channel_id, name, width and height."),
         },
@@ -186,7 +192,9 @@ async fn upload(
                 name: upload.name,
                 content_type,
                 size,
+                preview: None,
             },
+            preview_id: upload.preview_id,
         })?,
     };
     let recorded = match call_workspace(
@@ -233,7 +241,7 @@ async fn download(
     }
     // Images show where they're used; anything else only ever downloads.
     let (name, content_type, disposition) = match kind {
-        Kind::Image => {
+        Kind::Image | Kind::Preview => {
             let image: ImageInfo = found.json().await?;
             (image.name, image.content_type, "inline")
         }

@@ -4,11 +4,26 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
+use gpui::RenderImage;
 use yaklet_protocol::{FileInfo, MAX_FILE_BYTES, file_name};
 
 use crate::api::{self, Api};
-use crate::images;
+use crate::{images, pdf};
+
+/// How big a picture of a file sent with it is, across or down: twice the
+/// most it's shown in a message, for Retina screens.
+const PREVIEW_PIXELS: u32 = 720;
+/// The same, for the picture shown when a file is opened in the app.
+const VIEW_PIXELS: u32 = 1600;
+/// The most text of a file shown in the app, in bytes.
+const MAX_TEXT_SHOWN: usize = 100_000;
+/// How long Quick Look gets to draw a file. It never finishes for some,
+/// such as a damaged spreadsheet.
+const QUICK_LOOK_TIME: Duration = Duration::from_secs(5);
 
 /// Whether the file at `path` is a picture to show in the message rather
 /// than a file to download: by what it starts with, not by its name.
@@ -58,6 +73,228 @@ pub fn check(path: &Path) -> std::result::Result<Checked, String> {
         }),
         Err(_) => Err(format!("Couldn’t open {name}.")),
     }
+}
+
+/// Quick Look's picture of the file at `path`, as macOS shows it in
+/// Finder, at most `size` pixels across or down, as PNG bytes. `None` if it
+/// can't draw one in time.
+fn quick_look(path: &Path, size: u32) -> Option<Vec<u8>> {
+    #[cfg(target_os = "macos")]
+    {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let out = std::env::temp_dir().join(format!(
+            "yaklet-quick-look-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&out).ok()?;
+        let mut child = std::process::Command::new("/usr/bin/qlmanage")
+            .arg("-t")
+            .arg("-s")
+            .arg(size.to_string())
+            .arg("-o")
+            .arg(&out)
+            .arg(path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()?;
+        let deadline = Instant::now() + QUICK_LOOK_TIME;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+            }
+        }
+        let name = path.file_name()?.to_string_lossy().into_owned();
+        let png = std::fs::read(out.join(format!("{name}.png"))).ok();
+        let _ = std::fs::remove_dir_all(&out);
+        png
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (path, size);
+        None
+    }
+}
+
+/// Whether Quick Look draws what's in a file of this name, as opposed to
+/// just an icon, or nothing at all. Plain and rich text are left out: Quick
+/// Look draws them in Dark Mode's colours when the Mac is in it, which
+/// everyone else would then see.
+fn has_picture(name: &str) -> bool {
+    matches!(
+        extension(name).as_str(),
+        "pdf"
+            | "doc"
+            | "docx"
+            | "xls"
+            | "xlsx"
+            | "ppt"
+            | "pptx"
+            | "pages"
+            | "numbers"
+            | "key"
+            | "odt"
+            | "ods"
+            | "odp"
+            | "csv"
+            | "html"
+            | "htm"
+            | "svg"
+            | "eps"
+            | "mp4"
+            | "mov"
+            | "m4v"
+    )
+}
+
+/// A picture of a file to send with it, such as its first page, for its
+/// card in the message. `None` for kinds there's no picture of.
+pub fn preview_of(file: &Checked) -> Option<images::Upload> {
+    if !has_picture(&file.name) {
+        return None;
+    }
+    let png = quick_look(&file.path, PREVIEW_PIXELS)?;
+    images::from_bytes(format!("{}.png", file.name), png).ok()
+}
+
+/// Whether a file of this name is text worth showing as it is.
+fn is_text(name: &str) -> bool {
+    matches!(
+        extension(name).as_str(),
+        "txt"
+            | "md"
+            | "csv"
+            | "tsv"
+            | "json"
+            | "xml"
+            | "log"
+            | "yml"
+            | "yaml"
+            | "toml"
+            | "ini"
+            | "sql"
+            | "sh"
+            | "py"
+            | "js"
+            | "ts"
+            | "rs"
+            | "go"
+            | "rb"
+            | "java"
+            | "c"
+            | "h"
+            | "css"
+            | "eml"
+            | "ics"
+            | "vcf"
+    )
+}
+
+/// What the app shows of a downloaded file when it's opened.
+pub enum Viewable {
+    /// A PDF, drawn a page at a time as it's read.
+    Pdf(Vec<pdf::Page>),
+    /// Text, and whether there's more than is shown.
+    Text(String, bool),
+    /// Quick Look's picture of it, such as a document's first page.
+    Picture(Arc<RenderImage>),
+    /// Nothing to show: it has to be opened in another app.
+    Nothing,
+}
+
+/// Works out what to show of the downloaded file at `path`.
+pub fn viewable(path: &Path, name: &str) -> Viewable {
+    if extension(name) == "pdf"
+        && let Some(pages) = pdf::pages(path)
+    {
+        return Viewable::Pdf(pages);
+    }
+    if is_text(name)
+        && let Some(text) = text_of(path)
+    {
+        return text;
+    }
+    if matches!(extension(name).as_str(), "rtf")
+        && let Some(text) = rich_text_of(path)
+    {
+        return text;
+    }
+    if has_picture(name)
+        && let Some(png) = quick_look(path, VIEW_PIXELS)
+        && let Ok(picture) = images::decode(&png, "image/png", VIEW_PIXELS)
+    {
+        return Viewable::Picture(picture);
+    }
+    Viewable::Nothing
+}
+
+/// The start of a text file, if it is text.
+fn text_of(path: &Path) -> Option<Viewable> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_TEXT_SHOWN as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let more = bytes.len() > MAX_TEXT_SHOWN;
+    bytes.truncate(MAX_TEXT_SHOWN);
+    // Cut at the end of a character, then insist on the rest being text.
+    let text = match std::str::from_utf8(&bytes) {
+        Ok(text) => text,
+        Err(error) if more && error.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..error.valid_up_to()]).ok()?
+        }
+        Err(_) => return None,
+    };
+    Some(Viewable::Text(text.to_string(), more))
+}
+
+/// The words of a rich text file, by way of macOS's `textutil`.
+fn rich_text_of(path: &Path) -> Option<Viewable> {
+    #[cfg(target_os = "macos")]
+    {
+        let output = std::process::Command::new("/usr/bin/textutil")
+            .args(["-convert", "txt", "-stdout"])
+            .arg(path)
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+        let more = text.len() > MAX_TEXT_SHOWN;
+        if more {
+            let mut end = MAX_TEXT_SHOWN;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+        }
+        Some(Viewable::Text(text, more))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Copies a downloaded file into the Downloads folder.
+pub fn save_copy(path: &Path, name: &str) -> Option<PathBuf> {
+    let mut from = std::fs::File::open(path).ok()?;
+    images::save_new(&file_name(name), |to| {
+        std::io::copy(&mut from, to).map(|_| ())
+    })
 }
 
 /// The lowercase extension of `name`, if it has one.
@@ -182,7 +419,12 @@ pub fn copy_for_opening(api: &Api, workspace: &str, file: &FileInfo) -> api::Res
         return Ok(path);
     }
     std::fs::create_dir_all(&folder).map_err(|_| "Couldn’t make room to open it.".to_string())?;
-    let partial = folder.join(".partial");
+    // Its own name, as it may be downloading twice at once (two windows).
+    static PARTIALS: AtomicUsize = AtomicUsize::new(0);
+    let partial = folder.join(format!(
+        ".partial-{}",
+        PARTIALS.fetch_add(1, Ordering::Relaxed)
+    ));
     let downloaded = std::fs::File::create(&partial)
         .map_err(|_| "Couldn’t make room to open it.".to_string())
         .and_then(|mut out| {
@@ -193,11 +435,18 @@ pub fn copy_for_opening(api: &Api, workspace: &str, file: &FileInfo) -> api::Res
         .and_then(|_| {
             std::fs::rename(&partial, &path).map_err(|_| "Couldn’t open it.".to_string())
         });
-    if let Err(problem) = downloaded {
-        let _ = std::fs::remove_file(&partial);
-        return Err(problem);
+    match downloaded {
+        Ok(()) => Ok(path),
+        // The other download got there first.
+        Err(_) if path.exists() => {
+            let _ = std::fs::remove_file(&partial);
+            Ok(path)
+        }
+        Err(problem) => {
+            let _ = std::fs::remove_file(&partial);
+            Err(problem)
+        }
     }
-    Ok(path)
 }
 
 /// Downloads a file into the Downloads folder, numbering its name if one
