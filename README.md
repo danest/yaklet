@@ -192,8 +192,11 @@ narrow them down, by first name or any later one. Choosing someone puts
 `@Their Name` in the message, and that's all a mention is: the server finds
 `@` and a name at the start of a word, in any case, preferring the longest
 name that fits ("@Ana Lopez" over "@Ana"). Only people who can see the
-channel are mentioned. Mentions show in blue, or amber when they're you, and
-a message that mentions you has an amber bar down its side.
+channel are mentioned. Mentions show in blue, or amber when they're you. A
+message that mentions you and is new since you last read the channel is
+also shaded amber, with a bar down its side. It stays that way while the
+channel is open, so you can find it, and goes once you've left and come
+back. The amber name stays.
 
 The sidebar shows what you haven't read: a channel in bold with a dot, and a
 count where it matters, every message in a direct message and only the

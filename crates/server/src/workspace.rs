@@ -1434,6 +1434,7 @@ impl Workspace {
             messages: row.n as u32,
             mentions: row.mentions as u32,
             newest,
+            after: read,
         }))
     }
 

@@ -128,6 +128,10 @@ pub struct Unread {
     pub mentions: u32,
     /// The id of the newest of them.
     pub newest: i64,
+    /// How far you'd read: the id of the last message before these, or 0.
+    /// Mentions after it are new to you. A server from before this says 0.
+    #[serde(default)]
+    pub after: i64,
 }
 
 /// One emoji on a message, and who reacted with it.
@@ -772,12 +776,16 @@ mod tests {
                 messages: 3,
                 mentions: 1,
                 newest: 12,
+                after: 8,
             }],
         };
         assert_eq!(
             hello.to_json(),
-            r#"{"type":"hello","user_id":"u1","channels":[],"people":[],"unread":[{"channel_id":"c1","messages":3,"mentions":1,"newest":12}]}"#
+            r#"{"type":"hello","user_id":"u1","channels":[],"people":[],"unread":[{"channel_id":"c1","messages":3,"mentions":1,"newest":12,"after":8}]}"#
         );
+        let old: Unread =
+            serde_json::from_str(r#"{"channel_id":"c1","messages":3,"newest":12}"#).unwrap();
+        assert_eq!(old.after, 0);
         let message: Message = serde_json::from_str(
             r#"{"id":1,"channel_id":"c1","author_id":"u1","author":"Ana","body":"@Bob hi","sent_at_ms":5,"mentions":["u2"]}"#,
         )
