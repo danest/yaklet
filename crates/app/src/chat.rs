@@ -17,19 +17,27 @@ use emojis::Emoji;
 use gpui::{
     Anchor, Animation, AnimationExt, AnyElement, Bounds, ClipboardItem, Context, DispatchPhase,
     Div, ElementId, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, FontWeight,
-    ImageSource, KeyDownEvent, ListAlignment, ListState, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ObjectFit, PathPromptOptions, Pixels, Point, PromptButton,
-    PromptLevel, RenderImage, SharedString, Stateful, StyledImage, Subscription, WeakEntity,
-    Window, anchored, canvas, deferred, div, ease_out_quint, img, list, point, prelude::*, px,
-    relative, rgb, rgba,
+    HighlightStyle, ImageSource, KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, PathPromptOptions, Pixels, Point,
+    PromptButton, PromptLevel, RenderImage, ScrollHandle, SharedString, Stateful, StyledImage,
+    StyledText, Subscription, WeakEntity, Window, actions, anchored, canvas, deferred, div,
+    ease_out_quint, img, list, point, prelude::*, px, relative, rgb, rgba,
 };
 use yaklet_protocol::api::{Invite, Member, Role, Workspace};
 use yaklet_protocol::{
     Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, LinkPreview, MAX_BIO_CHARS,
     MAX_FILES_PER_MESSAGE, MAX_IMAGES_PER_MESSAGE, MAX_NAME_CHARS, MAX_UNREAD_COUNTED, Message,
-    Person, Reaction, ServerMsg, Unread, channel_name, find_links, find_mentions, link_url,
-    tidy_bio, visible,
+    Person, Reaction, SearchQuery, ServerMsg, Unread, channel_name, find_links, find_mentions,
+    link_url, parse_search, search_matches, tidy_bio, visible,
 };
+
+actions!(
+    chat,
+    [
+        /// Puts the cursor in the search box, in the bar along the top.
+        FocusSearch
+    ]
+);
 
 use crate::ToggleNetwork;
 use crate::api::{self, Api};
@@ -169,6 +177,43 @@ struct History {
     more: bool,
     /// A page of them is on its way.
     loading: bool,
+    /// Newer ones are too: what's loaded is around a message a search
+    /// found, and stops short of the newest. New messages aren't added
+    /// until the newest are loaded.
+    newer: bool,
+    /// A page of those is on its way.
+    loading_newer: bool,
+}
+
+/// How close to the newest loaded message scrolling gets, when newer ones
+/// are left to load, before the page after it is loaded, in messages.
+const LOAD_NEWER_WITHIN: usize = 20;
+
+/// How long a message a search result opened stays lit up.
+const LIT_FOR: Duration = Duration::from_millis(2500);
+
+/// How long typing in the search box pauses before it's searched.
+const SEARCH_AFTER: Duration = Duration::from_millis(200);
+
+/// Most characters of a message a search result shows; longer ones are cut
+/// down to the part around what was found.
+const RESULT_CHARS: usize = 280;
+
+/// The last search sent, and what it found.
+#[derive(Default)]
+struct Search {
+    /// As it was typed.
+    query: String,
+    /// What it looks for, to light up in what it found.
+    parsed: SearchQuery,
+    /// Newest first.
+    results: Vec<Message>,
+    /// Older messages match too.
+    more: bool,
+    /// An answer is on its way.
+    loading: bool,
+    /// The result chosen with the arrow keys, opened with Return.
+    chosen: usize,
 }
 
 /// An image being added to the message you're writing.
@@ -439,6 +484,8 @@ enum Pane {
     Invite,
     /// Changing your name, picture and bio.
     Profile,
+    /// What the search box found.
+    Search,
 }
 
 /// Who's in the workspace and who's been invited, for the invite pane.
@@ -588,6 +635,21 @@ pub struct Chat {
     composer_notes: HashMap<String, String>,
     /// See [`title_bar`].
     moving: Rc<Cell<bool>>,
+    /// The search box, in the bar along the top.
+    search_input: Entity<TextInput>,
+    /// What's in it, as last searched for after a pause in typing.
+    search_typed: String,
+    /// Counts changes to it, so it's searched once typing pauses.
+    search_edits: u64,
+    search: Search,
+    /// Scrolls the results to keep the chosen one in view.
+    search_scroll: ScrollHandle,
+    /// A message to open its channel at, once the page around it comes.
+    jump: Option<(String, i64)>,
+    /// The message a search result opened at, lit up for a moment.
+    lit: Option<i64>,
+    /// Counts messages lit up, so each goes out after its own moment.
+    lits: u64,
 }
 
 impl Chat {
@@ -694,13 +756,36 @@ impl Chat {
             .detach();
         window.focus(&composer.focus_handle(cx), cx);
 
-        // Nearing the top loads the page of messages before. The list is
-        // mid-scroll when it calls this, so loading mustn't touch it.
+        // The search box hands the arrow keys, Return and Escape to the
+        // results, as the box does to suggestions.
+        let search_input = cx.new(|cx| {
+            let mut input = TextInput::new(format!("Search {workspace_name}"), search_colors(), cx);
+            input.set_suggesting(true, cx);
+            input
+        });
+        cx.observe_in(&search_input, window, |chat, _, window, cx| {
+            chat.search_changed(window, cx)
+        })
+        .detach();
+        // Coming back to it shows what it found, again.
+        cx.on_focus(
+            &search_input.focus_handle(cx),
+            window,
+            |chat, window, cx| chat.search_focused(window, cx),
+        )
+        .detach();
+
+        // Nearing the top loads the page of messages before, and nearing
+        // the bottom the page after, if the newest aren't loaded. The list
+        // is mid-scroll when it calls this, so loading mustn't touch it.
         let list = ListState::new(0, ListAlignment::Bottom, px(500.));
         let this = cx.entity().downgrade();
         list.set_scroll_handler(move |event, _, cx| {
             if event.visible_range.start < LOAD_OLDER_WITHIN {
                 this.update(cx, |chat, cx| chat.load_older(cx)).ok();
+            }
+            if event.visible_range.end + LOAD_NEWER_WITHIN >= event.count {
+                this.update(cx, |chat, cx| chat.load_newer(cx)).ok();
             }
         });
 
@@ -799,6 +884,14 @@ impl Chat {
             problem: None,
             composer_notes: HashMap::new(),
             moving: Rc::default(),
+            search_input,
+            search_typed: String::new(),
+            search_edits: 0,
+            search: Search::default(),
+            search_scroll: ScrollHandle::new(),
+            jump: None,
+            lit: None,
+            lits: 0,
         }
     }
 
@@ -901,6 +994,8 @@ impl Chat {
                     })
                     .or(self.channels.first())
                     .map(|channel| channel.id.clone());
+                // A search result being opened opens at the newest instead.
+                self.jump = None;
                 if let Some(target) = keep.or(general) {
                     if self.selected.as_ref() == Some(&target) {
                         // Still there: reload its messages, leaving the box,
@@ -911,6 +1006,8 @@ impl Chat {
                         let _ = self.outgoing.try_send(ClientMsg::LoadHistory {
                             channel_id: target,
                             before: None,
+                            after: None,
+                            around: None,
                         });
                     } else {
                         // Gone while offline: open another, taking focus
@@ -926,18 +1023,39 @@ impl Chat {
                 channel_id,
                 messages,
                 before,
+                after,
+                around,
                 more,
-            }) => {
+                newer,
+            }) => 'history: {
                 let showing = self.selected.as_deref() == Some(channel_id.as_str());
-                match before {
-                    None => {
+                let jumping_here = self.jump.as_ref().map(|(id, at)| (id == &channel_id, *at));
+                match (before, after) {
+                    // The newest, or those around a search result: what's
+                    // loaded starts again from these.
+                    (None, None) => {
+                        let wanted = match (around, jumping_here) {
+                            (Some(at), Some((true, jump))) => at == jump,
+                            // A jump here has been left since.
+                            (Some(_), _) => false,
+                            // On its way to a search result instead.
+                            (None, Some((true, _))) => false,
+                            (None, _) => true,
+                        };
+                        if !wanted {
+                            break 'history;
+                        }
                         if showing {
                             self.list.reset(messages.len());
                             // Opened before any were loaded: read up to where the
                             // server says, if something came meanwhile, or else
-                            // all of these.
+                            // all of these. Around a search result, nothing's
+                            // new unless the server says so.
                             if self.fresh_after.is_none() {
-                                let newest = messages.last().map_or(0, |message| message.id);
+                                let newest = match around {
+                                    Some(_) => i64::MAX,
+                                    None => messages.last().map_or(0, |message| message.id),
+                                };
                                 self.fresh_after = Some(
                                     self.unread
                                         .get(&channel_id)
@@ -945,26 +1063,48 @@ impl Chat {
                                 );
                             }
                         }
+                        let found = around.map(|at| {
+                            // Or the one after, if it was deleted meanwhile.
+                            let ix = messages
+                                .iter()
+                                .position(|message| message.id >= at)
+                                .unwrap_or(messages.len().saturating_sub(1));
+                            (ix, at)
+                        });
                         self.messages.insert(channel_id.clone(), messages);
+                        self.history.insert(
+                            channel_id.clone(),
+                            History {
+                                more,
+                                newer,
+                                ..History::default()
+                            },
+                        );
                         self.settle_put_back(&channel_id, window, cx);
+                        if let Some((ix, at)) = found {
+                            self.jump = None;
+                            if showing {
+                                self.show_lit(ix, at, cx);
+                            }
+                        }
                         if showing {
                             self.mark_read();
                         }
                     }
                     // Older messages, to go above those loaded, if they still
                     // follow on from them.
-                    Some(before) => {
+                    (Some(before), _) => {
                         let Some(stored) = self.messages.get_mut(&channel_id) else {
-                            return;
+                            break 'history;
                         };
+                        let history = self.history.entry(channel_id.clone()).or_default();
+                        history.loading = false;
                         if stored.first().map(|message| message.id) != Some(before) {
                             // Its first message was deleted meanwhile, say:
                             // ask again from the one that's first now.
-                            if let Some(history) = self.history.get_mut(&channel_id) {
-                                history.loading = false;
-                            }
-                            return;
+                            break 'history;
                         }
+                        history.more = more;
                         let count = messages.len();
                         stored.splice(0..0, messages);
                         if showing && count > 0 {
@@ -977,14 +1117,29 @@ impl Chat {
                             self.list.splice(0..1, 1);
                         }
                     }
+                    // Newer messages, to go below those around a search
+                    // result, if they still follow on from them.
+                    (None, Some(after)) => {
+                        let Some(stored) = self.messages.get_mut(&channel_id) else {
+                            break 'history;
+                        };
+                        let history = self.history.entry(channel_id.clone()).or_default();
+                        history.loading_newer = false;
+                        if stored.last().map(|message| message.id) != Some(after) {
+                            break 'history;
+                        }
+                        history.newer = newer;
+                        let start = stored.len();
+                        stored.extend(messages);
+                        if showing {
+                            self.list.splice(start..start, stored.len() - start);
+                            if !newer {
+                                // Caught up with the newest: they're read.
+                                self.mark_read();
+                            }
+                        }
+                    }
                 }
-                self.history.insert(
-                    channel_id,
-                    History {
-                        more,
-                        loading: false,
-                    },
-                );
             }
             NetEvent::Server(ServerMsg::Message(message)) => {
                 let showing = self.selected.as_deref() == Some(message.channel_id.as_str());
@@ -1011,7 +1166,11 @@ impl Chat {
                     None if mine => self.confirm_by_text(&message, window),
                     None => {}
                 }
+                // Not after those around a search result, which stop short of
+                // the newest: it comes with the rest once they're loaded.
+                let short = self.short_of_newest(&message.channel_id);
                 if let Some(stored) = self.messages.get_mut(&message.channel_id)
+                    && !short
                     // Sent again after a reconnect, and already shown.
                     && !stored.iter().any(|known| known.id == message.id)
                 {
@@ -1052,6 +1211,14 @@ impl Chat {
             }
             NetEvent::Server(ServerMsg::Edited(mut message)) => {
                 let showing = self.selected.as_deref() == Some(message.channel_id.as_str());
+                if let Some(found) = self
+                    .search
+                    .results
+                    .iter_mut()
+                    .find(|found| found.id == message.id)
+                {
+                    *found = message.clone();
+                }
                 if let Some(stored) = self.messages.get_mut(&message.channel_id)
                     && let Some(ix) = stored.iter().position(|known| known.id == message.id)
                 {
@@ -1103,6 +1270,31 @@ impl Chat {
                     }
                 }
             }
+            // What a search found, unless it's been changed since.
+            NetEvent::Server(ServerMsg::SearchResults {
+                query,
+                before,
+                messages,
+                more,
+            }) => {
+                if query == self.search.query {
+                    match before {
+                        None => {
+                            self.search.results = messages;
+                            self.search.chosen = 0;
+                            self.search_scroll.scroll_to_item(0);
+                        }
+                        Some(before)
+                            if self.search.results.last().map(|found| found.id) == Some(before) =>
+                        {
+                            self.search.results.extend(messages);
+                        }
+                        Some(_) => {}
+                    }
+                    self.search.more = more;
+                    self.search.loading = false;
+                }
+            }
             NetEvent::Server(ServerMsg::Channel(channel)) => self.upsert(channel),
             NetEvent::Server(ServerMsg::Person(person)) => self.know(person, window, cx),
         }
@@ -1121,6 +1313,14 @@ impl Chat {
     }
 
     fn select(&mut self, channel_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        // At its newest, even if a search result was on its way.
+        self.jump = None;
+        self.show_channel(channel_id, window, cx);
+    }
+
+    /// Opens `channel_id` in place of whatever pane was showing, with the
+    /// cursor in its box.
+    fn show_channel(&mut self, channel_id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.pane = Pane::Messages;
         // Even the same channel's, as when its notification is clicked: the
         // box takes the focus, which Esc would need.
@@ -1137,6 +1337,20 @@ impl Chat {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Opened at a search result, or else at the newest: the messages
+        // around an earlier search result go.
+        let around = self
+            .jump
+            .as_ref()
+            .filter(|(id, _)| *id == channel_id)
+            .map(|(_, at)| *at);
+        if around.is_none() {
+            self.jump = None;
+            if self.short_of_newest(&channel_id) {
+                self.messages.remove(&channel_id);
+                self.history.remove(&channel_id);
+            }
+        }
         if self.selected.as_ref() != Some(&channel_id) {
             self.close_picker_quietly(cx);
             self.editing = None;
@@ -1174,12 +1388,18 @@ impl Chat {
         });
 
         match self.messages.get(&channel_id) {
-            Some(messages) => self.list.reset(messages.len()),
+            Some(messages) => {
+                self.list.reset(messages.len());
+                // Already loaded: nothing to wait for.
+                self.jump = None;
+            }
             None => {
                 self.list.reset(0);
                 let _ = self.outgoing.try_send(ClientMsg::LoadHistory {
                     channel_id: channel_id.clone(),
                     before: None,
+                    after: None,
+                    around,
                 });
             }
         }
@@ -1202,6 +1422,8 @@ impl Chat {
         self.window_active
             && self.pane == Pane::Messages
             && self.selected.as_deref() == Some(channel_id)
+            // Not when it's open at a search result, short of the newest.
+            && !self.short_of_newest(channel_id)
     }
 
     /// Marks the open channel read up to its newest message, if you're
@@ -1392,6 +1614,12 @@ impl Chat {
                 self.sends
             )
         });
+        // Sent from among the messages around a search result: back to the
+        // newest, which it joins. Asked for first, so they come without it
+        // and it follows.
+        if self.short_of_newest(&channel_id) && self.selected.as_ref() == Some(&channel_id) {
+            self.jump_to_present(cx);
+        }
         // Kept until the server sends it back, in case it never arrives.
         self.unconfirmed.push(Unconfirmed {
             client_id: client_id.clone(),
@@ -2010,7 +2238,218 @@ impl Chat {
         let _ = self.outgoing.try_send(ClientMsg::LoadHistory {
             channel_id,
             before: Some(oldest),
+            after: None,
+            around: None,
         });
+        cx.notify();
+    }
+
+    /// Loads the page after the newest message loaded, when what's loaded
+    /// is around one a search found and stops short of the newest.
+    fn load_newer(&mut self, cx: &mut Context<Self>) {
+        let Some(channel_id) = self.selected.clone() else {
+            return;
+        };
+        let Some(newest) = self
+            .messages
+            .get(&channel_id)
+            .and_then(|messages| messages.last())
+            .map(|message| message.id)
+        else {
+            return;
+        };
+        let history = self.history.entry(channel_id.clone()).or_default();
+        if !history.newer || history.loading_newer {
+            return;
+        }
+        history.loading_newer = true;
+        let _ = self.outgoing.try_send(ClientMsg::LoadHistory {
+            channel_id,
+            before: None,
+            after: Some(newest),
+            around: None,
+        });
+        cx.notify();
+    }
+
+    /// Whether what's loaded of `channel_id` stops short of its newest
+    /// messages, as after opening it at a search result.
+    fn short_of_newest(&self, channel_id: &str) -> bool {
+        self.history
+            .get(channel_id)
+            .is_some_and(|history| history.newer)
+    }
+
+    /// Loads the open channel's newest messages in place of those around a
+    /// search result, as "Jump to recent messages" does.
+    fn jump_to_present(&mut self, cx: &mut Context<Self>) {
+        let Some(channel_id) = self.selected.clone() else {
+            return;
+        };
+        self.messages.remove(&channel_id);
+        self.history.remove(&channel_id);
+        self.jump = None;
+        self.lit = None;
+        // Worked out again from the newest, once they come.
+        self.fresh_after = None;
+        self.editing = None;
+        self.text_selection = None;
+        self.list.reset(0);
+        let _ = self.outgoing.try_send(ClientMsg::LoadHistory {
+            channel_id,
+            before: None,
+            after: None,
+            around: None,
+        });
+        cx.notify();
+    }
+
+    // --- Search ---
+
+    fn focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.search_input.focus_handle(cx), cx);
+        self.search_input
+            .update(cx, |input, cx| input.select_all_text(window, cx));
+    }
+
+    fn search_focused_now(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.search_input.focus_handle(cx).is_focused(window)
+    }
+
+    /// Something was typed in the search box: shows what it finds, once
+    /// typing pauses.
+    fn search_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let typed = self.search_input.read(cx).text().to_string();
+        if typed == self.search_typed {
+            return;
+        }
+        self.search_typed = typed;
+        self.search_edits += 1;
+        if self.search_typed.trim().is_empty() {
+            // Nothing to look for: back to the channel.
+            self.search = Search::default();
+            if self.pane == Pane::Search {
+                self.pane = Pane::Messages;
+            }
+            cx.notify();
+            return;
+        }
+        if self.pane != Pane::Search {
+            self.show(Pane::Search, window, cx);
+        }
+        let edit = self.search_edits;
+        cx.spawn_in(window, async move |chat, cx| {
+            cx.background_executor().timer(SEARCH_AFTER).await;
+            chat.update(cx, |chat, cx| {
+                if chat.search_edits == edit {
+                    chat.run_search(None, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Back in the search box with something in it: shows what it finds
+    /// now, which may be more than before.
+    fn search_focused(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search_typed.trim().is_empty() {
+            return;
+        }
+        if self.pane != Pane::Search {
+            self.show(Pane::Search, window, cx);
+        }
+        self.run_search(None, cx);
+    }
+
+    /// Asks the server for what the search box finds: the newest, or those
+    /// older than `before` for more of what's showing, whatever's typed
+    /// since.
+    fn run_search(&mut self, before: Option<i64>, cx: &mut Context<Self>) {
+        let query = match before {
+            Some(_) => self.search.query.clone(),
+            None => self.search_typed.clone(),
+        };
+        let parsed = parse_search(&query);
+        if parsed.is_empty() {
+            self.search = Search {
+                query,
+                parsed,
+                ..Search::default()
+            };
+            cx.notify();
+            return;
+        }
+        // What was found before stays until the answer comes, rather than
+        // flashing empty with each letter typed.
+        self.search.query = query.clone();
+        self.search.parsed = parsed;
+        self.search.loading = true;
+        let _ = self.outgoing.try_send(ClientMsg::Search { query, before });
+        cx.notify();
+    }
+
+    /// Opens a search result in its channel, lit up.
+    fn open_result(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(found) = self.search.results.get(index) else {
+            return;
+        };
+        let (channel_id, message_id) = (found.channel_id.clone(), found.id);
+        self.search.chosen = index;
+        self.jump_to(channel_id, message_id, window, cx);
+    }
+
+    /// Opens `channel_id` at `message_id`, loading the messages around it
+    /// if they aren't, and lights it up for a moment.
+    fn jump_to(
+        &mut self,
+        channel_id: String,
+        message_id: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.channel(&channel_id).is_none() {
+            return;
+        }
+        let loaded = self
+            .messages
+            .get(&channel_id)
+            .and_then(|messages| messages.iter().position(|message| message.id == message_id));
+        self.editing = None;
+        self.lit = None;
+        if loaded.is_none() {
+            self.messages.remove(&channel_id);
+            self.history.remove(&channel_id);
+        }
+        // Keeps what's loaded around an earlier result, if it has this one.
+        self.jump = Some((channel_id.clone(), message_id));
+        self.show_channel(channel_id, window, cx);
+        if let Some(ix) = loaded {
+            self.show_lit(ix, message_id, cx);
+        }
+    }
+
+    /// Scrolls to the message at `ix` with a little of what came before it
+    /// showing, and lights it up for a moment.
+    fn show_lit(&mut self, ix: usize, message_id: i64, cx: &mut Context<Self>) {
+        self.list.scroll_to(ListOffset {
+            item_ix: ix.saturating_sub(2),
+            offset_in_item: px(0.),
+        });
+        self.lit = Some(message_id);
+        self.lits += 1;
+        let lits = self.lits;
+        cx.spawn(async move |chat, cx| {
+            cx.background_executor().timer(LIT_FOR).await;
+            chat.update(cx, |chat, cx| {
+                if chat.lits == lits {
+                    chat.lit = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
         cx.notify();
     }
 
@@ -2091,13 +2530,21 @@ impl Chat {
         cx.notify();
     }
 
-    fn suggestion_up(&mut self, _: &SuggestionUp, _: &mut Window, cx: &mut Context<Self>) {
+    // The search box sends these too, always, to choose among results.
+
+    fn suggestion_up(&mut self, _: &SuggestionUp, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search_focused_now(window, cx) {
+            return self.choose_result(-1, cx);
+        }
         let count = self.suggestions.len().max(1);
         self.suggestion_index = (self.suggestion_index + count - 1) % count;
         cx.notify();
     }
 
-    fn suggestion_down(&mut self, _: &SuggestionDown, _: &mut Window, cx: &mut Context<Self>) {
+    fn suggestion_down(&mut self, _: &SuggestionDown, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search_focused_now(window, cx) {
+            return self.choose_result(1, cx);
+        }
         let count = self.suggestions.len().max(1);
         self.suggestion_index = (self.suggestion_index + 1) % count;
         cx.notify();
@@ -2109,17 +2556,61 @@ impl Chat {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.search_focused_now(window, cx) {
+            // The chosen result, or the search right away if the results
+            // aren't for what's typed yet.
+            if self.pane == Pane::Search
+                && !self.search.loading
+                && self.search.query == self.search_typed
+                && !self.search.results.is_empty()
+            {
+                self.open_result(self.search.chosen, window, cx);
+            } else if !self.search_typed.trim().is_empty() {
+                self.search_edits += 1;
+                if self.pane != Pane::Search {
+                    self.show(Pane::Search, window, cx);
+                }
+                self.run_search(None, cx);
+            }
+            return;
+        }
         self.accept_suggestion(self.suggestion_index, window, cx);
     }
 
     fn suggestion_dismiss(
         &mut self,
         _: &SuggestionDismiss,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.search_focused_now(window, cx) {
+            // Back to the channel as it was left, even at a result, keeping
+            // what's typed for later.
+            if self.pane == Pane::Search {
+                self.show(Pane::Messages, window, cx);
+                self.mark_read();
+            }
+            window.focus(&self.composer.focus_handle(cx), cx);
+            return;
+        }
         self.dismissed_at = Some(self.suggestion_range.start);
         self.close_suggestions(cx);
+    }
+
+    /// Moves the result chosen with the arrow keys `step` up or down.
+    fn choose_result(&mut self, step: isize, cx: &mut Context<Self>) {
+        let count = self.search.results.len();
+        if self.pane != Pane::Search || count == 0 {
+            return;
+        }
+        let chosen = self
+            .search
+            .chosen
+            .saturating_add_signed(step)
+            .min(count - 1);
+        self.search.chosen = chosen;
+        self.search_scroll.scroll_to_item(chosen);
+        cx.notify();
     }
 
     /// Puts the chosen emoji in place of the `:name` typed so far, or the
@@ -2412,6 +2903,11 @@ impl Chat {
                 self.text_selection = None;
             }
         }
+        self.search.results.retain(|found| found.id != message_id);
+        self.search.chosen = self
+            .search
+            .chosen
+            .min(self.search.results.len().saturating_sub(1));
         if let Some(stored) = self.messages.get_mut(channel_id)
             && let Some(ix) = stored.iter().position(|message| message.id == message_id)
         {
@@ -4071,7 +4567,255 @@ impl Chat {
             Pane::AddPeople => self.render_add_people(cx),
             Pane::Invite => self.render_invite(cx),
             Pane::Profile => self.render_profile(cx),
+            Pane::Search => self.render_search(cx),
         }
+    }
+
+    /// The search box in the bar along the top.
+    fn render_search_box(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let focused = self.search_focused_now(window, cx);
+        div()
+            .id("search-box")
+            // A press here is for the box, not the start of dragging the
+            // window.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|chat, _, window, cx| {
+                window.focus(&chat.search_input.focus_handle(cx), cx);
+            }))
+            .w(px(400.))
+            .min_w(px(120.))
+            .flex_shrink(1.)
+            .h(px(26.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .rounded(px(7.))
+            .border_1()
+            .map(|field| {
+                if focused {
+                    field.bg(rgba(0xffffff40)).border_color(rgba(0xffffff99))
+                } else {
+                    field
+                        .bg(rgba(0xffffff26))
+                        .border_color(rgba(0x00000000))
+                        .hover(|style| style.bg(rgba(0xffffff33)))
+                }
+            })
+            .cursor_text()
+            .child(icon("search", 13.).text_color(rgb(ON_BAR_SOFT)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(13.))
+                    .child(self.search_input.clone()),
+            )
+    }
+
+    /// What the search box found, newest first. Each opens its channel at
+    /// it.
+    fn render_search(&self, cx: &mut Context<Self>) -> AnyElement {
+        let search = &self.search;
+        let header = div()
+            .h(px(40.))
+            .flex_none()
+            .px(px(16.))
+            .flex()
+            .items_center()
+            .gap_2()
+            .border_b_1()
+            .border_color(rgb(LINE))
+            .child(icon("search", 15.).text_color(rgb(INK_SOFT)))
+            .child(heading_text(15.).child("Search"))
+            .child(div().flex_1())
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(INK_SOFT))
+                    .child("Narrow it with in:#channel, from:name, or \"exact words\""),
+            );
+        let note = |text: String| {
+            div()
+                .px(px(16.))
+                .py(px(24.))
+                .text_color(rgb(INK_SOFT))
+                .child(text)
+                .into_any_element()
+        };
+        let body = if search.parsed.is_empty() {
+            note("Type a word to look for, or in:#channel or from:name.".to_string())
+        } else if search.results.is_empty() && (search.loading || !self.connected) {
+            note(if self.connected {
+                "Searching…".to_string()
+            } else {
+                "You’re offline. It searches once you’re back.".to_string()
+            })
+        } else if search.results.is_empty() {
+            note(format!(
+                "Nothing found for “{}”. Check the spelling, or try fewer words.",
+                search.query.trim()
+            ))
+        } else {
+            div()
+                .id("search-results")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(&self.search_scroll)
+                .py(px(6.))
+                .children(
+                    search
+                        .results
+                        .iter()
+                        .enumerate()
+                        .map(|(ix, found)| self.render_result(ix, found, cx)),
+                )
+                .when(search.more, |results| {
+                    results.child(
+                        div().px(px(16.)).py(px(10.)).child(
+                            link_button(
+                                "more-results",
+                                if search.loading {
+                                    "Loading…"
+                                } else {
+                                    "Show older results"
+                                },
+                            )
+                            .on_click(cx.listener(|chat, _, _, cx| {
+                                if !chat.search.loading {
+                                    let oldest = chat.search.results.last().map(|found| found.id);
+                                    chat.run_search(oldest, cx);
+                                }
+                            })),
+                        ),
+                    )
+                })
+                .into_any_element()
+        };
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(body)
+            .into_any_element()
+    }
+
+    /// One message a search found: where and when, who, and its text and
+    /// files with what was looked for lit up.
+    fn render_result(&self, ix: usize, found: &Message, cx: &mut Context<Self>) -> AnyElement {
+        let chosen = ix == self.search.chosen;
+        let channel = self.channel(&found.channel_id);
+        let place = match channel {
+            Some(channel) if channel.kind == ChannelKind::Direct => {
+                format!("Direct message with {}", self.title(channel))
+            }
+            Some(channel) => format!("#{}", channel.name),
+            None => String::new(),
+        };
+        let sent = local(found.sent_at_ms);
+        let lit = HighlightStyle {
+            background_color: Some(rgb(MENTION_YOU_WASH).into()),
+            font_weight: Some(FontWeight::SEMIBOLD),
+            ..HighlightStyle::default()
+        };
+        let (text, found_at) = snippet(
+            &found.body,
+            &search_matches(&found.body, &self.search.parsed),
+        );
+        let images = found.images.len();
+        div()
+            .id(ElementId::NamedInteger("result".into(), ix as u64))
+            .mx(px(8.))
+            .px(px(8.))
+            .py(px(8.))
+            .rounded(px(8.))
+            .flex()
+            .gap(px(10.))
+            .cursor_pointer()
+            .map(|card| {
+                if chosen {
+                    card.bg(rgb(BLUE_WASH))
+                } else {
+                    card.hover(|style| style.bg(rgb(BLUE_TINT)))
+                }
+            })
+            .on_click(cx.listener(move |chat, _, window, cx| chat.open_result(ix, window, cx)))
+            .child(self.avatar(&found.author_id, 32.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(self.author_of(found)),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(INK_SOFT))
+                                    .font_features(tabular_digits())
+                                    .child(format!(
+                                        "{place} · {} at {}",
+                                        day_label(&sent),
+                                        sent.format("%-I:%M %p")
+                                    )),
+                            ),
+                    )
+                    .when(!text.is_empty(), |column| {
+                        column.child(
+                            div().line_clamp(4).child(
+                                StyledText::new(text).with_highlights(
+                                    found_at.into_iter().map(|range| (range, lit)),
+                                ),
+                            ),
+                        )
+                    })
+                    .children(found.files.iter().map(|file| {
+                        let found_at = search_matches(&file.name, &self.search.parsed);
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .text_size(px(13.))
+                            .text_color(rgb(INK_SOFT))
+                            .child(icon("paperclip", 13.).text_color(rgb(INK_SOFT)))
+                            .child(div().min_w_0().truncate().child(
+                                StyledText::new(file.name.clone()).with_highlights(
+                                    found_at.into_iter().map(|range| (range, lit)),
+                                ),
+                            ))
+                    }))
+                    .when(images > 0, |column| {
+                        column.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .text_size(px(13.))
+                                .text_color(rgb(INK_SOFT))
+                                .child(icon("image", 13.).text_color(rgb(INK_SOFT)))
+                                .child(if images == 1 {
+                                    "1 image".to_string()
+                                } else {
+                                    format!("{images} images")
+                                }),
+                        )
+                    }),
+            )
+            .into_any_element()
     }
 
     fn render_channel(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -4187,10 +4931,42 @@ impl Chat {
                 })
                 .into_any_element(),
             Some(_) => {
-                let loading = self
-                    .history
-                    .get(&channel.id)
-                    .is_some_and(|history| history.loading);
+                let history = self.history.get(&channel.id).copied().unwrap_or_default();
+                let loading = history.loading;
+                // Open at a search result, short of the newest.
+                let jump_back = history.newer.then(|| {
+                    div()
+                        .absolute()
+                        .bottom(px(12.))
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .id("jump-to-present")
+                                .px(px(12.))
+                                .py(px(5.))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .rounded_full()
+                                .bg(rgb(BLUE))
+                                .text_color(rgb(PAPER))
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .shadow_md()
+                                .cursor_pointer()
+                                .hover(|style| style.bg(rgb(BLUE_DEEP)))
+                                .on_click(cx.listener(|chat, _, _, cx| chat.jump_to_present(cx)))
+                                .child(if history.loading_newer {
+                                    "Loading newer messages…"
+                                } else {
+                                    "Jump to recent messages"
+                                })
+                                .child(icon("chevron-down", 12.).text_color(rgb(PAPER))),
+                        )
+                });
                 div()
                     .relative()
                     .flex_1()
@@ -4230,6 +5006,7 @@ impl Chat {
                                 ),
                         )
                     })
+                    .children(jump_back)
                     .into_any_element()
             }
             None => div().flex_1().into_any_element(),
@@ -5658,6 +6435,24 @@ impl Chat {
                     row.hover(|style| style.bg(rgb(BLUE_TINT)))
                 }
             })
+            // Under everything else in the row, fading after a moment.
+            .when(self.lit == Some(id), |row| {
+                row.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left_0()
+                        .right_0()
+                        .bg(rgb(LIT_WASH))
+                        .with_animation(
+                            ElementId::NamedInteger("lit".into(), self.lits),
+                            Animation::new(LIT_FOR)
+                                .with_easing(|done| ((done - 0.5) * 2.).clamp(0., 1.)),
+                            |wash, faded| wash.opacity(1. - faded),
+                        ),
+                )
+            })
             .child(gutter)
             .child(
                 div()
@@ -6648,6 +7443,7 @@ impl Render for Chat {
             .on_action(cx.listener(Self::suggestion_down))
             .on_action(cx.listener(Self::suggestion_accept))
             .on_action(cx.listener(Self::suggestion_dismiss))
+            .on_action(cx.listener(Self::focus_search))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|chat, _, _, cx| {
@@ -6662,16 +7458,24 @@ impl Render for Chat {
             .line_height(relative(LEADING))
             .child(
                 title_bar(&self.moving)
-                    .justify_between()
+                    .gap_4()
+                    // The search box between the workspace's name and the
+                    // links, about in the middle.
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
                             .font_weight(FontWeight::BOLD)
                             .text_size(px(14.))
                             .child(self.workspace_name.clone()),
                     )
+                    .child(self.render_search_box(window, cx))
                     .child(
                         div()
+                            .flex_1()
                             .flex()
+                            .justify_end()
                             .items_center()
                             .gap_4()
                             .text_size(px(12.))
@@ -6923,6 +7727,52 @@ fn local(sent_at_ms: i64) -> DateTime<Local> {
         .timestamp_millis_opt(sent_at_ms)
         .single()
         .unwrap_or_else(Local::now)
+}
+
+/// `body`, cut down to about [`RESULT_CHARS`] from a little before the
+/// first of `found` if it's longer, with "…" where it was cut, and where
+/// `found` falls in what's left.
+fn snippet(body: &str, found: &[Range<usize>]) -> (String, Vec<Range<usize>>) {
+    if body.chars().count() <= RESULT_CHARS {
+        return (body.to_string(), found.to_vec());
+    }
+    // Some sixty characters before the first match, from the start of a
+    // word.
+    let first = found.first().map_or(0, |range| range.start);
+    let lead = body[..first]
+        .char_indices()
+        .rev()
+        .nth(60)
+        .map_or(0, |(at, _)| at);
+    let start = match lead {
+        0 => 0,
+        lead => body[lead..first]
+            .find(char::is_whitespace)
+            .map_or(lead, |space| lead + space + 1),
+    };
+    let end = body[start..]
+        .char_indices()
+        .nth(RESULT_CHARS)
+        .map_or(body.len(), |(at, _)| start + at);
+    let before = if start > 0 { "…" } else { "" };
+    let after = if end < body.len() { "…" } else { "" };
+    let text = format!("{before}{}{after}", body[start..end].trim_end());
+    let shown = start..start + body[start..end].trim_end().len();
+    let ranges = found
+        .iter()
+        .filter(|range| range.start >= shown.start && range.end <= shown.end)
+        .map(|range| range.start - start + before.len()..range.end - start + before.len())
+        .collect();
+    (text, ranges)
+}
+
+/// The search box's colors, on the bar.
+fn search_colors() -> TextInputColors {
+    TextInputColors {
+        placeholder: rgb(ON_BAR_SOFT).into(),
+        cursor: rgb(PAPER).into(),
+        selection: rgba(0xffffff4d).into(),
+    }
 }
 
 /// "Today", "Yesterday", or the date.
@@ -7214,6 +8064,40 @@ mod tests {
             and_list(&["a".into(), "b".into(), "c".into()]),
             "a, b and c"
         );
+    }
+
+    #[test]
+    fn long_results_show_what_was_found() {
+        let query = parse_search("invoice");
+        // Short: all of it.
+        let body = "The invoice is attached.";
+        let (text, found) = snippet(body, &search_matches(body, &query));
+        assert_eq!(text, body);
+        assert_eq!(
+            found.iter().map(|r| &text[r.clone()]).collect::<Vec<_>>(),
+            ["invoice"]
+        );
+
+        // Long, with it far in: from a word a little before it, cut short.
+        let body = format!(
+            "{} Here is the invoice for March. {}",
+            "Lorem ipsum dolor sit amet. ".repeat(20),
+            "Más texto después. ".repeat(30)
+        );
+        let (text, found) = snippet(&body, &search_matches(&body, &query));
+        assert!(text.starts_with('…') && text.ends_with('…'), "{text}");
+        assert!(text.chars().count() <= RESULT_CHARS + 2);
+        assert!(!text[3..].starts_with(' '));
+        assert_eq!(
+            found.iter().map(|r| &text[r.clone()]).collect::<Vec<_>>(),
+            ["invoice"]
+        );
+
+        // Found only in a file's name: the start of the text.
+        let body = "é".repeat(400);
+        let (text, found) = snippet(&body, &[]);
+        assert!(text.starts_with('é') && text.ends_with('…'));
+        assert!(found.is_empty());
     }
 
     #[test]

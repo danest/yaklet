@@ -361,11 +361,30 @@ pub enum ClientMsg {
         client_id: Option<String>,
     },
     /// Asks for a page of a channel's messages; answered with
-    /// [`ServerMsg::History`].
+    /// [`ServerMsg::History`]. With none of `before`, `after` and `around`,
+    /// the most recent; with more than one, `around` wins, then `after`.
     LoadHistory {
         channel_id: String,
         /// Only messages older than this id, for the page before those
-        /// loaded already. `None` for the most recent.
+        /// loaded already.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<i64>,
+        /// Only messages newer than this id, for the page after those
+        /// loaded already, when they stop short of the newest.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<i64>,
+        /// The messages either side of this one and it, to show it in
+        /// context, as when a search finds it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        around: Option<i64>,
+    },
+    /// Looks for messages in the channels you can see; answered with
+    /// [`ServerMsg::SearchResults`]. `query` is as typed: see
+    /// [`parse_search`].
+    Search {
+        query: String,
+        /// Only messages older than this id, for the page of results after
+        /// those shown.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         before: Option<i64>,
     },
@@ -409,10 +428,32 @@ pub enum ServerMsg {
     History {
         channel_id: String,
         messages: Vec<Message>,
-        /// The `before` this answers: `None` for the most recent page.
+        /// The `before`, `after` or `around` this answers: all `None` for
+        /// the most recent page.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         before: Option<i64>,
-        /// Whether there are older messages still to load.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        around: Option<i64>,
+        /// Whether there are older messages still to load, before these.
+        #[serde(default)]
+        more: bool,
+        /// Whether there are newer ones, after these: only ever for a page
+        /// `after` or `around` a message.
+        #[serde(default)]
+        newer: bool,
+    },
+    /// What a [`ClientMsg::Search`] found, newest first, from channels you
+    /// can see.
+    SearchResults {
+        /// The search, as it was sent, so an answer to an older one can be
+        /// told apart.
+        query: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<i64>,
+        messages: Vec<Message>,
+        /// Whether older messages match too.
         #[serde(default)]
         more: bool,
     },
@@ -636,6 +677,132 @@ fn starts_with_name(text: &str, name: &str) -> Option<usize> {
     Some(len)
 }
 
+/// Most messages a page of search results holds.
+pub const SEARCH_PAGE: usize = 30;
+
+/// What a search looks for, as [`parse_search`] reads it from what was
+/// typed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SearchQuery {
+    /// Each found message has a word starting with each of these, in any
+    /// case and ignoring accents, in its text or the name of a file sent
+    /// with it.
+    pub words: Vec<String>,
+    /// And these, typed in quotes, as whole words one after another.
+    pub phrases: Vec<String>,
+    /// `in:sales` or `in:#sales`: only channels whose name starts with
+    /// this.
+    pub channel: Option<String>,
+    /// `in:@ana`: only direct messages with someone who has a word of
+    /// their name starting with this.
+    pub with: Option<String>,
+    /// `from:ana` or `from:@ana`: only messages from someone who has a word
+    /// of their name starting with this. `from:me` is you.
+    pub from: Option<String>,
+}
+
+impl SearchQuery {
+    /// Whether it asks for nothing, so finds nothing.
+    pub fn is_empty(&self) -> bool {
+        self.words.is_empty()
+            && self.phrases.is_empty()
+            && self.channel.is_none()
+            && self.with.is_none()
+            && self.from.is_none()
+    }
+}
+
+/// Reads a search as typed: words, "phrases in quotes", and `in:` and
+/// `from:` to narrow it down (see [`SearchQuery`]). Words without a letter
+/// or digit, which find nothing, are left out, as are `in:` and `from:`
+/// with nothing after them yet.
+pub fn parse_search(typed: &str) -> SearchQuery {
+    let has_word = |text: &str| text.chars().any(char::is_alphanumeric);
+    let mut query = SearchQuery::default();
+    let mut rest = typed;
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            break;
+        }
+        // A phrase, to the closing quote or the end.
+        if let Some(quoted) = rest.strip_prefix('"') {
+            let end = quoted.find('"').unwrap_or(quoted.len());
+            let phrase = quoted[..end].split_whitespace().collect::<Vec<_>>();
+            if has_word(&phrase.concat()) {
+                query.phrases.push(phrase.join(" "));
+            }
+            rest = quoted.get(end + 1..).unwrap_or_default();
+            continue;
+        }
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let token = &rest[..end];
+        rest = &rest[end..];
+        if let Some(value) = strip_prefix_ignoring_case(token, "in:") {
+            match value.strip_prefix('@') {
+                Some(person) if !person.is_empty() => query.with = Some(person.to_string()),
+                Some(_) => {}
+                None => {
+                    let name = value.trim_start_matches('#');
+                    if !name.is_empty() {
+                        query.channel = Some(name.to_lowercase());
+                    }
+                }
+            }
+        } else if let Some(value) = strip_prefix_ignoring_case(token, "from:") {
+            let person = value.trim_start_matches('@');
+            if !person.is_empty() {
+                query.from = Some(person.to_string());
+            }
+        } else if has_word(token) {
+            query.words.push(token.to_string());
+        }
+    }
+    query
+}
+
+fn strip_prefix_ignoring_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    text.get(..prefix.len())
+        .filter(|start| start.eq_ignore_ascii_case(prefix))
+        .map(|_| &text[prefix.len()..])
+}
+
+/// Where `text` has what `query` looks for, to highlight: each word that
+/// starts with one of its words, or with a word of one of its phrases, in
+/// any case. In order, and never overlapping.
+pub fn search_matches(text: &str, query: &SearchQuery) -> Vec<std::ops::Range<usize>> {
+    let terms: Vec<&str> = query
+        .words
+        .iter()
+        .chain(&query.phrases)
+        .flat_map(|words| words.split_whitespace())
+        .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()))
+        .filter(|word| !word.is_empty())
+        .collect();
+    let mut found: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut previous: Option<char> = None;
+    for (at, c) in text.char_indices() {
+        let starts_word = c.is_alphanumeric() && !previous.is_some_and(char::is_alphanumeric);
+        previous = Some(c);
+        if !starts_word || found.last().is_some_and(|last| last.end > at) {
+            continue;
+        }
+        let longest = terms
+            .iter()
+            .filter_map(|term| starts_with_name(&text[at..], term))
+            .max();
+        if let Some(len) = longest {
+            // To the end of the word it starts.
+            let rest = &text[at + len..];
+            let tail = rest
+                .find(|c: char| !c.is_alphanumeric())
+                .unwrap_or(rest.len());
+            found.push(at..at + len + tail);
+        }
+    }
+    found
+}
+
 /// The address to open for a link [`find_links`] found: `www.` ones get
 /// `https://` in front.
 pub fn link_url(link: &str) -> String {
@@ -724,13 +891,113 @@ mod tests {
             channel_id: "c1".into(),
             messages: vec![msg],
             before: Some(40),
+            after: None,
+            around: None,
             more: true,
+            newer: false,
         }
         .to_json();
         assert_eq!(
             serde_json::from_str::<ServerMsg>(&json).unwrap().to_json(),
             json
         );
+    }
+
+    #[test]
+    fn pages_around_a_message_on_the_wire() {
+        // An older app asks for pages with `before` alone, and an older
+        // server answers without `newer`.
+        let old: ClientMsg =
+            serde_json::from_str(r#"{"type":"load_history","channel_id":"c1","before":9}"#)
+                .unwrap();
+        assert_eq!(
+            old,
+            ClientMsg::LoadHistory {
+                channel_id: "c1".into(),
+                before: Some(9),
+                after: None,
+                around: None,
+            }
+        );
+        let around = ClientMsg::LoadHistory {
+            channel_id: "c1".into(),
+            before: None,
+            after: None,
+            around: Some(7),
+        };
+        assert_eq!(
+            around.to_json(),
+            r#"{"type":"load_history","channel_id":"c1","around":7}"#
+        );
+        let page: ServerMsg = serde_json::from_str(
+            r#"{"type":"history","channel_id":"c1","messages":[],"more":true}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            page,
+            ServerMsg::History {
+                more: true,
+                newer: false,
+                around: None,
+                ..
+            }
+        ));
+        assert_eq!(
+            ClientMsg::Search {
+                query: "invoice from:ana".into(),
+                before: None
+            }
+            .to_json(),
+            r#"{"type":"search","query":"invoice from:ana"}"#
+        );
+    }
+
+    #[test]
+    fn searches_are_read_as_typed() {
+        let query = parse_search(r#"  Invoice "next week"  in:#Sales from:@ana  "#);
+        assert_eq!(query.words, ["Invoice"]);
+        assert_eq!(query.phrases, ["next week"]);
+        assert_eq!(query.channel.as_deref(), Some("sales"));
+        assert_eq!(query.from.as_deref(), Some("ana"));
+        assert_eq!(query.with, None);
+
+        let query = parse_search("IN:@Bob FROM:me pdf");
+        assert_eq!(query.with.as_deref(), Some("Bob"));
+        assert_eq!(query.from.as_deref(), Some("me"));
+        assert_eq!(query.words, ["pdf"]);
+
+        // Half typed, or nothing a word could be found by.
+        let query = parse_search(r#"in: from:@ - … "" "unfinished phrase"#);
+        assert_eq!(query.channel, None);
+        assert_eq!(query.from, None);
+        assert!(query.words.is_empty());
+        assert_eq!(query.phrases, ["unfinished phrase"]);
+        assert!(parse_search("  in:# ").is_empty());
+        assert!(!parse_search("from:cara").is_empty());
+        // Never panics, whatever is typed.
+        for typed in ["\"", "in:", "é\"", "from:\u{0301}", "\"\"\"", "in:@"] {
+            parse_search(typed);
+        }
+    }
+
+    #[test]
+    fn search_matches_are_whole_words() {
+        let query = parse_search(r#"inv "March total" o'brien"#);
+        let text = "Invoices for MARCH: the total is due. Ask O'Brien, not Brien. marching";
+        let found: Vec<&str> = search_matches(text, &query)
+            .into_iter()
+            .map(|range| &text[range])
+            .collect();
+        assert_eq!(found, ["Invoices", "MARCH", "total", "O'Brien", "marching"]);
+        // Inside a word isn't a match, and accents and emoji don't break it.
+        let query = parse_search("ana");
+        let text = "banana Ána café ana🎉";
+        let found: Vec<&str> = search_matches(text, &query)
+            .into_iter()
+            .map(|range| &text[range])
+            .collect();
+        assert_eq!(found, ["ana"]);
+        assert!(search_matches("anything", &SearchQuery::default()).is_empty());
     }
 
     #[test]

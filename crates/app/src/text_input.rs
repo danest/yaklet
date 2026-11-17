@@ -293,6 +293,13 @@ impl TextInput {
         }
     }
 
+    /// Selects all of the text, so typing replaces it, as a search box
+    /// does when it's gone back to.
+    pub fn select_all_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(0, window, cx);
+        self.select_to(self.content.len(), window, cx);
+    }
+
     /// Returns the current text and empties the input.
     pub fn take_text(&mut self, window: &Window, cx: &mut Context<Self>) -> String {
         let text = self.content.to_string();

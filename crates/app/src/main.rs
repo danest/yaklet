@@ -25,7 +25,7 @@ use gpui::{
 use yaklet_protocol::api::{DEV_PEOPLE, Me, ServerInfo, Session, Workspace};
 
 use crate::api::Api;
-use crate::chat::{Chat, SignOut, input_colors};
+use crate::chat::{Chat, FocusSearch, SignOut, input_colors};
 use crate::devtools::{Logger, NetworkPanel};
 use crate::session::Sessions;
 use crate::text_input::{Submitted, TextInput};
@@ -747,7 +747,12 @@ fn main() {
             set_dock_icon();
             std::thread::spawn(images::tidy_cache);
             TextInput::bind_keys(cx);
-            cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+            cx.bind_keys([
+                KeyBinding::new("cmd-q", Quit, None),
+                // Searching, as in Slack.
+                KeyBinding::new("cmd-f", FocusSearch, None),
+                KeyBinding::new("cmd-k", FocusSearch, None),
+            ]);
             cx.on_action(|_: &Quit, cx| cx.quit());
             // Closing the only window ends the app.
             cx.on_window_closed(|cx, _| {

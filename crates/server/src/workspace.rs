@@ -20,8 +20,8 @@ use yaklet_protocol::{
     Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, LinkPreview, MAX_BIO_CHARS,
     MAX_BODY_CHARS, MAX_FILES_PER_MESSAGE, MAX_IMAGES_PER_MESSAGE, MAX_PICTURE_BYTES,
     MAX_PICTURE_SIDE, MAX_REACTIONS, MAX_UNREAD_COUNTED, Message, PICTURE_TYPES, Person, Reaction,
-    ServerMsg, Unread, channel_name, file_name, file_type, find_links, find_mentions, image_name,
-    is_reaction, link_url, tidy_bio,
+    SEARCH_PAGE, SearchQuery, ServerMsg, Unread, channel_name, file_name, file_type, find_links,
+    find_mentions, image_name, is_reaction, link_url, parse_search, tidy_bio,
 };
 
 use crate::http::*;
@@ -162,6 +162,25 @@ const CHANNEL_COLUMNS: &str = "
 
 const MESSAGE_COLUMNS: &str =
     "id, channel_id, author_id, author, body, sent_at_ms, client_id, edited_at_ms";
+
+/// The same, from `messages m` joined to another table.
+const JOINED_MESSAGE_COLUMNS: &str = "m.id AS id, m.channel_id AS channel_id,
+    m.author_id AS author_id, m.author AS author, m.body AS body, m.sent_at_ms AS sent_at_ms,
+    m.client_id AS client_id, m.edited_at_ms AS edited_at_ms";
+
+/// Longest search read, in characters: far more than anyone types.
+const MAX_SEARCH_CHARS: usize = 200;
+/// Most words and phrases one search looks for.
+const MAX_SEARCH_TERMS: usize = 12;
+
+/// Which page of a channel's history to send.
+#[derive(Clone, Copy)]
+enum Page {
+    Newest,
+    Before(i64),
+    After(i64),
+    Around(i64),
+}
 
 /// Changes to tables made by earlier versions, run after [`SCHEMA`]. Each
 /// runs once: it's skipped when what it adds is already there.
@@ -500,6 +519,7 @@ impl DurableObject for Workspace {
             None,
         )
         .expect("index people by picture");
+        create_search_index(&sql);
         let workspace = Self {
             state,
             sql,
@@ -589,8 +609,22 @@ impl DurableObject for Workspace {
                 channel_id,
                 message_id,
             }) => self.delete(&sender.user_id, &channel_id, message_id).await,
-            Ok(ClientMsg::LoadHistory { channel_id, before }) => {
-                self.send_history(&ws, &sender.user_id, &channel_id, before)
+            Ok(ClientMsg::LoadHistory {
+                channel_id,
+                before,
+                after,
+                around,
+            }) => {
+                let page = match (around, after, before) {
+                    (Some(id), _, _) => Page::Around(id),
+                    (None, Some(id), _) => Page::After(id),
+                    (None, None, Some(id)) => Page::Before(id),
+                    (None, None, None) => Page::Newest,
+                };
+                self.send_history(&ws, &sender.user_id, &channel_id, page)
+            }
+            Ok(ClientMsg::Search { query, before }) => {
+                self.search(&ws, &sender.user_id, &query, before)
             }
             Ok(ClientMsg::React {
                 channel_id,
@@ -1104,6 +1138,24 @@ impl Workspace {
             }
             message.files.push(file);
         }
+        // Found by its text and its files' names. Search is worth less than
+        // the message, so failing here doesn't stop it going.
+        let file_names: Vec<&str> = message
+            .files
+            .iter()
+            .map(|file| file.name.as_str())
+            .collect();
+        let indexed = self.sql.exec(
+            "INSERT INTO message_search (rowid, body, files) VALUES (?, ?, ?)",
+            vec![
+                message.id.into(),
+                message.body.clone().into(),
+                file_names.join("\n").into(),
+            ],
+        );
+        if let Err(error) = indexed {
+            console_error!("adding a message to the search index: {error}");
+        }
         message.mentions = self.mentioned(&channel, user_id, &message.body)?;
         for mentioned in &message.mentions {
             self.sql.exec(
@@ -1201,43 +1253,46 @@ impl Workspace {
         Ok(())
     }
 
-    /// Sends a page of up to [`HISTORY_LIMIT`] messages: the most recent, or
-    /// those just before `before`.
-    fn send_history(
-        &self,
-        ws: &WebSocket,
-        user_id: &str,
-        channel_id: &str,
-        before: Option<i64>,
-    ) -> Api<()> {
+    /// Sends a page of up to [`HISTORY_LIMIT`] messages: the most recent,
+    /// those just before or after a message, or those around one, half
+    /// either side.
+    fn send_history(&self, ws: &WebSocket, user_id: &str, channel_id: &str, page: Page) -> Api<()> {
         let channel = self.visible_channel(channel_id, user_id)?;
-        let mut messages: Vec<Message> = self
-            .sql
-            .exec(
-                &format!(
-                    "SELECT {MESSAGE_COLUMNS} FROM messages WHERE channel_id = ?
-                     AND id < ? ORDER BY id DESC LIMIT ?"
-                ),
-                vec![
-                    channel.id.clone().into(),
-                    before.unwrap_or(NEWEST).into(),
-                    HISTORY_LIMIT.into(),
-                ],
-            )?
-            .to_array()?;
-        messages.reverse();
-
-        // A full page may have been the last: look for one message older.
-        let more = match messages.first() {
-            Some(oldest) if messages.len() as i64 == HISTORY_LIMIT => {
-                self.count(
-                    "SELECT COUNT(*) AS n FROM (
-                         SELECT 1 FROM messages WHERE channel_id = ? AND id < ? LIMIT 1
-                     )",
-                    vec![channel.id.clone().into(), oldest.id.into()],
-                )? > 0
+        let mut messages = match page {
+            Page::Newest => self.messages_before(&channel.id, NEWEST, HISTORY_LIMIT)?,
+            Page::Before(id) => self.messages_before(&channel.id, id, HISTORY_LIMIT)?,
+            Page::After(id) => self.messages_after(&channel.id, id, HISTORY_LIMIT)?,
+            Page::Around(id) => {
+                let mut messages = self.messages_before(&channel.id, id + 1, HISTORY_LIMIT / 2)?;
+                messages.extend(self.messages_after(&channel.id, id, HISTORY_LIMIT / 2)?);
+                messages
             }
-            _ => false,
+        };
+
+        let exists = |condition: &str, id: i64| -> Api<bool> {
+            Ok(self.count(
+                &format!(
+                    "SELECT COUNT(*) AS n FROM (
+                         SELECT 1 FROM messages WHERE channel_id = ? AND id {condition} ? LIMIT 1
+                     )"
+                ),
+                vec![channel.id.clone().into(), id.into()],
+            )? > 0)
+        };
+        let (Some(oldest), Some(newest)) = (
+            messages.first().map(|message| message.id),
+            messages.last().map(|message| message.id),
+        ) else {
+            return self.send_page(ws, channel.id, messages, page, false, false);
+        };
+        let more = match page {
+            // A page short of full was the last.
+            Page::Newest | Page::Before(_) if messages.len() < HISTORY_LIMIT as usize => false,
+            _ => exists("<", oldest)?,
+        };
+        let newer = match page {
+            Page::Newest | Page::Before(_) => false,
+            Page::After(_) | Page::Around(_) => exists(">", newest)?,
         };
         self.attach_extras(&channel.id, &mut messages)?;
         for message in &mut messages {
@@ -1245,16 +1300,172 @@ impl Workspace {
                 message.client_id = None;
             }
         }
+        self.send_page(ws, channel.id, messages, page, more, newer)
+    }
+
+    fn send_page(
+        &self,
+        ws: &WebSocket,
+        channel_id: String,
+        messages: Vec<Message>,
+        page: Page,
+        more: bool,
+        newer: bool,
+    ) -> Api<()> {
+        let (before, after, around) = match page {
+            Page::Newest => (None, None, None),
+            Page::Before(id) => (Some(id), None, None),
+            Page::After(id) => (None, Some(id), None),
+            Page::Around(id) => (None, None, Some(id)),
+        };
         ws.send_with_str(
             ServerMsg::History {
-                channel_id: channel.id,
+                channel_id,
                 messages,
                 before,
+                after,
+                around,
+                more,
+                newer,
+            }
+            .to_json(),
+        )?;
+        Ok(())
+    }
+
+    /// Up to `limit` of a channel's messages just before `before`, oldest
+    /// first.
+    fn messages_before(&self, channel_id: &str, before: i64, limit: i64) -> Api<Vec<Message>> {
+        let mut messages: Vec<Message> = self
+            .sql
+            .exec(
+                &format!(
+                    "SELECT {MESSAGE_COLUMNS} FROM messages WHERE channel_id = ?
+                     AND id < ? ORDER BY id DESC LIMIT ?"
+                ),
+                vec![channel_id.into(), before.into(), limit.into()],
+            )?
+            .to_array()?;
+        messages.reverse();
+        Ok(messages)
+    }
+
+    /// Up to `limit` of a channel's messages just after `after`, oldest
+    /// first.
+    fn messages_after(&self, channel_id: &str, after: i64, limit: i64) -> Api<Vec<Message>> {
+        Ok(self
+            .sql
+            .exec(
+                &format!(
+                    "SELECT {MESSAGE_COLUMNS} FROM messages WHERE channel_id = ?
+                     AND id > ? ORDER BY id LIMIT ?"
+                ),
+                vec![channel_id.into(), after.into(), limit.into()],
+            )?
+            .to_array()?)
+    }
+
+    // --- Searching ---
+
+    /// Sends a page of the messages `typed` finds, newest first, of those
+    /// older than `before`: only from channels `user_id` can see.
+    fn search(&self, ws: &WebSocket, user_id: &str, typed: &str, before: Option<i64>) -> Api<()> {
+        let short: String = typed.chars().take(MAX_SEARCH_CHARS).collect();
+        let mut query = parse_search(&short);
+        query.words.truncate(MAX_SEARCH_TERMS);
+        query
+            .phrases
+            .truncate(MAX_SEARCH_TERMS.saturating_sub(query.words.len()));
+        let mut messages = if query.is_empty() {
+            Vec::new()
+        } else {
+            self.find(user_id, &query, before.unwrap_or(NEWEST))?
+        };
+        let more = messages.len() > SEARCH_PAGE;
+        messages.truncate(SEARCH_PAGE);
+        for message in &mut messages {
+            let channel_id = message.channel_id.clone();
+            self.attach_extras(&channel_id, std::slice::from_mut(message))?;
+            if message.author_id != user_id {
+                message.client_id = None;
+            }
+        }
+        ws.send_with_str(
+            ServerMsg::SearchResults {
+                query: typed.to_string(),
+                before,
+                messages,
                 more,
             }
             .to_json(),
         )?;
         Ok(())
+    }
+
+    /// Up to one more than a page of the messages `query` finds before
+    /// `before`, newest first, in channels `user_id` can see.
+    fn find(&self, user_id: &str, query: &SearchQuery, before: i64) -> Api<Vec<Message>> {
+        let mut sql = format!("SELECT {JOINED_MESSAGE_COLUMNS} FROM ");
+        let mut bindings: Vec<SqlStorageValue> = Vec::new();
+        match match_expression(query) {
+            Some(expression) => {
+                sql.push_str(
+                    "message_search s JOIN messages m ON m.id = s.rowid
+                     WHERE message_search MATCH ? AND ",
+                );
+                bindings.push(expression.into());
+            }
+            None => sql.push_str("messages m WHERE "),
+        }
+        sql.push_str(
+            "m.id < ? AND m.channel_id IN (
+                 SELECT id FROM channels WHERE kind = 'public'
+                 UNION SELECT channel_id FROM channel_members WHERE user_id = ?
+             )",
+        );
+        bindings.push(before.into());
+        bindings.push(user_id.into());
+        // A word of someone's name starting with what was typed.
+        let named = |typed: &str| format!("% {}%", like_escaped(typed));
+        if let Some(channel) = &query.channel {
+            sql.push_str(
+                " AND m.channel_id IN (
+                     SELECT id FROM channels WHERE kind != 'direct' AND name LIKE ? ESCAPE '\\'
+                 )",
+            );
+            bindings.push(format!("{}%", like_escaped(channel)).into());
+        }
+        if let Some(with) = &query.with {
+            sql.push_str(
+                " AND m.channel_id IN (
+                     SELECT c.id FROM channels c
+                     JOIN channel_members cm ON cm.channel_id = c.id
+                     JOIN people p ON p.user_id = cm.user_id
+                     WHERE c.kind = 'direct' AND cm.user_id != ?
+                         AND (' ' || p.name) LIKE ? ESCAPE '\\'
+                 )",
+            );
+            bindings.push(user_id.into());
+            bindings.push(named(with).into());
+        }
+        match &query.from {
+            Some(from) if from.eq_ignore_ascii_case("me") => {
+                sql.push_str(" AND m.author_id = ?");
+                bindings.push(user_id.into());
+            }
+            Some(from) => {
+                sql.push_str(
+                    " AND m.author_id IN (
+                         SELECT user_id FROM people WHERE (' ' || name) LIKE ? ESCAPE '\\'
+                     )",
+                );
+                bindings.push(named(from).into());
+            }
+            None => {}
+        }
+        sql.push_str(" ORDER BY m.id DESC LIMIT ?");
+        bindings.push((SEARCH_PAGE as i64 + 1).into());
+        Ok(self.sql.exec(&sql, bindings)?.to_array()?)
     }
 
     /// Fills in the images, files, link previews, reactions and mentions of
@@ -1639,6 +1850,13 @@ impl Workspace {
             "UPDATE messages SET body = ?, edited_at_ms = ? WHERE id = ?",
             vec![body.clone().into(), edited_at_ms.into(), message_id.into()],
         )?;
+        let indexed = self.sql.exec(
+            "UPDATE message_search SET body = ? WHERE rowid = ?",
+            vec![body.clone().into(), message_id.into()],
+        );
+        if let Err(error) = indexed {
+            console_error!("changing a message in the search index: {error}");
+        }
         let mut mentioned_before = self.mentions_of(message_id)?;
         let mut mentioned = self.mentioned(&channel, user_id, &body)?;
         mentioned_before.sort();
@@ -1720,6 +1938,13 @@ impl Workspace {
         }
         self.sql
             .exec("DELETE FROM messages WHERE id = ?", vec![message_id.into()])?;
+        let unindexed = self.sql.exec(
+            "DELETE FROM message_search WHERE rowid = ?",
+            vec![message_id.into()],
+        );
+        if let Err(error) = unindexed {
+            console_error!("taking a message out of the search index: {error}");
+        }
         let frame = ServerMsg::Deleted {
             channel_id: channel.id.clone(),
             message_id,
@@ -2433,6 +2658,63 @@ impl Workspace {
     }
 }
 
+/// Makes the search index, the first time: every message's text and the
+/// names of the files sent with it, which `post`, `edit` and `delete` keep
+/// up to date. Messages from before it are added as it's made.
+fn create_search_index(sql: &SqlStorage) {
+    let made = sql
+        .exec(
+            "SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'message_search'",
+            None,
+        )
+        .and_then(|cursor| cursor.one::<Count>())
+        .is_ok_and(|row| row.n > 0);
+    if made {
+        return;
+    }
+    // Accents are ignored, so "cafe" finds "café".
+    sql.exec(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS message_search
+         USING fts5(body, files, tokenize = 'unicode61 remove_diacritics 2')",
+        None,
+    )
+    .expect("create the search index");
+    let filled = sql.exec(
+        "INSERT INTO message_search (rowid, body, files)
+         SELECT m.id, m.body, COALESCE(
+             (SELECT group_concat(name, char(10)) FROM images
+              WHERE message_id = m.id AND kind = ?),
+             '')
+         FROM messages m",
+        vec![Kind::File.as_str().into()],
+    );
+    if let Err(error) = filled {
+        console_error!("adding messages to the search index: {error}");
+    }
+}
+
+/// What to give FTS5 to find `query`'s words and phrases, or `None` when it
+/// has neither. Each is quoted, so nothing typed is read as FTS5's own
+/// syntax, and words are matched as the start of a word.
+fn match_expression(query: &SearchQuery) -> Option<String> {
+    let quoted = |text: &str| format!("\"{}\"", text.replace('"', "\"\""));
+    let terms: Vec<String> = query
+        .words
+        .iter()
+        .map(|word| quoted(word) + "*")
+        .chain(query.phrases.iter().map(|phrase| quoted(phrase)))
+        .collect();
+    (!terms.is_empty()).then(|| terms.join(" "))
+}
+
+/// `text` for a LIKE with `ESCAPE '\'`, so `%` and `_` in it are only
+/// themselves.
+fn like_escaped(text: &str) -> String {
+    text.replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
+
 /// The addresses of the links in `body`, to tell whether an edit changed
 /// them.
 fn links_of(body: &str) -> Vec<String> {
@@ -2440,4 +2722,35 @@ fn links_of(body: &str) -> Vec<String> {
         .into_iter()
         .map(|range| link_url(&body[range]))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn searches_never_reach_fts5_as_syntax() {
+        let expression = |typed: &str| match_expression(&parse_search(typed));
+        assert_eq!(expression("invoice"), Some(r#""invoice"*"#.to_string()));
+        assert_eq!(
+            expression(r#"march "total due" from:ana"#),
+            Some(r#""march"* "total due""#.to_string())
+        );
+        // FTS5's own words and marks are only words here.
+        assert_eq!(
+            expression(r#"NOT a*b body:x"#),
+            Some(r#""NOT"* "a*b"* "body:x"*"#.to_string())
+        );
+        assert_eq!(
+            expression(r#"say"hi""#),
+            Some(r#""say""hi"""*"#.to_string())
+        );
+        assert_eq!(expression("from:ana in:#sales"), None);
+    }
+
+    #[test]
+    fn like_patterns_match_only_what_was_typed() {
+        assert_eq!(like_escaped("50%_off\\"), "50\\%\\_off\\\\");
+        assert_eq!(like_escaped("ana"), "ana");
+    }
 }
