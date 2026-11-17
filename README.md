@@ -213,14 +213,17 @@ A green dot on someone's picture means they have yaklet open in this
 workspace, on any of their computers: in the direct messages in the sidebar,
 at the top of a direct message, in a private channel's list of people and
 when choosing people. Their profile says "Online now" or "Offline". The dot
-goes once they've closed it everywhere.
+goes once they've closed it everywhere, or signed out. A computer that goes
+to sleep or drops off the network without closing it can still show online
+for a few minutes, until its connection times out.
 
 While someone writes in a channel, or in a thread's reply box, everyone else
 who can see it reads "Ana is typing…" under their box ("Ana and Bob are
 typing…", or "Several people are typing…"). It goes when they send it, or a
 few seconds after they stop. The app says so every 3 seconds while you type,
-and the server passes it on to the others in the channel, at most once a
-second, keeping none of it.
+and straight away after you've sent something, and the server passes it on
+to the others in the channel, at most twice a second for one person,
+keeping none of it.
 
 ### Profiles
 
@@ -435,6 +438,17 @@ window, sign in with that address using the code from the inbox, and join.
   mentions people ends in `· mentions 2`. Reading a channel sends
   `↑ read up to message 1203`, and the server tells that person's other
   windows and devices with `↓ read up to message 1203`.
+  A search sends `↑ search “invoice”` and gets back
+  `↓ search results · 30 messages · more`; opening a result loads the
+  messages around it (`↑ load history around message 1203`, and then
+  `↑ load history after message 1302` as you scroll down). A reply goes out
+  as `↑ reply to message 1203: “…”` and comes back as `↓ reply from Bob “…”`,
+  followed by `↓ message 1203 has 3 replies`; opening a thread sends
+  `↑ load thread of message 1203` and gets `↓ thread of message 1203 · 3
+  replies`. The hello says how many people are online, and then they come
+  and go as `↓ Bob is online` and `↓ Bob is offline`. Typing goes out as
+  `↑ typing` (or `↑ typing a reply to message 1203`) and comes in as
+  `↓ Bob is typing`.
 - **In the app.** The network panel lists the same events along the bottom of
   its window, filtered to All, HTTP or Socket. Click one to see the full
   request and response, or the full message.

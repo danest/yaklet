@@ -1000,6 +1000,10 @@ impl EntityInputHandler for TextInput {
         self.reveal_cursor = true;
 
         window.notify_text_input_changed(&self.focus_handle);
+        // Composing with an input method is typing too, before it's done.
+        if !new_text.is_empty() {
+            cx.emit(Typed);
+        }
         cx.notify();
     }
 

@@ -20,8 +20,8 @@ use yaklet_protocol::{
     Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, LinkPreview, MAX_BIO_CHARS,
     MAX_BODY_CHARS, MAX_FILES_PER_MESSAGE, MAX_IMAGES_PER_MESSAGE, MAX_PICTURE_BYTES,
     MAX_PICTURE_SIDE, MAX_REACTIONS, MAX_REPLIERS, MAX_THREAD_REPLIES, MAX_UNREAD_COUNTED, Message,
-    PICTURE_TYPES, Person, Reaction, Replies, SEARCH_PAGE, SearchQuery, ServerMsg, TYPING_FOR_MS,
-    Unread, channel_name, file_name, file_type, find_links, find_mentions, image_name, is_reaction,
+    PICTURE_TYPES, Person, Reaction, Replies, SEARCH_PAGE, SearchQuery, ServerMsg, Unread,
+    channel_name, file_name, file_type, find_links, find_mentions, image_name, is_reaction,
     link_url, parse_search, tidy_bio,
 };
 
@@ -174,9 +174,9 @@ const MAX_SEARCH_CHARS: usize = 200;
 /// Most words and phrases one search looks for.
 const MAX_SEARCH_TERMS: usize = 12;
 
-/// Someone typing somewhere: their user id, the channel, and the thread,
-/// if it's in one.
-type TypingIn = (String, String, Option<i64>);
+/// Most times one person is said to be typing in a second, wherever:
+/// enough for a channel's box and a thread's at once.
+const TYPING_PER_SECOND: u32 = 2;
 
 /// What a [`ClientMsg::Send`] asks to post.
 struct Posting<'a> {
@@ -529,9 +529,10 @@ pub struct Workspace {
     previewing: Cell<usize>,
     /// Sessions signed out lately, and when.
     ended_sessions: RefCell<HashMap<String, i64>>,
-    /// When each person was last said to be typing in each channel and
-    /// thread, so a busy app can't flood the others.
-    typing_passed: RefCell<HashMap<TypingIn, i64>>,
+    /// For each person, when the second began in which they were last said
+    /// to be typing, and how many times in it, so a busy or misbehaving app
+    /// can't flood the others.
+    typing_passed: RefCell<HashMap<String, (i64, u32)>>,
     /// Log every socket message, on a development server.
     trace: bool,
 }
@@ -793,9 +794,14 @@ impl Workspace {
                 if self.trace {
                     console_log!("signed out: closing {} socket(s)", sockets.len());
                 }
+                let mut gone: Vec<String> = Vec::new();
                 for socket in sockets {
+                    if let Ok(Some(identity)) = socket.deserialize_attachment::<Identity>() {
+                        gone.push(identity.user_id);
+                    }
                     let _ = socket.close(Some(4001), Some("signed out"));
                 }
+                self.closed_by_us(gone);
                 return no_content();
             }
             _ => {}
@@ -1278,6 +1284,8 @@ impl Workspace {
         if let Some(parent_id) = parent_id {
             self.tell_replies(&channel, parent_id);
         }
+        // They've stopped typing: if they start again, it's passed on.
+        self.typing_passed.borrow_mut().remove(user_id);
         // Writing in a channel means you've read it, and it's the newest
         // message, so nothing's left unread. It has gone out, so failing
         // here mustn't tell the app it didn't. Not so a reply, which can be
@@ -2751,9 +2759,15 @@ impl Workspace {
     /// session has run out, which an idle app wouldn't otherwise notice.
     fn live(&self, sockets: Vec<WebSocket>) -> Vec<(WebSocket, Option<Identity>)> {
         let now = now_ms();
-        sockets
+        let mut ended: Vec<String> = Vec::new();
+        let live = sockets
             .into_iter()
             .filter_map(|socket| {
+                // Closing already: nothing more goes to it.
+                let raw: &web_sys::WebSocket = socket.as_ref();
+                if raw.ready_state() != web_sys::WebSocket::OPEN {
+                    return None;
+                }
                 let identity = socket.deserialize_attachment::<Identity>().ok().flatten();
                 let expired = identity
                     .as_ref()
@@ -2761,16 +2775,19 @@ impl Workspace {
                     .is_some_and(|expires| expires <= now);
                 if expired {
                     let _ = socket.close(Some(4001), Some("session ended"));
+                    ended.extend(identity.map(|identity| identity.user_id));
                     return None;
                 }
                 Some((socket, identity))
             })
-            .collect()
+            .collect();
+        // Closed, so not met again by the telling.
+        self.closed_by_us(ended);
+        live
     }
 
-    /// Sends `frame` to every open socket of everyone who can see `channel`.
-    fn send_to_channel(&self, channel: &Channel, frame: &str) {
-        let sockets = self.channel_sockets(channel);
+    /// On a development server, logs who `frame` is going to.
+    fn trace_sending(&self, sockets: &[(WebSocket, Option<Identity>)], frame: &str) {
         if self.trace {
             let names: Vec<&str> = sockets
                 .iter()
@@ -2778,6 +2795,12 @@ impl Workspace {
                 .collect();
             console_log!("socket ⇣ to [{}]: {frame}", names.join(", "));
         }
+    }
+
+    /// Sends `frame` to every open socket of everyone who can see `channel`.
+    fn send_to_channel(&self, channel: &Channel, frame: &str) {
+        let sockets = self.channel_sockets(channel);
+        self.trace_sending(&sockets, frame);
         for (socket, _) in sockets {
             // A socket that is mid-close fails to send; the others still should.
             let _ = socket.send_with_str(frame);
@@ -2854,26 +2877,52 @@ impl Workspace {
             online,
         }
         .to_json();
-        for (socket, _) in self.live(self.state.get_websockets()) {
+        let sockets = self.live(self.state.get_websockets());
+        self.trace_sending(&sockets, &frame);
+        for (socket, _) in sockets {
             let _ = socket.send_with_str(&frame);
         }
     }
 
+    /// Whoever had these sockets, closed by the server, and has no other
+    /// open: everyone hears they've gone, now rather than once their app
+    /// answers.
+    fn closed_by_us(&self, user_ids: Vec<String>) {
+        let mut told: Vec<String> = Vec::new();
+        for user_id in user_ids {
+            if !told.contains(&user_id) && !self.connected(&user_id, None) {
+                self.tell_presence(&user_id, false);
+                told.push(user_id);
+            }
+        }
+    }
+
     /// Tells everyone else who can see `channel_id` that `user_id` is
-    /// typing there, at most once a second.
+    /// typing there, or in the thread of `parent_id`, a message in it: at
+    /// most [`TYPING_PER_SECOND`] times a second for one person, wherever.
     fn pass_on_typing(&self, user_id: &str, channel_id: &str, parent_id: Option<i64>) {
         let Ok(channel) = self.visible_channel(channel_id, user_id) else {
             return;
         };
+        if let Some(parent_id) = parent_id {
+            let threaded = self.count(
+                "SELECT COUNT(*) AS n FROM messages
+                 WHERE id = ? AND channel_id = ? AND parent_id IS NULL",
+                vec![parent_id.into(), channel.id.clone().into()],
+            );
+            if !threaded.is_ok_and(|n| n > 0) {
+                return;
+            }
+        }
         let now = now_ms();
         {
             let mut passed = self.typing_passed.borrow_mut();
-            passed.retain(|_, at| now - *at < TYPING_FOR_MS as i64);
-            let key = (user_id.to_string(), channel.id.clone(), parent_id);
-            if passed.get(&key).is_some_and(|at| now - at < 1000) {
+            passed.retain(|_, (since, _)| now - *since < 1000);
+            let (_, times) = passed.entry(user_id.to_string()).or_insert((now, 0));
+            if *times >= TYPING_PER_SECOND {
                 return;
             }
-            passed.insert(key, now);
+            *times += 1;
         }
         let frame = ServerMsg::Typing {
             channel_id: channel.id.clone(),
@@ -2881,10 +2930,14 @@ impl Workspace {
             user_id: user_id.to_string(),
         }
         .to_json();
-        for (socket, identity) in self.channel_sockets(&channel) {
-            if identity.is_some_and(|identity| identity.user_id != user_id) {
-                let _ = socket.send_with_str(&frame);
-            }
+        let others: Vec<(WebSocket, Option<Identity>)> = self
+            .channel_sockets(&channel)
+            .into_iter()
+            .filter(|(_, identity)| identity.as_ref().is_some_and(|i| i.user_id != user_id))
+            .collect();
+        self.trace_sending(&others, &frame);
+        for (socket, _) in others {
+            let _ = socket.send_with_str(&frame);
         }
     }
 

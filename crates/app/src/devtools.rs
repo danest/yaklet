@@ -4,6 +4,7 @@
 //! terminal, tagged with who the window is signed in as, and listed in the
 //! window's network panel (⌥⌘I).
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,7 +15,7 @@ use gpui::{
     prelude::*, px, relative, rgb,
 };
 use serde_json::Value;
-use yaklet_protocol::{ClientMsg, ServerMsg};
+use yaklet_protocol::{ClientMsg, Person, ServerMsg};
 
 use crate::ToggleNetwork;
 use crate::theme::*;
@@ -69,6 +70,9 @@ pub struct Logger {
     entries: Sender<Entry>,
     /// Who the window is signed in as, so the terminal can tell windows apart.
     who: Arc<Mutex<String>>,
+    /// Everyone's names, from the hello and later changes, for messages
+    /// that name people only by id.
+    names: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl Logger {
@@ -77,8 +81,26 @@ impl Logger {
         let logger = Self {
             entries,
             who: Arc::new(Mutex::new("-".to_string())),
+            names: Arc::default(),
         };
         (logger, received)
+    }
+
+    /// Someone's name, or their id if it isn't known.
+    fn name(&self, user_id: &str) -> String {
+        self.names
+            .lock()
+            .ok()
+            .and_then(|names| names.get(user_id).cloned())
+            .unwrap_or_else(|| user_id.to_string())
+    }
+
+    fn learn_names(&self, people: &[Person]) {
+        if let Ok(mut names) = self.names.lock() {
+            for person in people {
+                names.insert(person.user_id.clone(), person.name.clone());
+            }
+        }
     }
 
     pub fn set_who(&self, who: &str) {
@@ -185,13 +207,18 @@ impl Logger {
                 channels,
                 people,
                 unread,
+                online,
                 ..
-            }) => format!(
-                "hello · {} channels · {} people · {} unread",
-                channels.len(),
-                people.len(),
-                unread.len()
-            ),
+            }) => {
+                self.learn_names(&people);
+                format!(
+                    "hello · {} channels · {} people · {} unread · {} online",
+                    channels.len(),
+                    people.len(),
+                    unread.len(),
+                    online.len()
+                )
+            }
             Ok(ServerMsg::History {
                 messages,
                 more,
@@ -203,10 +230,24 @@ impl Logger {
                 if more { " · more before" } else { "" },
                 if newer { " · more after" } else { "" }
             ),
-            Ok(ServerMsg::Presence { user_id, online }) => {
-                format!("{user_id} is {}", if online { "online" } else { "offline" })
-            }
-            Ok(ServerMsg::Typing { user_id, .. }) => format!("{user_id} is typing"),
+            Ok(ServerMsg::Presence { user_id, online }) => format!(
+                "{} is {}",
+                self.name(&user_id),
+                if online { "online" } else { "offline" }
+            ),
+            Ok(ServerMsg::Typing {
+                user_id,
+                parent_id: None,
+                ..
+            }) => format!("{} is typing", self.name(&user_id)),
+            Ok(ServerMsg::Typing {
+                user_id,
+                parent_id: Some(parent_id),
+                ..
+            }) => format!(
+                "{} is typing a reply to message {parent_id}",
+                self.name(&user_id)
+            ),
             Ok(ServerMsg::Thread {
                 parent, replies, ..
             }) => format!(
@@ -248,6 +289,7 @@ impl Logger {
             }
             Ok(ServerMsg::Channel(channel)) => format!("channel #{}", channel.name),
             Ok(ServerMsg::Person(person)) => {
+                self.learn_names(std::slice::from_ref(&person));
                 let mut about = Vec::new();
                 if !person.bio.is_empty() {
                     about.push("bio");

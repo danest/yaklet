@@ -724,6 +724,8 @@ pub struct Chat {
     typing: HashMap<(String, Option<i64>), HashMap<String, Instant>>,
     /// When the server was last told you're typing, by the same.
     typing_said: HashMap<(String, Option<i64>), Instant>,
+    /// Whether a task is watching for typing that's run out.
+    typing_watched: bool,
 }
 
 impl Chat {
@@ -1013,6 +1015,7 @@ impl Chat {
             online: HashSet::new(),
             typing: HashMap::new(),
             typing_said: HashMap::new(),
+            typing_watched: false,
         }
     }
 
@@ -1851,6 +1854,8 @@ impl Chat {
         // if it arrived after all, the server sends back the one it has
         // instead of posting it twice.
         let client_id = self.client_id_for(&channel_id, None, &body);
+        // Sent, so typing more is said again straight away.
+        self.typing_said.remove(&(channel_id.clone(), None));
         // Sent from among the messages around a search result: back to the
         // newest, which it joins. Asked for first, so they come without it
         // and it follows.
@@ -1949,20 +1954,34 @@ impl Chat {
             .entry((channel_id, parent_id))
             .or_default()
             .insert(user_id, until);
-        // Gone once it runs out, unless they've said so again.
+        // Each goes once it runs out, unless they've said so again. One
+        // task looks, every half second, while anyone is typing.
+        if self.typing_watched {
+            return;
+        }
+        self.typing_watched = true;
         cx.spawn(async move |chat, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(TYPING_FOR_MS + 50))
-                .await;
-            chat.update(cx, |chat, cx| {
-                let now = Instant::now();
-                chat.typing.retain(|_, people| {
-                    people.retain(|_, until| *until > now);
-                    !people.is_empty()
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                let watching = chat.update(cx, |chat, cx| {
+                    let now = Instant::now();
+                    let before = chat.typing.values().map(HashMap::len).sum::<usize>();
+                    chat.typing.retain(|_, people| {
+                        people.retain(|_, until| *until > now);
+                        !people.is_empty()
+                    });
+                    if chat.typing.values().map(HashMap::len).sum::<usize>() != before {
+                        cx.notify();
+                    }
+                    chat.typing_watched = !chat.typing.is_empty();
+                    chat.typing_watched
                 });
-                cx.notify();
-            })
-            .ok();
+                if !matches!(watching, Ok(true)) {
+                    break;
+                }
+            }
         })
         .detach();
     }
@@ -2347,6 +2366,8 @@ impl Chat {
             .reply_input
             .update(cx, |input, cx| input.take_text(window, cx));
         let client_id = self.client_id_for(&channel_id, Some(parent_id), &body);
+        self.typing_said
+            .remove(&(channel_id.clone(), Some(parent_id)));
         self.unconfirmed.push(Unconfirmed {
             client_id: client_id.clone(),
             channel_id: channel_id.clone(),
