@@ -495,6 +495,10 @@ pub struct Chat {
     dismissed_at: Option<usize>,
     /// The emoji picker, while it's open.
     picker: Option<OpenPicker>,
+    /// Whether the list of who's in the open private channel is showing,
+    /// under its name.
+    people_open: bool,
+    people_focus: FocusHandle,
     /// Emoji picked lately, most recent first, shown first in the picker.
     recent_emoji: Vec<String>,
     /// Where each button that opens the picker was drawn, to open it there.
@@ -687,6 +691,8 @@ impl Chat {
             suggestion_range: 0..0,
             dismissed_at: None,
             picker: None,
+            people_open: false,
+            people_focus: cx.focus_handle(),
             recent_emoji: STARTING_EMOJI.map(str::to_string).to_vec(),
             anchors: Rc::default(),
             fetching_files: HashMap::new(),
@@ -1027,6 +1033,7 @@ impl Chat {
         if self.selected.as_ref() != Some(&channel_id) {
             self.close_picker_quietly(cx);
             self.editing = None;
+            self.people_open = false;
         }
         if let Some(previous) = self.selected.take() {
             let draft = self.composer.read(cx).text().to_string();
@@ -3106,6 +3113,31 @@ impl Chat {
         }
         self.pane = pane;
         self.problem = None;
+        self.people_open = false;
+        cx.notify();
+    }
+
+    // --- Who's in a private channel ---
+
+    /// Shows or hides the list of who's in the open private channel.
+    fn toggle_people(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.people_open {
+            return self.close_people(window, cx);
+        }
+        self.people_open = true;
+        // For Escape.
+        window.focus(&self.people_focus, cx);
+        cx.notify();
+    }
+
+    fn close_people(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.people_open {
+            return;
+        }
+        self.people_open = false;
+        if self.people_focus.is_focused(window) {
+            window.focus(&self.composer.focus_handle(cx), cx);
+        }
         cx.notify();
     }
 
@@ -3619,7 +3651,41 @@ impl Chat {
                 avatar(&other, 24.).into_any_element()
             }
         };
+        let private = channel.kind == ChannelKind::Private;
         let count = channel.member_ids.len();
+        // A private channel's name opens the list of who's in it.
+        let title = div()
+            .id("channel-title")
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(header_mark)
+            .child(heading_text(15.).child(self.title(channel)))
+            .when(private, |title| {
+                title
+                    .relative()
+                    .ml(px(-6.))
+                    .px(px(6.))
+                    .py(px(4.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .when(self.people_open, |title| title.bg(rgb(BLUE_WASH)))
+                    .hover(|style| style.bg(rgb(BLUE_WASH)))
+                    .child(remember_bounds(
+                        &self.anchors,
+                        "channel-title".into(),
+                        self.frame,
+                    ))
+                    .child(div().text_size(px(13.)).text_color(rgb(INK_SOFT)).child(
+                        if count == 1 {
+                            "· 1 person".to_string()
+                        } else {
+                            format!("· {count} people")
+                        },
+                    ))
+                    .child(icon("chevron-down", 12.).text_color(rgb(INK_SOFT)))
+                    .on_click(cx.listener(|chat, _, window, cx| chat.toggle_people(window, cx)))
+            });
         let header = div()
             .h(px(40.))
             .flex_none()
@@ -3629,22 +3695,15 @@ impl Chat {
             .gap_2()
             .border_b_1()
             .border_color(rgb(LINE))
-            .child(header_mark)
-            .child(heading_text(15.).child(self.title(channel)))
-            .when(channel.kind == ChannelKind::Private, |header| {
-                header
-                    .child(div().text_size(px(13.)).text_color(rgb(INK_SOFT)).child(
-                        if count == 1 {
-                            "· 1 person".to_string()
-                        } else {
-                            format!("· {count} people")
-                        },
-                    ))
-                    .child(div().flex_1())
-                    .child(link_button("add-people", "Add people").on_click(
+            .child(title)
+            .when(private, |header| {
+                header.child(div().flex_1()).child(
+                    link_button("add-people", "Add people").on_click(
                         cx.listener(|chat, _, window, cx| chat.show(Pane::AddPeople, window, cx)),
-                    ))
+                    ),
+                )
             });
+        let people = (private && self.people_open).then(|| self.render_people(channel, cx));
 
         let messages = match self.messages.get(&channel.id) {
             Some(messages) if messages.is_empty() => div()
@@ -3775,6 +3834,7 @@ impl Chat {
                 );
 
         div()
+            .relative()
             .flex_1()
             .min_w_0()
             .flex()
@@ -3818,6 +3878,162 @@ impl Chat {
                             .text_color(rgb(CORAL))
                             .child(problem)
                     })),
+            )
+            .children(people)
+            .into_any_element()
+    }
+
+    /// Who's in a private channel, under its name: each opens a direct
+    /// message with them, and more can be added.
+    fn render_people(&self, channel: &Channel, cx: &mut Context<Self>) -> AnyElement {
+        let me = self.me.clone().unwrap_or_default();
+        let mut people: Vec<(String, String)> = channel
+            .member_ids
+            .iter()
+            .map(|id| (id.clone(), self.name(id)))
+            .collect();
+        people.sort_by_key(|(_, name)| name.to_lowercase());
+        let count = people.len();
+
+        let rows = people.into_iter().map(|(user_id, name)| {
+            let you = user_id == me;
+            let group = SharedString::from(format!("member-{user_id}"));
+            div()
+                .id(ElementId::Name(group.clone()))
+                .group(group.clone())
+                .h(px(34.))
+                .px(px(6.))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .rounded(px(6.))
+                .child(avatar(&user_id, 24.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(name),
+                )
+                .map(|row| {
+                    if you {
+                        row.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(INK_SOFT))
+                                .child("you"),
+                        )
+                    } else {
+                        row.cursor_pointer()
+                            .hover(|style| style.bg(rgb(BLUE_TINT)))
+                            .active(|style| style.bg(rgb(BLUE_WASH)))
+                            .on_click(cx.listener(move |chat, _, window, cx| {
+                                chat.close_people(window, cx);
+                                chat.open_direct(user_id.clone(), window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(BLUE))
+                                    .invisible()
+                                    .group_hover(group, |style| style.visible())
+                                    .child("Message"),
+                            )
+                    }
+                })
+        });
+
+        div()
+            .id("channel-people")
+            .absolute()
+            .top(px(38.))
+            .left(px(10.))
+            .w(px(280.))
+            // Nothing under it can be clicked or scrolled.
+            .occlude()
+            .track_focus(&self.people_focus)
+            .on_key_down(cx.listener(|chat, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    chat.close_people(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .on_mouse_down_out(cx.listener(|chat, event: &MouseDownEvent, window, cx| {
+                // A press on the name is the start of its click, which
+                // closes the list itself.
+                let on_title = chat
+                    .anchors
+                    .borrow()
+                    .drawn
+                    .get("channel-title")
+                    .is_some_and(|(_, bounds)| bounds.contains(&event.position));
+                if !on_title {
+                    chat.close_people(window, cx);
+                }
+            }))
+            .py(px(6.))
+            .flex()
+            .flex_col()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(PAPER))
+            .shadow_lg()
+            .child(
+                div()
+                    .px(px(12.))
+                    .pt(px(4.))
+                    .pb(px(6.))
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(INK_SOFT))
+                    .child(if count == 1 {
+                        format!("1 person in #{}", channel.name)
+                    } else {
+                        format!("{count} people in #{}", channel.name)
+                    }),
+            )
+            .child(
+                div()
+                    .id("channel-people-list")
+                    .max_h(px(320.))
+                    .overflow_y_scroll()
+                    .px(px(6.))
+                    .flex()
+                    .flex_col()
+                    .children(rows),
+            )
+            .child(div().mx(px(12.)).my(px(6.)).h(px(1.)).bg(rgb(LINE)))
+            .child(
+                div()
+                    .id("people-add")
+                    .mx(px(6.))
+                    .h(px(34.))
+                    .px(px(6.))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(BLUE_TINT)))
+                    .active(|style| style.bg(rgb(BLUE_WASH)))
+                    .on_click(
+                        cx.listener(|chat, _, window, cx| chat.show(Pane::AddPeople, window, cx)),
+                    )
+                    .child(
+                        div()
+                            .size(px(24.))
+                            .flex_none()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(rgb(LINE))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon("plus", 14.).text_color(rgb(BLUE))),
+                    )
+                    .child(div().text_color(rgb(BLUE)).child("Add people")),
             )
             .into_any_element()
     }
