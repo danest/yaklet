@@ -1018,6 +1018,9 @@ impl Chat {
 
     fn select(&mut self, channel_id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.pane = Pane::Messages;
+        // Even the same channel's, as when its notification is clicked: the
+        // box takes the focus, which Esc would need.
+        self.people_open = false;
         self.open_channel(channel_id, true, window, cx);
     }
 
@@ -3136,9 +3139,18 @@ impl Chat {
         }
         self.people_open = false;
         if self.people_focus.is_focused(window) {
-            window.focus(&self.composer.focus_handle(cx), cx);
+            window.focus(&self.typing_focus(cx), cx);
         }
         cx.notify();
+    }
+
+    /// Where the cursor goes back to: the message being changed, if one is,
+    /// or else the box for a new one.
+    fn typing_focus(&self, cx: &gpui::App) -> FocusHandle {
+        match self.editing {
+            Some(_) => self.edit_input.focus_handle(cx),
+            None => self.composer.focus_handle(cx),
+        }
     }
 
     // --- Looking things up ---
@@ -3841,6 +3853,7 @@ impl Chat {
             .flex_col()
             // Images dropped anywhere on the channel are added to the message.
             .on_drop(cx.listener(|chat, dropped: &ExternalPaths, window, cx| {
+                chat.close_people(window, cx);
                 let sources = dropped.paths().iter().cloned().map(Source::Path).collect();
                 chat.attach(sources, window, cx);
             }))
@@ -3950,6 +3963,9 @@ impl Chat {
             .top(px(38.))
             .left(px(10.))
             .w(px(280.))
+            // In a small window, inside the messages, the list scrolling.
+            .max_w(relative(0.9))
+            .max_h(relative(0.85))
             // Nothing under it can be clicked or scrolled.
             .occlude()
             .track_focus(&self.people_focus)
@@ -3984,6 +4000,7 @@ impl Chat {
                 div()
                     .px(px(12.))
                     .pt(px(4.))
+                    .flex_none()
                     .pb(px(6.))
                     .text_size(px(12.))
                     .font_weight(FontWeight::SEMIBOLD)
@@ -3998,16 +4015,26 @@ impl Chat {
                 div()
                     .id("channel-people-list")
                     .max_h(px(320.))
+                    .min_h_0()
+                    .flex_shrink(1.)
                     .overflow_y_scroll()
                     .px(px(6.))
                     .flex()
                     .flex_col()
                     .children(rows),
             )
-            .child(div().mx(px(12.)).my(px(6.)).h(px(1.)).bg(rgb(LINE)))
+            .child(
+                div()
+                    .flex_none()
+                    .mx(px(12.))
+                    .my(px(6.))
+                    .h(px(1.))
+                    .bg(rgb(LINE)),
+            )
             .child(
                 div()
                     .id("people-add")
+                    .flex_none()
                     .mx(px(6.))
                     .h(px(34.))
                     .px(px(6.))
