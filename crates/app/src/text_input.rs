@@ -70,6 +70,12 @@ pub struct Cancelled;
 
 impl EventEmitter<Cancelled> for TextInput {}
 
+/// Emitted when what's typed changes by typing, pasting or deleting, but
+/// not when the text is set or taken, as when a draft is put back.
+pub struct Typed;
+
+impl EventEmitter<Typed> for TextInput {}
+
 /// Emitted when the user presses Up with nothing typed, where there's no
 /// line to move up to.
 pub struct UpWhenEmpty;
@@ -950,6 +956,7 @@ impl EntityInputHandler for TextInput {
         self.reveal_cursor = true;
         self.goal_x = None;
         window.notify_text_input_changed(&self.focus_handle);
+        cx.emit(Typed);
         cx.notify();
     }
 

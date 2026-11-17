@@ -20,8 +20,8 @@ use yaklet_protocol::{
     Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, LinkPreview, MAX_BIO_CHARS,
     MAX_BODY_CHARS, MAX_FILES_PER_MESSAGE, MAX_IMAGES_PER_MESSAGE, MAX_PICTURE_BYTES,
     MAX_PICTURE_SIDE, MAX_REACTIONS, MAX_REPLIERS, MAX_THREAD_REPLIES, MAX_UNREAD_COUNTED, Message,
-    PICTURE_TYPES, Person, Reaction, Replies, SEARCH_PAGE, SearchQuery, ServerMsg, Unread,
-    channel_name, file_name, file_type, find_links, find_mentions, image_name, is_reaction,
+    PICTURE_TYPES, Person, Reaction, Replies, SEARCH_PAGE, SearchQuery, ServerMsg, TYPING_FOR_MS,
+    Unread, channel_name, file_name, file_type, find_links, find_mentions, image_name, is_reaction,
     link_url, parse_search, tidy_bio,
 };
 
@@ -173,6 +173,10 @@ const JOINED_MESSAGE_COLUMNS: &str = "m.id AS id, m.channel_id AS channel_id,
 const MAX_SEARCH_CHARS: usize = 200;
 /// Most words and phrases one search looks for.
 const MAX_SEARCH_TERMS: usize = 12;
+
+/// Someone typing somewhere: their user id, the channel, and the thread,
+/// if it's in one.
+type TypingIn = (String, String, Option<i64>);
 
 /// What a [`ClientMsg::Send`] asks to post.
 struct Posting<'a> {
@@ -525,6 +529,9 @@ pub struct Workspace {
     previewing: Cell<usize>,
     /// Sessions signed out lately, and when.
     ended_sessions: RefCell<HashMap<String, i64>>,
+    /// When each person was last said to be typing in each channel and
+    /// thread, so a busy app can't flood the others.
+    typing_passed: RefCell<HashMap<TypingIn, i64>>,
     /// Log every socket message, on a development server.
     trace: bool,
 }
@@ -578,6 +585,7 @@ impl DurableObject for Workspace {
             env,
             previewing: Cell::new(0),
             ended_sessions: RefCell::default(),
+            typing_passed: RefCell::default(),
         };
         if workspace.ensure_general().is_err() {
             console_error!("could not create #general");
@@ -683,6 +691,14 @@ impl DurableObject for Workspace {
                 channel_id,
                 parent_id,
             }) => self.send_thread(&ws, &sender.user_id, &channel_id, parent_id),
+            // Nobody needs to hear why typing went nowhere.
+            Ok(ClientMsg::Typing {
+                channel_id,
+                parent_id,
+            }) => {
+                self.pass_on_typing(&sender.user_id, &channel_id, parent_id);
+                Ok(())
+            }
             Ok(ClientMsg::React {
                 channel_id,
                 message_id,
@@ -733,11 +749,13 @@ impl DurableObject for Workspace {
         Ok(())
     }
 
-    async fn websocket_close(&self, _: WebSocket, _: usize, _: String, _: bool) -> Result<()> {
+    async fn websocket_close(&self, ws: WebSocket, _: usize, _: String, _: bool) -> Result<()> {
+        self.left(&ws);
         Ok(())
     }
 
-    async fn websocket_error(&self, _: WebSocket, _: Error) -> Result<()> {
+    async fn websocket_error(&self, ws: WebSocket, _: Error) -> Result<()> {
+        self.left(&ws);
         Ok(())
     }
 }
@@ -864,6 +882,7 @@ impl Workspace {
         {
             return fail(401, "Your session has ended. Sign in again.");
         }
+        let was_online = self.connected(&caller.user_id, None);
         let pair = WebSocketPair::new()?;
         // Hibernation API: the object can be evicted from memory between
         // messages while Cloudflare keeps the sockets open. The tag and the
@@ -878,10 +897,14 @@ impl Workspace {
             unread: self.unread(&caller.user_id, &channels)?,
             channels,
             people: self.people()?,
-            user_id: caller.user_id,
             search: true,
+            online: self.online(),
+            user_id: caller.user_id.clone(),
         };
         pair.server.send_with_str(hello.to_json())?;
+        if !was_online {
+            self.tell_presence(&caller.user_id, true);
+        }
         Ok(Response::from_websocket(pair.client)?)
     }
 
@@ -2782,6 +2805,86 @@ impl Workspace {
         for (socket, identity) in sockets {
             let sender = identity.is_some_and(|identity| identity.user_id == message.author_id);
             let _ = socket.send_with_str(if sender { &mine } else { &theirs });
+        }
+    }
+
+    // --- Who's here, and typing ---
+
+    /// Whether `user_id` has a socket open here, other than `leaving`.
+    fn connected(&self, user_id: &str, leaving: Option<&WebSocket>) -> bool {
+        self.state
+            .get_websockets_with_tag(user_id)
+            .iter()
+            .any(|socket| {
+                let socket: &web_sys::WebSocket = socket.as_ref();
+                socket.ready_state() == web_sys::WebSocket::OPEN
+                    && leaving.is_none_or(|leaving| socket != leaving.as_ref())
+            })
+    }
+
+    /// Everyone with a socket open here, each once.
+    fn online(&self) -> Vec<String> {
+        let mut online: Vec<String> = Vec::new();
+        for (socket, identity) in self.live(self.state.get_websockets()) {
+            let socket: &web_sys::WebSocket = socket.as_ref();
+            if let Some(identity) = identity
+                && socket.ready_state() == web_sys::WebSocket::OPEN
+                && !online.contains(&identity.user_id)
+            {
+                online.push(identity.user_id);
+            }
+        }
+        online
+    }
+
+    /// A socket closed: if it was its person's last, everyone hears they've
+    /// gone.
+    fn left(&self, ws: &WebSocket) {
+        let Ok(Some(identity)) = ws.deserialize_attachment::<Identity>() else {
+            return;
+        };
+        if !self.connected(&identity.user_id, Some(ws)) {
+            self.tell_presence(&identity.user_id, false);
+        }
+    }
+
+    fn tell_presence(&self, user_id: &str, online: bool) {
+        let frame = ServerMsg::Presence {
+            user_id: user_id.to_string(),
+            online,
+        }
+        .to_json();
+        for (socket, _) in self.live(self.state.get_websockets()) {
+            let _ = socket.send_with_str(&frame);
+        }
+    }
+
+    /// Tells everyone else who can see `channel_id` that `user_id` is
+    /// typing there, at most once a second.
+    fn pass_on_typing(&self, user_id: &str, channel_id: &str, parent_id: Option<i64>) {
+        let Ok(channel) = self.visible_channel(channel_id, user_id) else {
+            return;
+        };
+        let now = now_ms();
+        {
+            let mut passed = self.typing_passed.borrow_mut();
+            passed.retain(|_, at| now - *at < TYPING_FOR_MS as i64);
+            let key = (user_id.to_string(), channel.id.clone(), parent_id);
+            if passed.get(&key).is_some_and(|at| now - at < 1000) {
+                return;
+            }
+            passed.insert(key, now);
+        }
+        let frame = ServerMsg::Typing {
+            channel_id: channel.id.clone(),
+            parent_id,
+            user_id: user_id.to_string(),
+        }
+        .to_json();
+        for (socket, identity) in self.channel_sockets(&channel) {
+            if identity.is_some_and(|identity| identity.user_id != user_id) {
+                let _ = socket.send_with_str(&frame);
+            }
         }
     }
 

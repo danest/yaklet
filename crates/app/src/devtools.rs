@@ -159,6 +159,13 @@ impl Logger {
             ClientMsg::LoadThread { parent_id, .. } => {
                 format!("load thread of message {parent_id}")
             }
+            ClientMsg::Typing {
+                parent_id: None, ..
+            } => "typing".to_string(),
+            ClientMsg::Typing {
+                parent_id: Some(parent_id),
+                ..
+            } => format!("typing a reply to message {parent_id}"),
         };
         self.record(Entry {
             at: Local::now(),
@@ -196,6 +203,10 @@ impl Logger {
                 if more { " · more before" } else { "" },
                 if newer { " · more after" } else { "" }
             ),
+            Ok(ServerMsg::Presence { user_id, online }) => {
+                format!("{user_id} is {}", if online { "online" } else { "offline" })
+            }
+            Ok(ServerMsg::Typing { user_id, .. }) => format!("{user_id} is typing"),
             Ok(ServerMsg::Thread {
                 parent, replies, ..
             }) => format!(

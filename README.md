@@ -207,6 +207,21 @@ everything else. They count as unread, and notify you, only if you're in
 their thread or they mention you. Search finds them too, and opening one
 opens its thread with it lit up.
 
+### Who's here, and who's typing
+
+A green dot on someone's picture means they have yaklet open in this
+workspace, on any of their computers: in the direct messages in the sidebar,
+at the top of a direct message, in a private channel's list of people and
+when choosing people. Their profile says "Online now" or "Offline". The dot
+goes once they've closed it everywhere.
+
+While someone writes in a channel, or in a thread's reply box, everyone else
+who can see it reads "Ana is typing…" under their box ("Ana and Bob are
+typing…", or "Several people are typing…"). It goes when they send it, or a
+few seconds after they stop. The app says so every 3 seconds while you type,
+and the server passes it on to the others in the channel, at most once a
+second, keeping none of it.
+
 ### Profiles
 
 Click your name at the bottom of the sidebar to change your profile.
