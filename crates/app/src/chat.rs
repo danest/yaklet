@@ -25,9 +25,10 @@ use gpui::{
 };
 use yaklet_protocol::api::{Invite, Member, Role, Workspace};
 use yaklet_protocol::{
-    Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, LinkPreview, MAX_FILES_PER_MESSAGE,
-    MAX_IMAGES_PER_MESSAGE, MAX_UNREAD_COUNTED, Message, Reaction, ServerMsg, Unread, channel_name,
-    find_links, find_mentions, link_url,
+    Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, LinkPreview, MAX_BIO_CHARS,
+    MAX_FILES_PER_MESSAGE, MAX_IMAGES_PER_MESSAGE, MAX_NAME_CHARS, MAX_UNREAD_COUNTED, Message,
+    Person, Reaction, ServerMsg, Unread, channel_name, find_links, find_mentions, link_url,
+    tidy_bio,
 };
 
 use crate::ToggleNetwork;
@@ -210,6 +211,33 @@ enum Source {
     Path(PathBuf),
     Pasted(gpui::Image),
 }
+
+/// What someone has said about themselves in this workspace.
+#[derive(Default, Clone)]
+struct Profile {
+    bio: String,
+    picture: Option<ImageInfo>,
+}
+
+/// Someone's picture, fetched and decoded twice: small for beside their
+/// name, where a big one would shimmer as it's shrunk, and large for their
+/// profile.
+enum Picture {
+    Loading,
+    Ready {
+        small: Arc<RenderImage>,
+        large: Arc<RenderImage>,
+    },
+    Failed,
+}
+
+/// Pixels across a picture decoded small: sharp up to 40 points on a
+/// Retina screen.
+const SMALL_PICTURE_PIXELS: u32 = 80;
+/// And large: for the profile card's 120 points.
+const LARGE_PICTURE_PIXELS: u32 = 240;
+/// Biggest a person's picture is shown with its small decoding, in points.
+const SMALL_PICTURE_UP_TO: f32 = 40.;
 
 /// A shared image, fetched and decoded for the message list.
 enum Loaded {
@@ -412,6 +440,8 @@ enum Pane {
     AddPeople,
     /// Inviting people to the workspace. Owners only.
     Invite,
+    /// Changing your name, picture and bio.
+    Profile,
 }
 
 /// Who's in the workspace and who's been invited, for the invite pane.
@@ -429,6 +459,20 @@ pub struct Chat {
     /// Development servers: the page showing the emails they'd have sent.
     dev_inbox: Option<String>,
     invite_input: Entity<TextInput>,
+    /// Your name and bio, while you change them.
+    name_input: Entity<TextInput>,
+    bio_input: Entity<TextInput>,
+    /// Bios and pictures, by person.
+    profiles: HashMap<String, Profile>,
+    /// People's pictures, by picture id. Kept apart from shared images,
+    /// which are let go of once out of view: these are small, and drawn
+    /// all over.
+    pictures: HashMap<String, Picture>,
+    /// Whose profile is showing over the window.
+    profile_card: Option<String>,
+    profile_focus: FocusHandle,
+    /// Whether a new picture of you is on its way to the server.
+    picture_busy: bool,
     /// Loaded when the invite pane opens.
     roster: Option<Roster>,
     /// Counts loads of the roster, so only the newest one is shown.
@@ -607,6 +651,25 @@ impl Chat {
             |chat, _, _: &Submitted, window, cx| chat.send_invites(window, cx),
         )
         .detach();
+        let name_input = cx.new(|cx| TextInput::new("Your name", input_colors(), cx));
+        cx.subscribe_in(&name_input, window, |chat, _, _: &Submitted, window, cx| {
+            chat.save_profile(window, cx)
+        })
+        .detach();
+        let bio_input = cx.new(|cx| {
+            TextInput::new(
+                "What you do, where you are, how best to reach you",
+                input_colors(),
+                cx,
+            )
+            .multiline(8)
+        });
+        // The count under it changes as it's typed in.
+        cx.observe(&bio_input, |_, _, cx| cx.notify()).detach();
+        cx.subscribe_in(&bio_input, window, |chat, _, _: &Submitted, window, cx| {
+            chat.save_profile(window, cx)
+        })
+        .detach();
         // Up with nothing typed edits your last message, as in Slack.
         cx.subscribe_in(&composer, window, |chat, _, _: &UpWhenEmpty, window, cx| {
             chat.edit_last(window, cx)
@@ -668,6 +731,13 @@ impl Chat {
             role,
             dev_inbox,
             invite_input,
+            name_input,
+            bio_input,
+            profiles: HashMap::new(),
+            pictures: HashMap::new(),
+            profile_card: None,
+            profile_focus: cx.focus_handle(),
+            picture_busy: false,
             roster: None,
             roster_loads: 0,
             not_emailed: Vec::new(),
@@ -776,10 +846,25 @@ impl Chat {
             }) => {
                 self.me = Some(user_id);
                 self.channels = channels;
-                self.people = people
-                    .into_iter()
-                    .map(|person| (person.user_id, person.name))
+                // Pictures nobody has now go, and those that failed may load.
+                let pictures: HashSet<String> = people
+                    .iter()
+                    .filter_map(|person| person.picture.as_ref())
+                    .map(|picture| picture.id.clone())
                     .collect();
+                self.pictures.retain(|id, picture| {
+                    let keep = pictures.contains(id) && !matches!(picture, Picture::Failed);
+                    if !keep && let Picture::Ready { small, large } = picture {
+                        let _ = window.drop_image(small.clone());
+                        let _ = window.drop_image(large.clone());
+                    }
+                    keep
+                });
+                self.people.clear();
+                self.profiles.clear();
+                for person in people {
+                    self.know(person, window, cx);
+                }
                 // Anything could have been said while disconnected: reload.
                 self.messages.clear();
                 self.history.clear();
@@ -1019,9 +1104,7 @@ impl Chat {
                 }
             }
             NetEvent::Server(ServerMsg::Channel(channel)) => self.upsert(channel),
-            NetEvent::Server(ServerMsg::Person(person)) => {
-                self.people.insert(person.user_id, person.name);
-            }
+            NetEvent::Server(ServerMsg::Person(person)) => self.know(person, window, cx),
         }
         cx.notify();
     }
@@ -1067,6 +1150,7 @@ impl Chat {
                     .get(&channel_id)
                     .map(|messages| messages.last().map_or(0, |message| message.id)),
             };
+            self.profile_card = None;
         }
         if let Some(previous) = self.selected.take() {
             let draft = self.composer.read(cx).text().to_string();
@@ -3142,6 +3226,9 @@ impl Chat {
     }
 
     fn show(&mut self, pane: Pane, window: &mut Window, cx: &mut Context<Self>) {
+        if pane == Pane::Profile && self.pane != Pane::Profile {
+            self.fill_profile_form(window, cx);
+        }
         if pane == Pane::NewChannel {
             window.focus(&self.channel_name_input.focus_handle(cx), cx);
         }
@@ -3155,6 +3242,245 @@ impl Chat {
         self.problem = None;
         self.people_open = false;
         cx.notify();
+    }
+
+    // --- Profiles ---
+
+    /// Learns who someone is now: their name, bio and picture, which starts
+    /// loading. A picture they've replaced is let go of.
+    fn know(&mut self, person: Person, window: &mut Window, cx: &mut Context<Self>) {
+        let Person {
+            user_id,
+            name,
+            bio,
+            picture,
+        } = person;
+        let old = self
+            .profiles
+            .get(&user_id)
+            .and_then(|profile| profile.picture.as_ref())
+            .map(|picture| picture.id.clone());
+        if let Some(old) = old
+            && picture.as_ref().map(|picture| &picture.id) != Some(&old)
+            && let Some(Picture::Ready { small, large }) = self.pictures.remove(&old)
+        {
+            let _ = window.drop_image(small);
+            let _ = window.drop_image(large);
+        }
+        if let Some(picture) = &picture {
+            self.load_picture(picture, cx);
+        }
+        self.people.insert(user_id.clone(), name);
+        self.profiles.insert(user_id, Profile { bio, picture });
+    }
+
+    fn load_picture(&mut self, picture: &ImageInfo, cx: &mut Context<Self>) {
+        if self.pictures.contains_key(&picture.id) {
+            return;
+        }
+        self.pictures.insert(picture.id.clone(), Picture::Loading);
+        let (api, workspace, picture) =
+            (self.api.clone(), self.workspace_id.clone(), picture.clone());
+        cx.spawn(async move |this, cx| {
+            let id = picture.id.clone();
+            let decoded = cx
+                .background_executor()
+                .spawn(async move {
+                    let bytes = cached_or(&picture.id, || {
+                        api.download_picture(&workspace, &picture.id)
+                    })?;
+                    let small =
+                        images::decode(&bytes, &picture.content_type, SMALL_PICTURE_PIXELS)?;
+                    let large =
+                        images::decode(&bytes, &picture.content_type, LARGE_PICTURE_PIXELS)?;
+                    Ok::<_, String>(Picture::Ready { small, large })
+                })
+                .await;
+            this.update(cx, |chat, cx| {
+                // Replaced meanwhile, it's not wanted.
+                if let Some(slot) = chat.pictures.get_mut(&id) {
+                    *slot = decoded.unwrap_or(Picture::Failed);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Someone's picture, `size` points square, or the figure in their
+    /// colours if they haven't one or it isn't here yet.
+    fn avatar(&self, user_id: &str, size: f32) -> AnyElement {
+        let decoded = self
+            .profiles
+            .get(user_id)
+            .and_then(|profile| profile.picture.as_ref())
+            .and_then(|picture| match self.pictures.get(&picture.id) {
+                Some(Picture::Ready { small, large }) => Some(if size <= SMALL_PICTURE_UP_TO {
+                    small.clone()
+                } else {
+                    large.clone()
+                }),
+                _ => None,
+            });
+        match decoded {
+            Some(picture) => img(ImageSource::Render(picture))
+                .size(px(size))
+                .flex_none()
+                // As the figure's corners.
+                .rounded(px(size * 0.26))
+                .object_fit(ObjectFit::Cover)
+                .into_any_element(),
+            None => crate::theme::avatar(user_id, size).into_any_element(),
+        }
+    }
+
+    /// Shows someone's profile over the window.
+    fn show_profile(&mut self, user_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.people_open = false;
+        self.profile_card = Some(user_id);
+        window.focus(&self.profile_focus, cx);
+        cx.notify();
+    }
+
+    fn close_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.profile_card.take().is_some() {
+            window.focus(&self.composer.focus_handle(cx), cx);
+            cx.notify();
+        }
+    }
+
+    /// Puts your name and bio as they are now in the boxes to change them.
+    fn fill_profile_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let me = self.me.clone().unwrap_or_default();
+        let name = self.name(&me);
+        let bio = self
+            .profiles
+            .get(&me)
+            .map(|profile| profile.bio.clone())
+            .unwrap_or_default();
+        self.name_input
+            .update(cx, |input, cx| input.set_text(name, window, cx));
+        self.bio_input
+            .update(cx, |input, cx| input.set_text(bio, window, cx));
+        window.focus(&self.bio_input.focus_handle(cx), cx);
+    }
+
+    /// Saves your name and bio, if they've changed, and goes back to the
+    /// channel. Everyone hears of it from the server.
+    fn save_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pane != Pane::Profile {
+            return;
+        }
+        let me = self.me.clone().unwrap_or_default();
+        let name = self.name_input.read(cx).text().trim().to_string();
+        let problem = if name.is_empty() {
+            Some("Enter your name.".to_string())
+        } else if name.chars().count() > MAX_NAME_CHARS {
+            Some(format!("A name can be up to {MAX_NAME_CHARS} characters."))
+        } else {
+            None
+        };
+        let bio = tidy_bio(self.bio_input.read(cx).text());
+        let problem = problem.or_else(|| {
+            bio.is_none()
+                .then(|| format!("A bio can be up to {MAX_BIO_CHARS} characters."))
+        });
+        if let Some(problem) = problem {
+            self.problem = Some(problem);
+            cx.notify();
+            return;
+        }
+        let bio = bio.unwrap_or_default();
+        let rename = (name != self.name(&me)).then_some(name);
+        let old_bio = self.profiles.get(&me).map(|profile| profile.bio.as_str());
+        let new_bio = (Some(bio.as_str()) != old_bio).then_some(bio);
+        if rename.is_none() && new_bio.is_none() {
+            return self.back_to_messages(window, cx);
+        }
+        self.run(
+            window,
+            cx,
+            move |api, workspace| {
+                if let Some(name) = &rename {
+                    api.rename(name)?;
+                }
+                new_bio
+                    .map(|bio| api.update_profile(&workspace, &bio))
+                    .transpose()
+            },
+            |chat, person, window, cx| {
+                if let Some(person) = person {
+                    chat.know(person, window, cx);
+                }
+                chat.back_to_messages(window, cx);
+            },
+        );
+    }
+
+    /// Asks for a picture of you, and sends it.
+    fn choose_picture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picture_busy {
+            return;
+        }
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = picked.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                this.update_in(cx, |chat, window, cx| chat.send_picture(path, window, cx))
+                    .ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Makes the middle square of the image at `path` your picture.
+    fn send_picture(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.picture_busy = true;
+        self.problem = None;
+        cx.notify();
+        let (api, workspace) = (self.api.clone(), self.workspace_id.clone());
+        let generation = images::cache_generation();
+        cx.spawn_in(window, async move |this, cx| {
+            let sent = cx
+                .background_executor()
+                .spawn(async move {
+                    let upload = images::picture_from_path(&path)?;
+                    let person = api.upload_picture(&workspace, &upload)?;
+                    // Shown from these bytes, rather than fetched back.
+                    if let Some(picture) = &person.picture {
+                        images::keep(&picture.id, &upload.bytes, generation);
+                    }
+                    Ok::<_, String>(person)
+                })
+                .await;
+            this.update_in(cx, |chat, window, cx| {
+                chat.picture_busy = false;
+                match sent {
+                    Ok(person) => chat.know(person, window, cx),
+                    Err(problem) => chat.problem = Some(problem),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Goes back to the figure in your colours.
+    fn remove_picture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.run(
+            window,
+            cx,
+            |api, workspace| api.remove_picture(&workspace),
+            |chat, person, window, cx| chat.know(person, window, cx),
+        );
     }
 
     // --- Who's in a private channel ---
@@ -3294,6 +3620,7 @@ impl Chat {
             .when(!me.is_empty(), |sidebar| {
                 sidebar.child(
                     div()
+                        .id("me")
                         .flex_none()
                         .px(px(12.))
                         .py(px(8.))
@@ -3302,7 +3629,15 @@ impl Chat {
                         .gap_2()
                         .border_t_1()
                         .border_color(rgb(LINE))
-                        .child(avatar(&me, 24.))
+                        .cursor_pointer()
+                        .when(self.pane == Pane::Profile, |row| {
+                            row.bg(rgb(SIDEBAR_PRESSED))
+                        })
+                        .hover(|style| style.bg(rgb(SIDEBAR_HOVER)))
+                        .on_click(
+                            cx.listener(|chat, _, window, cx| chat.show(Pane::Profile, window, cx)),
+                        )
+                        .child(self.avatar(&me, 24.))
                         .child(
                             div()
                                 .min_w_0()
@@ -3390,7 +3725,7 @@ impl Chat {
                 .into_any_element(),
             ChannelKind::Direct => {
                 let other = self.other_person(channel).unwrap_or_default();
-                avatar(&other, 20.).into_any_element()
+                self.avatar(&other, 20.).into_any_element()
             }
         };
 
@@ -3625,7 +3960,7 @@ impl Chat {
                             .flex()
                             .items_center()
                             .gap(px(10.))
-                            .child(avatar(&member.user_id, 28.))
+                            .child(self.avatar(&member.user_id, 28.))
                             .child(
                                 div()
                                     .flex_1()
@@ -3669,6 +4004,7 @@ impl Chat {
             Pane::NewDirect => self.render_new_direct(cx),
             Pane::AddPeople => self.render_add_people(cx),
             Pane::Invite => self.render_invite(cx),
+            Pane::Profile => self.render_profile(cx),
         }
     }
 
@@ -3697,10 +4033,13 @@ impl Chat {
                 .into_any_element(),
             ChannelKind::Direct => {
                 let other = self.other_person(channel).unwrap_or_default();
-                avatar(&other, 24.).into_any_element()
+                self.avatar(&other, 24.).into_any_element()
             }
         };
         let private = channel.kind == ChannelKind::Private;
+        let other = (channel.kind == ChannelKind::Direct)
+            .then(|| self.other_person(channel))
+            .flatten();
         let count = channel.member_ids.len();
         // A private channel's name opens the list of who's in it.
         let title = div()
@@ -3734,6 +4073,18 @@ impl Chat {
                     ))
                     .child(icon("chevron-down", 12.).text_color(rgb(INK_SOFT)))
                     .on_click(cx.listener(|chat, _, window, cx| chat.toggle_people(window, cx)))
+            })
+            .when_some(other, |title, other| {
+                title
+                    .ml(px(-6.))
+                    .px(px(6.))
+                    .py(px(4.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(BLUE_WASH)))
+                    .on_click(cx.listener(move |chat, _, window, cx| {
+                        chat.show_profile(other.clone(), window, cx)
+                    }))
             });
         let header = div()
             .h(px(40.))
@@ -3957,7 +4308,7 @@ impl Chat {
                 .items_center()
                 .gap(px(10.))
                 .rounded(px(6.))
-                .child(avatar(&user_id, 24.))
+                .child(self.avatar(&user_id, 24.))
                 .child(
                     div()
                         .flex_1()
@@ -3979,17 +4330,8 @@ impl Chat {
                             .hover(|style| style.bg(rgb(BLUE_TINT)))
                             .active(|style| style.bg(rgb(BLUE_WASH)))
                             .on_click(cx.listener(move |chat, _, window, cx| {
-                                chat.close_people(window, cx);
-                                chat.open_direct(user_id.clone(), window, cx);
+                                chat.show_profile(user_id.clone(), window, cx)
                             }))
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(rgb(BLUE))
-                                    .invisible()
-                                    .group_hover(group, |style| style.visible())
-                                    .child("Message"),
-                            )
                     }
                 })
         });
@@ -4249,7 +4591,7 @@ impl Chat {
                     .child(div().text_size(px(18.)).child(emoji.as_str()))
                     .child(format!(":{}:", emoji.shortcode().unwrap_or_default())),
                 Suggestion::Person { user_id, name } => row
-                    .child(avatar(user_id, 20.))
+                    .child(self.avatar(user_id, 20.))
                     .child(div().min_w_0().truncate().child(name.clone())),
             }
         });
@@ -4782,7 +5124,7 @@ impl Chat {
             .flex()
             .items_center()
             .gap(px(10.))
-            .child(avatar(&view.author_id, 28.))
+            .child(self.avatar(&view.author_id, 28.))
             .child(
                 div()
                     .min_w_0()
@@ -5174,10 +5516,20 @@ impl Chat {
         let text_selected = covered.and_then(|covered| covered.text);
 
         let gutter = if grouped {
-            div().w(px(32.)).flex_none()
+            div().w(px(32.)).flex_none().into_any_element()
         } else {
-            avatar(&message.author_id, 32.)
+            let author_id = message.author_id.clone();
+            div()
+                .id(ElementId::NamedInteger("avatar".into(), message.id as u64))
+                .flex_none()
+                .cursor_pointer()
+                .on_click(cx.listener(move |chat, _, window, cx| {
+                    chat.show_profile(author_id.clone(), window, cx)
+                }))
+                .child(self.avatar(&message.author_id, 32.))
+                .into_any_element()
         };
+        let author_id = message.author_id.clone();
 
         // Names mentioned, as the server found them when it was sent.
         let me = self.me.as_deref().unwrap_or_default();
@@ -5257,6 +5609,12 @@ impl Chat {
                                     div()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .when(top_selected, selected)
+                                        .id(ElementId::NamedInteger("author".into(), id as u64))
+                                        .cursor_pointer()
+                                        .hover(|style| style.underline())
+                                        .on_click(cx.listener(move |chat, _, window, cx| {
+                                            chat.show_profile(author_id.clone(), window, cx)
+                                        }))
                                         .child(author),
                                 )
                                 .child(
@@ -5611,6 +5969,208 @@ impl Chat {
             .into_any_element()
     }
 
+    /// Someone's profile, over the window: their picture, name and bio, and
+    /// a button to message them, or to change it if it's yours.
+    fn render_profile_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let user_id = self.profile_card.clone()?;
+        let you = self.me.as_deref() == Some(user_id.as_str());
+        let bio = self
+            .profiles
+            .get(&user_id)
+            .map(|profile| profile.bio.clone())
+            .unwrap_or_default();
+        let name = self.name(&user_id);
+        let button = if you {
+            primary_button("profile-edit", "Edit profile").on_click(cx.listener(
+                |chat, _, window, cx| {
+                    chat.close_profile(window, cx);
+                    chat.show(Pane::Profile, window, cx);
+                },
+            ))
+        } else {
+            let other = user_id.clone();
+            primary_button("profile-message", format!("Message {name}")).on_click(cx.listener(
+                move |chat, _, window, cx| {
+                    chat.close_profile(window, cx);
+                    chat.open_direct(other.clone(), window, cx);
+                },
+            ))
+        };
+        let card = div()
+            .id("profile-card")
+            .w(px(340.))
+            .px(px(24.))
+            .pt(px(28.))
+            .pb(px(20.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(12.))
+            .rounded(px(14.))
+            .bg(rgb(PAPER))
+            .shadow_lg()
+            // A press on the card isn't one outside it.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(self.avatar(&user_id, 120.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(2.))
+                    .child(heading_text(20.).text_center().child(name))
+                    .when(you, |names| {
+                        names.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(INK_SOFT))
+                                .child("you"),
+                        )
+                    }),
+            )
+            .child(if bio.is_empty() {
+                div()
+                    .text_size(px(13.))
+                    .text_color(rgb(INK_SOFT))
+                    .child(if you {
+                        "You haven’t written anything about yourself yet."
+                    } else {
+                        "Nothing written here yet."
+                    })
+            } else {
+                div().w_full().text_center().child(bio)
+            })
+            .child(div().pt(px(4.)).child(button));
+        Some(
+            div()
+                .id("profile-backdrop")
+                .absolute()
+                .top(px(TITLE_BAR_HEIGHT))
+                .left_0()
+                .right_0()
+                .bottom_0()
+                // Nothing behind it can be clicked or scrolled while it's open.
+                .occlude()
+                .track_focus(&self.profile_focus)
+                .on_key_down(cx.listener(|chat, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" {
+                        chat.close_profile(window, cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|chat, _, window, cx| chat.close_profile(window, cx)),
+                )
+                .bg(rgba(0x0b122066))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(card)
+                .into_any_element(),
+        )
+    }
+
+    /// Your profile, to change: your picture, name and bio.
+    fn render_profile(&self, cx: &mut Context<Self>) -> AnyElement {
+        let me = self.me.clone().unwrap_or_default();
+        let has_picture = self
+            .profiles
+            .get(&me)
+            .is_some_and(|profile| profile.picture.is_some());
+        let typed = self.bio_input.read(cx).text().trim().chars().count();
+        let workspace = self.workspace_name.clone();
+
+        let picture = div()
+            .flex()
+            .items_center()
+            .gap(px(16.))
+            .pb(px(8.))
+            .child(self.avatar(&me, 88.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(if self.picture_busy {
+                        div()
+                            .text_color(rgb(INK_SOFT))
+                            .child("Sending your picture…")
+                            .into_any_element()
+                    } else {
+                        link_button("picture-choose", "Choose a picture…")
+                            .on_click(
+                                cx.listener(|chat, _, window, cx| chat.choose_picture(window, cx)),
+                            )
+                            .into_any_element()
+                    })
+                    .when(has_picture && !self.picture_busy, |links| {
+                        links.child(link_button("picture-remove", "Remove picture").on_click(
+                            cx.listener(|chat, _, window, cx| chat.remove_picture(window, cx)),
+                        ))
+                    })
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(INK_SOFT))
+                            .child("A photo or a logo: its middle square is used."),
+                    ),
+            );
+
+        self.pane("Your profile")
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(400.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(picture)
+                    .child(label("Name"))
+                    .child(field(&self.name_input))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(INK_SOFT))
+                            .child("Your name in every workspace you’re in."),
+                    )
+                    .child(div().h(px(4.)))
+                    .child(label("About you"))
+                    .child(field(&self.bio_input))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(if typed > MAX_BIO_CHARS {
+                                CORAL
+                            } else {
+                                INK_SOFT
+                            }))
+                            .child(format!(
+                                "Shown to everyone in {workspace}. {typed} of {MAX_BIO_CHARS} characters."
+                            )),
+                    )
+                    .child(div().h(px(4.)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(16.))
+                            .child(
+                                primary_button(
+                                    "profile-save",
+                                    if self.busy { "One sec…" } else { "Save" },
+                                )
+                                .on_click(cx.listener(
+                                    |chat, _, window, cx| chat.save_profile(window, cx),
+                                )),
+                            )
+                            .child(self.cancel_button(cx)),
+                    ),
+            )
+            .children(self.problem_note())
+            .into_any_element()
+    }
+
     fn render_add_people(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(channel) = self.selected_channel() else {
             return div().into_any_element();
@@ -5671,7 +6231,7 @@ impl Chat {
             .hover(|style| style.bg(rgb(BLUE_TINT)))
             .active(|style| style.bg(rgb(BLUE_WASH)))
             .on_click(cx.listener(move |chat, _, window, cx| on_pick(chat, window, cx)))
-            .child(avatar(&user_id, 28.))
+            .child(self.avatar(&user_id, 28.))
             .child(div().font_weight(FontWeight::SEMIBOLD).child(name))
     }
 
@@ -5741,7 +6301,7 @@ impl Chat {
             .flex()
             .items_center()
             .gap(px(10.))
-            .child(avatar(&preview.author_id, 28.))
+            .child(self.avatar(&preview.author_id, 28.))
             .child(
                 div()
                     .min_w_0()
@@ -5921,6 +6481,21 @@ fn fetch_decoded(
     Ok(decoded)
 }
 
+/// The bytes of image `id` from the disk, or else fetched with `download`
+/// and kept there. Ids are never reused, so what's kept never goes stale.
+fn cached_or(
+    id: &str,
+    download: impl FnOnce() -> Result<Vec<u8>, String>,
+) -> Result<Vec<u8>, String> {
+    let generation = images::cache_generation();
+    if let Some(bytes) = images::cached(id) {
+        return Ok(bytes);
+    }
+    let bytes = download()?;
+    images::keep(id, &bytes, generation);
+    Ok(bytes)
+}
+
 /// The size to show an image at, in points: within `max_width` ×
 /// `max_height`, never bigger than it is, and never too small to click.
 fn fitted(width: u32, height: u32, max_width: f32, max_height: f32) -> (f32, f32) {
@@ -5978,6 +6553,7 @@ impl Render for Chat {
         }
         let preview = self.render_preview(window, cx);
         let file_view = self.render_file_view(window, cx);
+        let profile_card = self.render_profile_card(cx);
         // Only worth saying when something's wrong.
         let status = match (self.connected, self.me.is_some()) {
             (true, _) => None,
@@ -6108,6 +6684,7 @@ impl Render for Chat {
             }))
             .children(preview)
             .children(file_view)
+            .children(profile_card)
     }
 }
 

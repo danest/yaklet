@@ -946,6 +946,7 @@ impl Directory {
         let person = Person {
             user_id: user.id.clone(),
             name: user.name.clone(),
+            ..Person::default()
         };
         if let Err(error) = self.post_to_workspace(workspace, "person", &person).await {
             console_error!("telling workspace {workspace} about {}: {error}", user.id);

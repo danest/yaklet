@@ -16,6 +16,13 @@ pub const MAX_BODY_CHARS: usize = 4000;
 pub const MAX_NAME_CHARS: usize = 32;
 /// Longest channel name the server accepts, in characters.
 pub const MAX_CHANNEL_NAME_CHARS: usize = 40;
+/// Longest bio the server accepts, in characters.
+pub const MAX_BIO_CHARS: usize = 500;
+/// Largest picture of someone the server accepts, in bytes. The app sends
+/// a small square one, far under this.
+pub const MAX_PICTURE_BYTES: u64 = 5 * 1024 * 1024;
+/// Widest or tallest a picture of someone can be, in pixels.
+pub const MAX_PICTURE_SIDE: u32 = 2048;
 
 /// Largest image the server accepts, in bytes.
 pub const MAX_IMAGE_BYTES: u64 = 25 * 1024 * 1024;
@@ -65,11 +72,31 @@ impl Channel {
     }
 }
 
-/// Someone in the workspace.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Someone in the workspace, and what they've said about themselves here.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Person {
     pub user_id: String,
     pub name: String,
+    /// What they've written about themselves, up to [`MAX_BIO_CHARS`].
+    /// Empty if nothing.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub bio: String,
+    /// The picture they've chosen, shown in place of the default figure.
+    /// Fetched from `/workspaces/{id}/pictures/{id}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture: Option<ImageInfo>,
+}
+
+/// Tidies a bio as typed: Windows line breaks become plain ones, and
+/// spaces and blank lines at either end and at the ends of lines go.
+/// `None` if it's then longer than [`MAX_BIO_CHARS`].
+pub fn tidy_bio(typed: &str) -> Option<String> {
+    let lines: Vec<&str> = typed
+        .split('\n')
+        .map(|line| line.trim_end_matches('\r').trim_end())
+        .collect();
+    let bio = lines.join("\n").trim().to_string();
+    (bio.chars().count() <= MAX_BIO_CHARS).then_some(bio)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -791,6 +818,25 @@ mod tests {
         )
         .unwrap();
         assert_eq!(message.mentions, ["u2"]);
+    }
+
+    #[test]
+    fn bios_are_tidied_and_capped() {
+        assert_eq!(
+            tidy_bio("\r\n  Sales lead.  \r\nAsk me about prices.\n\n").as_deref(),
+            Some("Sales lead.\nAsk me about prices.")
+        );
+        assert_eq!(tidy_bio("   ").as_deref(), Some(""));
+        assert!(tidy_bio(&"a".repeat(MAX_BIO_CHARS)).is_some());
+        assert!(tidy_bio(&"é".repeat(MAX_BIO_CHARS + 1)).is_none());
+        // A person from before profiles has neither.
+        let person: Person = serde_json::from_str(r#"{"user_id":"u1","name":"Ana"}"#).unwrap();
+        assert_eq!(person.bio, "");
+        assert!(person.picture.is_none());
+        assert_eq!(
+            serde_json::to_string(&person).unwrap(),
+            r#"{"user_id":"u1","name":"Ana"}"#
+        );
     }
 
     #[test]

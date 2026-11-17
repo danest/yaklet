@@ -26,6 +26,10 @@
 //! | `GET /workspaces/{id}/images/{id}`        |                     | image bytes      |
 //! | `POST /workspaces/{id}/files?…`           | file bytes          | [`FileInfo`]     |
 //! | `GET /workspaces/{id}/files/{id}`         |                     | file bytes, as a download |
+//! | `POST /workspaces/{id}/profile`           | [`UpdateProfile`]   | [`Person`]       |
+//! | `POST /workspaces/{id}/pictures?…`        | image bytes         | [`Person`]       |
+//! | `DELETE /workspaces/{id}/pictures`        |                     | [`Person`]       |
+//! | `GET /workspaces/{id}/pictures/{id}`      |                     | image bytes      |
 //! | `POST /dev/sign-in` (development only)    | [`DevSignIn`]       | [`Session`]      |
 //! | `GET /dev/mail` (development only)        |                     | the inbox, HTML  |
 //!
@@ -44,7 +48,15 @@
 //! as an image first and add its id to the query as `preview_id`; it then
 //! goes with the file, and isn't a message's image of its own.
 //!
+//! Your profile in a workspace is your bio, set with [`UpdateProfile`], and
+//! your picture, uploaded to `/pictures` like an image but with only
+//! `width` and `height` in the query, at most [`MAX_PICTURE_BYTES`]. It
+//! replaces the one before, which is deleted. Anyone in the workspace can
+//! fetch it.
+//!
 //! [`Channel`]: crate::Channel
+//! [`Person`]: crate::Person
+//! [`MAX_PICTURE_BYTES`]: crate::MAX_PICTURE_BYTES
 //! [`ImageInfo`]: crate::ImageInfo
 //! [`IMAGE_TYPES`]: crate::IMAGE_TYPES
 //! [`MAX_IMAGE_BYTES`]: crate::MAX_IMAGE_BYTES
@@ -201,4 +213,18 @@ pub struct AddToChannel {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenDirect {
     pub user_id: String,
+}
+
+/// Changes what you've written about yourself in a workspace. Everyone
+/// connected hears of it as a `ServerMsg::Person`.
+///
+/// Your picture is changed apart from this: `POST
+/// /workspaces/{id}/pictures?width=…&height=…` with the image's bytes (PNG,
+/// JPEG, GIF or WebP, up to `MAX_PICTURE_BYTES`) makes it your picture, and
+/// `DELETE /workspaces/{id}/pictures` takes it away. Each answers with your
+/// [`Person`](crate::Person) as it is now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateProfile {
+    /// Up to `MAX_BIO_CHARS`, tidied by `tidy_bio`.
+    pub bio: String,
 }

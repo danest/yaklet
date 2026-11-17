@@ -104,8 +104,22 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         ["workspaces", workspace, "files", rest @ ..] => {
             images::handle(req, &env, &directory, workspace, rest, images::Kind::File).await
         }
+        ["workspaces", workspace, "pictures", rest @ ..] => {
+            images::handle(
+                req,
+                &env,
+                &directory,
+                workspace,
+                rest,
+                images::Kind::Picture,
+            )
+            .await
+        }
         ["workspaces", workspace, rest @ ..]
-            if matches!(rest.first(), Some(&"ws" | &"channels" | &"dms")) =>
+            if matches!(
+                rest.first(),
+                Some(&"ws" | &"channels" | &"dms" | &"profile")
+            ) =>
         {
             to_workspace(req, &env, &directory, workspace, rest).await
         }

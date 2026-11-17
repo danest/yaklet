@@ -53,6 +53,69 @@ pub fn from_path(path: &Path) -> Result<Upload> {
     prepare(name, bytes)
 }
 
+/// Pixels across a picture of someone: sharp at the biggest it's shown,
+/// on a Retina screen, and small to send.
+pub const PICTURE_PIXELS: u32 = 512;
+
+/// Reads an image file and makes a picture of someone from it: its middle
+/// square, at most [`PICTURE_PIXELS`] across, as a JPEG, or a PNG if it
+/// has see-through parts, as a logo might.
+pub fn picture_from_path(path: &Path) -> Result<Upload> {
+    picture_from(&from_path(path)?)
+}
+
+fn picture_from(upload: &Upload) -> Result<Upload> {
+    let failed = |_| unreadable(&upload.name);
+    let format =
+        ImageFormat::from_mime_type(upload.content_type).ok_or_else(|| unreadable(&upload.name))?;
+    // An animation gives its first frame.
+    let mut decoder = ImageReader::with_format(Cursor::new(&upload.bytes), format)
+        .into_decoder()
+        .map_err(failed)?;
+    check_size(decoder.dimensions(), MAX_STILL_PIXELS)?;
+    decoder.set_limits(decoding_limits()).map_err(failed)?;
+    let image = upright(decoder).map_err(failed)?;
+    let side = image.width().min(image.height());
+    let square = image.crop_imm(
+        (image.width() - side) / 2,
+        (image.height() - side) / 2,
+        side,
+        side,
+    );
+    let square = if side > PICTURE_PIXELS {
+        square.resize_exact(
+            PICTURE_PIXELS,
+            PICTURE_PIXELS,
+            imageops::FilterType::Lanczos3,
+        )
+    } else {
+        square
+    };
+    let see_through =
+        square.color().has_alpha() && square.to_rgba8().pixels().any(|pixel| pixel[3] < 255);
+    let mut bytes = Vec::new();
+    let (content_type, extension) = if see_through {
+        square
+            .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
+            .map_err(failed)?;
+        ("image/png", "png")
+    } else {
+        let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 88);
+        square
+            .to_rgb8()
+            .write_with_encoder(encoder)
+            .map_err(failed)?;
+        ("image/jpeg", "jpg")
+    };
+    Ok(Upload {
+        name: renamed(&upload.name, extension),
+        content_type,
+        width: square.width(),
+        height: square.height(),
+        bytes,
+    })
+}
+
 /// Gets an image made in memory ready to send, such as a picture of a file.
 pub fn from_bytes(name: String, bytes: Vec<u8>) -> Result<Upload> {
     prepare(name, bytes)
@@ -648,6 +711,56 @@ mod tests {
 
     /// How big images in the message list are decoded.
     const LIST_PIXELS: u32 = 720;
+
+    fn png(image: &DynamicImage) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        image
+            .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
+            .unwrap();
+        bytes
+    }
+
+    #[test]
+    fn pictures_are_the_middle_square_made_small() {
+        // A wide photo, red with a blue middle third: the square from its
+        // middle is all blue.
+        let wide = ImageBuffer::from_fn(1500, 1000, |x, _| {
+            if (500..1000).contains(&x) {
+                Rgba([0, 0, 255, 255])
+            } else {
+                Rgba([255, 0, 0, 255])
+            }
+        });
+        let wide = DynamicImage::ImageRgba8(wide);
+        let picture = picture_from(&from_bytes("wide.png".into(), png(&wide)).unwrap()).unwrap();
+        assert_eq!(picture.content_type, "image/jpeg");
+        assert_eq!(picture.name, "wide.jpg");
+        assert_eq!((picture.width, picture.height), (512, 512));
+        let decoded = image::load_from_memory(&picture.bytes).unwrap().to_rgb8();
+        assert_eq!(decoded.dimensions(), (512, 512));
+        let middle = decoded.get_pixel(256, 256);
+        assert!(middle[2] > 200 && middle[0] < 60, "{middle:?}");
+
+        // A small logo with see-through parts stays its size, as a PNG.
+        let logo = ImageBuffer::from_fn(80, 120, |x, _| {
+            Rgba([0, 0, 0, if x < 40 { 0 } else { 255 }])
+        });
+        let logo = DynamicImage::ImageRgba8(logo);
+        let picture = picture_from(&from_bytes("logo.png".into(), png(&logo)).unwrap()).unwrap();
+        assert_eq!(picture.content_type, "image/png");
+        assert_eq!((picture.width, picture.height), (80, 80));
+
+        assert!(
+            picture_from(&Upload {
+                name: "broken.png".into(),
+                content_type: "image/png",
+                bytes: b"not a png".to_vec(),
+                width: 1,
+                height: 1,
+            })
+            .is_err()
+        );
+    }
 
     /// A GIF of `frames` one-pixel frames on a canvas of any size: a few
     /// dozen bytes that claim a picture as big as they like.

@@ -11,9 +11,10 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 use yaklet_protocol::api::{
     AddToChannel, ApiError, CreateChannel, CreateInvite, CreateWorkspace, DevSignIn, Invite, Me,
-    Member, OpenDirect, RequestCode, ServerInfo, Session, VerifyCode, Workspace,
+    Member, OpenDirect, RequestCode, ServerInfo, Session, UpdateMe, UpdateProfile, User,
+    VerifyCode, Workspace,
 };
-use yaklet_protocol::{Channel, FileInfo, ImageInfo, MAX_FILE_BYTES, MAX_IMAGE_BYTES};
+use yaklet_protocol::{Channel, FileInfo, ImageInfo, MAX_FILE_BYTES, MAX_IMAGE_BYTES, Person};
 
 use crate::devtools::Logger;
 use crate::images::{Upload, human_size};
@@ -139,6 +140,49 @@ impl Api {
         json(self.send("GET", "/me", None::<&()>)?)
     }
 
+    /// Changes your name, in every workspace you're in.
+    pub fn rename(&self, name: &str) -> Result<User> {
+        let body = UpdateMe {
+            name: name.to_string(),
+        };
+        json(self.send("PATCH", "/me", Some(&body))?)
+    }
+
+    /// Changes what you've written about yourself in `workspace`.
+    pub fn update_profile(&self, workspace: &str, bio: &str) -> Result<Person> {
+        let body = UpdateProfile {
+            bio: bio.to_string(),
+        };
+        let path = format!("/workspaces/{workspace}/profile");
+        json(self.send("POST", &path, Some(&body))?)
+    }
+
+    /// Makes `upload` your picture in `workspace`, in place of the last.
+    pub fn upload_picture(&self, workspace: &str, upload: &Upload) -> Result<Person> {
+        let path = format!("/workspaces/{workspace}/pictures");
+        let started = Instant::now();
+        let result = self
+            .request("POST", &path, IMAGE_TIMEOUT)
+            .query("width", &upload.width.to_string())
+            .query("height", &upload.height.to_string())
+            .set("Content-Type", upload.content_type)
+            .set("Content-Length", &upload.bytes.len().to_string())
+            .send_bytes(&upload.bytes);
+        let note = json!({
+            "picture": upload.content_type,
+            "size": human_size(upload.bytes.len() as u64),
+            "width": upload.width,
+            "height": upload.height,
+        });
+        json(self.finish("POST", &path, started, Some(&note), result)?)
+    }
+
+    /// Goes back to the default figure in `workspace`.
+    pub fn remove_picture(&self, workspace: &str) -> Result<Person> {
+        let path = format!("/workspaces/{workspace}/pictures");
+        json(self.send("DELETE", &path, None::<&()>)?)
+    }
+
     pub fn create_workspace(&self, name: &str) -> Result<Workspace> {
         let body = CreateWorkspace {
             name: name.to_string(),
@@ -248,7 +292,16 @@ impl Api {
 
     /// Fetches an image's bytes.
     pub fn download_image(&self, workspace: &str, id: &str) -> Result<Vec<u8>> {
-        let path = format!("/workspaces/{workspace}/images/{id}");
+        self.download_picture_at(&format!("/workspaces/{workspace}/images/{id}"))
+    }
+
+    /// Fetches someone's picture of themselves.
+    pub fn download_picture(&self, workspace: &str, id: &str) -> Result<Vec<u8>> {
+        self.download_picture_at(&format!("/workspaces/{workspace}/pictures/{id}"))
+    }
+
+    fn download_picture_at(&self, path: &str) -> Result<Vec<u8>> {
+        let path = path.to_string();
         let started = Instant::now();
         match self.request("GET", &path, IMAGE_TIMEOUT).call() {
             Ok(response) => {
