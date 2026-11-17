@@ -57,11 +57,14 @@ struct NewImage {
     image: ImageInfo,
 }
 
-/// Any other file the Worker has just stored in R2, likewise.
+/// Any other file the Worker has just stored in R2, likewise, with the
+/// image to show as a picture of it, if the uploader sent one.
 #[derive(Serialize, Deserialize)]
 struct NewFile {
     channel_id: String,
     file: FileInfo,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preview_id: Option<String>,
 }
 
 /// An upload the Worker is about to store, for its workspace to allow

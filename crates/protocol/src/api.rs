@@ -40,7 +40,9 @@
 //! Any other file goes the same way through `/files`: any `Content-Type`
 //! (kept tidied, see [`file_type`]), at most [`MAX_FILE_BYTES`], a query
 //! string of `channel_id` and `name`, and its id in the message's
-//! `file_ids`.
+//! `file_ids`. To show a picture of it, such as its first page, upload that
+//! as an image first and add its id to the query as `preview_id`; it then
+//! goes with the file, and isn't a message's image of its own.
 //!
 //! [`Channel`]: crate::Channel
 //! [`ImageInfo`]: crate::ImageInfo

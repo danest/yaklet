@@ -164,7 +164,7 @@ const MESSAGE_COLUMNS: &str =
 
 /// Changes to tables made by earlier versions, run after [`SCHEMA`]. Each
 /// runs once: it's skipped when what it adds is already there.
-const MIGRATIONS: [(&str, &str, &str); 4] = [
+const MIGRATIONS: [(&str, &str, &str); 5] = [
     (
         "messages",
         "client_id",
@@ -191,10 +191,16 @@ const MIGRATIONS: [(&str, &str, &str); 4] = [
         "kind",
         "ALTER TABLE images ADD COLUMN kind TEXT NOT NULL DEFAULT 'image'",
     ),
+    // A file's picture: a row of kind 'preview', sent and deleted with it.
+    (
+        "images",
+        "preview_id",
+        "ALTER TABLE images ADD COLUMN preview_id TEXT",
+    ),
 ];
 
-const IMAGE_COLUMNS: &str =
-    "id, kind, name, content_type, size, width, height, channel_id, uploader_id, message_id";
+const IMAGE_COLUMNS: &str = "id, kind, name, content_type, size, width, height, channel_id,
+    uploader_id, message_id, preview_id";
 
 #[derive(Deserialize)]
 struct ImageRow {
@@ -209,6 +215,8 @@ struct ImageRow {
     channel_id: String,
     uploader_id: String,
     message_id: Option<i64>,
+    /// A file's picture.
+    preview_id: Option<String>,
 }
 
 impl ImageRow {
@@ -231,12 +239,14 @@ impl From<ImageRow> for ImageInfo {
 }
 
 impl From<ImageRow> for FileInfo {
+    /// Without its picture, which is a row of its own.
     fn from(row: ImageRow) -> Self {
         FileInfo {
             id: row.id,
             name: row.name,
             content_type: row.content_type,
             size: row.size,
+            preview: None,
         }
     }
 }
@@ -1011,8 +1021,28 @@ impl Workspace {
                 )?;
             }
         }
+        // Files' pictures go with them.
+        self.sql.exec(
+            "UPDATE images SET message_id = ?
+             WHERE kind = ? AND id IN (
+                 SELECT preview_id FROM images WHERE message_id = ? AND kind = ?
+             )",
+            vec![
+                message.id.into(),
+                Kind::Preview.as_str().into(),
+                message.id.into(),
+                Kind::File.as_str().into(),
+            ],
+        )?;
         message.images = images.into_iter().map(ImageInfo::from).collect();
-        message.files = files.into_iter().map(FileInfo::from).collect();
+        for row in files {
+            let preview_id = row.preview_id.clone();
+            let mut file = FileInfo::from(row);
+            if let Some(preview_id) = preview_id {
+                file.preview = self.preview(&preview_id)?;
+            }
+            message.files.push(file);
+        }
         message.mentions = self.mentioned(&channel, user_id, &message.body)?;
         for mentioned in &message.mentions {
             self.sql.exec(
@@ -1188,14 +1218,31 @@ impl Workspace {
             .to_array()?;
         let mut images: HashMap<i64, Vec<ImageInfo>> = HashMap::new();
         let mut files: HashMap<i64, Vec<FileInfo>> = HashMap::new();
+        // Files' pictures, and which file wants which.
+        let mut previews: HashMap<String, ImageInfo> = HashMap::new();
+        let mut wanted: Vec<(i64, usize, String)> = Vec::new();
         for row in rows {
             let Some(message_id) = row.message_id else {
                 continue;
             };
-            if row.is(Kind::File) {
-                files.entry(message_id).or_default().push(row.into());
+            if row.is(Kind::Preview) {
+                previews.insert(row.id.clone(), row.into());
+            } else if row.is(Kind::File) {
+                let list = files.entry(message_id).or_default();
+                if let Some(preview_id) = row.preview_id.clone() {
+                    wanted.push((message_id, list.len(), preview_id));
+                }
+                list.push(row.into());
             } else {
                 images.entry(message_id).or_default().push(row.into());
+            }
+        }
+        for (message_id, index, preview_id) in wanted {
+            if let Some(file) = files
+                .get_mut(&message_id)
+                .and_then(|list| list.get_mut(index))
+            {
+                file.preview = previews.remove(&preview_id);
             }
         }
         for message in messages.iter_mut() {
@@ -1862,10 +1909,34 @@ impl Workspace {
         let mut file = new.file;
         file.name = file_name(&file.name);
         file.content_type = file_type(&file.content_type);
+        // Its picture: an image this person just uploaded here and hasn't
+        // sent, which from now on goes with the file instead. Any other is
+        // left out, and the file goes without one.
+        let preview = match &new.preview_id {
+            Some(preview_id) => self
+                .sql
+                .exec(
+                    &format!(
+                        "SELECT {IMAGE_COLUMNS} FROM images
+                         WHERE id = ? AND kind = ? AND channel_id = ? AND uploader_id = ?
+                           AND message_id IS NULL"
+                    ),
+                    vec![
+                        preview_id.as_str().into(),
+                        Kind::Image.as_str().into(),
+                        channel.id.clone().into(),
+                        caller.user_id.clone().into(),
+                    ],
+                )?
+                .to_array::<ImageRow>()?
+                .pop(),
+            None => None,
+        };
+        let preview_id = preview.as_ref().map(|preview| preview.id.clone());
         self.sql.exec(
             "INSERT INTO images (id, kind, channel_id, uploader_id, name, content_type, size,
-                                 width, height, uploaded_at_ms)
-             VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?)",
+                                 width, height, uploaded_at_ms, preview_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)",
             vec![
                 file.id.clone().into(),
                 Kind::File.as_str().into(),
@@ -1875,8 +1946,17 @@ impl Workspace {
                 file.content_type.clone().into(),
                 (file.size as i64).into(),
                 now_ms().into(),
+                preview_id.into(),
             ],
         )?;
+        // Recorded after the file, so a picture never belongs to nothing.
+        if let Some(preview) = preview {
+            self.sql.exec(
+                "UPDATE images SET kind = ? WHERE id = ?",
+                vec![Kind::Preview.as_str().into(), preview.id.clone().into()],
+            )?;
+            file.preview = Some(preview.into());
+        }
         Ok(file)
     }
 
@@ -1894,8 +1974,10 @@ impl Workspace {
         let unsent: UnsentRow = self
             .sql
             .exec(
+                // A file's picture doesn't count apart from its file.
                 "SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS bytes FROM images
-                 WHERE uploader_id = ? AND message_id IS NULL AND uploaded_at_ms > ?",
+                 WHERE uploader_id = ? AND message_id IS NULL AND uploaded_at_ms > ?
+                   AND kind != 'preview'",
                 vec![
                     caller.user_id.clone().into(),
                     (now_ms() - UNSENT_KEPT_MS).into(),
@@ -1918,10 +2000,23 @@ impl Workspace {
     /// an image that does not exist, so nobody learns which ids are real.
     fn image_for(&self, caller: &Identity, id: &str) -> Api<ImageInfo> {
         match self.shared_row(caller, id)? {
-            Some(row) if row.is(Kind::Image) => Ok(row.into()),
+            Some(row) if row.is(Kind::Image) || row.is(Kind::Preview) => Ok(row.into()),
             Some(_) => fail(404, "No such image."),
             None => self.preview_image_for(caller, id),
         }
+    }
+
+    /// A file's picture, by its id.
+    fn preview(&self, id: &str) -> Api<Option<ImageInfo>> {
+        Ok(self
+            .sql
+            .exec(
+                &format!("SELECT {IMAGE_COLUMNS} FROM images WHERE id = ? AND kind = ?"),
+                vec![id.into(), Kind::Preview.as_str().into()],
+            )?
+            .to_array::<ImageRow>()?
+            .pop()
+            .map(ImageInfo::from))
     }
 
     /// Any other file, on the same terms as an image.
@@ -1996,7 +2091,8 @@ impl Workspace {
     ) -> Api<Vec<ImageRow>> {
         let (most, things, a_thing, thing) = match kind {
             Kind::File => (MAX_FILES_PER_MESSAGE, "files", "A file", "file"),
-            Kind::Image => (MAX_IMAGES_PER_MESSAGE, "images", "An image", "image"),
+            // Files' pictures are sent with them, never by id.
+            Kind::Image | Kind::Preview => (MAX_IMAGES_PER_MESSAGE, "images", "An image", "image"),
         };
         if ids.len() > most {
             return fail(400, &format!("A message can have up to {most} {things}."));

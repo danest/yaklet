@@ -34,6 +34,15 @@ pub const UNREACHABLE: &str = "Can’t reach the yaklet server. Check your conne
 /// that means signing in again.
 pub const SIGNED_OUT: &str = "You’ve been signed out. Sign in again.";
 
+/// A file other than an image to upload, straight from the disk, with an
+/// image uploaded just before to show as a picture of it.
+pub struct FileUpload<'a> {
+    pub path: &'a Path,
+    pub name: &'a str,
+    pub content_type: &'a str,
+    pub preview_id: Option<&'a str>,
+}
+
 /// How far an upload has got, and a way to stop it.
 #[derive(Clone, Default)]
 pub struct Progress {
@@ -50,6 +59,19 @@ impl Progress {
     /// Stops the upload at the next chunk, failing it.
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+
+    /// Another upload's progress, stopped along with this one: a file's
+    /// picture, which goes just before it.
+    pub fn alongside(&self) -> Progress {
+        Progress {
+            sent: Arc::default(),
+            cancelled: self.cancelled.clone(),
+        }
     }
 }
 
@@ -261,11 +283,15 @@ impl Api {
         &self,
         workspace: &str,
         channel_id: &str,
-        file: &Path,
-        name: &str,
-        content_type: &str,
+        upload: FileUpload,
         progress: Progress,
     ) -> Result<FileInfo> {
+        let FileUpload {
+            path: file,
+            name,
+            content_type,
+            preview_id,
+        } = upload;
         let opened = std::fs::File::open(file).map_err(|_| format!("Couldn’t open {name}."))?;
         let size = opened
             .metadata()
@@ -279,6 +305,10 @@ impl Api {
             .query("name", name)
             .set("Content-Type", content_type)
             .set("Content-Length", &size.to_string());
+        let request = match preview_id {
+            Some(preview_id) => request.query("preview_id", preview_id),
+            None => request,
+        };
         // Exactly the length announced, even if the file grows meanwhile.
         let result = request.send(Counting {
             inner: opened.take(size),

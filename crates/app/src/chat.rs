@@ -35,11 +35,12 @@ use crate::api::{self, Api};
 use crate::devtools;
 use crate::emoji;
 use crate::emoji_picker::{EmojiPicker, PickerEvent};
-use crate::files::{self, Tint};
+use crate::files::{self, Tint, Viewable};
 use crate::images::{self, human_size};
 use crate::mention;
 use crate::net::{self, NetEvent};
 use crate::notify::{self, Notice, Thread};
+use crate::pdf;
 use crate::selectable_text::{At, Painted, SelectableText, Spot, TextColors, word_at};
 use crate::text_input::{
     Cancelled, Copy, PastedFiles, SelectAll, Submitted, SuggestionAccept, SuggestionDismiss,
@@ -70,6 +71,12 @@ const PREVIEW_IMAGE_PIXELS: u32 = 4096;
 const STARTING_EMOJI: [&str; 8] = ["👍", "❤️", "😂", "🎉", "👀", "🙏", "🔥", "✅"];
 /// Text and controls on the dark preview.
 const ON_DARK_SOFT: u32 = 0xaab6c8;
+/// The most a PDF page is shown across, in points: half as many as it's
+/// drawn in pixels, for Retina screens.
+const MAX_PAGE_WIDTH: f32 = pdf::PIXELS_ACROSS as f32 / 2.;
+/// How many drawn pages are kept while a PDF is read, letting go of those
+/// seen longest ago.
+const MAX_DRAWN_PAGES: usize = 8;
 
 /// What's suggested above the box as a `:name` or `@name` is typed.
 #[derive(Clone, PartialEq)]
@@ -214,6 +221,109 @@ struct Preview {
     full: Option<(String, Arc<RenderImage>)>,
     /// Confirms Copy or Save for a moment.
     note: Option<&'static str>,
+}
+
+/// A file opened in the app, over the channel.
+struct FileView {
+    /// Tells this opening apart from any other, even of the same file, so
+    /// what was fetched for one never lands in another.
+    token: u64,
+    message_id: i64,
+    file: FileInfo,
+    author_id: String,
+    author: String,
+    sent_at_ms: i64,
+    /// The downloaded copy, once it's here.
+    path: Option<PathBuf>,
+    showing: Showing,
+    /// A PDF's pages drawn so far, with the frame each was last shown in.
+    pages: HashMap<usize, (Arc<RenderImage>, u64)>,
+    /// Pages being drawn, or that couldn't be.
+    drawing: HashSet<usize>,
+    /// A PDF's pages being drawn, one at a time.
+    drawer: Option<PdfDrawer>,
+    /// A PDF's pages, as a list that only draws those in view.
+    list: ListState,
+    /// Confirms Save for a moment.
+    note: Option<&'static str>,
+}
+
+enum Showing {
+    Downloading,
+    Ready(Viewable),
+    Failed(String),
+}
+
+/// How many pages asked for are kept waiting to be drawn: those scrolled
+/// past before their turn are let go, as the latest asked for are the ones
+/// on screen.
+const PAGES_WAITING: usize = 6;
+
+/// What came of drawing a PDF page.
+enum Drawn {
+    Page(Arc<RenderImage>),
+    /// Scrolled past before its turn, so not drawn.
+    Skipped,
+    Failed,
+}
+
+/// A thread of its own for drawing a PDF's pages, with the document kept
+/// open: the latest page asked for first. It stops when this is dropped.
+struct PdfDrawer {
+    waiting: Arc<std::sync::Mutex<Vec<usize>>>,
+    wake: std::sync::mpsc::Sender<()>,
+}
+
+impl PdfDrawer {
+    /// Starts drawing the PDF at `path`, sending what comes of each page.
+    fn start(path: PathBuf) -> (Self, async_channel::Receiver<(usize, Drawn)>) {
+        let waiting = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+        let (wake, woken) = std::sync::mpsc::channel::<()>();
+        let (send, drawn) = async_channel::unbounded();
+        let queue = waiting.clone();
+        // If the thread can't start, pages stay blank but the rest works.
+        let _ = std::thread::Builder::new()
+            .name("yaklet-pdf".into())
+            .spawn(move || {
+                let Some(document) = pdf::Document::open(&path) else {
+                    return;
+                };
+                while woken.recv().is_ok() {
+                    loop {
+                        let (next, skipped) = {
+                            let mut queue = queue
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let over = queue.len().saturating_sub(PAGES_WAITING);
+                            let skipped: Vec<usize> = queue.drain(..over).collect();
+                            (queue.pop(), skipped)
+                        };
+                        for index in skipped {
+                            if send.send_blocking((index, Drawn::Skipped)).is_err() {
+                                return;
+                            }
+                        }
+                        let Some(index) = next else {
+                            break;
+                        };
+                        let page = document.draw(index).map_or(Drawn::Failed, Drawn::Page);
+                        if send.send_blocking((index, page)).is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+        (PdfDrawer { waiting, wake }, drawn)
+    }
+
+    /// Asks for page `index` to be drawn.
+    fn ask(&self, index: usize) {
+        self.waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(index);
+        let _ = self.wake.send(());
+    }
 }
 
 /// Text selected in the open channel, to copy. It can run across messages.
@@ -392,6 +502,10 @@ pub struct Chat {
     /// Files being downloaded to open or save, by id, with what to say on
     /// their cards meanwhile.
     fetching_files: HashMap<String, &'static str>,
+    /// The file open in the app, if one is.
+    file_view: Option<FileView>,
+    /// Counts files opened, to tell each opening apart.
+    file_views: u64,
     /// The message of yours being changed in the open channel, in place.
     editing: Option<i64>,
     /// The box it's changed in.
@@ -576,6 +690,8 @@ impl Chat {
             recent_emoji: STARTING_EMOJI.map(str::to_string).to_vec(),
             anchors: Rc::default(),
             fetching_files: HashMap::new(),
+            file_view: None,
+            file_views: 0,
             editing: None,
             edit_input,
             pane: Pane::Messages,
@@ -1423,6 +1539,38 @@ impl Chat {
                     return;
                 }
             };
+            // A file's picture, such as its first page, is made once it's
+            // in the box with its name and size, as Quick Look can take a
+            // few seconds.
+            let preview = match &prepared {
+                Prepared::File(file) => {
+                    let file = file.clone();
+                    let preview = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let upload = files::preview_of(&file)?;
+                            let small = images::decode(
+                                &upload.bytes,
+                                upload.content_type,
+                                TRAY_IMAGE_PIXELS,
+                            )
+                            .ok();
+                            Some((upload, small))
+                        })
+                        .await;
+                    if let Some((_, small)) = &preview {
+                        this.update(cx, |chat, cx| {
+                            if let Some(attachment) = chat.attachment_mut(key) {
+                                attachment.thumbnail = small.clone();
+                                cx.notify();
+                            }
+                        })
+                        .ok();
+                    }
+                    preview.map(|(upload, _)| upload)
+                }
+                Prepared::Image { .. } => None,
+            };
             let generation = images::cache_generation();
             let result = cx
                 .background_executor()
@@ -1440,17 +1588,36 @@ impl Chat {
                             Ok(Uploaded::Image(image))
                         }
                         Prepared::File(file) => {
-                            let content_type = files::content_type(&file.name);
-                            api.upload_file(
-                                &workspace,
-                                &channel_id,
-                                &file.path,
-                                &file.name,
-                                content_type,
-                                progress,
-                            )
-                            .map(Uploaded::File)
-                            .map_err(|problem| format!("Couldn’t send {}. {problem}", file.name))
+                            // Its picture goes first, as an image, so the
+                            // file can name it, and stops if the file is
+                            // taken out of the box. Without one, it still
+                            // goes.
+                            let preview_id = preview.and_then(|upload| {
+                                let image = api
+                                    .upload_image(
+                                        &workspace,
+                                        &channel_id,
+                                        &upload,
+                                        progress.alongside(),
+                                    )
+                                    .ok()?;
+                                images::keep(&image.id, &upload.bytes, generation);
+                                Some(image.id)
+                            });
+                            if progress.is_cancelled() {
+                                return Err("cancelled".to_string());
+                            }
+                            let upload = api::FileUpload {
+                                path: &file.path,
+                                name: &file.name,
+                                content_type: files::content_type(&file.name),
+                                preview_id: preview_id.as_deref(),
+                            };
+                            api.upload_file(&workspace, &channel_id, upload, progress)
+                                .map(Uploaded::File)
+                                .map_err(|problem| {
+                                    format!("Couldn’t send {}. {problem}", file.name)
+                                })
                         }
                     }
                 })
@@ -2099,6 +2266,13 @@ impl Chat {
                 .is_some_and(|preview| preview.message_id == message_id)
             {
                 self.close_preview(window, cx);
+            }
+            if self
+                .file_view
+                .as_ref()
+                .is_some_and(|view| view.message_id == message_id)
+            {
+                self.close_file_view(window, cx);
             }
             if self.text_selection.as_ref().is_some_and(|selection| {
                 let (start, end) = selection.bounds();
@@ -3672,7 +3846,15 @@ impl Chat {
                         .items_center()
                         .gap(px(8.))
                         .bg(rgb(PAPER))
-                        .child(file_badge(&attachment.name))
+                        .child(match attachment.thumbnail.clone() {
+                            Some(thumbnail) => img(ImageSource::Render(thumbnail))
+                                .size(px(36.))
+                                .flex_none()
+                                .rounded(px(6.))
+                                .object_fit(ObjectFit::Cover)
+                                .into_any_element(),
+                            None => file_badge(&attachment.name).into_any_element(),
+                        })
                         .child(
                             div()
                                 .flex_1()
@@ -3696,12 +3878,18 @@ impl Chat {
                     tile.w(px(56.))
                 }
             })
-            .children(attachment.thumbnail.clone().map(|thumbnail| {
-                img(ImageSource::Render(thumbnail))
-                    .size_full()
-                    .rounded(px(8.))
-                    .object_fit(ObjectFit::Cover)
-            }))
+            .children(
+                attachment
+                    .thumbnail
+                    .clone()
+                    .filter(|_| !attachment.file)
+                    .map(|thumbnail| {
+                        img(ImageSource::Render(thumbnail))
+                            .size_full()
+                            .rounded(px(8.))
+                            .object_fit(ObjectFit::Cover)
+                    }),
+            )
             .child(hairline())
             .when_some(progress, |tile, progress| {
                 // Washed out, with a bar, until the server has it.
@@ -3896,6 +4084,7 @@ impl Chat {
     /// A message's other files, as cards: click one to open it, or the
     /// arrow beside it to save it to Downloads.
     fn render_files(&self, message: &Message, selected: bool, cx: &mut Context<Self>) -> Div {
+        let message_id = message.id;
         div()
             .pt(px(4.))
             .flex()
@@ -3908,14 +4097,36 @@ impl Chat {
                 });
                 let open = file.clone();
                 let save = file.clone();
+                // A picture of it, such as its first page, above its name.
+                let picture = file.preview.as_ref().map(|preview| {
+                    let (width, height) = fitted(preview.width, preview.height, 302., 200.);
+                    let shown = match self.images.get(&preview.id) {
+                        Some(Loaded::Ready(decoded)) => Some(
+                            img(ImageSource::Render(decoded.clone()))
+                                .w(px(width))
+                                .h(px(height))
+                                .object_fit(ObjectFit::Contain),
+                        ),
+                        _ => None,
+                    };
+                    div()
+                        .h(px(200.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .overflow_hidden()
+                        .rounded(px(6.))
+                        .bg(rgb(GROUND))
+                        .children(shown)
+                });
                 div()
                     .id(ElementId::Name(format!("file-{}", file.id).into()))
                     .w(px(320.))
                     .max_w_full()
                     .p(px(8.))
                     .flex()
-                    .items_center()
-                    .gap(px(10.))
+                    .flex_col()
+                    .gap(px(8.))
                     .rounded(px(8.))
                     .border_1()
                     .border_color(rgb(LINE))
@@ -3923,85 +4134,600 @@ impl Chat {
                     .when(selected, |card| card.bg(rgba(SELECTION)))
                     .cursor_pointer()
                     .hover(|style| style.border_color(rgb(FIELD)))
-                    .on_click(cx.listener(move |chat, _, _, cx| chat.open_file(&open, cx)))
-                    .child(file_badge(&file.name))
+                    .on_click(cx.listener(move |chat, _, window, cx| {
+                        chat.view_file(&open, message_id, window, cx)
+                    }))
+                    .children(picture)
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
                             .flex()
-                            .flex_col()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(file_badge(&file.name))
                             .child(
                                 div()
-                                    .truncate()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(file.name.clone()),
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(file.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(12.))
+                                            .text_color(rgb(INK_SOFT))
+                                            .child(detail),
+                                    ),
                             )
                             .child(
                                 div()
-                                    .truncate()
-                                    .text_size(px(12.))
-                                    .text_color(rgb(INK_SOFT))
-                                    .child(detail),
+                                    .id(ElementId::Name(format!("save-file-{}", file.id).into()))
+                                    .size(px(28.))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(6.))
+                                    .hover(|style| style.bg(rgb(BLUE_TINT)))
+                                    .tooltip(|_, cx| Tip::view("Save to Downloads".into(), cx))
+                                    .on_click(cx.listener(move |chat, _, _, cx| {
+                                        // The card would open it too.
+                                        cx.stop_propagation();
+                                        chat.save_file(&save, cx)
+                                    }))
+                                    .child(icon("download", 16.).text_color(rgb(INK_SOFT))),
                             ),
-                    )
-                    .child(
-                        div()
-                            .id(ElementId::Name(format!("save-file-{}", file.id).into()))
-                            .size(px(28.))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(6.))
-                            .hover(|style| style.bg(rgb(BLUE_TINT)))
-                            .tooltip(|_, cx| Tip::view("Save to Downloads".into(), cx))
-                            .on_click(cx.listener(move |chat, _, _, cx| {
-                                // The card would open it too.
-                                cx.stop_propagation();
-                                chat.save_file(&save, cx)
-                            }))
-                            .child(icon("download", 16.).text_color(rgb(INK_SOFT))),
                     )
             }))
     }
 
-    /// Downloads a file and opens it in the app the Mac picks for it.
-    fn open_file(&mut self, file: &FileInfo, cx: &mut Context<Self>) {
-        self.fetch_file(file, true, cx);
+    // --- A file open in the app ---
+
+    /// Opens a file in the app, over the channel: a PDF's pages, a text
+    /// file's text, or Quick Look's picture of anything else. It's
+    /// downloaded first, and kept for opening again.
+    fn view_file(
+        &mut self,
+        file: &FileInfo,
+        message_id: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(message) = self
+            .selected
+            .as_ref()
+            .and_then(|id| self.messages.get(id))
+            .and_then(|messages| messages.iter().find(|message| message.id == message_id))
+        else {
+            return;
+        };
+        let (author_id, author, sent_at_ms) = (
+            message.author_id.clone(),
+            self.author_of(message),
+            message.sent_at_ms,
+        );
+        self.close_file_view(window, cx);
+        self.file_views += 1;
+        let token = self.file_views;
+        self.file_view = Some(FileView {
+            token,
+            message_id,
+            file: file.clone(),
+            author_id,
+            author,
+            sent_at_ms,
+            path: None,
+            showing: Showing::Downloading,
+            pages: HashMap::new(),
+            drawing: HashSet::new(),
+            drawer: None,
+            list: ListState::new(0, ListAlignment::Top, px(1200.)),
+            note: None,
+        });
+        window.focus(&self.preview_focus, cx);
+        let (api, workspace, file) = (self.api.clone(), self.workspace_id.clone(), file.clone());
+        cx.spawn_in(window, async move |this, cx| {
+            let fetched = cx
+                .background_executor()
+                .spawn(async move {
+                    let path = files::copy_for_opening(&api, &workspace, &file)?;
+                    let viewable = files::viewable(&path, &file.name);
+                    Ok::<_, String>((path, viewable))
+                })
+                .await;
+            this.update_in(cx, |chat, window, cx| {
+                chat.file_fetched(token, fetched, window, cx)
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
     }
 
-    /// Downloads a file into the Downloads folder and shows it in Finder.
+    /// Shows a file once it's downloaded, if it's still the one open. A
+    /// PDF gets a thread of its own to draw its pages.
+    fn file_fetched(
+        &mut self,
+        token: u64,
+        fetched: Result<(PathBuf, Viewable), String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = self.file_view.as_mut().filter(|view| view.token == token) else {
+            // Closed meanwhile: its picture was never shown.
+            return;
+        };
+        match fetched {
+            Ok((path, viewable)) => {
+                if let Viewable::Pdf(pages, total) = &viewable {
+                    // A note after the last page shown, if there are more.
+                    let note = usize::from(*total > pages.len());
+                    view.list.reset(pages.len() + note);
+                    let (drawer, drawn) = PdfDrawer::start(path.clone());
+                    view.drawer = Some(drawer);
+                    cx.spawn_in(window, async move |this, cx| {
+                        while let Ok((index, page)) = drawn.recv().await {
+                            let shown = this.update_in(cx, |chat, window, cx| {
+                                chat.page_drawn(token, index, page, window, cx)
+                            });
+                            if shown.is_err() {
+                                break;
+                            }
+                        }
+                    })
+                    .detach();
+                }
+                view.path = Some(path);
+                view.showing = Showing::Ready(viewable);
+            }
+            Err(problem) => view.showing = Showing::Failed(problem),
+        }
+        cx.notify();
+    }
+
+    fn close_file_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Dropping it stops its PDF's thread.
+        let Some(view) = self.file_view.take() else {
+            return;
+        };
+        for (page, _) in view.pages.into_values() {
+            let _ = window.drop_image(page);
+        }
+        if let Showing::Ready(Viewable::Picture(picture)) = view.showing {
+            let _ = window.drop_image(picture);
+        }
+        window.focus(&self.composer.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn file_view_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        match (keystroke.key.as_str(), keystroke.modifiers.platform) {
+            ("escape", _) => self.close_file_view(window, cx),
+            ("s", true) => self.save_viewed_file(cx),
+            ("o", true) => self.open_viewed_file(cx),
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    /// Opens the file being viewed in the app the Mac picks for it.
+    fn open_viewed_file(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = self.file_view.as_ref().and_then(|view| view.path.clone()) {
+            cx.open_with_system(&path);
+        }
+    }
+
+    /// Copies the file being viewed into Downloads, off the UI thread: it
+    /// can be 100 MB.
+    fn save_viewed_file(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self.file_view.as_mut() else {
+            return;
+        };
+        let Some(path) = view.path.clone() else {
+            return;
+        };
+        if view.note == Some("Saving…") {
+            return;
+        }
+        view.note = Some("Saving…");
+        let (token, name) = (view.token, view.file.name.clone());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let saved = cx
+                .background_executor()
+                .spawn(async move { files::save_copy(&path, &name) })
+                .await;
+            let note = if saved.is_some() {
+                "Saved to Downloads"
+            } else {
+                "Couldn’t save it"
+            };
+            let shown = this.update(cx, |chat, cx| {
+                let view = chat.file_view.as_mut().filter(|view| view.token == token)?;
+                view.note = Some(note);
+                cx.notify();
+                Some(())
+            });
+            if !matches!(shown, Ok(Some(()))) {
+                return;
+            }
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            this.update(cx, |chat, cx| {
+                if let Some(view) = chat.file_view.as_mut()
+                    && view.token == token
+                    && view.note == Some(note)
+                {
+                    view.note = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// One page of the PDF being viewed, asked for when it first comes into
+    /// view and blank until drawn. After the last page shown, a note if
+    /// there are more.
+    fn render_pdf_page(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        _: &mut Context<Self>,
+    ) -> AnyElement {
+        let frame = self.frame;
+        let Some(view) = self.file_view.as_mut() else {
+            return div().into_any_element();
+        };
+        let Showing::Ready(Viewable::Pdf(pages, total)) = &view.showing else {
+            return div().into_any_element();
+        };
+        let Some(page) = pages.get(index).copied() else {
+            return div()
+                .w_full()
+                .py(px(16.))
+                .flex()
+                .justify_center()
+                .text_size(px(12.))
+                .text_color(rgb(ON_DARK_SOFT))
+                .child(format!(
+                    "That’s the first {} of its {total} pages. Open it to see the rest.",
+                    pages.len()
+                ))
+                .into_any_element();
+        };
+        let available = f32::from(window.viewport_size().width) - 96.;
+        let width = available.clamp(200., MAX_PAGE_WIDTH);
+        let height = page.shown_height(width);
+        let drawn = view.pages.get_mut(&index).map(|(image, seen)| {
+            *seen = frame;
+            image.clone()
+        });
+        if drawn.is_none()
+            && !view.drawing.contains(&index)
+            && let Some(drawer) = &view.drawer
+        {
+            view.drawing.insert(index);
+            drawer.ask(index);
+        }
+        div()
+            .w_full()
+            .py(px(8.))
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(width))
+                    .h(px(height))
+                    .bg(rgb(PAPER))
+                    .shadow_md()
+                    .children(drawn.map(|image| {
+                        img(ImageSource::Render(image))
+                            .size_full()
+                            .object_fit(ObjectFit::Fill)
+                    })),
+            )
+            .into_any_element()
+    }
+
+    /// Keeps a page just drawn, letting go of those seen longest ago past
+    /// [`MAX_DRAWN_PAGES`]. One scrolled past before it was drawn can be
+    /// asked for again; one that couldn't be drawn stays blank.
+    fn page_drawn(
+        &mut self,
+        token: u64,
+        index: usize,
+        page: Drawn,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let frame = self.frame;
+        let Some(view) = self.file_view.as_mut().filter(|view| view.token == token) else {
+            return;
+        };
+        let image = match page {
+            Drawn::Page(image) => image,
+            Drawn::Skipped => {
+                view.drawing.remove(&index);
+                cx.notify();
+                return;
+            }
+            Drawn::Failed => return,
+        };
+        view.drawing.remove(&index);
+        view.pages.insert(index, (image, frame));
+        while view.pages.len() > MAX_DRAWN_PAGES {
+            // Not one on screen now, or it would be drawn again at once.
+            let oldest = view
+                .pages
+                .iter()
+                .filter(|(_, (_, seen))| seen + 1 < frame)
+                .min_by_key(|(_, (_, seen))| *seen)
+                .map(|(index, _)| *index);
+            let Some(oldest) = oldest else {
+                break;
+            };
+            if let Some((page, _)) = view.pages.remove(&oldest) {
+                let _ = window.drop_image(page);
+            }
+        }
+        cx.notify();
+    }
+
+    /// The file open in the app, over the channel, with who shared it and
+    /// buttons to save it or open it in another app.
+    fn render_file_view(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let view = self.file_view.as_ref()?;
+        let sent = local(view.sent_at_ms);
+        let author = self
+            .people
+            .get(&view.author_id)
+            .cloned()
+            .unwrap_or_else(|| view.author.clone());
+        let pages = match &view.showing {
+            Showing::Ready(Viewable::Pdf(pages, total)) => Some((pages.len(), *total)),
+            _ => None,
+        };
+        let ready = view.path.is_some();
+        let header = div()
+            .h(px(52.))
+            .flex_none()
+            .px(px(16.))
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .child(avatar(&view.author_id, 28.))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap_2()
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child(author))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(ON_DARK_SOFT))
+                                    .child(format!(
+                                        "{} at {}",
+                                        day_label(&sent),
+                                        sent.format("%-I:%M %p")
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(ON_DARK_SOFT))
+                            .truncate()
+                            .child(format!(
+                                "{} · {}",
+                                view.file.name,
+                                human_size(view.file.size)
+                            )),
+                    ),
+            )
+            .child(div().flex_1())
+            .when_some(view.note, |header, note| {
+                header.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(ON_DARK_SOFT))
+                        .child(note),
+                )
+            })
+            .when_some(pages, |header, pages| {
+                header.child(
+                    div()
+                        .px(px(6.))
+                        .text_size(px(12.))
+                        .text_color(rgb(ON_DARK_SOFT))
+                        .child(match pages {
+                            (_, 1) => "1 page".to_string(),
+                            (shown, total) if shown < total => {
+                                format!("{shown} of {total} pages")
+                            }
+                            (_, total) => format!("{total} pages"),
+                        }),
+                )
+            })
+            .when(ready, |header| {
+                header
+                    .child(
+                        dark_button("file-view-save", "Save")
+                            .on_click(cx.listener(|chat, _, _, cx| chat.save_viewed_file(cx))),
+                    )
+                    .child(
+                        dark_button("file-view-open", "Open")
+                            .on_click(cx.listener(|chat, _, _, cx| chat.open_viewed_file(cx))),
+                    )
+            })
+            .child(
+                div()
+                    .id("file-view-close")
+                    .size(px(30.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgba(0xffffff1f)))
+                    .active(|style| style.bg(rgba(0xffffff2e)))
+                    .on_click(cx.listener(|chat, _, window, cx| chat.close_file_view(window, cx)))
+                    .child(icon("close", 16.).text_color(rgb(PAPER))),
+            );
+
+        let viewport = window.viewport_size();
+        let message = |text: String| {
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(12.))
+                .text_color(rgb(ON_DARK_SOFT))
+                .child(text)
+                .into_any_element()
+        };
+        let body = match &view.showing {
+            Showing::Downloading => message(format!("Downloading {}…", human_size(view.file.size))),
+            Showing::Failed(problem) => message(problem.clone()),
+            Showing::Ready(Viewable::Pdf(..)) => list(
+                view.list.clone(),
+                cx.processor(|chat, index, window, cx| chat.render_pdf_page(index, window, cx)),
+            )
+            .size_full()
+            .into_any_element(),
+            Showing::Ready(Viewable::Text(text, more)) => div()
+                .id("file-view-text")
+                .size_full()
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .items_center()
+                .child(
+                    div()
+                        .my(px(16.))
+                        .w(px(
+                            (f32::from(viewport.width) - 96.).clamp(200., MAX_PAGE_WIDTH)
+                        ))
+                        .p(px(24.))
+                        .rounded(px(4.))
+                        .bg(rgb(PAPER))
+                        .text_color(rgb(INK))
+                        .font_family("Menlo")
+                        .text_size(px(12.5))
+                        .child(text.clone()),
+                )
+                .when(*more, |column| {
+                    column.child(
+                        div()
+                            .pb(px(24.))
+                            .text_size(px(12.))
+                            .text_color(rgb(ON_DARK_SOFT))
+                            .child("That’s the start of it. Open it to see the rest."),
+                    )
+                })
+                .into_any_element(),
+            Showing::Ready(Viewable::Picture(picture)) => {
+                let size = picture.size(0);
+                let (width, height) = fitted(
+                    size.width.0.max(1) as u32,
+                    size.height.0.max(1) as u32,
+                    f32::from(viewport.width) - 96.,
+                    f32::from(viewport.height) - TITLE_BAR_HEIGHT - 52. - 72.,
+                );
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(12.))
+                    .child(
+                        img(ImageSource::Render(picture.clone()))
+                            .w(px(width))
+                            .h(px(height))
+                            .object_fit(ObjectFit::Contain),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(ON_DARK_SOFT))
+                            .child("A picture of how it starts. Open it to see all of it."),
+                    )
+                    .into_any_element()
+            }
+            Showing::Ready(Viewable::Nothing) => div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(12.))
+                .text_color(rgb(ON_DARK_SOFT))
+                .child(file_badge(&view.file.name))
+                .child("There’s no preview of this kind of file. Open it to see it.")
+                .into_any_element(),
+        };
+
+        let overlay = div()
+            .id("file-view")
+            .absolute()
+            .top(px(TITLE_BAR_HEIGHT))
+            .left_0()
+            .right_0()
+            .bottom_0()
+            // Nothing behind it can be clicked or scrolled while it is open.
+            .occlude()
+            .track_focus(&self.preview_focus)
+            .on_key_down(cx.listener(Self::file_view_key))
+            .bg(rgba(0x0b1220f2))
+            .text_color(rgb(PAPER))
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(div().flex_1().min_h(px(0.)).child(body));
+        Some(
+            overlay
+                .with_animation(
+                    "file-view-in",
+                    Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()),
+                    |overlay, shown| overlay.opacity(shown),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Downloads a file into the Downloads folder off the UI thread,
+    /// saying so on its card, then shows it in Finder.
     fn save_file(&mut self, file: &FileInfo, cx: &mut Context<Self>) {
-        self.fetch_file(file, false, cx);
-    }
-
-    /// Downloads a file off the UI thread, saying so on its card, then
-    /// opens it, or shows it in Finder once saved to Downloads.
-    fn fetch_file(&mut self, file: &FileInfo, opening: bool, cx: &mut Context<Self>) {
         if self.fetching_files.contains_key(&file.id) {
             return;
         }
-        let doing = if opening { "Opening…" } else { "Saving…" };
-        self.fetching_files.insert(file.id.clone(), doing);
+        self.fetching_files.insert(file.id.clone(), "Saving…");
         cx.notify();
         let (api, workspace, file) = (self.api.clone(), self.workspace_id.clone(), file.clone());
         cx.spawn(async move |this, cx| {
             let id = file.id.clone();
-            let fetched = cx
+            let saved = cx
                 .background_executor()
-                .spawn(async move {
-                    if opening {
-                        files::copy_for_opening(&api, &workspace, &file)
-                    } else {
-                        files::save_to_downloads(&api, &workspace, &file)
-                    }
-                })
+                .spawn(async move { files::save_to_downloads(&api, &workspace, &file) })
                 .await;
             this.update(cx, |chat, cx| {
                 chat.fetching_files.remove(&id);
-                match fetched {
-                    Ok(path) if opening => cx.open_with_system(&path),
+                match saved {
                     Ok(path) => cx.reveal_path(&path),
                     Err(problem) => chat.problem = Some(problem),
                 }
@@ -4125,12 +4851,22 @@ impl Chat {
         };
         let previous = ix.checked_sub(1).and_then(|ix| messages.get(ix)).cloned();
         let previous = previous.as_ref();
-        for image in message.images.iter().chain(
-            message
-                .previews
-                .iter()
-                .filter_map(|preview| preview.image.as_ref()),
-        ) {
+        for image in message
+            .images
+            .iter()
+            .chain(
+                message
+                    .previews
+                    .iter()
+                    .filter_map(|preview| preview.image.as_ref()),
+            )
+            .chain(
+                message
+                    .files
+                    .iter()
+                    .filter_map(|file| file.preview.as_ref()),
+            )
+        {
             self.load_image(image, cx);
         }
         let sent = local(message.sent_at_ms);
@@ -4957,6 +5693,7 @@ impl Render for Chat {
             });
         }
         let preview = self.render_preview(window, cx);
+        let file_view = self.render_file_view(window, cx);
         // Only worth saying when something's wrong.
         let status = match (self.connected, self.me.is_some()) {
             (true, _) => None,
@@ -5086,6 +5823,7 @@ impl Render for Chat {
                 .with_priority(1)
             }))
             .children(preview)
+            .children(file_view)
     }
 }
 

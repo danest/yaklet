@@ -34,6 +34,9 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSDockTile", "NSImage", "NSResponder", "NSScreen", "NSView", "NSWindow", "NSWorkspace"] }
 objc2-foundation = { version = "0.3", features = ["NSArray", "NSBundle", "NSData", "NSError", "NSGeometry", "NSString"] }
 raw-window-handle = "0.6"
+# Drawing a shared PDF's pages, to read it in the app.
+objc2-core-foundation = { version = "0.3", features = ["CFCGTypes", "CFString", "CFURL"] }
+objc2-core-graphics = { version = "0.3", features = ["CGAffineTransform", "CGBitmapContext", "CGColorSpace", "CGContext", "CGImage", "CGPDFDocument", "CGPDFPage"] }
 # Notifications for direct messages and mentions.
 block2 = "0.6"
 objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "bitflags", "block2", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSound", "UNNotificationTrigger", "UNUserNotificationCenter"] }

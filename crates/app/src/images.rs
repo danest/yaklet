@@ -53,6 +53,11 @@ pub fn from_path(path: &Path) -> Result<Upload> {
     prepare(name, bytes)
 }
 
+/// Gets an image made in memory ready to send, such as a picture of a file.
+pub fn from_bytes(name: String, bytes: Vec<u8>) -> Result<Upload> {
+    prepare(name, bytes)
+}
+
 /// Gets a pasted image ready to send.
 pub fn from_clipboard(image: &gpui::Image) -> Result<Upload> {
     let name = format!("Pasted image.{}", image.format.extension());

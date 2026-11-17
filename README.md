@@ -6,9 +6,9 @@ that fits in Cloudflare's free plan.
 
 **Status: early.** You can sign in by email, create a workspace, invite people,
 and chat in public channels, private channels and direct messages from the
-desktop app, sharing images, GIFs and files such as PDFs as you go and
-editing or deleting what you sent, with Mac notifications for direct messages
-and @mentions. No chat in the browser yet.
+desktop app, sharing images, GIFs and files such as PDFs (read right in the
+app) as you go and editing or deleting what you sent, with Mac notifications
+for direct messages and @mentions. No chat in the browser yet.
 
 ## Layout
 
@@ -108,9 +108,21 @@ Anything that isn't a picture (a PDF, a Word or Excel file, a ZIP, an SVG)
 goes as it is, as a file: up to 10 a message, 100 MB each, which is as much
 as Cloudflare lets one request carry. Pictures are told from other files by
 their bytes, not their names. A file shows as a card with its name, kind and
-size. Click it to open it in whichever app the Mac picks for it, or click
-the arrow on it to save it to Downloads. Either way it's downloaded first and
-marked as downloaded, so macOS checks it as it would anything from the
+size, and most with a picture of it too: a PDF's or a document's first page,
+a spreadsheet's first sheet, a slide, a frame of a video. The sender's app
+makes that picture with macOS's Quick Look as the file is added (giving up
+after 5 seconds, as Quick Look never finishes with some files) and uploads it
+with the file, so everyone sees it without downloading anything. Plain and
+rich text get no picture: Quick Look draws them dark when the Mac is in Dark
+Mode.
+
+Click a file to read it in the app, over the channel: a PDF page by page
+(drawn by macOS as they come into view, a few kept at a time), text and CSV
+files as text (the first 100 KB), RTF as its words, and anything else as
+Quick Look's picture of how it starts. There, Save (⌘S) copies it to
+Downloads, Open (⌘O) opens it in whichever app the Mac picks, and Esc closes.
+The arrow on a card saves it without opening it. A file is downloaded once,
+and marked as downloaded, so macOS checks it as it would anything from the
 internet before it runs. The server only ever hands a file out as a
 download, never as a page.
 
