@@ -9,7 +9,8 @@
 use serde::Deserialize;
 use worker::*;
 use yaklet_protocol::{
-    FileInfo, IMAGE_TYPES, ImageInfo, MAX_FILE_BYTES, MAX_IMAGE_BYTES, MAX_PICTURE_BYTES, file_type,
+    FileInfo, IMAGE_TYPES, ImageInfo, MAX_FILE_BYTES, MAX_IMAGE_BYTES, MAX_PICTURE_BYTES,
+    PICTURE_TYPES, file_type,
 };
 
 use crate::http::{Failure, failure_response, random_hex};
@@ -124,6 +125,9 @@ async fn upload(
     let sent_type = req.headers().get("Content-Type")?.unwrap_or_default();
     let content_type = file_type(&sent_type);
     // Anything but a file has to be an image a browser can show.
+    if kind == Kind::Picture && !PICTURE_TYPES.contains(&content_type.as_str()) {
+        return refuse(415, "A picture can be a PNG or a JPEG.");
+    }
     if kind != Kind::File && !IMAGE_TYPES.contains(&content_type.as_str()) {
         return refuse(415, "Only PNG, JPEG, GIF and WebP images can be shared.");
     }
@@ -259,8 +263,12 @@ async fn upload(
     {
         Ok(recorded) => recorded,
         Err(error) => {
-            // Not recorded, so nothing would ever clean it up.
-            let _ = bucket.delete(&key).await;
+            // Not recorded, so nothing would ever clean it up. Except a
+            // picture, which may have been set before the answer was lost:
+            // better a few bytes left over than a picture with none.
+            if kind != Kind::Picture {
+                let _ = bucket.delete(&key).await;
+            }
             return Err(error);
         }
     };

@@ -17,11 +17,11 @@ use serde::Deserialize;
 use worker::*;
 use yaklet_protocol::api::{AddToChannel, CreateChannel, OpenDirect, UpdateProfile};
 use yaklet_protocol::{
-    Channel, ChannelKind, ClientMsg, FileInfo, IMAGE_TYPES, ImageInfo, LinkPreview, MAX_BIO_CHARS,
+    Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, LinkPreview, MAX_BIO_CHARS,
     MAX_BODY_CHARS, MAX_FILES_PER_MESSAGE, MAX_IMAGES_PER_MESSAGE, MAX_PICTURE_BYTES,
-    MAX_PICTURE_SIDE, MAX_REACTIONS, MAX_UNREAD_COUNTED, Message, Person, Reaction, ServerMsg,
-    Unread, channel_name, file_name, file_type, find_links, find_mentions, image_name, is_reaction,
-    link_url, tidy_bio,
+    MAX_PICTURE_SIDE, MAX_REACTIONS, MAX_UNREAD_COUNTED, Message, PICTURE_TYPES, Person, Reaction,
+    ServerMsg, Unread, channel_name, file_name, file_type, find_links, find_mentions, image_name,
+    is_reaction, link_url, tidy_bio,
 };
 
 use crate::http::*;
@@ -494,6 +494,12 @@ impl DurableObject for Workspace {
             None,
         )
         .expect("index messages by client id");
+        // To find whose picture an id is, as every fetch of one asks.
+        sql.exec(
+            "CREATE INDEX IF NOT EXISTS people_by_picture ON people (json_extract(picture, '$.id'))",
+            None,
+        )
+        .expect("index people by picture");
         let workspace = Self {
             state,
             sql,
@@ -2293,14 +2299,17 @@ impl Workspace {
 
     /// Tells everyone connected who `user_id` is now, profile and all.
     fn tell_about(&self, user_id: &str) -> Api<()> {
-        let Some(person) = self.person(user_id)? else {
-            return Ok(());
-        };
-        let frame = ServerMsg::Person(person).to_json();
+        if let Some(person) = self.person(user_id)? {
+            self.tell(&person);
+        }
+        Ok(())
+    }
+
+    fn tell(&self, person: &Person) {
+        let frame = ServerMsg::Person(person.clone()).to_json();
         for (socket, _) in self.live(self.state.get_websockets()) {
             let _ = socket.send_with_str(&frame);
         }
-        Ok(())
     }
 
     fn people(&self) -> Api<Vec<Person>> {
@@ -2348,7 +2357,7 @@ impl Workspace {
     /// before is deleted, bytes and all.
     async fn set_picture(&self, caller: &Identity, picture: Option<ImageInfo>) -> Api<Person> {
         if let Some(picture) = &picture {
-            let sensible = IMAGE_TYPES.contains(&picture.content_type.as_str())
+            let sensible = PICTURE_TYPES.contains(&picture.content_type.as_str())
                 && (1..=MAX_PICTURE_SIDE).contains(&picture.width)
                 && (1..=MAX_PICTURE_SIDE).contains(&picture.height)
                 && picture.size <= MAX_PICTURE_BYTES;
@@ -2368,20 +2377,25 @@ impl Workspace {
             "UPDATE people SET picture = ? WHERE user_id = ?",
             vec![stored.into(), caller.user_id.clone().into()],
         )?;
+        // From here the new picture is set, so nothing may fail the upload:
+        // the Worker would delete its bytes. At worst the old one's stay.
+        let person = Person {
+            picture,
+            ..before.clone()
+        };
         if let Some(old) = before.picture {
-            self.sql.exec(
+            let doomed = self.sql.exec(
                 "INSERT OR IGNORE INTO doomed_images (id) VALUES (?)",
                 vec![old.id.into()],
-            )?;
-            // The new picture is set either way: the Worker mustn't delete
-            // its bytes because the old one's are slow to go.
-            if let Err(Failure(_, error)) = self.clean_up_if_doomed().await {
+            );
+            if let Err(error) = doomed {
+                console_error!("dooming an old picture: {error}");
+            } else if let Err(Failure(_, error)) = self.clean_up_if_doomed().await {
                 console_error!("setting the alarm for an old picture: {error}");
             }
         }
-        self.tell_about(&caller.user_id)?;
-        self.person(&caller.user_id)?
-            .map_or_else(|| fail(404, "You aren't in this workspace."), Ok)
+        self.tell(&person);
+        Ok(person)
     }
 
     /// Someone's current picture: anyone in the workspace may see it.

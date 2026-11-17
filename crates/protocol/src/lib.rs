@@ -23,6 +23,9 @@ pub const MAX_BIO_CHARS: usize = 500;
 pub const MAX_PICTURE_BYTES: u64 = 5 * 1024 * 1024;
 /// Widest or tallest a picture of someone can be, in pixels.
 pub const MAX_PICTURE_SIDE: u32 = 2048;
+/// The types a picture of someone can be: stills, which every app decodes
+/// small and cheaply. The app sends one or the other.
+pub const PICTURE_TYPES: [&str; 2] = ["image/png", "image/jpeg"];
 
 /// Largest image the server accepts, in bytes.
 pub const MAX_IMAGE_BYTES: u64 = 25 * 1024 * 1024;
@@ -87,14 +90,22 @@ pub struct Person {
     pub picture: Option<ImageInfo>,
 }
 
-/// Tidies a bio as typed: Windows line breaks become plain ones, and
-/// spaces and blank lines at either end and at the ends of lines go.
-/// `None` if it's then longer than [`MAX_BIO_CHARS`].
+/// Tidies a bio as typed: control and invisible characters go, as a
+/// direction override would turn the text after it around (see
+/// [`visible`]), tabs become spaces, and spaces and blank lines at either
+/// end and at the ends of lines go. Line breaks stay. `None` if it's then
+/// longer than [`MAX_BIO_CHARS`].
 pub fn tidy_bio(typed: &str) -> Option<String> {
-    let lines: Vec<&str> = typed
-        .split('\n')
-        .map(|line| line.trim_end_matches('\r').trim_end())
+    let kept: String = typed
+        .chars()
+        .filter_map(|c| match c {
+            '\n' => Some('\n'),
+            '\t' => Some(' '),
+            c if c.is_control() || is_invisible(c) => None,
+            c => Some(c),
+        })
         .collect();
+    let lines: Vec<&str> = kept.split('\n').map(str::trim_end).collect();
     let bio = lines.join("\n").trim().to_string();
     (bio.chars().count() <= MAX_BIO_CHARS).then_some(bio)
 }
@@ -827,6 +838,10 @@ mod tests {
             Some("Sales lead.\nAsk me about prices.")
         );
         assert_eq!(tidy_bio("   ").as_deref(), Some(""));
+        assert_eq!(
+            tidy_bio("Hi\u{202E}olleh\tthere\u{200B}!").as_deref(),
+            Some("Hiolleh there!")
+        );
         assert!(tidy_bio(&"a".repeat(MAX_BIO_CHARS)).is_some());
         assert!(tidy_bio(&"é".repeat(MAX_BIO_CHARS + 1)).is_none());
         // A person from before profiles has neither.

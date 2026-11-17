@@ -19,7 +19,7 @@ use image::metadata::Orientation;
 use image::{
     AnimationDecoder, DynamicImage, Frame, ImageDecoder, ImageFormat, ImageReader, imageops,
 };
-use yaklet_protocol::MAX_IMAGE_BYTES;
+use yaklet_protocol::{MAX_IMAGE_BYTES, MAX_PICTURE_SIDE};
 
 /// An error message that is safe to show the person.
 pub type Result<T> = std::result::Result<T, String>;
@@ -364,6 +364,25 @@ pub fn decode(bytes: &[u8], content_type: &str, max: u32) -> Result<Arc<RenderIm
         }
     }
     Ok(Arc::new(RenderImage::new(frames)))
+}
+
+/// Decodes someone's picture to show it at most `max` pixels across. Only
+/// a PNG or a JPEG of at most [`MAX_PICTURE_SIDE`] each way, whatever it
+/// claims to be: anyone can upload one, and every app decodes it.
+pub fn decode_picture(bytes: &[u8], max: u32) -> Result<Arc<RenderImage>> {
+    let refused = || "Couldn’t show this picture.".to_string();
+    let (format, content_type) = match image::guess_format(bytes) {
+        Ok(ImageFormat::Png) => (ImageFormat::Png, "image/png"),
+        Ok(ImageFormat::Jpeg) => (ImageFormat::Jpeg, "image/jpeg"),
+        _ => return Err(refused()),
+    };
+    let (width, height) = ImageReader::with_format(Cursor::new(bytes), format)
+        .into_dimensions()
+        .map_err(|_| refused())?;
+    if !(1..=MAX_PICTURE_SIDE).contains(&width) || !(1..=MAX_PICTURE_SIDE).contains(&height) {
+        return Err(refused());
+    }
+    decode(bytes, content_type, max)
 }
 
 /// The most pixels a still image may have: 64 megapixels, more than any
@@ -749,6 +768,12 @@ mod tests {
         let picture = picture_from(&from_bytes("logo.png".into(), png(&logo)).unwrap()).unwrap();
         assert_eq!(picture.content_type, "image/png");
         assert_eq!((picture.width, picture.height), (80, 80));
+
+        // Shown only if it's a PNG or JPEG of a sensible size.
+        assert!(decode_picture(&picture.bytes, 80).is_ok());
+        assert!(decode_picture(b"GIF89a....", 80).is_err());
+        let huge = DynamicImage::ImageRgba8(ImageBuffer::new(MAX_PICTURE_SIDE + 1, 1));
+        assert!(decode_picture(&png(&huge), 80).is_err());
 
         assert!(
             picture_from(&Upload {

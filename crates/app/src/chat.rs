@@ -28,7 +28,7 @@ use yaklet_protocol::{
     Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, LinkPreview, MAX_BIO_CHARS,
     MAX_FILES_PER_MESSAGE, MAX_IMAGES_PER_MESSAGE, MAX_NAME_CHARS, MAX_UNREAD_COUNTED, Message,
     Person, Reaction, ServerMsg, Unread, channel_name, find_links, find_mentions, link_url,
-    tidy_bio,
+    tidy_bio, visible,
 };
 
 use crate::ToggleNetwork;
@@ -219,15 +219,12 @@ struct Profile {
     picture: Option<ImageInfo>,
 }
 
-/// Someone's picture, fetched and decoded twice: small for beside their
-/// name, where a big one would shimmer as it's shrunk, and large for their
-/// profile.
+/// Someone's picture, fetched and decoded small for beside their name,
+/// where a big one would shimmer as it's shrunk. It's decoded large only
+/// to show on its own (see `Chat::large_picture`).
 enum Picture {
     Loading,
-    Ready {
-        small: Arc<RenderImage>,
-        large: Arc<RenderImage>,
-    },
+    Ready(Arc<RenderImage>),
     Failed,
 }
 
@@ -468,6 +465,9 @@ pub struct Chat {
     /// which are let go of once out of view: these are small, and drawn
     /// all over.
     pictures: HashMap<String, Picture>,
+    /// The one picture decoded large, by id: that of the profile card
+    /// showing, or yours while you change it.
+    large_picture: Option<(String, Arc<RenderImage>)>,
     /// Whose profile is showing over the window.
     profile_card: Option<String>,
     profile_focus: FocusHandle,
@@ -735,6 +735,7 @@ impl Chat {
             bio_input,
             profiles: HashMap::new(),
             pictures: HashMap::new(),
+            large_picture: None,
             profile_card: None,
             profile_focus: cx.focus_handle(),
             picture_busy: false,
@@ -854,9 +855,8 @@ impl Chat {
                     .collect();
                 self.pictures.retain(|id, picture| {
                     let keep = pictures.contains(id) && !matches!(picture, Picture::Failed);
-                    if !keep && let Picture::Ready { small, large } = picture {
+                    if !keep && let Picture::Ready(small) = picture {
                         let _ = window.drop_image(small.clone());
-                        let _ = window.drop_image(large.clone());
                     }
                     keep
                 });
@@ -3228,6 +3228,9 @@ impl Chat {
     fn show(&mut self, pane: Pane, window: &mut Window, cx: &mut Context<Self>) {
         if pane == Pane::Profile && self.pane != Pane::Profile {
             self.fill_profile_form(window, cx);
+            if let Some(me) = self.me.clone() {
+                self.want_large(&me, window, cx);
+            }
         }
         if pane == Pane::NewChannel {
             window.focus(&self.channel_name_input.focus_handle(cx), cx);
@@ -3260,18 +3263,36 @@ impl Chat {
             .get(&user_id)
             .and_then(|profile| profile.picture.as_ref())
             .map(|picture| picture.id.clone());
-        if let Some(old) = old
-            && picture.as_ref().map(|picture| &picture.id) != Some(&old)
-            && let Some(Picture::Ready { small, large }) = self.pictures.remove(&old)
-        {
-            let _ = window.drop_image(small);
-            let _ = window.drop_image(large);
+        let changed = old.as_ref() != picture.as_ref().map(|picture| &picture.id);
+        if changed && let Some(old) = old {
+            if let Some(Picture::Ready(small)) = self.pictures.remove(&old) {
+                let _ = window.drop_image(small);
+            }
+            if self
+                .large_picture
+                .as_ref()
+                .is_some_and(|(id, _)| *id == old)
+                && let Some((_, large)) = self.large_picture.take()
+            {
+                let _ = window.drop_image(large);
+            }
         }
         if let Some(picture) = &picture {
             self.load_picture(picture, cx);
         }
+        if self.me.as_deref() == Some(user_id.as_str()) {
+            // Tells your windows apart, as main.rs names them.
+            window.set_window_title(&format!("yaklet · {name}"));
+        }
         self.people.insert(user_id.clone(), name);
-        self.profiles.insert(user_id, Profile { bio, picture });
+        self.profiles
+            .insert(user_id.clone(), Profile { bio, picture });
+        // Shown big right now: the card's, or yours as you change it.
+        let big = self.profile_card.as_ref() == Some(&user_id)
+            || (self.pane == Pane::Profile && self.me.as_ref() == Some(&user_id));
+        if changed && big {
+            self.want_large(&user_id, window, cx);
+        }
     }
 
     fn load_picture(&mut self, picture: &ImageInfo, cx: &mut Context<Self>) {
@@ -3285,23 +3306,69 @@ impl Chat {
             let id = picture.id.clone();
             let decoded = cx
                 .background_executor()
-                .spawn(async move {
-                    let bytes = cached_or(&picture.id, || {
-                        api.download_picture(&workspace, &picture.id)
-                    })?;
-                    let small =
-                        images::decode(&bytes, &picture.content_type, SMALL_PICTURE_PIXELS)?;
-                    let large =
-                        images::decode(&bytes, &picture.content_type, LARGE_PICTURE_PIXELS)?;
-                    Ok::<_, String>(Picture::Ready { small, large })
-                })
+                .spawn(
+                    async move { fetch_picture(&api, &workspace, &picture, SMALL_PICTURE_PIXELS) },
+                )
                 .await;
             this.update(cx, |chat, cx| {
                 // Replaced meanwhile, it's not wanted.
                 if let Some(slot) = chat.pictures.get_mut(&id) {
-                    *slot = decoded.unwrap_or(Picture::Failed);
+                    *slot = decoded.map_or(Picture::Failed, Picture::Ready);
                     cx.notify();
                 }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Decodes `user_id`'s picture large, to show it on its own: only one
+    /// at a time, as only one is ever shown that big.
+    fn want_large(&mut self, user_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(picture) = self
+            .profiles
+            .get(user_id)
+            .and_then(|profile| profile.picture.clone())
+        else {
+            return;
+        };
+        if self
+            .large_picture
+            .as_ref()
+            .is_some_and(|(id, _)| *id == picture.id)
+        {
+            return;
+        }
+        let (api, workspace) = (self.api.clone(), self.workspace_id.clone());
+        cx.spawn_in(window, async move |this, cx| {
+            let id = picture.id.clone();
+            let decoded = cx
+                .background_executor()
+                .spawn(
+                    async move { fetch_picture(&api, &workspace, &picture, LARGE_PICTURE_PIXELS) },
+                )
+                .await;
+            this.update_in(cx, |chat, window, cx| {
+                let Ok(decoded) = decoded else {
+                    return;
+                };
+                // Still someone's, and still shown big.
+                let wanted = [
+                    chat.profile_card.clone(),
+                    chat.me.clone().filter(|_| chat.pane == Pane::Profile),
+                ]
+                .into_iter()
+                .flatten()
+                .filter_map(|user| chat.profiles.get(&user)?.picture.as_ref())
+                .any(|picture| picture.id == id);
+                if !wanted {
+                    let _ = window.drop_image(decoded);
+                    return;
+                }
+                if let Some((_, old)) = chat.large_picture.replace((id, decoded)) {
+                    let _ = window.drop_image(old);
+                }
+                cx.notify();
             })
             .ok();
         })
@@ -3315,13 +3382,17 @@ impl Chat {
             .profiles
             .get(user_id)
             .and_then(|profile| profile.picture.as_ref())
-            .and_then(|picture| match self.pictures.get(&picture.id) {
-                Some(Picture::Ready { small, large }) => Some(if size <= SMALL_PICTURE_UP_TO {
-                    small.clone()
-                } else {
-                    large.clone()
-                }),
-                _ => None,
+            .and_then(|picture| {
+                let large = self
+                    .large_picture
+                    .as_ref()
+                    .filter(|(id, _)| size > SMALL_PICTURE_UP_TO && *id == picture.id);
+                match (large, self.pictures.get(&picture.id)) {
+                    (Some((_, large)), _) => Some(large.clone()),
+                    // Small until the large one's ready.
+                    (None, Some(Picture::Ready(small))) => Some(small.clone()),
+                    _ => None,
+                }
             });
         match decoded {
             Some(picture) => img(ImageSource::Render(picture))
@@ -3338,6 +3409,7 @@ impl Chat {
     /// Shows someone's profile over the window.
     fn show_profile(&mut self, user_id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.people_open = false;
+        self.want_large(&user_id, window, cx);
         self.profile_card = Some(user_id);
         window.focus(&self.profile_focus, cx);
         cx.notify();
@@ -3373,7 +3445,8 @@ impl Chat {
             return;
         }
         let me = self.me.clone().unwrap_or_default();
-        let name = self.name_input.read(cx).text().trim().to_string();
+        // Tidied as the server will, so an unchanged name stays unchanged.
+        let name = visible(self.name_input.read(cx).text()).trim().to_string();
         let problem = if name.is_empty() {
             Some("Enter your name.".to_string())
         } else if name.chars().count() > MAX_NAME_CHARS {
@@ -3402,19 +3475,18 @@ impl Chat {
             window,
             cx,
             move |api, workspace| {
+                // What changed comes back to every window as the server
+                // tells everyone, in the order it happened, so the answers
+                // here aren't used: a slow one could undo something newer.
                 if let Some(name) = &rename {
                     api.rename(name)?;
                 }
-                new_bio
-                    .map(|bio| api.update_profile(&workspace, &bio))
-                    .transpose()
-            },
-            |chat, person, window, cx| {
-                if let Some(person) = person {
-                    chat.know(person, window, cx);
+                if let Some(bio) = &new_bio {
+                    api.update_profile(&workspace, bio)?;
                 }
-                chat.back_to_messages(window, cx);
+                Ok(())
             },
+            |chat, (), window, cx| chat.back_to_messages(window, cx),
         );
     }
 
@@ -3446,25 +3518,19 @@ impl Chat {
         self.problem = None;
         cx.notify();
         let (api, workspace) = (self.api.clone(), self.workspace_id.clone());
-        let generation = images::cache_generation();
         cx.spawn_in(window, async move |this, cx| {
+            // It shows when the server tells everyone, as with any change.
             let sent = cx
                 .background_executor()
                 .spawn(async move {
                     let upload = images::picture_from_path(&path)?;
-                    let person = api.upload_picture(&workspace, &upload)?;
-                    // Shown from these bytes, rather than fetched back.
-                    if let Some(picture) = &person.picture {
-                        images::keep(&picture.id, &upload.bytes, generation);
-                    }
-                    Ok::<_, String>(person)
+                    api.upload_picture(&workspace, &upload)
                 })
                 .await;
-            this.update_in(cx, |chat, window, cx| {
+            this.update(cx, |chat, cx| {
                 chat.picture_busy = false;
-                match sent {
-                    Ok(person) => chat.know(person, window, cx),
-                    Err(problem) => chat.problem = Some(problem),
+                if let Err(problem) = sent {
+                    chat.problem = Some(problem);
                 }
                 cx.notify();
             })
@@ -3478,8 +3544,8 @@ impl Chat {
         self.run(
             window,
             cx,
-            |api, workspace| api.remove_picture(&workspace),
-            |chat, person, window, cx| chat.know(person, window, cx),
+            |api, workspace| api.remove_picture(&workspace).map(drop),
+            |_, (), _, _| {},
         );
     }
 
@@ -6481,19 +6547,26 @@ fn fetch_decoded(
     Ok(decoded)
 }
 
-/// The bytes of image `id` from the disk, or else fetched with `download`
-/// and kept there. Ids are never reused, so what's kept never goes stale.
-fn cached_or(
-    id: &str,
-    download: impl FnOnce() -> Result<Vec<u8>, String>,
-) -> Result<Vec<u8>, String> {
+/// Someone's picture decoded `max` pixels across: from the disk if it's
+/// there and decodes, or else fetched, and kept once it decodes. Ids are
+/// never reused, so what's kept never goes stale.
+fn fetch_picture(
+    api: &Api,
+    workspace: &str,
+    picture: &ImageInfo,
+    max: u32,
+) -> Result<Arc<RenderImage>, String> {
     let generation = images::cache_generation();
-    if let Some(bytes) = images::cached(id) {
-        return Ok(bytes);
+    if let Some(bytes) = images::cached(&picture.id) {
+        match images::decode_picture(&bytes, max) {
+            Ok(decoded) => return Ok(decoded),
+            Err(_) => images::forget(&picture.id),
+        }
     }
-    let bytes = download()?;
-    images::keep(id, &bytes, generation);
-    Ok(bytes)
+    let bytes = api.download_picture(workspace, &picture.id)?;
+    let decoded = images::decode_picture(&bytes, max)?;
+    images::keep(&picture.id, &bytes, generation);
+    Ok(decoded)
 }
 
 /// The size to show an image at, in points: within `max_width` ×
