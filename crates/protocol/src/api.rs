@@ -50,13 +50,15 @@
 //!
 //! Your profile in a workspace is your bio, set with [`UpdateProfile`], and
 //! your picture, uploaded to `/pictures` like an image but with only
-//! `width` and `height` in the query, at most [`MAX_PICTURE_BYTES`]. It
+//! `width` and `height` in the query: a PNG or JPEG, at most
+//! [`MAX_PICTURE_BYTES`] and [`MAX_PICTURE_SIDE`] pixels each way. It
 //! replaces the one before, which is deleted. Anyone in the workspace can
 //! fetch it.
 //!
 //! [`Channel`]: crate::Channel
 //! [`Person`]: crate::Person
 //! [`MAX_PICTURE_BYTES`]: crate::MAX_PICTURE_BYTES
+//! [`MAX_PICTURE_SIDE`]: crate::MAX_PICTURE_SIDE
 //! [`ImageInfo`]: crate::ImageInfo
 //! [`IMAGE_TYPES`]: crate::IMAGE_TYPES
 //! [`MAX_IMAGE_BYTES`]: crate::MAX_IMAGE_BYTES
@@ -219,8 +221,8 @@ pub struct OpenDirect {
 /// connected hears of it as a `ServerMsg::Person`.
 ///
 /// Your picture is changed apart from this: `POST
-/// /workspaces/{id}/pictures?width=…&height=…` with the image's bytes (PNG,
-/// JPEG, GIF or WebP, up to `MAX_PICTURE_BYTES`) makes it your picture, and
+/// /workspaces/{id}/pictures?width=…&height=…` with the image's bytes (one
+/// of `PICTURE_TYPES`, up to `MAX_PICTURE_BYTES`) makes it your picture, and
 /// `DELETE /workspaces/{id}/pictures` takes it away. Each answers with your
 /// [`Person`](crate::Person) as it is now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
