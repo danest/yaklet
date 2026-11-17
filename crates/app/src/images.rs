@@ -90,13 +90,19 @@ enum Kind {
     Photo,
 }
 
-/// What an image is, from its first bytes rather than its name.
 /// Whether bytes starting like `head` are an image yaklet can share,
 /// perhaps after converting it: a few dozen bytes are enough to tell.
 pub fn is_image(head: &[u8]) -> bool {
     kind(head).is_some()
 }
 
+/// Whether bytes starting like `head` are laid out as a TIFF, as camera raw
+/// photos and many scans are too.
+pub fn is_tiff(head: &[u8]) -> bool {
+    image::guess_format(head).ok() == Some(ImageFormat::Tiff)
+}
+
+/// What an image is, from its first bytes rather than its name.
 fn kind(bytes: &[u8]) -> Option<Kind> {
     // HEIC and AVIF are both in an ISO media file: "ftyp" and a brand.
     if bytes.get(4..8) == Some(b"ftyp".as_slice()) {
@@ -609,12 +615,13 @@ pub fn save_new(
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(_) => return None,
         };
+        // Marked before anything's in it, so it's never there unmarked.
+        quarantine(&candidate);
         // A full disk, say: don't leave half a file, or try 999 more.
         if write(&mut file).is_err() {
             let _ = std::fs::remove_file(&candidate);
             return None;
         }
-        quarantine(&candidate);
         return Some(candidate);
     }
     None

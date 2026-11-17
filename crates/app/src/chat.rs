@@ -10,7 +10,6 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use chrono::{DateTime, Datelike, Local, TimeZone};
@@ -26,9 +25,9 @@ use gpui::{
 };
 use yaklet_protocol::api::{Invite, Member, Role, Workspace};
 use yaklet_protocol::{
-    Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, LinkPreview, MAX_FILE_BYTES,
-    MAX_FILES_PER_MESSAGE, MAX_IMAGES_PER_MESSAGE, MAX_UNREAD_COUNTED, Message, Reaction,
-    ServerMsg, channel_name, find_links, find_mentions, link_url,
+    Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, LinkPreview, MAX_FILES_PER_MESSAGE,
+    MAX_IMAGES_PER_MESSAGE, MAX_UNREAD_COUNTED, Message, Reaction, ServerMsg, channel_name,
+    find_links, find_mentions, link_url,
 };
 
 use crate::ToggleNetwork;
@@ -157,12 +156,16 @@ struct Attachment {
     name: String,
     /// A file other than an image, sent as it is and shown as a card.
     file: bool,
+    /// Whether it's known yet whether it's an image or a file: not until
+    /// it's been read.
+    sorted: bool,
     /// Small, for the tray above the box. `None` until it has been read,
     /// and for a file.
     thumbnail: Option<Arc<RenderImage>>,
-    /// Bytes to send, and how many have gone. Zero until it has been read.
+    /// Bytes to send. Zero until it has been read.
     size: u64,
-    sent: Arc<AtomicU64>,
+    /// How many have gone, and a way to stop.
+    progress: api::Progress,
     /// Set once the server has it.
     uploaded: Option<Uploaded>,
 }
@@ -793,9 +796,14 @@ impl Chat {
                 channel_id,
                 message_id,
                 unread,
-            }) => {
+            }) => 'read: {
                 let sent = self.read_sent.entry(channel_id.clone()).or_default();
-                *sent = (*sent).max(message_id);
+                // Behind what this window has marked read, whose own read is
+                // on its way: what it says is unread is out of date.
+                if *sent > message_id {
+                    break 'read;
+                }
+                *sent = message_id;
                 let had = match unread {
                     Some(unread) => self.unread.insert(
                         channel_id.clone(),
@@ -1328,7 +1336,9 @@ impl Chat {
 
     /// Adds images and other files to the message being written in the
     /// open channel, and starts uploading them right away so sending is
-    /// quick. Pictures are told from other files by their bytes.
+    /// quick. Which each is gets found out as it's read, off the UI thread:
+    /// reading a file can take a while, as when it's in iCloud and not
+    /// downloaded yet.
     fn attach(&mut self, sources: Vec<Source>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(channel_id) = self.selected.clone() else {
             return;
@@ -1336,108 +1346,76 @@ impl Chat {
         if self.pane != Pane::Messages || sources.is_empty() {
             return;
         }
-        let attached = self.attachments.get(&channel_id);
-        let count =
-            |file: bool| attached.map_or(0, |a| a.iter().filter(|a| a.file == file).count());
-        let mut room_for_images = MAX_IMAGES_PER_MESSAGE.saturating_sub(count(false));
-        let mut room_for_files = MAX_FILES_PER_MESSAGE.saturating_sub(count(true));
-        self.problem = None;
-        for source in sources {
-            let file = match &source {
-                Source::Path(path) => !files::is_image(path),
-                Source::Pasted(_) => false,
-            };
-            let room = if file {
-                &mut room_for_files
-            } else {
-                &mut room_for_images
-            };
-            if *room == 0 {
-                self.problem = Some(if file {
-                    format!("A message can have up to {MAX_FILES_PER_MESSAGE} files.")
-                } else {
-                    format!("A message can have up to {MAX_IMAGES_PER_MESSAGE} images.")
-                });
-                continue;
-            }
-            *room -= 1;
+        let attached = self.attachments.get(&channel_id).map_or(0, Vec::len);
+        let room = (MAX_IMAGES_PER_MESSAGE + MAX_FILES_PER_MESSAGE).saturating_sub(attached);
+        self.problem = (sources.len() > room).then(|| {
+            format!(
+                "A message can have up to {MAX_IMAGES_PER_MESSAGE} images and {MAX_FILES_PER_MESSAGE} files."
+            )
+        });
+        for source in sources.into_iter().take(room) {
             let key = self.next_attachment;
             self.next_attachment += 1;
-            let name = match &source {
-                Source::Path(path) => path
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-                Source::Pasted(_) => "Pasted image".to_string(),
+            let (name, sorted) = match &source {
+                Source::Path(path) => (
+                    path.file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    false,
+                ),
+                Source::Pasted(_) => ("Pasted image".to_string(), true),
             };
-            let sent = Arc::new(AtomicU64::new(0));
+            let progress = api::Progress::default();
             self.attachments
                 .entry(channel_id.clone())
                 .or_default()
                 .push(Attachment {
                     key,
                     name,
-                    file,
+                    file: false,
+                    sorted,
                     thumbnail: None,
                     size: 0,
-                    sent: sent.clone(),
+                    progress: progress.clone(),
                     uploaded: None,
                 });
-            match source {
-                Source::Path(path) if file => {
-                    self.upload_file(key, channel_id.clone(), path, sent, window, cx)
-                }
-                source => self.upload(key, channel_id.clone(), source, sent, window, cx),
-            }
+            self.upload(key, channel_id.clone(), source, progress, window, cx);
         }
         self.tick(cx);
         window.focus(&self.composer.focus_handle(cx), cx);
         cx.notify();
     }
 
+    /// Reads what was added, off the UI thread, then uploads it as an image
+    /// (converted and shrunk as needed) or as a file, as it is.
     fn upload(
         &mut self,
         key: usize,
         channel_id: String,
         source: Source,
-        sent: Arc<AtomicU64>,
+        progress: api::Progress,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let (api, workspace) = (self.api.clone(), self.workspace_id.clone());
         cx.spawn_in(window, async move |this, cx| {
-            // Reading, converting and shrinking happen off the UI thread.
             let prepared = cx
                 .background_executor()
-                .spawn(async move {
-                    let upload = match &source {
-                        Source::Path(path) => images::from_path(path),
-                        Source::Pasted(image) => images::from_clipboard(image),
-                    }?;
-                    let thumbnail =
-                        images::decode(&upload.bytes, upload.content_type, TRAY_IMAGE_PIXELS).ok();
-                    Ok::<_, String>((upload, thumbnail))
-                })
+                .spawn(async move { prepare(source) })
                 .await;
-            let upload = match prepared {
-                Ok((upload, thumbnail)) => {
-                    let wanted = this.update(cx, |chat, cx| {
-                        let Some(attachment) = chat.attachment_mut(key) else {
-                            return false;
-                        };
-                        attachment.name = upload.name.clone();
-                        attachment.size = upload.bytes.len() as u64;
-                        attachment.thumbnail = thumbnail;
-                        cx.notify();
-                        true
-                    });
-                    // Removed while it was being read.
-                    if !matches!(wanted, Ok(true)) {
-                        return;
-                    }
-                    upload
-                }
-                Err(problem) => {
+            // Now it's known which it is, and how big.
+            let fits = match &prepared {
+                Ok(prepared) => this
+                    .update(cx, |chat, cx| chat.sorted(key, prepared, cx))
+                    .ok()
+                    .flatten(),
+                Err(problem) => Some(Err(problem.clone())),
+            };
+            let prepared = match (fits, prepared) {
+                (Some(Ok(())), Ok(prepared)) => prepared,
+                // Removed while it was being read.
+                (None, _) => return,
+                (Some(Err(problem)), _) | (_, Err(problem)) => {
                     this.update_in(cx, |chat, window, cx| {
                         chat.finish_upload(key, Err(problem), window, cx)
                     })
@@ -1449,12 +1427,32 @@ impl Chat {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let image = api
-                        .upload_image(&workspace, &channel_id, &upload, sent)
-                        .map_err(|problem| format!("Couldn’t send {}. {problem}", upload.name))?;
-                    // So the message shows at once, without fetching it back.
-                    images::keep(&image.id, &upload.bytes, generation);
-                    Ok(Uploaded::Image(image))
+                    match prepared {
+                        Prepared::Image { upload, .. } => {
+                            let image = api
+                                .upload_image(&workspace, &channel_id, &upload, progress)
+                                .map_err(|problem| {
+                                    format!("Couldn’t send {}. {problem}", upload.name)
+                                })?;
+                            // So the message shows at once, without fetching
+                            // it back.
+                            images::keep(&image.id, &upload.bytes, generation);
+                            Ok(Uploaded::Image(image))
+                        }
+                        Prepared::File(file) => {
+                            let content_type = files::content_type(&file.name);
+                            api.upload_file(
+                                &workspace,
+                                &channel_id,
+                                &file.path,
+                                &file.name,
+                                content_type,
+                                progress,
+                            )
+                            .map(Uploaded::File)
+                            .map_err(|problem| format!("Couldn’t send {}. {problem}", file.name))
+                        }
+                    }
                 })
                 .await;
             this.update_in(cx, |chat, window, cx| {
@@ -1465,56 +1463,44 @@ impl Chat {
         .detach();
     }
 
-    /// Uploads a file other than an image as it is, straight from the
-    /// disk.
-    fn upload_file(
+    /// Notes what an added image or file turned out to be once read, if
+    /// it's still there. Refuses it if the message has as many of that
+    /// kind as it can.
+    fn sorted(
         &mut self,
         key: usize,
-        channel_id: String,
-        path: PathBuf,
-        sent: Arc<AtomicU64>,
-        window: &mut Window,
+        prepared: &Prepared,
         cx: &mut Context<Self>,
-    ) {
-        let (api, workspace) = (self.api.clone(), self.workspace_id.clone());
-        let name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "file".to_string());
-        let size = std::fs::metadata(&path).map(|metadata| (metadata.is_dir(), metadata.len()));
-        let checked = match size {
-            Ok((true, _)) => Err(format!("{name} is a folder. Zip it to send it.")),
-            Ok((false, 0)) => Err(format!("{name} is empty.")),
-            Ok((false, size)) if size > MAX_FILE_BYTES => Err(format!(
-                "{name} is too big to send: files can be up to {}.",
-                human_size(MAX_FILE_BYTES)
-            )),
-            Ok((false, size)) => Ok(size),
-            Err(_) => Err(format!("Couldn’t open {name}.")),
-        };
-        let size = match checked {
-            Ok(size) => size,
-            Err(problem) => return self.finish_upload(key, Err(problem), window, cx),
-        };
-        if let Some(attachment) = self.attachment_mut(key) {
-            attachment.size = size;
+    ) -> Option<Result<(), String>> {
+        let (channel_id, _) = self.find_attachment(key)?;
+        let attachment = self.attachment_mut(key)?;
+        match prepared {
+            Prepared::Image { upload, thumbnail } => {
+                attachment.name = upload.name.clone();
+                attachment.size = upload.bytes.len() as u64;
+                attachment.thumbnail = thumbnail.clone();
+            }
+            Prepared::File(file) => {
+                attachment.file = true;
+                attachment.name = file.name.clone();
+                attachment.size = file.size;
+            }
         }
-        cx.spawn_in(window, async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let content_type = files::content_type(&name);
-                    api.upload_file(&workspace, &channel_id, &path, &name, content_type, sent)
-                        .map(Uploaded::File)
-                        .map_err(|problem| format!("Couldn’t send {name}. {problem}"))
-                })
-                .await;
-            this.update_in(cx, |chat, window, cx| {
-                chat.finish_upload(key, result, window, cx)
-            })
-            .ok();
+        attachment.sorted = true;
+        let file = attachment.file;
+        cx.notify();
+        let alike = self.attachments.get(&channel_id).map_or(0, |all| {
+            all.iter().filter(|a| a.sorted && a.file == file).count()
+        });
+        Some(match (file, alike) {
+            (true, count) if count > MAX_FILES_PER_MESSAGE => Err(format!(
+                "A message can have up to {MAX_FILES_PER_MESSAGE} files."
+            )),
+            (false, count) if count > MAX_IMAGES_PER_MESSAGE => Err(format!(
+                "A message can have up to {MAX_IMAGES_PER_MESSAGE} images."
+            )),
+            _ => Ok(()),
         })
-        .detach();
     }
 
     fn finish_upload(
@@ -1559,6 +1545,8 @@ impl Chat {
         };
         if let Some(attachments) = self.attachments.get_mut(&channel_id) {
             let removed = attachments.remove(index);
+            // A big file shouldn't go on uploading for nothing.
+            removed.progress.cancel();
             if let Some(thumbnail) = removed.thumbnail {
                 let _ = window.drop_image(thumbnail);
             }
@@ -2022,11 +2010,14 @@ impl Chat {
         let (Some(message_id), Some(channel_id)) = (self.editing, self.selected.clone()) else {
             return;
         };
-        let Some((before, has_images)) = self
+        let Some((before, has_attachments)) = self
             .messages
             .get(&channel_id)
             .and_then(|messages| messages.iter().find(|message| message.id == message_id))
-            .map(|message| (message.body.clone(), !message.images.is_empty()))
+            .map(|message| {
+                let attached = !message.images.is_empty() || !message.files.is_empty();
+                (message.body.clone(), attached)
+            })
         else {
             return self.stop_editing(window, cx);
         };
@@ -2034,7 +2025,7 @@ impl Chat {
         if body == before {
             return self.stop_editing(window, cx);
         }
-        if body.is_empty() && !has_images {
+        if body.is_empty() && !has_attachments {
             self.stop_editing(window, cx);
             return self.confirm_delete(message_id, window, cx);
         }
@@ -2062,7 +2053,7 @@ impl Chat {
         let answer = window.prompt(
             PromptLevel::Warning,
             "Delete this message?",
-            Some("It’s deleted for everyone, with its images. This can’t be undone."),
+            Some("It’s deleted for everyone, with its images and files. This can’t be undone."),
             &[PromptButton::ok("Delete"), PromptButton::cancel("Cancel")],
             cx,
         );
@@ -3663,9 +3654,7 @@ impl Chat {
         let progress = match (&attachment.uploaded, attachment.size) {
             (Some(_), _) => None,
             (None, 0) => Some(0.),
-            (None, size) => {
-                Some((attachment.sent.load(Ordering::Relaxed) as f32 / size as f32).min(1.))
-            }
+            (None, size) => Some((attachment.progress.sent() as f32 / size as f32).min(1.)),
         };
         div()
             .id(("attachment", key))
@@ -5147,17 +5136,46 @@ fn without_lines(text: &str, block: &str) -> Option<String> {
     None
 }
 
+/// An image or file added to the box, read and ready to upload.
+enum Prepared {
+    Image {
+        upload: images::Upload,
+        thumbnail: Option<Arc<RenderImage>>,
+    },
+    File(files::Checked),
+}
+
+/// Reads what was added: a picture is converted and shrunk as needed, and
+/// anything else, or a picture too big or odd to show, goes as it is.
+fn prepare(source: Source) -> Result<Prepared, String> {
+    let image = |upload: images::Upload| {
+        let thumbnail = images::decode(&upload.bytes, upload.content_type, TRAY_IMAGE_PIXELS).ok();
+        Prepared::Image { upload, thumbnail }
+    };
+    match source {
+        Source::Pasted(pasted) => images::from_clipboard(&pasted).map(image),
+        Source::Path(path) => match files::is_image(&path).then(|| images::from_path(&path)) {
+            Some(Ok(upload)) => Ok(image(upload)),
+            _ => files::check(&path).map(Prepared::File),
+        },
+    }
+}
+
 /// What a notification says of a message: its text, shortened, or what it
 /// shared.
 fn notice_text(message: &Message) -> String {
     let body = message.body.trim();
     if body.is_empty() {
+        let images = match message.images.len() {
+            1 => "an image".to_string(),
+            count => format!("{count} images"),
+        };
         return match (message.images.len(), message.files.as_slice()) {
             (0, [file]) => format!("Shared {}", file.name),
             (0, files) => format!("Shared {} files", files.len()),
-            (1, []) => "Shared an image".to_string(),
-            (count, []) => format!("Shared {count} images"),
-            (images, files) => format!("Shared {images} images and {} files", files.len()),
+            (_, []) => format!("Shared {images}"),
+            (_, [_]) => format!("Shared {images} and a file"),
+            (_, files) => format!("Shared {images} and {} files", files.len()),
         };
     }
     let mut text: String = body.chars().take(NOTICE_CHARS).collect();

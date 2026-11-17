@@ -64,6 +64,14 @@ struct NewFile {
     file: FileInfo,
 }
 
+/// An upload the Worker is about to store, for its workspace to allow
+/// first: the channel it's for and its size in bytes.
+#[derive(Serialize, Deserialize)]
+struct UploadCheck {
+    channel_id: String,
+    size: u64,
+}
+
 /// Whether this server runs under `wrangler dev` with `DEV_TOOLS=true`, as
 /// `script/dev` starts it. Turns on signing in without a code and logging
 /// every socket message.

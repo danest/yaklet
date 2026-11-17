@@ -5,18 +5,59 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use yaklet_protocol::{FileInfo, file_name};
+use yaklet_protocol::{FileInfo, MAX_FILE_BYTES, file_name};
 
 use crate::api::{self, Api};
 use crate::images;
 
 /// Whether the file at `path` is a picture to show in the message rather
 /// than a file to download: by what it starts with, not by its name.
+/// Camera raw photos (DNG, NEF, CR2, ARW…) and many scans start like a TIFF
+/// but are kept as they are, so only a .tif or .tiff counts.
 pub fn is_image(path: &Path) -> bool {
     let mut head = Vec::new();
-    std::fs::File::open(path)
-        .and_then(|file| file.take(64).read_to_end(&mut head))
-        .is_ok_and(|_| images::is_image(&head))
+    let read = std::fs::File::open(path).and_then(|file| file.take(64).read_to_end(&mut head));
+    if read.is_err() || !images::is_image(&head) {
+        return false;
+    }
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned());
+    !images::is_tiff(&head)
+        || matches!(
+            extension(&name.unwrap_or_default()).as_str(),
+            "tif" | "tiff"
+        )
+}
+
+/// A file found fit to send as it is.
+pub struct Checked {
+    pub path: PathBuf,
+    pub name: String,
+    pub size: u64,
+}
+
+/// Whether the file at `path` can be sent: not a folder, not empty, and no
+/// bigger than [`MAX_FILE_BYTES`].
+pub fn check(path: &Path) -> std::result::Result<Checked, String> {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_dir() => Err(format!("{name} is a folder. Zip it to send it.")),
+        Ok(metadata) if metadata.len() == 0 => Err(format!("{name} is empty.")),
+        Ok(metadata) if metadata.len() > MAX_FILE_BYTES => Err(format!(
+            "{name} is too big to send: files can be up to {}.",
+            images::human_size(MAX_FILE_BYTES)
+        )),
+        Ok(metadata) => Ok(Checked {
+            path: path.to_path_buf(),
+            name,
+            size: metadata.len(),
+        }),
+        Err(_) => Err(format!("Couldn’t open {name}.")),
+    }
 }
 
 /// The lowercase extension of `name`, if it has one.
@@ -144,7 +185,11 @@ pub fn copy_for_opening(api: &Api, workspace: &str, file: &FileInfo) -> api::Res
     let partial = folder.join(".partial");
     let downloaded = std::fs::File::create(&partial)
         .map_err(|_| "Couldn’t make room to open it.".to_string())
-        .and_then(|mut out| api.download_file(workspace, &file.id, &mut out))
+        .and_then(|mut out| {
+            // Marked before it has its name, so it's never there unmarked.
+            images::quarantine(&partial);
+            api.download_file(workspace, &file.id, &mut out)
+        })
         .and_then(|_| {
             std::fs::rename(&partial, &path).map_err(|_| "Couldn’t open it.".to_string())
         });
@@ -152,7 +197,6 @@ pub fn copy_for_opening(api: &Api, workspace: &str, file: &FileInfo) -> api::Res
         let _ = std::fs::remove_file(&partial);
         return Err(problem);
     }
-    images::quarantine(&path);
     Ok(path)
 }
 
@@ -198,6 +242,14 @@ mod tests {
         std::fs::write(&pdf, b"%PDF-1.7\n").unwrap();
         assert!(is_image(&png));
         assert!(!is_image(&pdf));
+        // A camera raw starts like a TIFF, but goes as it is.
+        let tiff = b"II*\0\x08\0\0\0";
+        let scan = folder.join("scan.tif");
+        std::fs::write(&scan, tiff).unwrap();
+        let raw = folder.join("IMG_1042.NEF");
+        std::fs::write(&raw, tiff).unwrap();
+        assert!(is_image(&scan));
+        assert!(!is_image(&raw));
         assert!(!is_image(&folder.join("missing")));
         let _ = std::fs::remove_dir_all(&folder);
     }

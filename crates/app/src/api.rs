@@ -3,7 +3,7 @@
 use std::io::{Cursor, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -33,6 +33,25 @@ pub const UNREACHABLE: &str = "Can’t reach the yaklet server. Check your conne
 /// The error when the server says the session is over (401): the only one
 /// that means signing in again.
 pub const SIGNED_OUT: &str = "You’ve been signed out. Sign in again.";
+
+/// How far an upload has got, and a way to stop it.
+#[derive(Clone, Default)]
+pub struct Progress {
+    sent: Arc<AtomicU64>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Progress {
+    /// Bytes handed to the connection so far.
+    pub fn sent(&self) -> u64 {
+        self.sent.load(Ordering::Relaxed)
+    }
+
+    /// Stops the upload at the next chunk, failing it.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
 
 #[derive(Clone)]
 pub struct Api {
@@ -177,7 +196,7 @@ impl Api {
         workspace: &str,
         channel_id: &str,
         upload: &Upload,
-        sent: Arc<AtomicU64>,
+        progress: Progress,
     ) -> Result<ImageInfo> {
         let path = format!("/workspaces/{workspace}/images");
         let started = Instant::now();
@@ -193,7 +212,7 @@ impl Api {
             .set("Content-Length", &upload.bytes.len().to_string());
         let result = request.send(Counting {
             inner: Cursor::new(&upload.bytes),
-            sent,
+            progress,
         });
         let note = json!({
             "image": upload.name,
@@ -245,7 +264,7 @@ impl Api {
         file: &Path,
         name: &str,
         content_type: &str,
-        sent: Arc<AtomicU64>,
+        progress: Progress,
     ) -> Result<FileInfo> {
         let opened = std::fs::File::open(file).map_err(|_| format!("Couldn’t open {name}."))?;
         let size = opened
@@ -263,7 +282,7 @@ impl Api {
         // Exactly the length announced, even if the file grows meanwhile.
         let result = request.send(Counting {
             inner: opened.take(size),
-            sent,
+            progress,
         });
         let note = json!({ "file": name, "type": content_type, "size": human_size(size) });
         json(self.finish("POST", &path, started, Some(&note), result)?)
@@ -353,16 +372,20 @@ impl Api {
     }
 }
 
-/// An upload's body, counting what has been handed to the connection.
+/// An upload's body, counting what has been handed to the connection, and
+/// failing once it's been cancelled.
 struct Counting<R> {
     inner: R,
-    sent: Arc<AtomicU64>,
+    progress: Progress,
 }
 
 impl<R: Read> Read for Counting<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.progress.cancelled.load(Ordering::Relaxed) {
+            return Err(std::io::Error::other("cancelled"));
+        }
         let read = self.inner.read(buf)?;
-        self.sent.fetch_add(read as u64, Ordering::Relaxed);
+        self.progress.sent.fetch_add(read as u64, Ordering::Relaxed);
         Ok(read)
     }
 }

@@ -24,8 +24,9 @@ use yaklet_protocol::{
 };
 
 use crate::http::*;
+use crate::images::Kind;
 use crate::previews::previews_for;
-use crate::{DevSeed, Identity, NewFile, NewImage, dev_tools};
+use crate::{DevSeed, Identity, NewFile, NewImage, UploadCheck, dev_tools};
 
 /// Past any message id, for asking for the most recent page: JavaScript's
 /// largest exact integer, as SQL values cross into JavaScript.
@@ -40,9 +41,12 @@ const MAX_IMAGE_SIDE: u32 = 20_000;
 /// Images added to the box but never sent are deleted after a day, bytes
 /// and all.
 const UNSENT_KEPT_MS: i64 = 24 * 60 * 60 * 1000;
-/// Images one person can add without sending in that day. Removing an image
-/// from the box doesn't tell the server, so this is generous.
+/// Images and files one person can add without sending in that day.
+/// Removing one from the box doesn't tell the server, so this is generous.
 const MAX_UNSENT_IMAGES: i64 = 200;
+/// And how many bytes of them: files can be 100 MB, so this is what keeps
+/// one person from filling the bucket.
+const MAX_UNSENT_BYTES: i64 = 1024 * 1024 * 1024;
 /// How soon the alarm tries again when deleting bytes from R2 failed.
 const RETRY_MS: i64 = 5 * 60 * 1000;
 /// How soon the alarm deletes the bytes of a deleted message's images.
@@ -189,17 +193,13 @@ const MIGRATIONS: [(&str, &str, &str); 4] = [
     ),
 ];
 
-/// The two kinds of row in the images table.
-const IMAGE: &str = "image";
-const FILE: &str = "file";
-
 const IMAGE_COLUMNS: &str =
     "id, kind, name, content_type, size, width, height, channel_id, uploader_id, message_id";
 
 #[derive(Deserialize)]
 struct ImageRow {
     id: String,
-    /// [`IMAGE`] or [`FILE`].
+    /// What [`Kind::as_str`] says.
     kind: String,
     name: String,
     content_type: String,
@@ -209,6 +209,12 @@ struct ImageRow {
     channel_id: String,
     uploader_id: String,
     message_id: Option<i64>,
+}
+
+impl ImageRow {
+    fn is(&self, kind: Kind) -> bool {
+        self.kind == kind.as_str()
+    }
 }
 
 impl From<ImageRow> for ImageInfo {
@@ -354,6 +360,13 @@ struct MaybeCount {
 #[derive(Deserialize)]
 struct IdRow {
     id: String,
+}
+
+/// How many images and files someone has waiting unsent, and their bytes.
+#[derive(Deserialize)]
+struct UnsentRow {
+    n: i64,
+    bytes: i64,
 }
 
 #[derive(Deserialize)]
@@ -667,6 +680,12 @@ impl Workspace {
                 json(&file)
             }
             (Method::Get, ["files", id]) => json(&self.file_for(&caller, id)?),
+            // The Worker, before it stores an upload's bytes.
+            (Method::Post, ["uploads", "check"]) => {
+                let check: UploadCheck = body(&mut req).await?;
+                self.check_upload(&caller, check)?;
+                no_content()
+            }
             _ => fail(404, "not found"),
         }
     }
@@ -955,8 +974,8 @@ impl Workspace {
             }
         }
         let body: String = body.trim().chars().take(MAX_BODY_CHARS).collect();
-        let images = self.unsent(IMAGE, &channel.id, user_id, image_ids)?;
-        let files = self.unsent(FILE, &channel.id, user_id, file_ids)?;
+        let images = self.unsent(Kind::Image, &channel.id, user_id, image_ids)?;
+        let files = self.unsent(Kind::File, &channel.id, user_id, file_ids)?;
         if body.is_empty() && images.is_empty() && files.is_empty() {
             return Ok(None);
         }
@@ -1173,7 +1192,7 @@ impl Workspace {
             let Some(message_id) = row.message_id else {
                 continue;
             };
-            if row.kind == FILE {
+            if row.is(Kind::File) {
                 files.entry(message_id).or_default().push(row.into());
             } else {
                 images.entry(message_id).or_default().push(row.into());
@@ -1809,7 +1828,7 @@ impl Workspace {
     /// its channel.
     fn add_image(&self, caller: &Identity, new: NewImage) -> Api<ImageInfo> {
         let channel = self.visible_channel(&new.channel_id, &caller.user_id)?;
-        self.check_unsent(caller)?;
+        self.check_unsent(caller, new.image.size)?;
         let mut image = new.image;
         image.name = image_name(&image.name);
         let sensible = 1..=MAX_IMAGE_SIDE;
@@ -1822,7 +1841,7 @@ impl Workspace {
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             vec![
                 image.id.clone().into(),
-                IMAGE.into(),
+                Kind::Image.as_str().into(),
                 channel.id.into(),
                 caller.user_id.clone().into(),
                 image.name.clone().into(),
@@ -1839,7 +1858,7 @@ impl Workspace {
     /// Records any other file the Worker stored for `caller`, likewise.
     fn add_file(&self, caller: &Identity, new: NewFile) -> Api<FileInfo> {
         let channel = self.visible_channel(&new.channel_id, &caller.user_id)?;
-        self.check_unsent(caller)?;
+        self.check_unsent(caller, new.file.size)?;
         let mut file = new.file;
         file.name = file_name(&file.name);
         file.content_type = file_type(&file.content_type);
@@ -1849,7 +1868,7 @@ impl Workspace {
              VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?)",
             vec![
                 file.id.clone().into(),
-                FILE.into(),
+                Kind::File.as_str().into(),
                 channel.id.into(),
                 caller.user_id.clone().into(),
                 file.name.clone().into(),
@@ -1861,22 +1880,31 @@ impl Workspace {
         Ok(file)
     }
 
-    /// Refuses another upload from someone who's added a great many images
-    /// and files lately without sending them.
-    fn check_unsent(&self, caller: &Identity) -> Api<()> {
-        let unsent = self
+    /// Whether `caller` may upload `size` bytes to a channel: asked by the
+    /// Worker before it stores anything.
+    fn check_upload(&self, caller: &Identity, check: UploadCheck) -> Api<()> {
+        self.visible_channel(&check.channel_id, &caller.user_id)?;
+        self.check_unsent(caller, check.size)
+    }
+
+    /// Refuses another upload of `size` bytes from someone who's added a
+    /// great many images and files lately without sending them, or a great
+    /// deal of them.
+    fn check_unsent(&self, caller: &Identity, size: u64) -> Api<()> {
+        let unsent: UnsentRow = self
             .sql
             .exec(
-                "SELECT COUNT(*) AS n FROM images
+                "SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS bytes FROM images
                  WHERE uploader_id = ? AND message_id IS NULL AND uploaded_at_ms > ?",
                 vec![
                     caller.user_id.clone().into(),
                     (now_ms() - UNSENT_KEPT_MS).into(),
                 ],
             )?
-            .one::<Count>()?
-            .n;
-        if unsent >= MAX_UNSENT_IMAGES {
+            .one()?;
+        if unsent.n >= MAX_UNSENT_IMAGES
+            || unsent.bytes.saturating_add(size as i64) > MAX_UNSENT_BYTES
+        {
             return fail(
                 429,
                 "You’ve added a lot of images and files without sending them. Try again tomorrow.",
@@ -1890,7 +1918,7 @@ impl Workspace {
     /// an image that does not exist, so nobody learns which ids are real.
     fn image_for(&self, caller: &Identity, id: &str) -> Api<ImageInfo> {
         match self.shared_row(caller, id)? {
-            Some(row) if row.kind == IMAGE => Ok(row.into()),
+            Some(row) if row.is(Kind::Image) => Ok(row.into()),
             Some(_) => fail(404, "No such image."),
             None => self.preview_image_for(caller, id),
         }
@@ -1899,7 +1927,7 @@ impl Workspace {
     /// Any other file, on the same terms as an image.
     fn file_for(&self, caller: &Identity, id: &str) -> Api<FileInfo> {
         match self.shared_row(caller, id)? {
-            Some(row) if row.kind == FILE => Ok(row.into()),
+            Some(row) if row.is(Kind::File) => Ok(row.into()),
             _ => fail(404, "No such file."),
         }
     }
@@ -1957,19 +1985,18 @@ impl Workspace {
         }
     }
 
-    /// The images, or other files (`kind`), that `user_id` uploaded to
-    /// `channel_id` and hasn't sent yet, in the order asked for.
+    /// The images, or other files, that `user_id` uploaded to `channel_id`
+    /// and hasn't sent yet, in the order asked for.
     fn unsent(
         &self,
-        kind: &str,
+        kind: Kind,
         channel_id: &str,
         user_id: &str,
         ids: &[String],
     ) -> Api<Vec<ImageRow>> {
-        let (most, things, a_thing, thing) = if kind == FILE {
-            (MAX_FILES_PER_MESSAGE, "files", "A file", "file")
-        } else {
-            (MAX_IMAGES_PER_MESSAGE, "images", "An image", "image")
+        let (most, things, a_thing, thing) = match kind {
+            Kind::File => (MAX_FILES_PER_MESSAGE, "files", "A file", "file"),
+            Kind::Image => (MAX_IMAGES_PER_MESSAGE, "images", "An image", "image"),
         };
         if ids.len() > most {
             return fail(400, &format!("A message can have up to {most} {things}."));
@@ -1989,7 +2016,7 @@ impl Workspace {
                     ),
                     vec![
                         id.as_str().into(),
-                        kind.into(),
+                        kind.as_str().into(),
                         channel_id.into(),
                         user_id.into(),
                     ],

@@ -12,11 +12,12 @@ use yaklet_protocol::{
 };
 
 use crate::http::{Failure, failure_response, random_hex};
-use crate::{Body, Identity, NewFile, NewImage, authorize, call_workspace};
+use crate::{Body, Identity, NewFile, NewImage, UploadCheck, authorize, call_workspace};
 
-/// What a route shares: images, shown in messages, or any other file,
-/// which is only ever downloaded.
-#[derive(Clone, Copy, PartialEq)]
+/// What's shared: images, shown in messages, or any other file, which is
+/// only ever downloaded. The workspace keeps both in its images table, told
+/// apart by [`Kind::as_str`].
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind {
     Image,
     File,
@@ -24,10 +25,18 @@ pub enum Kind {
 
 impl Kind {
     /// Its routes, in the API and in the workspace's object.
-    fn route(self) -> &'static str {
+    pub fn route(self) -> &'static str {
         match self {
             Kind::Image => "images",
             Kind::File => "files",
+        }
+    }
+
+    /// How the images table's `kind` column says it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Image => "image",
+            Kind::File => "file",
         }
     }
 }
@@ -120,6 +129,28 @@ async fn upload(
             Err(_) => return refuse(400, "An upload needs channel_id and name."),
         },
     };
+    // Asked before a byte is stored: whether they can post in that channel,
+    // and haven't too much waiting unsent already.
+    let channel_id = match &record {
+        Record::Image(upload) => &upload.channel_id,
+        Record::File(upload) => &upload.channel_id,
+    };
+    let check = serde_json::to_string(&UploadCheck {
+        channel_id: channel_id.clone(),
+        size,
+    })?;
+    let allowed = call_workspace(
+        env,
+        workspace,
+        caller,
+        Method::Post,
+        "uploads/check",
+        Body::Json(check),
+    )
+    .await?;
+    if allowed.status_code() != 204 {
+        return Ok(allowed);
+    }
     let Some(body) = req.inner().body() else {
         return refuse(400, empty);
     };
