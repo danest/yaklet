@@ -328,12 +328,26 @@ struct MentionRow {
     user_id: String,
 }
 
-/// How many unread messages a channel has, and the newest one's id, which
-/// is null when there are none.
+/// How many unread messages a channel has, the newest one's id (null when
+/// there are none), and how many mention the reader.
 #[derive(Deserialize)]
 struct UnreadRow {
     n: i64,
     newest: Option<i64>,
+    mentions: i64,
+}
+
+/// A channel's newest message, and how far someone has read it.
+#[derive(Deserialize)]
+struct ReadPosition {
+    newest: Option<i64>,
+    read: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct ReadRow {
+    channel_id: String,
+    message_id: i64,
 }
 
 #[durable_object]
@@ -451,12 +465,22 @@ impl DurableObject for Workspace {
                 emoji,
                 on,
             }) => self.react(&sender.user_id, &channel_id, message_id, &emoji, on),
+            // The app marks channels read in the background, so a failure
+            // isn't the person's to see: the next read covers this one.
             Ok(ClientMsg::Read {
                 channel_id,
                 message_id,
-            }) => self
-                .visible_channel(&channel_id, &sender.user_id)
-                .and_then(|channel| self.mark_read(&sender.user_id, &channel.id, message_id)),
+            }) => {
+                let read = self
+                    .visible_channel(&channel_id, &sender.user_id)
+                    .and_then(|channel| self.mark_read(&sender.user_id, &channel.id, message_id));
+                if let Err(Failure(status, error)) = read
+                    && status >= 500
+                {
+                    console_error!("marking a channel read: {error}");
+                }
+                Ok(())
+            }
             Err(_) => Ok(()),
         };
         match result {
@@ -650,7 +674,16 @@ impl Workspace {
         if !self.is_person(&body.user_id)? {
             return fail(404, "That person isn’t in this workspace.");
         }
-        self.add_member(&channel.id, &body.user_id)?;
+        if !channel.visible_to(&body.user_id) {
+            self.add_member(&channel.id, &body.user_id)?;
+            // Someone added to a channel starts with what was said before
+            // them read, as someone joining the workspace does.
+            let newest = self.count(
+                "SELECT COALESCE(MAX(id), 0) AS n FROM messages WHERE channel_id = ?",
+                vec![channel.id.clone().into()],
+            )?;
+            self.save_read(&body.user_id, &channel.id, newest)?;
+        }
 
         let channel = self.channel(&channel.id)?;
         self.send_to_channel(&channel, &ServerMsg::Channel(channel.clone()).to_json());
@@ -784,7 +817,7 @@ impl Workspace {
     /// that does not exist and one the user is not in.
     fn visible_channel(&self, id: &str, user_id: &str) -> Api<Channel> {
         let channel = self.channel(id)?;
-        if channel.kind == ChannelKind::Public || channel.member_ids.iter().any(|m| m == user_id) {
+        if channel.visible_to(user_id) {
             Ok(channel)
         } else {
             fail(404, "No such channel.")
@@ -895,10 +928,12 @@ impl Workspace {
             )?;
         }
         self.send_message(&channel, &message);
-        // Writing in a channel means you've read it. The message has gone
-        // out, so failing here mustn't tell the app it didn't.
-        if let Err(Failure(_, error)) = self.mark_read(user_id, &channel.id, message.id) {
-            console_error!("marking a channel read: {error}");
+        // Writing in a channel means you've read it, and it's the newest
+        // message, so nothing's left unread. It has gone out, so failing
+        // here mustn't tell the app it didn't.
+        match self.save_read(user_id, &channel.id, message.id) {
+            Ok(()) => self.tell_read(user_id, &channel.id, message.id, None),
+            Err(Failure(_, error)) => console_error!("marking a channel read: {error}"),
         }
         Ok(Some((channel, message)))
     }
@@ -1112,13 +1147,13 @@ impl Workspace {
             .iter()
             .map(|person| (person.user_id.as_str(), person.name.as_str()))
             .collect();
-        let can_see = |user_id: &str| {
-            channel.kind == ChannelKind::Public || channel.member_ids.iter().any(|m| m == user_id)
-        };
         let mut mentioned: Vec<String> = Vec::new();
         for (_, ids) in find_mentions(body, &named) {
             for id in ids {
-                if id != author_id && can_see(id) && !mentioned.iter().any(|known| known == id) {
+                if id != author_id
+                    && channel.visible_to(id)
+                    && !mentioned.iter().any(|known| known == id)
+                {
                     mentioned.push(id.to_string());
                 }
             }
@@ -1129,107 +1164,143 @@ impl Workspace {
     // --- Reading ---
 
     /// Notes that `user_id` has read `channel_id` up to `message_id`, and
-    /// tells their sockets, so their other devices stop showing it unread.
-    /// Never moves backwards, nor past the channel's newest message.
+    /// tells their sockets, so their other devices catch up. Never moves
+    /// backwards, nor past the channel's newest message.
     fn mark_read(&self, user_id: &str, channel_id: &str, message_id: i64) -> Api<()> {
-        let newest = self
+        let position: ReadPosition = self
             .sql
             .exec(
-                "SELECT MAX(id) AS n FROM messages WHERE channel_id = ?",
-                vec![channel_id.into()],
+                "SELECT (SELECT MAX(id) FROM messages WHERE channel_id = ?) AS newest,
+                     COALESCE(
+                         (SELECT message_id FROM reads WHERE user_id = ? AND channel_id = ?),
+                         (SELECT read_since FROM people WHERE user_id = ?)
+                     ) AS read",
+                vec![
+                    channel_id.into(),
+                    user_id.into(),
+                    channel_id.into(),
+                    user_id.into(),
+                ],
             )?
-            .to_array::<MaybeCount>()?
-            .pop()
-            .and_then(|row| row.n)
-            .unwrap_or(0);
-        let message_id = message_id.min(newest);
-        if message_id <= self.read_up_to(user_id, channel_id)? {
+            .one()?;
+        let message_id = message_id.min(position.newest.unwrap_or(0));
+        if message_id <= position.read.unwrap_or(0) {
             return Ok(());
         }
+        self.save_read(user_id, channel_id, message_id)?;
+        let unread = self.unread_after(user_id, channel_id, message_id)?;
+        self.tell_read(user_id, channel_id, message_id, unread);
+        Ok(())
+    }
+
+    /// Records how far `user_id` has read `channel_id`, unless they'd
+    /// already read further.
+    fn save_read(&self, user_id: &str, channel_id: &str, message_id: i64) -> Api<()> {
         self.sql.exec(
             "INSERT INTO reads (user_id, channel_id, message_id) VALUES (?, ?, ?)
              ON CONFLICT (user_id, channel_id)
                  DO UPDATE SET message_id = MAX(message_id, excluded.message_id)",
             vec![user_id.into(), channel_id.into(), message_id.into()],
         )?;
+        Ok(())
+    }
+
+    /// Tells every socket of `user_id` how far they've read `channel_id`,
+    /// and what's still unread after that.
+    fn tell_read(&self, user_id: &str, channel_id: &str, message_id: i64, unread: Option<Unread>) {
         let frame = ServerMsg::Read {
             channel_id: channel_id.to_string(),
             message_id,
+            unread,
         }
         .to_json();
         for (socket, _) in self.live(self.state.get_websockets_with_tag(user_id)) {
             let _ = socket.send_with_str(&frame);
         }
-        Ok(())
     }
 
-    /// The last message `user_id` has read in `channel_id`.
-    fn read_up_to(&self, user_id: &str, channel_id: &str) -> Api<i64> {
-        let read = self
+    /// What `user_id` hasn't read of `channel_id` after message `read`:
+    /// other people's messages and those that mention them, each counted
+    /// up to [`MAX_UNREAD_COUNTED`]. One statement, as the hello asks this
+    /// of every channel.
+    fn unread_after(&self, user_id: &str, channel_id: &str, read: i64) -> Api<Option<Unread>> {
+        let limit = i64::from(MAX_UNREAD_COUNTED);
+        let row: UnreadRow = self
             .sql
             .exec(
-                "SELECT COALESCE(
-                     (SELECT message_id FROM reads WHERE user_id = ? AND channel_id = ?),
-                     (SELECT read_since FROM people WHERE user_id = ?)
-                 ) AS n",
-                vec![user_id.into(), channel_id.into(), user_id.into()],
+                "SELECT
+                     (SELECT COUNT(*) FROM (
+                         SELECT 1 FROM messages
+                         WHERE channel_id = ? AND id > ? AND author_id != ? LIMIT ?
+                     )) AS n,
+                     (SELECT MAX(id) FROM messages
+                         WHERE channel_id = ? AND id > ? AND author_id != ?) AS newest,
+                     (SELECT COUNT(*) FROM (
+                         SELECT 1 FROM mentions
+                         WHERE user_id = ? AND channel_id = ? AND message_id > ? LIMIT ?
+                     )) AS mentions",
+                vec![
+                    channel_id.into(),
+                    read.into(),
+                    user_id.into(),
+                    limit.into(),
+                    channel_id.into(),
+                    read.into(),
+                    user_id.into(),
+                    user_id.into(),
+                    channel_id.into(),
+                    read.into(),
+                    limit.into(),
+                ],
             )?
-            .to_array::<MaybeCount>()?
-            .pop()
-            .and_then(|row| row.n);
-        Ok(read.unwrap_or(0))
+            .one()?;
+        Ok(row.newest.map(|newest| Unread {
+            channel_id: channel_id.to_string(),
+            messages: row.n as u32,
+            mentions: row.mentions as u32,
+            newest,
+        }))
     }
 
     /// What `user_id` hasn't read of `channels`, for their hello. Someone
     /// connecting for the first time since unread counts came in starts
     /// with everything read.
     fn unread(&self, user_id: &str, channels: &[Channel]) -> Api<Vec<Unread>> {
-        self.sql.exec(
-            "UPDATE people SET read_since = (SELECT COALESCE(MAX(id), 0) FROM messages)
-             WHERE user_id = ? AND read_since IS NULL",
-            vec![user_id.into()],
-        )?;
-        let limit = i64::from(MAX_UNREAD_COUNTED);
+        let since = self
+            .sql
+            .exec(
+                "SELECT read_since AS n FROM people WHERE user_id = ?",
+                vec![user_id.into()],
+            )?
+            .to_array::<MaybeCount>()?
+            .pop()
+            .and_then(|row| row.n);
+        let since = match since {
+            Some(since) => since,
+            None => {
+                let newest =
+                    self.count("SELECT COALESCE(MAX(id), 0) AS n FROM messages", vec![])?;
+                self.sql.exec(
+                    "UPDATE people SET read_since = ? WHERE user_id = ?",
+                    vec![newest.into(), user_id.into()],
+                )?;
+                newest
+            }
+        };
+        let reads: HashMap<String, i64> = self
+            .sql
+            .exec(
+                "SELECT channel_id, message_id FROM reads WHERE user_id = ?",
+                vec![user_id.into()],
+            )?
+            .to_array::<ReadRow>()?
+            .into_iter()
+            .map(|row| (row.channel_id, row.message_id))
+            .collect();
         let mut unread = Vec::new();
         for channel in channels {
-            let read = self.read_up_to(user_id, &channel.id)?;
-            let row: UnreadRow = self
-                .sql
-                .exec(
-                    "SELECT COUNT(*) AS n, MAX(id) AS newest FROM (
-                         SELECT id FROM messages
-                         WHERE channel_id = ? AND id > ? AND author_id != ?
-                         ORDER BY id DESC LIMIT ?
-                     )",
-                    vec![
-                        channel.id.clone().into(),
-                        read.into(),
-                        user_id.into(),
-                        limit.into(),
-                    ],
-                )?
-                .one()?;
-            let Some(newest) = row.newest else {
-                continue;
-            };
-            let mentions = self.count(
-                "SELECT COUNT(*) AS n FROM (
-                     SELECT 1 FROM mentions
-                     WHERE user_id = ? AND channel_id = ? AND message_id > ? LIMIT ?
-                 )",
-                vec![
-                    user_id.into(),
-                    channel.id.clone().into(),
-                    read.into(),
-                    limit.into(),
-                ],
-            )?;
-            unread.push(Unread {
-                channel_id: channel.id.clone(),
-                messages: row.n as u32,
-                mentions: mentions as u32,
-                newest,
-            });
+            let read = reads.get(&channel.id).copied().unwrap_or(since);
+            unread.extend(self.unread_after(user_id, &channel.id, read)?);
         }
         Ok(unread)
     }

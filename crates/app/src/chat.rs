@@ -608,6 +608,13 @@ impl Chat {
                 self.read_sent.clear();
                 self.update_badge();
                 notify::ask_permission();
+                if let Some(me) = &self.me {
+                    notify::tidy(
+                        me,
+                        &self.workspace_id,
+                        self.unread.keys().cloned().collect(),
+                    );
+                }
 
                 let keep = self.selected.clone().filter(|id| visible.contains(id));
                 let general = self
@@ -721,22 +728,31 @@ impl Chat {
                     self.mark_read();
                 }
             }
+            // Read here or elsewhere: the server says what's still unread,
+            // which is exact, as later messages come after this.
             NetEvent::Server(ServerMsg::Read {
                 channel_id,
                 message_id,
+                unread,
             }) => {
                 let sent = self.read_sent.entry(channel_id.clone()).or_default();
                 *sent = (*sent).max(message_id);
-                if self
-                    .unread
-                    .get(&channel_id)
-                    .is_some_and(|unseen| unseen.newest <= message_id)
+                let had = match unread {
+                    Some(unread) => self.unread.insert(
+                        channel_id.clone(),
+                        Unseen {
+                            messages: unread.messages,
+                            mentions: unread.mentions,
+                            newest: unread.newest,
+                        },
+                    ),
+                    None => self.unread.remove(&channel_id),
+                };
+                self.update_badge();
+                if had.is_some()
+                    && let Some(thread) = self.thread(&channel_id)
                 {
-                    self.unread.remove(&channel_id);
-                    self.update_badge();
-                }
-                if let Some(thread) = self.thread(&channel_id) {
-                    notify::forget(&thread);
+                    notify::forget(&thread, message_id);
                 }
             }
             NetEvent::Server(ServerMsg::Previews {
@@ -877,15 +893,16 @@ impl Chat {
             .and_then(|messages| messages.last())
             .map(|message| message.id);
         let unseen = self.unread.remove(&channel_id).map(|unseen| unseen.newest);
-        if unseen.is_some() {
-            self.update_badge();
-        }
-        if let Some(thread) = self.thread(&channel_id) {
-            notify::forget(&thread);
-        }
         let Some(newest) = loaded.max(unseen) else {
             return;
         };
+        // Only something unread can have notifications to take away.
+        if unseen.is_some() {
+            self.update_badge();
+            if let Some(thread) = self.thread(&channel_id) {
+                notify::forget(&thread, newest);
+            }
+        }
         if self
             .read_sent
             .get(&channel_id)
@@ -1604,9 +1621,7 @@ impl Chat {
             .people
             .iter()
             .filter(|(id, _)| Some(id.as_str()) != self.me.as_deref())
-            .filter(|(id, _)| {
-                channel.kind == ChannelKind::Public || channel.member_ids.contains(*id)
-            })
+            .filter(|(id, _)| channel.visible_to(id))
             .map(|(id, name)| (id.as_str(), name.as_str()))
             .collect();
         mention::suggestions(typed, &people)
@@ -4510,7 +4525,6 @@ fn without_lines(text: &str, block: &str) -> Option<String> {
     None
 }
 
-/// "a", "a and b", "a, b and c".
 /// What a notification says of a message: its text, shortened, or what it
 /// shared.
 fn notice_text(message: &Message) -> String {
@@ -4528,6 +4542,7 @@ fn notice_text(message: &Message) -> String {
     text
 }
 
+/// "a", "a and b", "a, b and c".
 fn and_list(items: &[String]) -> String {
     match items {
         [] => String::new(),

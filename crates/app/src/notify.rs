@@ -6,7 +6,7 @@
 //! (`cargo run`) gets the Dock count and nothing else. `script/app` runs a
 //! development build as an app, notifications and all.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -34,13 +34,21 @@ impl Thread {
         format!("{}/{}/{}", self.user_id, self.workspace_id, self.channel_id)
     }
 
-    fn from_key(key: &str) -> Option<Thread> {
-        let mut parts = key.splitn(4, '/');
-        Some(Thread {
+    /// A notification's name: its conversation's key, then its message.
+    fn notification_id(&self, message_id: i64) -> String {
+        format!("{}/{message_id}", self.key())
+    }
+
+    /// The conversation and message a notification is about, from its
+    /// name.
+    fn from_notification_id(id: &str) -> Option<(Thread, i64)> {
+        let mut parts = id.splitn(4, '/');
+        let thread = Thread {
             user_id: parts.next()?.to_string(),
             workspace_id: parts.next()?.to_string(),
             channel_id: parts.next()?.to_string(),
-        })
+        };
+        Some((thread, parts.next()?.parse().ok()?))
     }
 }
 
@@ -55,10 +63,6 @@ fn clicks() -> &'static (
     )> = OnceLock::new();
     CLICKS.get_or_init(async_channel::unbounded)
 }
-
-/// The notifications shown for each conversation that are still in the
-/// Notification Center, to take away once it's read.
-static SHOWN: Mutex<Option<HashMap<String, Vec<String>>>> = Mutex::new(None);
 
 /// Gets ready to show notifications, if this is an app bundle, and
 /// returns the conversations of those clicked. Call once, at startup.
@@ -80,35 +84,45 @@ pub fn ask_permission() {
 }
 
 pub fn show(notice: Notice) {
-    let thread = notice.to.key();
-    let id = format!("{thread}/{}", notice.message_id);
     #[cfg(target_os = "macos")]
-    if !macos::show(&id, &thread, &notice.title, &notice.body) {
-        return;
-    }
-    let mut shown = SHOWN
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    shown
-        .get_or_insert_with(HashMap::new)
-        .entry(thread)
-        .or_default()
-        .push(id);
+    macos::show(
+        &notice.to.notification_id(notice.message_id),
+        &notice.to.key(),
+        &notice.title,
+        &notice.body,
+    );
+    #[cfg(not(target_os = "macos"))]
+    let _ = notice;
 }
 
-/// Takes away a conversation's notifications once it's been read.
-pub fn forget(thread: &Thread) {
-    let ids = SHOWN
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .as_mut()
-        .and_then(|shown| shown.remove(&thread.key()));
+/// Takes away a conversation's notifications about messages up to
+/// `message_id`, now they've been read. Asks the Notification Center which
+/// it has, so those from before the app last started go too.
+pub fn forget(thread: &Thread, message_id: i64) {
+    let thread = thread.clone();
+    remove_where(move |shown, shown_message| *shown == thread && shown_message <= message_id);
+}
+
+/// Takes away `user_id`'s notifications in `workspace_id` about channels
+/// with nothing unread any more, read elsewhere while the app was closed.
+pub fn tidy(user_id: &str, workspace_id: &str, unread: HashSet<String>) {
+    let (user_id, workspace_id) = (user_id.to_string(), workspace_id.to_string());
+    remove_where(move |shown, _| {
+        shown.user_id == user_id
+            && shown.workspace_id == workspace_id
+            && !unread.contains(&shown.channel_id)
+    });
+}
+
+/// Takes away the notifications in the Notification Center for which
+/// `gone` says yes, given each one's conversation and message.
+fn remove_where(gone: impl Fn(&Thread, i64) -> bool + 'static) {
     #[cfg(target_os = "macos")]
-    if let Some(ids) = ids {
-        macos::remove(&ids);
-    }
+    macos::remove_where(move |id| {
+        Thread::from_notification_id(id).is_some_and(|(thread, message)| gone(&thread, message))
+    });
     #[cfg(not(target_os = "macos"))]
-    let _ = ids;
+    let _ = gone;
 }
 
 /// One window's share of the count on the Dock icon. The icon shows the
@@ -171,6 +185,7 @@ pub fn badge_label(count: u32) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 mod macos {
+    use std::ptr::NonNull;
     use std::sync::OnceLock;
 
     use block2::RcBlock;
@@ -231,7 +246,7 @@ mod macos {
                 done: &block2::DynBlock<dyn Fn()>,
             ) {
                 let id = response.notification().request().identifier().to_string();
-                if let Some(thread) = Thread::from_key(&id) {
+                if let Some((thread, _)) = Thread::from_notification_id(&id) {
                     let _ = clicks().0.try_send(thread);
                 }
                 done.call(());
@@ -261,10 +276,9 @@ mod macos {
         );
     }
 
-    /// Posts a notification, returning whether it could.
-    pub fn show(id: &str, thread: &str, title: &str, body: &str) -> bool {
+    pub fn show(id: &str, thread: &str, title: &str, body: &str) {
         let Some(center) = center() else {
-            return false;
+            return;
         };
         let content = UNMutableNotificationContent::new();
         content.setTitle(&NSString::from_str(title));
@@ -277,15 +291,29 @@ mod macos {
             None,
         );
         center.addNotificationRequest_withCompletionHandler(&request, None);
-        true
     }
 
-    pub fn remove(ids: &[String]) {
+    /// Removes the delivered notifications whose names `gone` picks. The
+    /// center answers on a queue of its own, which `gone` runs on.
+    pub fn remove_where(gone: impl Fn(&str) -> bool + 'static) {
         let Some(center) = center() else {
             return;
         };
-        let ids: Vec<Retained<NSString>> = ids.iter().map(|id| NSString::from_str(id)).collect();
-        center.removeDeliveredNotificationsWithIdentifiers(&NSArray::from_retained_slice(&ids));
+        let done = RcBlock::new(move |delivered: NonNull<NSArray<UNNotification>>| {
+            // SAFETY: the center passes an array that lives through the call.
+            let delivered = unsafe { delivered.as_ref() };
+            let ids: Vec<Retained<NSString>> = (0..delivered.count())
+                .map(|ix| delivered.objectAtIndex(ix).request().identifier())
+                .filter(|id| gone(&id.to_string()))
+                .collect();
+            if !ids.is_empty() {
+                UNUserNotificationCenter::currentNotificationCenter()
+                    .removeDeliveredNotificationsWithIdentifiers(&NSArray::from_retained_slice(
+                        &ids,
+                    ));
+            }
+        });
+        center.getDeliveredNotificationsWithCompletionHandler(&done);
     }
 
     pub fn set_badge(count: u32) {
@@ -310,9 +338,11 @@ mod tests {
             workspace_id: "dev-team".into(),
             channel_id: "c9".into(),
         };
-        let id = format!("{}/{}", thread.key(), 42);
-        assert_eq!(Thread::from_key(&id), Some(thread));
-        assert_eq!(Thread::from_key("u1/dev-team"), None);
+        let id = thread.notification_id(42);
+        assert_eq!(id, "u1/dev-team/c9/42");
+        assert_eq!(Thread::from_notification_id(&id), Some((thread, 42)));
+        assert_eq!(Thread::from_notification_id("u1/dev-team/c9"), None);
+        assert_eq!(Thread::from_notification_id("u1/dev-team/c9/x"), None);
     }
 
     #[test]

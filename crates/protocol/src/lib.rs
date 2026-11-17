@@ -52,6 +52,14 @@ pub struct Channel {
     pub member_ids: Vec<String>,
 }
 
+impl Channel {
+    /// Whether `user_id` can see it: anyone can see a public channel, and
+    /// only its members a private channel or direct message.
+    pub fn visible_to(&self, user_id: &str) -> bool {
+        self.kind == ChannelKind::Public || self.member_ids.iter().any(|id| id == user_id)
+    }
+}
+
 /// Someone in the workspace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Person {
@@ -322,7 +330,14 @@ pub enum ServerMsg {
     },
     /// You read a channel up to this message, maybe on another device, or
     /// by sending a message to it.
-    Read { channel_id: String, message_id: i64 },
+    Read {
+        channel_id: String,
+        message_id: i64,
+        /// What's still unread after it, as of now: messages that came in
+        /// after it. `None` when there are none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unread: Option<Unread>,
+    },
     /// Something this app asked for that the server refused, such as a
     /// message it couldn't post. Sent only to the socket that asked.
     Error {
@@ -429,8 +444,9 @@ pub fn find_links(text: &str) -> Vec<std::ops::Range<usize>> {
     links
 }
 
-/// Where `text` mentions people: an `@` at the start of a word followed by
-/// someone's name, in any case, ending where a word ends. `people` are
+/// Where `text` mentions people: an `@` at the start of a word, and not in
+/// a link, followed by someone's name, in any case, ending where a word
+/// ends. `people` are
 /// (user id, name) pairs. Gives the byte range of each mention, `@` and
 /// all, with the ids of everyone by that name. Where one name starts
 /// another, as "Ana" and "Ana Lopez" do, the longest that fits wins. The
@@ -441,13 +457,17 @@ pub fn find_mentions<'a>(
     people: &[(&'a str, &'a str)],
 ) -> Vec<(std::ops::Range<usize>, Vec<&'a str>)> {
     let word = |c: char| c.is_alphanumeric() || c == '_';
+    let links = find_links(text);
     let mut found = Vec::new();
     let mut from = 0;
     while let Some(offset) = text[from..].find('@') {
         let at = from + offset;
         from = at + 1;
-        // Not in an email address or the middle of a word.
-        if text[..at].chars().next_back().is_some_and(word) {
+        // Not in an email address, the middle of a word, or a link such as
+        // https://medium.com/@ana.
+        if text[..at].chars().next_back().is_some_and(word)
+            || links.iter().any(|link| link.contains(&at))
+        {
             continue;
         }
         let rest = &text[at + 1..];
@@ -642,6 +662,15 @@ mod tests {
             .to_json(),
             r#"{"type":"read","channel_id":"c1","message_id":9}"#
         );
+        assert_eq!(
+            ServerMsg::Read {
+                channel_id: "c1".into(),
+                message_id: 9,
+                unread: None,
+            }
+            .to_json(),
+            r#"{"type":"read","channel_id":"c1","message_id":9}"#
+        );
         // A server from before unread counts says hello without them.
         let old: ServerMsg =
             serde_json::from_str(r#"{"type":"hello","user_id":"u1","channels":[],"people":[]}"#)
@@ -667,6 +696,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(message.mentions, ["u2"]);
+    }
+
+    #[test]
+    fn channels_are_visible_to_their_members() {
+        let mut channel = Channel {
+            id: "c1".into(),
+            kind: ChannelKind::Public,
+            name: "general".into(),
+            member_ids: vec![],
+        };
+        assert!(channel.visible_to("anyone"));
+        channel.kind = ChannelKind::Private;
+        channel.member_ids = vec!["u1".into()];
+        assert!(channel.visible_to("u1"));
+        assert!(!channel.visible_to("u2"));
     }
 
     #[test]
@@ -701,8 +745,13 @@ mod tests {
                 ("@Ana".into(), vec!["u1"])
             ]
         );
-        // Not part of a longer word, an email address, or a bare @.
+        // Not part of a longer word, an email address, a link, or a bare @.
         assert!(found("@Anastasia").is_empty());
+        assert!(found("see https://medium.com/@ana and www.x.com/@bob").is_empty());
+        assert_eq!(
+            found("@Ana: https://medium.com/@ana"),
+            [("@Ana".into(), vec!["u1"])]
+        );
         assert!(found("mail ana@bob.com").is_empty());
         assert!(found("@ @@ a@").is_empty());
         assert!(find_mentions("@", &[("u9", "")]).is_empty());
