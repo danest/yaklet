@@ -45,6 +45,9 @@ actions!(
         Copy,
         Enter,
         Newline,
+        /// Escape, in an input [that can be cancelled](TextInput::cancellable):
+        /// emits [`Cancelled`].
+        Cancel,
         /// While [suggesting](TextInput::set_suggesting): the one above.
         SuggestionUp,
         /// The one below.
@@ -60,6 +63,18 @@ actions!(
 pub struct Submitted;
 
 impl EventEmitter<Submitted> for TextInput {}
+
+/// Emitted when the user presses Escape in an input that
+/// [can be cancelled](TextInput::cancellable).
+pub struct Cancelled;
+
+impl EventEmitter<Cancelled> for TextInput {}
+
+/// Emitted when the user presses Up with nothing typed, where there's no
+/// line to move up to.
+pub struct UpWhenEmpty;
+
+impl EventEmitter<UpWhenEmpty> for TextInput {}
 
 /// Emitted instead of pasting text when the clipboard holds images or files
 /// and the input [accepts files](TextInput::accept_files).
@@ -105,6 +120,9 @@ pub struct TextInput {
     /// Whether the view around it is showing suggestions, which take the
     /// arrow keys, Return, Tab and Escape.
     suggesting: bool,
+    /// Whether Escape emits [`Cancelled`]. Otherwise it's left to whatever
+    /// holds the input, such as the emoji picker, which closes.
+    cancellable: bool,
 }
 
 impl TextInput {
@@ -130,7 +148,14 @@ impl TextInput {
             reveal_cursor: false,
             goal_x: None,
             suggesting: false,
+            cancellable: false,
         }
+    }
+
+    /// Escape emits [`Cancelled`], as when editing a message.
+    pub fn cancellable(mut self) -> Self {
+        self.cancellable = true;
+        self
     }
 
     /// Pasting images or files emits [`PastedFiles`] rather than pasting
@@ -178,6 +203,7 @@ impl TextInput {
             KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, context),
             KeyBinding::new("enter", Enter, context),
             KeyBinding::new("shift-enter", Newline, context),
+            KeyBinding::new("escape", Cancel, Some("TextInput && cancellable")),
         ]);
         // Added after the keys above so they win while suggesting. The
         // input doesn't handle these; the view showing suggestions does.
@@ -278,6 +304,10 @@ impl TextInput {
         cx.emit(Submitted);
     }
 
+    fn cancel(&mut self, _: &Cancel, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(Cancelled);
+    }
+
     fn newline(&mut self, _: &Newline, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_multiline() {
             self.replace_text_in_range(None, "\n", window, cx);
@@ -303,6 +333,10 @@ impl TextInput {
     }
 
     fn up(&mut self, _: &Up, window: &mut Window, cx: &mut Context<Self>) {
+        if self.content.is_empty() {
+            cx.emit(UpWhenEmpty);
+            return;
+        }
         let from = if self.selected_range.is_empty() {
             self.cursor_offset()
         } else {
@@ -1197,6 +1231,9 @@ impl Render for TextInput {
         if self.suggesting {
             context.add("suggesting");
         }
+        if self.cancellable {
+            context.add("cancellable");
+        }
         div()
             .flex()
             .key_context(context)
@@ -1223,6 +1260,7 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::enter))
             .on_action(cx.listener(Self::newline))
+            .on_action(cx.listener(Self::cancel))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))

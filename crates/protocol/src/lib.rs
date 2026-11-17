@@ -98,6 +98,10 @@ pub struct Message {
     /// channel, and never the author.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mentions: Vec<String>,
+    /// When its author last changed its text, if they have; milliseconds
+    /// since the Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_at_ms: Option<i64>,
 }
 
 /// Most unread messages counted in a channel; the app shows more as "99+".
@@ -113,8 +117,7 @@ pub struct Unread {
     /// How many of those mention you, up to [`MAX_UNREAD_COUNTED`].
     #[serde(default)]
     pub mentions: u32,
-    /// The id of the newest of them, so a [`ServerMsg::Read`] can tell
-    /// whether it covers them all.
+    /// The id of the newest of them.
     pub newest: i64,
 }
 
@@ -283,6 +286,16 @@ pub enum ClientMsg {
     /// You've seen a channel up to this message. The server remembers it, so
     /// unread counts come back right after a restart and on other devices.
     Read { channel_id: String, message_id: i64 },
+    /// Changes the text of a message you sent. Answered with
+    /// [`ServerMsg::Edited`], to everyone who can see it.
+    Edit {
+        channel_id: String,
+        message_id: i64,
+        body: String,
+    },
+    /// Deletes a message you sent, with its images, for everyone. Answered
+    /// with [`ServerMsg::Deleted`].
+    Delete { channel_id: String, message_id: i64 },
 }
 
 /// Sent by the server.
@@ -338,6 +351,13 @@ pub enum ServerMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         unread: Option<Unread>,
     },
+    /// A message its author changed, as it is now. Its link previews come
+    /// afterwards with [`ServerMsg::Previews`] if its links changed.
+    Edited(Message),
+    /// A message its author deleted. Anyone who hadn't read it also gets a
+    /// [`ServerMsg::Read`] with what's unread now; the same goes for an
+    /// edit that changes who a message mentions.
+    Deleted { channel_id: String, message_id: i64 },
     /// Something this app asked for that the server refused, such as a
     /// message it couldn't post. Sent only to the socket that asked.
     Error {
@@ -579,6 +599,7 @@ mod tests {
             reactions: vec![],
             client_id: None,
             mentions: vec![],
+            edited_at_ms: None,
         };
         assert_eq!(
             ServerMsg::Message(msg.clone()).to_json(),
@@ -644,6 +665,7 @@ mod tests {
             reactions: vec![],
             client_id: None,
             mentions: vec![],
+            edited_at_ms: None,
         });
         let json = message.to_json();
         assert!(json.ends_with(
@@ -711,6 +733,46 @@ mod tests {
         channel.member_ids = vec!["u1".into()];
         assert!(channel.visible_to("u1"));
         assert!(!channel.visible_to("u2"));
+    }
+
+    #[test]
+    fn editing_and_deleting_on_the_wire() {
+        assert_eq!(
+            ClientMsg::Edit {
+                channel_id: "c1".into(),
+                message_id: 4,
+                body: "fixed".into(),
+            }
+            .to_json(),
+            r#"{"type":"edit","channel_id":"c1","message_id":4,"body":"fixed"}"#
+        );
+        assert_eq!(
+            ClientMsg::Delete {
+                channel_id: "c1".into(),
+                message_id: 4,
+            }
+            .to_json(),
+            r#"{"type":"delete","channel_id":"c1","message_id":4}"#
+        );
+        let edited: ServerMsg = serde_json::from_str(
+            r#"{"type":"edited","id":4,"channel_id":"c1","author_id":"u1","author":"Ana","body":"fixed","sent_at_ms":5,"edited_at_ms":9}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            edited,
+            ServerMsg::Edited(Message {
+                edited_at_ms: Some(9),
+                ..
+            })
+        ));
+        assert_eq!(
+            ServerMsg::Deleted {
+                channel_id: "c1".into(),
+                message_id: 4,
+            }
+            .to_json(),
+            r#"{"type":"deleted","channel_id":"c1","message_id":4}"#
+        );
     }
 
     #[test]

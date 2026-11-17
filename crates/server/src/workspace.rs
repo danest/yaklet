@@ -19,7 +19,7 @@ use yaklet_protocol::api::{AddToChannel, CreateChannel, OpenDirect};
 use yaklet_protocol::{
     Channel, ChannelKind, ClientMsg, ImageInfo, LinkPreview, MAX_BODY_CHARS,
     MAX_IMAGES_PER_MESSAGE, MAX_REACTIONS, MAX_UNREAD_COUNTED, Message, Person, Reaction,
-    ServerMsg, Unread, channel_name, find_mentions, image_name, is_reaction,
+    ServerMsg, Unread, channel_name, find_links, find_mentions, image_name, is_reaction, link_url,
 };
 
 use crate::http::*;
@@ -44,6 +44,8 @@ const UNSENT_KEPT_MS: i64 = 24 * 60 * 60 * 1000;
 const MAX_UNSENT_IMAGES: i64 = 200;
 /// How soon the alarm tries again when deleting bytes from R2 failed.
 const RETRY_MS: i64 = 5 * 60 * 1000;
+/// How soon the alarm deletes the bytes of a deleted message's images.
+const CLEAN_UP_SOON_MS: i64 = 1000;
 /// How long a signed-out session is remembered, to refuse a socket that
 /// was on its way in as it ended.
 const ENDED_KEPT_MS: i64 = 10 * 60 * 1000;
@@ -152,11 +154,12 @@ const CHANNEL_COLUMNS: &str = "
             AS member_ids
     FROM channels c";
 
-const MESSAGE_COLUMNS: &str = "id, channel_id, author_id, author, body, sent_at_ms, client_id";
+const MESSAGE_COLUMNS: &str =
+    "id, channel_id, author_id, author, body, sent_at_ms, client_id, edited_at_ms";
 
 /// Changes to tables made by earlier versions, run after [`SCHEMA`]. Each
 /// runs once: it's skipped when what it adds is already there.
-const MIGRATIONS: [(&str, &str, &str); 2] = [
+const MIGRATIONS: [(&str, &str, &str); 3] = [
     (
         "messages",
         "client_id",
@@ -169,6 +172,11 @@ const MIGRATIONS: [(&str, &str, &str); 2] = [
         "people",
         "read_since",
         "ALTER TABLE people ADD COLUMN read_since INTEGER",
+    ),
+    (
+        "messages",
+        "edited_at_ms",
+        "ALTER TABLE messages ADD COLUMN edited_at_ms INTEGER",
     ),
 ];
 
@@ -323,6 +331,16 @@ struct IdRow {
 }
 
 #[derive(Deserialize)]
+struct UserIdRow {
+    user_id: String,
+}
+
+#[derive(Deserialize)]
+struct BodyRow {
+    body: String,
+}
+
+#[derive(Deserialize)]
 struct MentionRow {
     message_id: i64,
     user_id: String,
@@ -407,7 +425,9 @@ impl DurableObject for Workspace {
         }
     }
 
-    /// Set when an image is added: deletes the images nobody sent.
+    /// Set when an image is added, to delete the images nobody sent, and
+    /// when a message is deleted or its links change, to delete the bytes
+    /// of its images and previews.
     async fn alarm(&self) -> Result<Response> {
         if let Err(Failure(_, error)) = self.forget_unsent().await {
             console_error!("deleting unsent images: {error}");
@@ -456,6 +476,22 @@ impl DurableObject for Workspace {
                     Err(failure) => Err(failure),
                 }
             }
+            Ok(ClientMsg::Edit {
+                channel_id,
+                message_id,
+                body,
+            }) => match self
+                .edit(&sender.user_id, &channel_id, message_id, &body)
+                .await
+            {
+                Ok(Some((channel, message))) => self.add_previews(&channel, &message).await,
+                Ok(None) => Ok(()),
+                Err(failure) => Err(failure),
+            },
+            Ok(ClientMsg::Delete {
+                channel_id,
+                message_id,
+            }) => self.delete(&sender.user_id, &channel_id, message_id).await,
             Ok(ClientMsg::LoadHistory { channel_id, before }) => {
                 self.send_history(&ws, &sender.user_id, &channel_id, before)
             }
@@ -957,6 +993,30 @@ impl Workspace {
         if previews.is_empty() {
             return Ok(());
         }
+        // Deleted while its links were fetched, edited to have others, or
+        // previewed already by another fetch of the same links (edited away
+        // and back): these previews are for nothing, and their pictures go.
+        let now = self
+            .sql
+            .exec(
+                "SELECT body FROM messages WHERE id = ?",
+                vec![message.id.into()],
+            )?
+            .to_array::<BodyRow>()?
+            .pop();
+        let previewed = self.count(
+            "SELECT COUNT(*) AS n FROM link_previews WHERE message_id = ?",
+            vec![message.id.into()],
+        )? > 0;
+        if previewed || now.is_none_or(|now| links_of(&now.body) != links_of(&message.body)) {
+            for image in previews.iter().filter_map(|preview| preview.image.as_ref()) {
+                self.sql.exec(
+                    "INSERT OR IGNORE INTO doomed_images (id) VALUES (?)",
+                    vec![image.id.clone().into()],
+                )?;
+            }
+            return self.clean_up_if_doomed().await;
+        }
         for (position, preview) in previews.iter().enumerate() {
             let image = preview.image.as_ref();
             self.sql.exec(
@@ -1262,6 +1322,47 @@ impl Workspace {
         }))
     }
 
+    /// The last message `user_id` has read in `channel_id`.
+    fn read_position(&self, user_id: &str, channel_id: &str) -> Api<i64> {
+        let read = self
+            .sql
+            .exec(
+                "SELECT COALESCE(
+                     (SELECT message_id FROM reads WHERE user_id = ? AND channel_id = ?),
+                     (SELECT read_since FROM people WHERE user_id = ?)
+                 ) AS n",
+                vec![user_id.into(), channel_id.into(), user_id.into()],
+            )?
+            .to_array::<MaybeCount>()?
+            .pop()
+            .and_then(|row| row.n);
+        Ok(read.unwrap_or(0))
+    }
+
+    /// After `message_id` went, or changed whom it mentions, tells everyone
+    /// connected who hadn't read it what they have unread in `channel` now,
+    /// as a [`ServerMsg::Read`] of how far they'd read. Their apps count
+    /// from the server's numbers rather than working it out themselves.
+    fn recount_unread(&self, channel: &Channel, message_id: i64, author_id: &str) -> Api<()> {
+        let mut people: Vec<String> = Vec::new();
+        for (_, identity) in self.channel_sockets(channel) {
+            if let Some(identity) = identity
+                && identity.user_id != author_id
+                && !people.contains(&identity.user_id)
+            {
+                people.push(identity.user_id);
+            }
+        }
+        for user_id in people {
+            let read = self.read_position(&user_id, &channel.id)?;
+            if read < message_id {
+                let unread = self.unread_after(&user_id, &channel.id, read)?;
+                self.tell_read(&user_id, &channel.id, read, unread);
+            }
+        }
+        Ok(())
+    }
+
     /// What `user_id` hasn't read of `channels`, for their hello. Someone
     /// connecting for the first time since unread counts came in starts
     /// with everything read.
@@ -1303,6 +1404,170 @@ impl Workspace {
             unread.extend(self.unread_after(user_id, &channel.id, read)?);
         }
         Ok(unread)
+    }
+
+    // --- Editing and deleting ---
+
+    /// `message_id` in `channel`, if `user_id` sent it. Fails the same way
+    /// for one that's gone as for one in another channel.
+    fn own_message(
+        &self,
+        channel: &Channel,
+        message_id: i64,
+        user_id: &str,
+        verb: &str,
+    ) -> Api<Message> {
+        let message = self
+            .sql
+            .exec(
+                &format!("SELECT {MESSAGE_COLUMNS} FROM messages WHERE id = ? AND channel_id = ?"),
+                vec![message_id.into(), channel.id.clone().into()],
+            )?
+            .to_array::<Message>()?
+            .pop();
+        match message {
+            None => fail(404, "That message is gone."),
+            Some(message) if message.author_id != user_id => {
+                fail(403, &format!("Only whoever sent a message can {verb} it."))
+            }
+            Some(message) => Ok(message),
+        }
+    }
+
+    /// Changes the text of `user_id`'s message and tells the channel,
+    /// finding its mentions again. Returns it when its links changed, so
+    /// they're previewed again; their old previews go.
+    async fn edit(
+        &self,
+        user_id: &str,
+        channel_id: &str,
+        message_id: i64,
+        body: &str,
+    ) -> Api<Option<(Channel, Message)>> {
+        let channel = self.visible_channel(channel_id, user_id)?;
+        let mut message = self.own_message(&channel, message_id, user_id, "edit")?;
+        let body: String = body.trim().chars().take(MAX_BODY_CHARS).collect();
+        if body == message.body {
+            return Ok(None);
+        }
+        let images = self.count(
+            "SELECT COUNT(*) AS n FROM images WHERE message_id = ?",
+            vec![message_id.into()],
+        )?;
+        if body.is_empty() && images == 0 {
+            return fail(400, "A message needs some text. To remove it, delete it.");
+        }
+        let edited_at_ms = now_ms();
+        self.sql.exec(
+            "UPDATE messages SET body = ?, edited_at_ms = ? WHERE id = ?",
+            vec![body.clone().into(), edited_at_ms.into(), message_id.into()],
+        )?;
+        let mut mentioned_before = self.mentions_of(message_id)?;
+        let mut mentioned = self.mentioned(&channel, user_id, &body)?;
+        mentioned_before.sort();
+        mentioned.sort();
+        let mentions_changed = mentioned != mentioned_before;
+        if mentions_changed {
+            self.sql.exec(
+                "DELETE FROM mentions WHERE message_id = ?",
+                vec![message_id.into()],
+            )?;
+            for user_id in &mentioned {
+                self.sql.exec(
+                    "INSERT OR IGNORE INTO mentions (message_id, channel_id, user_id)
+                     VALUES (?, ?, ?)",
+                    vec![
+                        message_id.into(),
+                        channel.id.clone().into(),
+                        user_id.as_str().into(),
+                    ],
+                )?;
+            }
+        }
+        let links_changed = links_of(&message.body) != links_of(&body);
+        if links_changed {
+            self.forget_previews(message_id)?;
+        }
+        message.body = body;
+        message.edited_at_ms = Some(edited_at_ms);
+        message.client_id = None;
+        self.attach_extras(&channel.id, std::slice::from_mut(&mut message))?;
+        self.send_to_channel(&channel, &ServerMsg::Edited(message.clone()).to_json());
+        if mentions_changed {
+            self.recount_unread(&channel, message_id, user_id)?;
+        }
+        if links_changed {
+            if let Err(Failure(_, error)) = self.clean_up_if_doomed().await {
+                console_error!("setting the alarm for old previews: {error}");
+            }
+            return Ok(Some((channel, message)));
+        }
+        Ok(None)
+    }
+
+    /// Who a message mentions.
+    fn mentions_of(&self, message_id: i64) -> Api<Vec<String>> {
+        Ok(self
+            .sql
+            .exec(
+                "SELECT user_id FROM mentions WHERE message_id = ?",
+                vec![message_id.into()],
+            )?
+            .to_array::<UserIdRow>()?
+            .into_iter()
+            .map(|row| row.user_id)
+            .collect())
+    }
+
+    /// Deletes `user_id`'s message for everyone, with its images, previews,
+    /// reactions and mentions, and tells the channel.
+    async fn delete(&self, user_id: &str, channel_id: &str, message_id: i64) -> Api<()> {
+        let channel = self.visible_channel(channel_id, user_id)?;
+        self.own_message(&channel, message_id, user_id, "delete")?;
+        // The rows go, and the bytes of its images wait in doomed_images for
+        // the alarm, as unsent images' do.
+        self.sql.exec(
+            "INSERT OR IGNORE INTO doomed_images (id) SELECT id FROM images WHERE message_id = ?",
+            vec![message_id.into()],
+        )?;
+        self.sql.exec(
+            "DELETE FROM images WHERE message_id = ?",
+            vec![message_id.into()],
+        )?;
+        self.forget_previews(message_id)?;
+        for table in ["reactions", "mentions"] {
+            self.sql.exec(
+                &format!("DELETE FROM {table} WHERE message_id = ?"),
+                vec![message_id.into()],
+            )?;
+        }
+        self.sql
+            .exec("DELETE FROM messages WHERE id = ?", vec![message_id.into()])?;
+        let frame = ServerMsg::Deleted {
+            channel_id: channel.id.clone(),
+            message_id,
+        };
+        self.send_to_channel(&channel, &frame.to_json());
+        self.recount_unread(&channel, message_id, user_id)?;
+        if let Err(Failure(_, error)) = self.clean_up_if_doomed().await {
+            console_error!("setting the alarm for a deleted message's images: {error}");
+        }
+        Ok(())
+    }
+
+    /// Takes away a message's link previews, leaving their pictures'
+    /// bytes in doomed_images for the alarm.
+    fn forget_previews(&self, message_id: i64) -> Api<()> {
+        self.sql.exec(
+            "INSERT OR IGNORE INTO doomed_images (id)
+             SELECT image_id FROM link_previews WHERE message_id = ? AND image_id IS NOT NULL",
+            vec![message_id.into()],
+        )?;
+        self.sql.exec(
+            "DELETE FROM link_previews WHERE message_id = ?",
+            vec![message_id.into()],
+        )?;
+        Ok(())
     }
 
     // --- Reactions ---
@@ -1378,21 +1643,38 @@ impl Workspace {
 
     // --- Images ---
 
-    /// Records an image the Worker stored for `caller`, if they can post in
-    /// its channel.
     /// Makes sure the alarm that deletes unsent images is set, and that the
     /// alarm will know where their bytes are.
     async fn forget_unsent_later(&self) -> Api<()> {
+        self.remember_name()?;
+        let storage = self.state.storage();
+        if storage.get_alarm().await?.is_none() {
+            storage.set_alarm(UNSENT_KEPT_MS).await?;
+        }
+        Ok(())
+    }
+
+    /// Sets the alarm to delete the bytes waiting in doomed_images in a
+    /// moment, rather than when the next unsent image is due, if there are
+    /// any.
+    async fn clean_up_if_doomed(&self) -> Api<()> {
+        if self.count("SELECT COUNT(*) AS n FROM doomed_images", vec![])? == 0 {
+            return Ok(());
+        }
+        self.remember_name()?;
+        self.state.storage().set_alarm(CLEAN_UP_SOON_MS).await?;
+        Ok(())
+    }
+
+    /// Keeps the workspace's name, which an alarm isn't told, for finding
+    /// its images' bytes.
+    fn remember_name(&self) -> Api<()> {
         if let Some(name) = self.state.id().name() {
             self.sql.exec(
                 "INSERT INTO about (key, value) VALUES ('name', ?)
                  ON CONFLICT (key) DO UPDATE SET value = excluded.value",
                 vec![name.into()],
             )?;
-        }
-        let storage = self.state.storage();
-        if storage.get_alarm().await?.is_none() {
-            storage.set_alarm(UNSENT_KEPT_MS).await?;
         }
         Ok(())
     }
@@ -1474,6 +1756,8 @@ impl Workspace {
             .map(|row| row.value))
     }
 
+    /// Records an image the Worker stored for `caller`, if they can post in
+    /// its channel.
     fn add_image(&self, caller: &Identity, new: NewImage) -> Api<ImageInfo> {
         let channel = self.visible_channel(&new.channel_id, &caller.user_id)?;
         let unsent = self
@@ -1745,4 +2029,13 @@ impl Workspace {
     fn count(&self, query: &str, bindings: Vec<SqlStorageValue>) -> Api<i64> {
         Ok(self.sql.exec(query, bindings)?.one::<Count>()?.n)
     }
+}
+
+/// The addresses of the links in `body`, to tell whether an edit changed
+/// them.
+fn links_of(body: &str) -> Vec<String> {
+    find_links(body)
+        .into_iter()
+        .map(|range| link_url(&body[range]))
+        .collect()
 }

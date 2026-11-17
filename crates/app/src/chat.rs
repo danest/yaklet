@@ -19,9 +19,10 @@ use gpui::{
     Anchor, Animation, AnimationExt, AnyElement, Bounds, ClipboardItem, Context, DispatchPhase,
     Div, ElementId, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, FontWeight,
     ImageSource, KeyDownEvent, ListAlignment, ListState, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ObjectFit, PathPromptOptions, Pixels, Point, RenderImage,
-    SharedString, Stateful, StyledImage, Subscription, WeakEntity, Window, anchored, canvas,
-    deferred, div, ease_out_quint, img, list, point, prelude::*, px, relative, rgb, rgba,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, PathPromptOptions, Pixels, Point, PromptButton,
+    PromptLevel, RenderImage, SharedString, Stateful, StyledImage, Subscription, WeakEntity,
+    Window, anchored, canvas, deferred, div, ease_out_quint, img, list, point, prelude::*, px,
+    relative, rgb, rgba,
 };
 use yaklet_protocol::api::{Invite, Member, Role, Workspace};
 use yaklet_protocol::{
@@ -41,8 +42,8 @@ use crate::net::{self, NetEvent};
 use crate::notify::{self, Notice, Thread};
 use crate::selectable_text::{At, Painted, SelectableText, Spot, TextColors, word_at};
 use crate::text_input::{
-    Copy, PastedFiles, SelectAll, Submitted, SuggestionAccept, SuggestionDismiss, SuggestionDown,
-    SuggestionUp, TextInput, TextInputColors,
+    Cancelled, Copy, PastedFiles, SelectAll, Submitted, SuggestionAccept, SuggestionDismiss,
+    SuggestionDown, SuggestionUp, TextInput, TextInputColors, UpWhenEmpty,
 };
 use crate::theme::*;
 
@@ -176,6 +177,7 @@ enum Loaded {
 
 /// One image shown full size over the channel.
 struct Preview {
+    message_id: i64,
     /// The images of the message it came from, in order, so the arrow keys
     /// can step through ones shared together. Other messages' images are
     /// left out.
@@ -364,6 +366,10 @@ pub struct Chat {
     recent_emoji: Vec<String>,
     /// Where each button that opens the picker was drawn, to open it there.
     anchors: Rc<RefCell<Anchors>>,
+    /// The message of yours being changed in the open channel, in place.
+    editing: Option<i64>,
+    /// The box it's changed in.
+    edit_input: Entity<TextInput>,
     pane: Pane,
     list: ListState,
     composer: Entity<TextInput>,
@@ -439,6 +445,28 @@ impl Chat {
             |chat, _, _: &Submitted, window, cx| chat.send_invites(window, cx),
         )
         .detach();
+        // Up with nothing typed edits your last message, as in Slack.
+        cx.subscribe_in(&composer, window, |chat, _, _: &UpWhenEmpty, window, cx| {
+            chat.edit_last(window, cx)
+        })
+        .detach();
+        // Changing a message you sent: Return saves, Escape doesn't.
+        let edit_input = cx.new(|cx| {
+            TextInput::new("", input_colors(), cx)
+                .multiline(10)
+                .cancellable()
+        });
+        cx.subscribe_in(&edit_input, window, |chat, _, _: &Submitted, window, cx| {
+            chat.save_edit(window, cx)
+        })
+        .detach();
+        cx.subscribe_in(&edit_input, window, |chat, _, _: &Cancelled, window, cx| {
+            chat.stop_editing(window, cx)
+        })
+        .detach();
+        // It grows as lines are added, and its message with it.
+        cx.observe(&edit_input, |chat, _, cx| chat.remeasure_editing(cx))
+            .detach();
         window.focus(&composer.focus_handle(cx), cx);
 
         // Nearing the top loads the page of messages before. The list is
@@ -521,6 +549,8 @@ impl Chat {
             picker: None,
             recent_emoji: STARTING_EMOJI.map(str::to_string).to_vec(),
             anchors: Rc::default(),
+            editing: None,
+            edit_input,
             pane: Pane::Messages,
             list,
             composer,
@@ -671,6 +701,11 @@ impl Chat {
                             return;
                         };
                         if stored.first().map(|message| message.id) != Some(before) {
+                            // Its first message was deleted meanwhile, say:
+                            // ask again from the one that's first now.
+                            if let Some(history) = self.history.get_mut(&channel_id) {
+                                history.loading = false;
+                            }
                             return;
                         }
                         let count = messages.len();
@@ -755,6 +790,24 @@ impl Chat {
                     notify::forget(&thread, message_id);
                 }
             }
+            NetEvent::Server(ServerMsg::Edited(mut message)) => {
+                let showing = self.selected.as_deref() == Some(message.channel_id.as_str());
+                if let Some(stored) = self.messages.get_mut(&message.channel_id)
+                    && let Some(ix) = stored.iter().position(|known| known.id == message.id)
+                {
+                    // Kept for telling whether a put-back message arrived.
+                    message.client_id = stored[ix].client_id.take();
+                    stored[ix] = message;
+                    if showing {
+                        self.list.remeasure_items(ix..ix + 1);
+                    }
+                }
+            }
+            // Its unread counts come separately, with a read.
+            NetEvent::Server(ServerMsg::Deleted {
+                channel_id,
+                message_id,
+            }) => self.remove_message(&channel_id, message_id, window, cx),
             NetEvent::Server(ServerMsg::Previews {
                 channel_id,
                 message_id,
@@ -825,6 +878,7 @@ impl Chat {
     ) {
         if self.selected.as_ref() != Some(&channel_id) {
             self.close_picker_quietly(cx);
+            self.editing = None;
         }
         if let Some(previous) = self.selected.take() {
             let draft = self.composer.read(cx).text().to_string();
@@ -1771,6 +1825,206 @@ impl Chat {
         }
     }
 
+    // --- Editing and deleting ---
+
+    /// Where a message is in the open channel.
+    fn position_of(&self, message_id: i64) -> Option<usize> {
+        self.selected
+            .as_ref()
+            .and_then(|id| self.messages.get(id))?
+            .iter()
+            .position(|message| message.id == message_id)
+    }
+
+    fn sent_by_me(&self, message: &Message) -> bool {
+        self.me.as_deref() == Some(message.author_id.as_str())
+    }
+
+    /// Opens a message of yours in the open channel for changing, in place.
+    fn start_editing(&mut self, message_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((ix, body)) = self
+            .selected
+            .as_ref()
+            .and_then(|id| self.messages.get(id))
+            .and_then(|messages| {
+                messages
+                    .iter()
+                    .enumerate()
+                    .find(|(_, message)| message.id == message_id)
+            })
+            .filter(|(_, message)| self.sent_by_me(message))
+            .map(|(ix, message)| (ix, message.body.clone()))
+        else {
+            return;
+        };
+        if let Some(other) = self.editing.and_then(|id| self.position_of(id)) {
+            self.list.remeasure_items(other..other + 1);
+        }
+        self.close_picker_quietly(cx);
+        self.text_selection = None;
+        self.editing = Some(message_id);
+        self.edit_input
+            .update(cx, |input, cx| input.set_text(body, window, cx));
+        window.focus(&self.edit_input.focus_handle(cx), cx);
+        self.list.remeasure_items(ix..ix + 1);
+        self.list.scroll_to_reveal_item(ix);
+        cx.notify();
+    }
+
+    /// Up in an empty box: your latest message in the open channel.
+    fn edit_last(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let latest = self
+            .selected
+            .as_ref()
+            .and_then(|id| self.messages.get(id))
+            .and_then(|messages| {
+                messages
+                    .iter()
+                    .rev()
+                    .find(|message| self.sent_by_me(message))
+            })
+            .map(|message| message.id);
+        if let Some(message_id) = latest {
+            self.start_editing(message_id, window, cx);
+        }
+    }
+
+    /// Closes the message being changed, keeping it as it was.
+    fn stop_editing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(message_id) = self.editing.take() else {
+            return;
+        };
+        if let Some(ix) = self.position_of(message_id) {
+            self.list.remeasure_items(ix..ix + 1);
+        }
+        window.focus(&self.composer.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn remeasure_editing(&mut self, cx: &mut Context<Self>) {
+        if let Some(ix) = self.editing.and_then(|id| self.position_of(id)) {
+            self.list.remeasure_items(ix..ix + 1);
+            cx.notify();
+        }
+    }
+
+    /// Sends the message being changed as it is now. Emptied, it's meant
+    /// to go, so that's asked instead.
+    fn save_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(message_id), Some(channel_id)) = (self.editing, self.selected.clone()) else {
+            return;
+        };
+        let Some((before, has_images)) = self
+            .messages
+            .get(&channel_id)
+            .and_then(|messages| messages.iter().find(|message| message.id == message_id))
+            .map(|message| (message.body.clone(), !message.images.is_empty()))
+        else {
+            return self.stop_editing(window, cx);
+        };
+        let body = self.edit_input.read(cx).text().trim().to_string();
+        if body == before {
+            return self.stop_editing(window, cx);
+        }
+        if body.is_empty() && !has_images {
+            self.stop_editing(window, cx);
+            return self.confirm_delete(message_id, window, cx);
+        }
+        if !self.connected {
+            self.problem = Some(
+                "You’re offline, so it can’t be changed yet. Try again once you’re back.".into(),
+            );
+            cx.notify();
+            return;
+        }
+        let _ = self.outgoing.try_send(ClientMsg::Edit {
+            channel_id,
+            message_id,
+            body,
+        });
+        self.stop_editing(window, cx);
+    }
+
+    /// Asks whether to delete a message of yours, then deletes it for
+    /// everyone.
+    fn confirm_delete(&mut self, message_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(channel_id) = self.selected.clone() else {
+            return;
+        };
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "Delete this message?",
+            Some("It’s deleted for everyone, with its images. This can’t be undone."),
+            &[PromptButton::ok("Delete"), PromptButton::cancel("Cancel")],
+            cx,
+        );
+        let outgoing = self.outgoing.clone();
+        cx.spawn(async move |_, _| {
+            if matches!(answer.await, Ok(0)) {
+                let _ = outgoing.try_send(ClientMsg::Delete {
+                    channel_id,
+                    message_id,
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Takes away a message its author deleted, anything open on it, and
+    /// its notification.
+    fn remove_message(
+        &mut self,
+        channel_id: &str,
+        message_id: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let showing = self.selected.as_deref() == Some(channel_id);
+        if showing {
+            if self.editing == Some(message_id) {
+                self.stop_editing(window, cx);
+            }
+            if self.hovered_message == Some(message_id) {
+                self.hovered_message = None;
+            }
+            if self
+                .picker
+                .as_ref()
+                .is_some_and(|open| open.target == PickerTarget::Reaction(message_id))
+            {
+                self.close_picker_quietly(cx);
+            }
+            if self
+                .preview
+                .as_ref()
+                .is_some_and(|preview| preview.message_id == message_id)
+            {
+                self.close_preview(window, cx);
+            }
+            if self.text_selection.as_ref().is_some_and(|selection| {
+                let (start, end) = selection.bounds();
+                (start.message_id..=end.message_id).contains(&message_id)
+            }) {
+                self.text_selection = None;
+            }
+        }
+        if let Some(stored) = self.messages.get_mut(channel_id)
+            && let Some(ix) = stored.iter().position(|message| message.id == message_id)
+        {
+            stored.remove(ix);
+            if showing {
+                self.list.splice(ix..ix + 1, 0);
+                // The one after may now start a group or a day.
+                if ix < stored.len() {
+                    self.list.remeasure_items(ix..ix + 1);
+                }
+            }
+        }
+        if let Some(thread) = self.thread(channel_id) {
+            notify::forget_message(&thread, message_id);
+        }
+    }
+
     // --- Reactions ---
 
     /// Adds `emoji` to a message, or takes it back.
@@ -1894,23 +2148,55 @@ impl Chat {
         )
     }
 
-    /// A button at the top right of the message pointed at, to react to it.
-    fn render_reaction_bar(&self, message_id: i64, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Buttons at the top right of the message pointed at: to react to it,
+    /// and on yours to edit or delete it.
+    fn render_reaction_bar(
+        &self,
+        message_id: i64,
+        mine: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let anchor = format!("react-{message_id}");
         let open = self
             .picker
             .as_ref()
             .is_some_and(|open| open.target == PickerTarget::Reaction(message_id));
+        let button = |id: &'static str, icon_name: &'static str, tip: &'static str| {
+            div()
+                .id(ElementId::NamedInteger(id.into(), message_id as u64))
+                .size(px(28.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(BLUE_TINT)))
+                .tooltip(move |_, cx| Tip::view(tip.into(), cx))
+                .child(icon(icon_name, 16.).text_color(rgb(INK_SOFT)))
+        };
         div()
             .absolute()
             .top(px(4.))
             .right(px(16.))
             .p(px(2.))
+            .flex()
             .rounded(px(8.))
             .border_1()
             .border_color(rgb(LINE))
             .bg(rgb(PAPER))
             .shadow_sm()
+            .when(mine, |bar| {
+                bar.child(
+                    button("edit-message", "pencil", "Edit").on_click(cx.listener(
+                        move |chat, _, window, cx| chat.start_editing(message_id, window, cx),
+                    )),
+                )
+                .child(
+                    button("delete-message", "trash", "Delete").on_click(cx.listener(
+                        move |chat, _, window, cx| chat.confirm_delete(message_id, window, cx),
+                    )),
+                )
+            })
             .child(
                 div()
                     .id(ElementId::Name(anchor.clone().into()))
@@ -1956,6 +2242,10 @@ impl Chat {
             return;
         };
         let id = spot.message_id;
+        // The message being edited: the box in it takes the click.
+        if self.editing == Some(id) {
+            return;
+        }
         let whole = (Spot::new(id, At::Top), Spot::new(id, At::End));
         let (anchor, head) = match (event.click_count, spot.at) {
             (1, _) => match &self.text_selection {
@@ -2169,6 +2459,7 @@ impl Chat {
             return;
         };
         self.preview = Some(Preview {
+            message_id: message.id,
             images,
             index,
             author_id: message.author_id.clone(),
@@ -3645,6 +3936,10 @@ impl Chat {
         };
 
         let id = message.id;
+        let editing = self.editing == Some(id);
+        let mine = self.sent_by_me(&message);
+        // A few emoji on their own are shown big.
+        let big = emoji::only_emoji(&message.body).is_some_and(|count| count <= 8);
         let row = div()
             .id(ElementId::NamedInteger("message".into(), id as u64))
             .on_hover(
@@ -3705,7 +4000,8 @@ impl Chat {
                                 ),
                         )
                     })
-                    .when(!message.body.is_empty(), |column| {
+                    .when(editing, |column| column.child(self.render_editor(cx)))
+                    .when(!editing && !message.body.is_empty(), |column| {
                         let links = find_links(&message.body)
                             .into_iter()
                             .map(|range| {
@@ -3715,13 +4011,12 @@ impl Chat {
                             .collect();
                         let id = message.id;
                         let chat = cx.entity().downgrade();
-                        // A few emoji on their own are shown big.
-                        let big = emoji::only_emoji(&message.body).is_some_and(|count| count <= 8);
                         column.child(
                             div()
                                 .when(big, |text| text.text_size(px(32.)).line_height(px(42.)))
                                 .child(SelectableText::new(
                                     message.body.clone(),
+                                    message.edited_at_ms.filter(|_| !big).map(|_| " (edited)"),
                                     text_selected,
                                     links,
                                     mentions,
@@ -3735,6 +4030,7 @@ impl Chat {
                                         mention_wash: rgb(BLUE_WASH).into(),
                                         you: rgb(MENTION_YOU).into(),
                                         you_wash: rgb(MENTION_YOU_WASH).into(),
+                                        soft: rgb(INK_SOFT).into(),
                                     },
                                     id,
                                     self.painted.clone(),
@@ -3745,6 +4041,21 @@ impl Chat {
                                 )),
                         )
                     })
+                    // "(edited)" goes after the text, unless there's none or
+                    // it's big emoji, when it goes under.
+                    .when(
+                        !editing
+                            && message.edited_at_ms.is_some()
+                            && (big || message.body.is_empty()),
+                        |column| {
+                            column.child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(INK_SOFT))
+                                    .child("(edited)"),
+                            )
+                        },
+                    )
                     .when(!message.images.is_empty(), |column| {
                         column.child(self.render_images(&message, images_selected, cx))
                     })
@@ -3758,12 +4069,13 @@ impl Chat {
             )
             // Only on the message pointed at: one bar, not one per message.
             .when(
-                self.hovered_message == Some(id)
-                    || self
-                        .picker
-                        .as_ref()
-                        .is_some_and(|open| open.target == PickerTarget::Reaction(id)),
-                |row| row.child(self.render_reaction_bar(id, cx)),
+                !editing
+                    && (self.hovered_message == Some(id)
+                        || self
+                            .picker
+                            .as_ref()
+                            .is_some_and(|open| open.target == PickerTarget::Reaction(id))),
+                |row| row.child(self.render_reaction_bar(id, mine, cx)),
             );
 
         // Notes where the whole row went, day and all, for selecting.
@@ -3799,6 +4111,53 @@ impl Chat {
             .child(row)
             .child(outline)
             .into_any_element()
+    }
+
+    /// The box a message of yours is changed in, in place of its text.
+    fn render_editor(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let action = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .text_color(rgb(BLUE))
+                .cursor_pointer()
+                .hover(|style| style.underline())
+                .child(label)
+        };
+        div()
+            .pt(px(2.))
+            .pb(px(2.))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(
+                div()
+                    .px_3()
+                    .py(px(7.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(BLUE))
+                    .bg(rgb(PAPER))
+                    .child(self.edit_input.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(4.))
+                    .text_size(px(12.))
+                    .text_color(rgb(INK_SOFT))
+                    .child("Escape to")
+                    .child(
+                        action("cancel-edit", "cancel").on_click(
+                            cx.listener(|chat, _, window, cx| chat.stop_editing(window, cx)),
+                        ),
+                    )
+                    .child("· Return to")
+                    .child(
+                        action("save-edit", "save").on_click(
+                            cx.listener(|chat, _, window, cx| chat.save_edit(window, cx)),
+                        ),
+                    ),
+            )
     }
 
     /// The frame every form pane sits in.
@@ -4834,6 +5193,7 @@ mod tests {
             reactions: vec![],
             client_id: None,
             mentions: vec![],
+            edited_at_ms: None,
         }
     }
 

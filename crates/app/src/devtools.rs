@@ -128,6 +128,10 @@ impl Logger {
                 emoji, on: false, ..
             } => format!("take back {emoji}"),
             ClientMsg::Read { message_id, .. } => format!("read up to message {message_id}"),
+            ClientMsg::Edit {
+                message_id, body, ..
+            } => format!("edit message {message_id} to {}", quote(body)),
+            ClientMsg::Delete { message_id, .. } => format!("delete message {message_id}"),
         };
         self.record(Entry {
             at: Local::now(),
@@ -186,6 +190,10 @@ impl Logger {
             Ok(ServerMsg::Read { message_id, .. }) => {
                 format!("read up to message {message_id}")
             }
+            Ok(ServerMsg::Edited(message)) => {
+                format!("edited message {} to {}", message.id, quote(&message.body))
+            }
+            Ok(ServerMsg::Deleted { message_id, .. }) => format!("deleted message {message_id}"),
             Ok(ServerMsg::Previews { previews, .. }) => match previews.len() {
                 1 => "previews · 1 link".to_string(),
                 count => format!("previews · {count} links"),
