@@ -62,6 +62,8 @@ pub const CORAL_WASH: u32 = 0xfdecea;
 pub const MENTION_WASH: u32 = 0xfff8e6;
 pub const MENTION_WASH_HOVER: u32 = 0xfff1d1;
 pub const MENTION_BAR: u32 = 0xe2a112;
+/// The dot on the picture of someone who has the app open.
+pub const ONLINE: u32 = 0x2e9e52;
 /// A message a search result opened at, for a moment.
 pub const LIT_WASH: u32 = 0xfdefc0;
 /// Your name where a message mentions you.

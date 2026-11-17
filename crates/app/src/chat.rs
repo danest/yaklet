@@ -10,7 +10,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Datelike, Local, TimeZone};
 use emojis::Emoji;
@@ -27,8 +27,9 @@ use yaklet_protocol::api::{Invite, Member, Role, Workspace};
 use yaklet_protocol::{
     Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, LinkPreview, MAX_BIO_CHARS,
     MAX_FILES_PER_MESSAGE, MAX_IMAGES_PER_MESSAGE, MAX_NAME_CHARS, MAX_UNREAD_COUNTED, Message,
-    Person, Reaction, Replies, SearchQuery, ServerMsg, Unread, channel_name, find_links,
-    find_mentions, link_url, parse_search, search_matches, tidy_bio, visible,
+    Person, Reaction, Replies, SearchQuery, ServerMsg, TYPING_EVERY_MS, TYPING_FOR_MS, Unread,
+    channel_name, find_links, find_mentions, link_url, parse_search, search_matches, tidy_bio,
+    visible,
 };
 
 actions!(
@@ -53,7 +54,7 @@ use crate::pdf;
 use crate::selectable_text::{At, Painted, SelectableText, Spot, TextColors, word_at};
 use crate::text_input::{
     Cancelled, Copy, PastedFiles, SelectAll, Submitted, SuggestionAccept, SuggestionDismiss,
-    SuggestionDown, SuggestionUp, TextInput, TextInputColors, UpWhenEmpty,
+    SuggestionDown, SuggestionUp, TextInput, TextInputColors, Typed, UpWhenEmpty,
 };
 use crate::theme::*;
 
@@ -716,6 +717,15 @@ pub struct Chat {
     /// Messages deleted since connecting, so a reply to one put back goes
     /// in the channel's box instead.
     gone: HashSet<i64>,
+    /// Who has the app open in this workspace.
+    online: HashSet<String>,
+    /// Who's typing where, by channel and thread (`None` for the channel's
+    /// own box), and until when.
+    typing: HashMap<(String, Option<i64>), HashMap<String, Instant>>,
+    /// When the server was last told you're typing, by the same.
+    typing_said: HashMap<(String, Option<i64>), Instant>,
+    /// Whether a task is watching for typing that's run out.
+    typing_watched: bool,
 }
 
 impl Chat {
@@ -744,6 +754,11 @@ impl Chat {
         // `:tada:` becomes 🎉, and `:ta` suggests names.
         cx.observe_in(&composer, window, |chat, _, window, cx| {
             chat.box_changed(Writing::Message, window, cx)
+        })
+        .detach();
+        // The others in the channel see you're typing.
+        cx.subscribe(&composer, |chat, _, _: &Typed, cx| {
+            chat.typed(Writing::Message, cx)
         })
         .detach();
         cx.subscribe_in(
@@ -861,6 +876,10 @@ impl Chat {
         .detach();
         cx.observe_in(&reply_input, window, |chat, _, window, cx| {
             chat.box_changed(Writing::Reply, window, cx)
+        })
+        .detach();
+        cx.subscribe(&reply_input, |chat, _, _: &Typed, cx| {
+            chat.typed(Writing::Reply, cx)
         })
         .detach();
 
@@ -993,6 +1012,10 @@ impl Chat {
             newest_heard: HashMap::new(),
             reply_notes: HashMap::new(),
             gone: HashSet::new(),
+            online: HashSet::new(),
+            typing: HashMap::new(),
+            typing_said: HashMap::new(),
+            typing_watched: false,
         }
     }
 
@@ -1008,6 +1031,9 @@ impl Chat {
             }
             NetEvent::Disconnected => {
                 self.connected = false;
+                // Not known again until the hello.
+                self.online.clear();
+                self.typing.clear();
                 // Each goes ahead of what's in the box, so newest first leaves
                 // them in the order they were sent.
                 for sent in std::mem::take(&mut self.unconfirmed).into_iter().rev() {
@@ -1039,10 +1065,14 @@ impl Chat {
                 people,
                 unread,
                 search,
+                online,
             }) => {
                 self.me = Some(user_id);
                 self.channels = channels;
                 self.server_searches = search;
+                self.online = online.into_iter().collect();
+                // Whoever was typing will say so again.
+                self.typing.clear();
                 // A search whose answer the connection dropped is asked
                 // again.
                 if self.search.loading {
@@ -1279,9 +1309,11 @@ impl Chat {
                 }
             }
             NetEvent::Server(ServerMsg::Message(message)) if message.parent_id.is_some() => {
+                self.stopped_typing(&message);
                 self.reply_arrived(message, window)
             }
             NetEvent::Server(ServerMsg::Message(message)) => {
+                self.stopped_typing(&message);
                 let showing = self.selected.as_deref() == Some(message.channel_id.as_str());
                 let mine = self.me.as_deref() == Some(message.author_id.as_str());
                 let seen = self.looking_at(&message.channel_id);
@@ -1418,6 +1450,18 @@ impl Chat {
                     }
                 }
             }
+            NetEvent::Server(ServerMsg::Presence { user_id, online }) => {
+                if online {
+                    self.online.insert(user_id);
+                } else {
+                    self.online.remove(&user_id);
+                }
+            }
+            NetEvent::Server(ServerMsg::Typing {
+                channel_id,
+                parent_id,
+                user_id,
+            }) => self.someone_typing(channel_id, parent_id, user_id, cx),
             NetEvent::Server(ServerMsg::Thread {
                 channel_id,
                 parent,
@@ -1810,6 +1854,8 @@ impl Chat {
         // if it arrived after all, the server sends back the one it has
         // instead of posting it twice.
         let client_id = self.client_id_for(&channel_id, None, &body);
+        // Sent, so typing more is said again straight away.
+        self.typing_said.remove(&(channel_id.clone(), None));
         // Sent from among the messages around a search result: back to the
         // newest, which it joins. Asked for first, so they come without it
         // and it follows.
@@ -1858,6 +1904,163 @@ impl Chat {
                 self.sends
             )
         })
+    }
+
+    // --- Typing ---
+
+    /// You typed in the channel's box or the thread's: the others are told,
+    /// every few seconds while you go on.
+    fn typed(&mut self, writing: Writing, cx: &mut Context<Self>) {
+        let Some(channel_id) = self.selected.clone() else {
+            return;
+        };
+        let parent_id = match writing {
+            Writing::Message => None,
+            Writing::Reply => match &self.thread {
+                Some(thread) => Some(thread.parent_id),
+                None => return,
+            },
+        };
+        if !self.connected || self.writing_box(writing).read(cx).text().trim().is_empty() {
+            return;
+        }
+        let key = (channel_id.clone(), parent_id);
+        let now = Instant::now();
+        if self
+            .typing_said
+            .get(&key)
+            .is_some_and(|said| now.duration_since(*said) < Duration::from_millis(TYPING_EVERY_MS))
+        {
+            return;
+        }
+        self.typing_said.insert(key, now);
+        let _ = self.outgoing.try_send(ClientMsg::Typing {
+            channel_id,
+            parent_id,
+        });
+    }
+
+    /// Someone else is typing: shown under the box until they send it, or
+    /// stop for a while.
+    fn someone_typing(
+        &mut self,
+        channel_id: String,
+        parent_id: Option<i64>,
+        user_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let until = Instant::now() + Duration::from_millis(TYPING_FOR_MS);
+        self.typing
+            .entry((channel_id, parent_id))
+            .or_default()
+            .insert(user_id, until);
+        // Each goes once it runs out, unless they've said so again. One
+        // task looks, every half second, while anyone is typing.
+        if self.typing_watched {
+            return;
+        }
+        self.typing_watched = true;
+        cx.spawn(async move |chat, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                let watching = chat.update(cx, |chat, cx| {
+                    let now = Instant::now();
+                    let before = chat.typing.values().map(HashMap::len).sum::<usize>();
+                    chat.typing.retain(|_, people| {
+                        people.retain(|_, until| *until > now);
+                        !people.is_empty()
+                    });
+                    if chat.typing.values().map(HashMap::len).sum::<usize>() != before {
+                        cx.notify();
+                    }
+                    chat.typing_watched = !chat.typing.is_empty();
+                    chat.typing_watched
+                });
+                if !matches!(watching, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Whoever sent `message` has stopped typing where it went.
+    fn stopped_typing(&mut self, message: &Message) {
+        let key = (message.channel_id.clone(), message.parent_id);
+        if let Some(people) = self.typing.get_mut(&key) {
+            people.remove(&message.author_id);
+            if people.is_empty() {
+                self.typing.remove(&key);
+            }
+        }
+    }
+
+    /// "Ana is typing…" for the channel's box or a thread's, if anyone is.
+    fn who_is_typing(&self, channel_id: &str, parent_id: Option<i64>) -> Option<String> {
+        let now = Instant::now();
+        let people = self.typing.get(&(channel_id.to_string(), parent_id))?;
+        let mut names: Vec<String> = people
+            .iter()
+            .filter(|(user_id, until)| {
+                **until > now && Some(user_id.as_str()) != self.me.as_deref()
+            })
+            .map(|(user_id, _)| self.name(user_id))
+            .collect();
+        names.sort();
+        match names.as_slice() {
+            [] => None,
+            [one] => Some(format!("{one} is typing…")),
+            [one, two] => Some(format!("{one} and {two} are typing…")),
+            _ => Some("Several people are typing…".to_string()),
+        }
+    }
+
+    /// Under a box: who else is typing in it, in its bottom margin, so the
+    /// box doesn't move when it comes and goes.
+    fn typing_line(&self, channel_id: &str, parent_id: Option<i64>) -> Option<impl IntoElement> {
+        let typing = self.who_is_typing(channel_id, parent_id)?;
+        Some(
+            div()
+                .absolute()
+                .left(px(22.))
+                .right(px(16.))
+                .bottom(px(1.))
+                .truncate()
+                .text_size(px(11.5))
+                .line_height(px(15.))
+                .text_color(rgb(INK_SOFT))
+                .child(typing),
+        )
+    }
+
+    // --- Presence ---
+
+    /// Someone's picture with a green dot when they have the app open, on
+    /// a ring of `ground`, the color behind it.
+    fn avatar_online(&self, user_id: &str, size: f32, ground: u32) -> AnyElement {
+        let online = self.online.contains(user_id);
+        let dot = (size * 0.42).max(9.);
+        div()
+            .relative()
+            .flex_none()
+            .size(px(size))
+            .child(self.avatar(user_id, size))
+            .when(online, |avatar| {
+                avatar.child(
+                    div()
+                        .absolute()
+                        .right(px(-dot * 0.25))
+                        .bottom(px(-dot * 0.25))
+                        .size(px(dot))
+                        .rounded_full()
+                        .border_2()
+                        .border_color(rgb(ground))
+                        .bg(rgb(ONLINE)),
+                )
+            })
+            .into_any_element()
     }
 
     // --- Threads ---
@@ -2163,6 +2366,8 @@ impl Chat {
             .reply_input
             .update(cx, |input, cx| input.take_text(window, cx));
         let client_id = self.client_id_for(&channel_id, Some(parent_id), &body);
+        self.typing_said
+            .remove(&(channel_id.clone(), Some(parent_id)));
         self.unconfirmed.push(Unconfirmed {
             client_id: client_id.clone(),
             channel_id: channel_id.clone(),
@@ -5035,7 +5240,7 @@ impl Chat {
                         .on_click(
                             cx.listener(|chat, _, window, cx| chat.show(Pane::Profile, window, cx)),
                         )
-                        .child(self.avatar(&me, 24.))
+                        .child(self.avatar_online(&me, 24., SIDEBAR))
                         .child(
                             div()
                                 .min_w_0()
@@ -5123,7 +5328,7 @@ impl Chat {
                 .into_any_element(),
             ChannelKind::Direct => {
                 let other = self.other_person(channel).unwrap_or_default();
-                self.avatar(&other, 20.).into_any_element()
+                self.avatar_online(&other, 20., if selected { BLUE_WASH } else { SIDEBAR })
             }
         };
 
@@ -5697,7 +5902,7 @@ impl Chat {
                 .into_any_element(),
             ChannelKind::Direct => {
                 let other = self.other_person(channel).unwrap_or_default();
-                self.avatar(&other, 24.).into_any_element()
+                self.avatar_online(&other, 24., PAPER)
             }
         };
         let private = channel.kind == ChannelKind::Private;
@@ -5957,13 +6162,14 @@ impl Chat {
                     .relative()
                     .px(px(16.))
                     .pt(px(4.))
-                    .pb(px(12.))
+                    .pb(px(16.))
                     .children(
                         (self.suggesting_for == Writing::Message)
                             .then(|| self.render_suggestions(cx))
                             .flatten(),
                     )
                     .child(composer)
+                    .children(self.typing_line(&channel.id, None))
                     .when(waiting, |area| {
                         area.child(
                             div()
@@ -6180,13 +6386,14 @@ impl Chat {
                         .relative()
                         .px(px(16.))
                         .pt(px(4.))
-                        .pb(px(12.))
+                        .pb(px(16.))
                         .children(
                             (self.suggesting_for == Writing::Reply)
                                 .then(|| self.render_suggestions(cx))
                                 .flatten(),
                         )
                         .child(composer)
+                        .children(self.typing_line(&thread.channel_id, Some(thread.parent_id)))
                         .children(self.reply_problem.clone().map(|problem| {
                             div()
                                 .pt(px(4.))
@@ -6287,7 +6494,7 @@ impl Chat {
                 .items_center()
                 .gap(px(10.))
                 .rounded(px(6.))
-                .child(self.avatar(&user_id, 24.))
+                .child(self.avatar_online(&user_id, 24., PAPER))
                 .child(
                     div()
                         .flex_1()
@@ -7993,6 +8200,7 @@ impl Chat {
     fn render_profile_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let user_id = self.profile_card.clone()?;
         let you = self.me.as_deref() == Some(user_id.as_str());
+        let online = self.online.contains(&user_id);
         let bio = self
             .profiles
             .get(&user_id)
@@ -8038,14 +8246,27 @@ impl Chat {
                     .items_center()
                     .gap(px(2.))
                     .child(heading_text(20.).text_center().child(name))
-                    .when(you, |names| {
-                        names.child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(rgb(INK_SOFT))
-                                .child("you"),
-                        )
-                    }),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_size(px(12.))
+                            .text_color(rgb(INK_SOFT))
+                            .child(div().size(px(8.)).rounded_full().map(|dot| {
+                                if online {
+                                    dot.bg(rgb(ONLINE))
+                                } else {
+                                    dot.border_1().border_color(rgb(FIELD))
+                                }
+                            }))
+                            .child(match (online, you) {
+                                (true, true) => "Online · you",
+                                (true, false) => "Online now",
+                                (false, true) => "Offline · you",
+                                (false, false) => "Offline",
+                            }),
+                    ),
             )
             .child(if bio.is_empty() {
                 div()
@@ -8250,7 +8471,7 @@ impl Chat {
             .hover(|style| style.bg(rgb(BLUE_TINT)))
             .active(|style| style.bg(rgb(BLUE_WASH)))
             .on_click(cx.listener(move |chat, _, window, cx| on_pick(chat, window, cx)))
-            .child(self.avatar(&user_id, 28.))
+            .child(self.avatar_online(&user_id, 28., PAPER))
             .child(div().font_weight(FontWeight::SEMIBOLD).child(name))
     }
 

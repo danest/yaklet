@@ -174,6 +174,10 @@ const MAX_SEARCH_CHARS: usize = 200;
 /// Most words and phrases one search looks for.
 const MAX_SEARCH_TERMS: usize = 12;
 
+/// Most times one person is said to be typing in a second, wherever:
+/// enough for a channel's box and a thread's at once.
+const TYPING_PER_SECOND: u32 = 2;
+
 /// What a [`ClientMsg::Send`] asks to post.
 struct Posting<'a> {
     channel_id: &'a str,
@@ -525,6 +529,10 @@ pub struct Workspace {
     previewing: Cell<usize>,
     /// Sessions signed out lately, and when.
     ended_sessions: RefCell<HashMap<String, i64>>,
+    /// For each person, when the second began in which they were last said
+    /// to be typing, and how many times in it, so a busy or misbehaving app
+    /// can't flood the others.
+    typing_passed: RefCell<HashMap<String, (i64, u32)>>,
     /// Log every socket message, on a development server.
     trace: bool,
 }
@@ -578,6 +586,7 @@ impl DurableObject for Workspace {
             env,
             previewing: Cell::new(0),
             ended_sessions: RefCell::default(),
+            typing_passed: RefCell::default(),
         };
         if workspace.ensure_general().is_err() {
             console_error!("could not create #general");
@@ -683,6 +692,14 @@ impl DurableObject for Workspace {
                 channel_id,
                 parent_id,
             }) => self.send_thread(&ws, &sender.user_id, &channel_id, parent_id),
+            // Nobody needs to hear why typing went nowhere.
+            Ok(ClientMsg::Typing {
+                channel_id,
+                parent_id,
+            }) => {
+                self.pass_on_typing(&sender.user_id, &channel_id, parent_id);
+                Ok(())
+            }
             Ok(ClientMsg::React {
                 channel_id,
                 message_id,
@@ -733,11 +750,13 @@ impl DurableObject for Workspace {
         Ok(())
     }
 
-    async fn websocket_close(&self, _: WebSocket, _: usize, _: String, _: bool) -> Result<()> {
+    async fn websocket_close(&self, ws: WebSocket, _: usize, _: String, _: bool) -> Result<()> {
+        self.left(&ws);
         Ok(())
     }
 
-    async fn websocket_error(&self, _: WebSocket, _: Error) -> Result<()> {
+    async fn websocket_error(&self, ws: WebSocket, _: Error) -> Result<()> {
+        self.left(&ws);
         Ok(())
     }
 }
@@ -775,9 +794,14 @@ impl Workspace {
                 if self.trace {
                     console_log!("signed out: closing {} socket(s)", sockets.len());
                 }
+                let mut gone: Vec<String> = Vec::new();
                 for socket in sockets {
+                    if let Ok(Some(identity)) = socket.deserialize_attachment::<Identity>() {
+                        gone.push(identity.user_id);
+                    }
                     let _ = socket.close(Some(4001), Some("signed out"));
                 }
+                self.closed_by_us(gone);
                 return no_content();
             }
             _ => {}
@@ -864,6 +888,7 @@ impl Workspace {
         {
             return fail(401, "Your session has ended. Sign in again.");
         }
+        let was_online = self.connected(&caller.user_id, None);
         let pair = WebSocketPair::new()?;
         // Hibernation API: the object can be evicted from memory between
         // messages while Cloudflare keeps the sockets open. The tag and the
@@ -878,10 +903,14 @@ impl Workspace {
             unread: self.unread(&caller.user_id, &channels)?,
             channels,
             people: self.people()?,
-            user_id: caller.user_id,
             search: true,
+            online: self.online(),
+            user_id: caller.user_id.clone(),
         };
         pair.server.send_with_str(hello.to_json())?;
+        if !was_online {
+            self.tell_presence(&caller.user_id, true);
+        }
         Ok(Response::from_websocket(pair.client)?)
     }
 
@@ -1255,6 +1284,8 @@ impl Workspace {
         if let Some(parent_id) = parent_id {
             self.tell_replies(&channel, parent_id);
         }
+        // They've stopped typing: if they start again, it's passed on.
+        self.typing_passed.borrow_mut().remove(user_id);
         // Writing in a channel means you've read it, and it's the newest
         // message, so nothing's left unread. It has gone out, so failing
         // here mustn't tell the app it didn't. Not so a reply, which can be
@@ -2728,9 +2759,15 @@ impl Workspace {
     /// session has run out, which an idle app wouldn't otherwise notice.
     fn live(&self, sockets: Vec<WebSocket>) -> Vec<(WebSocket, Option<Identity>)> {
         let now = now_ms();
-        sockets
+        let mut ended: Vec<String> = Vec::new();
+        let live = sockets
             .into_iter()
             .filter_map(|socket| {
+                // Closing already: nothing more goes to it.
+                let raw: &web_sys::WebSocket = socket.as_ref();
+                if raw.ready_state() != web_sys::WebSocket::OPEN {
+                    return None;
+                }
                 let identity = socket.deserialize_attachment::<Identity>().ok().flatten();
                 let expired = identity
                     .as_ref()
@@ -2738,16 +2775,19 @@ impl Workspace {
                     .is_some_and(|expires| expires <= now);
                 if expired {
                     let _ = socket.close(Some(4001), Some("session ended"));
+                    ended.extend(identity.map(|identity| identity.user_id));
                     return None;
                 }
                 Some((socket, identity))
             })
-            .collect()
+            .collect();
+        // Closed, so not met again by the telling.
+        self.closed_by_us(ended);
+        live
     }
 
-    /// Sends `frame` to every open socket of everyone who can see `channel`.
-    fn send_to_channel(&self, channel: &Channel, frame: &str) {
-        let sockets = self.channel_sockets(channel);
+    /// On a development server, logs who `frame` is going to.
+    fn trace_sending(&self, sockets: &[(WebSocket, Option<Identity>)], frame: &str) {
         if self.trace {
             let names: Vec<&str> = sockets
                 .iter()
@@ -2755,6 +2795,12 @@ impl Workspace {
                 .collect();
             console_log!("socket ⇣ to [{}]: {frame}", names.join(", "));
         }
+    }
+
+    /// Sends `frame` to every open socket of everyone who can see `channel`.
+    fn send_to_channel(&self, channel: &Channel, frame: &str) {
+        let sockets = self.channel_sockets(channel);
+        self.trace_sending(&sockets, frame);
         for (socket, _) in sockets {
             // A socket that is mid-close fails to send; the others still should.
             let _ = socket.send_with_str(frame);
@@ -2782,6 +2828,116 @@ impl Workspace {
         for (socket, identity) in sockets {
             let sender = identity.is_some_and(|identity| identity.user_id == message.author_id);
             let _ = socket.send_with_str(if sender { &mine } else { &theirs });
+        }
+    }
+
+    // --- Who's here, and typing ---
+
+    /// Whether `user_id` has a socket open here, other than `leaving`.
+    fn connected(&self, user_id: &str, leaving: Option<&WebSocket>) -> bool {
+        self.state
+            .get_websockets_with_tag(user_id)
+            .iter()
+            .any(|socket| {
+                let socket: &web_sys::WebSocket = socket.as_ref();
+                socket.ready_state() == web_sys::WebSocket::OPEN
+                    && leaving.is_none_or(|leaving| socket != leaving.as_ref())
+            })
+    }
+
+    /// Everyone with a socket open here, each once.
+    fn online(&self) -> Vec<String> {
+        let mut online: Vec<String> = Vec::new();
+        for (socket, identity) in self.live(self.state.get_websockets()) {
+            let socket: &web_sys::WebSocket = socket.as_ref();
+            if let Some(identity) = identity
+                && socket.ready_state() == web_sys::WebSocket::OPEN
+                && !online.contains(&identity.user_id)
+            {
+                online.push(identity.user_id);
+            }
+        }
+        online
+    }
+
+    /// A socket closed: if it was its person's last, everyone hears they've
+    /// gone.
+    fn left(&self, ws: &WebSocket) {
+        let Ok(Some(identity)) = ws.deserialize_attachment::<Identity>() else {
+            return;
+        };
+        if !self.connected(&identity.user_id, Some(ws)) {
+            self.tell_presence(&identity.user_id, false);
+        }
+    }
+
+    fn tell_presence(&self, user_id: &str, online: bool) {
+        let frame = ServerMsg::Presence {
+            user_id: user_id.to_string(),
+            online,
+        }
+        .to_json();
+        let sockets = self.live(self.state.get_websockets());
+        self.trace_sending(&sockets, &frame);
+        for (socket, _) in sockets {
+            let _ = socket.send_with_str(&frame);
+        }
+    }
+
+    /// Whoever had these sockets, closed by the server, and has no other
+    /// open: everyone hears they've gone, now rather than once their app
+    /// answers.
+    fn closed_by_us(&self, user_ids: Vec<String>) {
+        let mut told: Vec<String> = Vec::new();
+        for user_id in user_ids {
+            if !told.contains(&user_id) && !self.connected(&user_id, None) {
+                self.tell_presence(&user_id, false);
+                told.push(user_id);
+            }
+        }
+    }
+
+    /// Tells everyone else who can see `channel_id` that `user_id` is
+    /// typing there, or in the thread of `parent_id`, a message in it: at
+    /// most [`TYPING_PER_SECOND`] times a second for one person, wherever.
+    fn pass_on_typing(&self, user_id: &str, channel_id: &str, parent_id: Option<i64>) {
+        let Ok(channel) = self.visible_channel(channel_id, user_id) else {
+            return;
+        };
+        if let Some(parent_id) = parent_id {
+            let threaded = self.count(
+                "SELECT COUNT(*) AS n FROM messages
+                 WHERE id = ? AND channel_id = ? AND parent_id IS NULL",
+                vec![parent_id.into(), channel.id.clone().into()],
+            );
+            if !threaded.is_ok_and(|n| n > 0) {
+                return;
+            }
+        }
+        let now = now_ms();
+        {
+            let mut passed = self.typing_passed.borrow_mut();
+            passed.retain(|_, (since, _)| now - *since < 1000);
+            let (_, times) = passed.entry(user_id.to_string()).or_insert((now, 0));
+            if *times >= TYPING_PER_SECOND {
+                return;
+            }
+            *times += 1;
+        }
+        let frame = ServerMsg::Typing {
+            channel_id: channel.id.clone(),
+            parent_id,
+            user_id: user_id.to_string(),
+        }
+        .to_json();
+        let others: Vec<(WebSocket, Option<Identity>)> = self
+            .channel_sockets(&channel)
+            .into_iter()
+            .filter(|(_, identity)| identity.as_ref().is_some_and(|i| i.user_id != user_id))
+            .collect();
+        self.trace_sending(&others, &frame);
+        for (socket, _) in others {
+            let _ = socket.send_with_str(&frame);
         }
     }
 

@@ -176,6 +176,13 @@ pub struct Replies {
     pub user_ids: Vec<String>,
 }
 
+/// How often an app says its person is still typing, in milliseconds.
+pub const TYPING_EVERY_MS: u64 = 3000;
+/// How long someone shows as typing after the last word of it, in
+/// milliseconds: twice [`TYPING_EVERY_MS`], so one lost along the way
+/// doesn't make it flicker.
+pub const TYPING_FOR_MS: u64 = 6000;
+
 /// Most people listed as having replied to a message.
 pub const MAX_REPLIERS: usize = 50;
 /// Most replies a thread's history holds: its oldest past this aren't
@@ -398,6 +405,14 @@ pub enum ClientMsg {
     /// Asks for a message and its replies, oldest first; answered with
     /// [`ServerMsg::Thread`], or [`ServerMsg::Deleted`] if it's gone.
     LoadThread { channel_id: String, parent_id: i64 },
+    /// You're typing in a channel, or in a thread's reply box: sent every
+    /// [`TYPING_EVERY_MS`] while you are. Passed on to the others who can
+    /// see it as [`ServerMsg::Typing`]; nothing is kept.
+    Typing {
+        channel_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_id: Option<i64>,
+    },
     /// Asks for a page of a channel's messages; answered with
     /// [`ServerMsg::History`]. With none of `before`, `after` and `around`,
     /// the most recent; with more than one, `around` wins, then `after`.
@@ -466,6 +481,21 @@ pub enum ServerMsg {
         /// them says nothing, which is false.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         search: bool,
+        /// Who has the app open in this workspace now, you included.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        online: Vec<String>,
+    },
+    /// Someone opened the app in this workspace, having had it closed
+    /// everywhere, or closed it everywhere they had it open.
+    Presence { user_id: String, online: bool },
+    /// Someone else is typing in a channel you can see, or in a thread's
+    /// reply box: until they send it, or [`TYPING_FOR_MS`] pass without
+    /// another.
+    Typing {
+        channel_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_id: Option<i64>,
+        user_id: String,
     },
     /// A page of a channel's messages, oldest first.
     History {
@@ -1053,6 +1083,43 @@ mod tests {
     }
 
     #[test]
+    fn presence_and_typing_on_the_wire() {
+        assert_eq!(
+            ServerMsg::Presence {
+                user_id: "u2".into(),
+                online: false,
+            }
+            .to_json(),
+            r#"{"type":"presence","user_id":"u2","online":false}"#
+        );
+        assert_eq!(
+            ClientMsg::Typing {
+                channel_id: "c1".into(),
+                parent_id: None,
+            }
+            .to_json(),
+            r#"{"type":"typing","channel_id":"c1"}"#
+        );
+        let typing: ServerMsg = serde_json::from_str(
+            r#"{"type":"typing","channel_id":"c1","parent_id":7,"user_id":"u2"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            typing,
+            ServerMsg::Typing {
+                channel_id: "c1".into(),
+                parent_id: Some(7),
+                user_id: "u2".into(),
+            }
+        );
+        // A server from before presence says nobody is online.
+        let old: ServerMsg =
+            serde_json::from_str(r#"{"type":"hello","user_id":"u1","channels":[],"people":[]}"#)
+                .unwrap();
+        assert!(matches!(old, ServerMsg::Hello { online, .. } if online.is_empty()));
+    }
+
+    #[test]
     fn threads_on_the_wire() {
         // A reply names its parent; an older app's messages have none.
         let reply: ClientMsg = serde_json::from_str(
@@ -1289,10 +1356,11 @@ mod tests {
                 after: 8,
             }],
             search: true,
+            online: vec!["u1".into()],
         };
         assert_eq!(
             hello.to_json(),
-            r#"{"type":"hello","user_id":"u1","channels":[],"people":[],"unread":[{"channel_id":"c1","messages":3,"mentions":1,"newest":12,"after":8}],"search":true}"#
+            r#"{"type":"hello","user_id":"u1","channels":[],"people":[],"unread":[{"channel_id":"c1","messages":3,"mentions":1,"newest":12,"after":8}],"search":true,"online":["u1"]}"#
         );
         let old: Unread =
             serde_json::from_str(r#"{"channel_id":"c1","messages":3,"newest":12}"#).unwrap();
