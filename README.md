@@ -89,8 +89,9 @@ before those as you near the top, keeping your place, until a note says
 you've reached the start.
 
 Click a private channel's name, above its messages, to see who's in it.
-Clicking someone there opens a direct message with them, and Add people at
-the bottom adds more. Esc or a click anywhere else closes the list.
+Clicking someone there shows their profile, with a button to message them,
+and Add people at the bottom adds more. Esc or a click anywhere else closes
+the list.
 
 ### Images and files
 
@@ -183,6 +184,27 @@ The bin asks first, then deletes the message for everyone, with its images
 and link previews (their bytes leave R2 a moment later). It stops counting
 as unread, and anyone notified about it has the notification taken away. Only
 whoever sent a message can change or delete it.
+
+### Profiles
+
+Click your name at the bottom of the sidebar to change your profile.
+- **Picture:** choose a photo or a logo, and its middle square becomes your
+  picture. A HEIC photo is converted first. The picture is sent 512 pixels
+  across, as a JPEG, or as a PNG if it has see-through parts. It takes the
+  place of the figure in your colours everywhere, for everyone, straight
+  away. Remove picture brings the figure back.
+- **Name:** your name in every workspace you're in.
+- **About you:** a bio of up to 500 characters, shown to everyone in the
+  workspace.
+
+Click anyone's picture or name on a message, in a private channel's list of
+people, or at the top of a direct message, to see their profile, with a
+button to message them. Esc or a click outside closes it.
+
+The bio and picture belong to the workspace, as in Slack. The server keeps
+them with each person, and the picture's bytes in R2 like an image's.
+Replacing a picture deletes the old one's bytes, and anyone in the workspace
+can fetch the current one.
 
 ### Mentions, unread messages and notifications
 

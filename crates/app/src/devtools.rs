@@ -178,7 +178,20 @@ impl Logger {
                 "channel · direct message".to_string()
             }
             Ok(ServerMsg::Channel(channel)) => format!("channel #{}", channel.name),
-            Ok(ServerMsg::Person(person)) => format!("person {}", person.name),
+            Ok(ServerMsg::Person(person)) => {
+                let mut about = Vec::new();
+                if !person.bio.is_empty() {
+                    about.push("bio");
+                }
+                if person.picture.is_some() {
+                    about.push("picture");
+                }
+                if about.is_empty() {
+                    format!("person {}", person.name)
+                } else {
+                    format!("person {} · {}", person.name, about.join(", "))
+                }
+            }
             Ok(ServerMsg::Reactions { reactions, .. }) => {
                 let shown: Vec<String> = reactions
                     .iter()

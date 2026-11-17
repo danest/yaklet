@@ -15,12 +15,13 @@ use std::collections::HashMap;
 
 use serde::Deserialize;
 use worker::*;
-use yaklet_protocol::api::{AddToChannel, CreateChannel, OpenDirect};
+use yaklet_protocol::api::{AddToChannel, CreateChannel, OpenDirect, UpdateProfile};
 use yaklet_protocol::{
-    Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, LinkPreview, MAX_BODY_CHARS,
-    MAX_FILES_PER_MESSAGE, MAX_IMAGES_PER_MESSAGE, MAX_REACTIONS, MAX_UNREAD_COUNTED, Message,
-    Person, Reaction, ServerMsg, Unread, channel_name, file_name, file_type, find_links,
-    find_mentions, image_name, is_reaction, link_url,
+    Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, LinkPreview, MAX_BIO_CHARS,
+    MAX_BODY_CHARS, MAX_FILES_PER_MESSAGE, MAX_IMAGES_PER_MESSAGE, MAX_PICTURE_BYTES,
+    MAX_PICTURE_SIDE, MAX_REACTIONS, MAX_UNREAD_COUNTED, Message, PICTURE_TYPES, Person, Reaction,
+    ServerMsg, Unread, channel_name, file_name, file_type, find_links, find_mentions, image_name,
+    is_reaction, link_url, tidy_bio,
 };
 
 use crate::http::*;
@@ -164,7 +165,7 @@ const MESSAGE_COLUMNS: &str =
 
 /// Changes to tables made by earlier versions, run after [`SCHEMA`]. Each
 /// runs once: it's skipped when what it adds is already there.
-const MIGRATIONS: [(&str, &str, &str); 5] = [
+const MIGRATIONS: [(&str, &str, &str); 7] = [
     (
         "messages",
         "client_id",
@@ -196,6 +197,19 @@ const MIGRATIONS: [(&str, &str, &str); 5] = [
         "images",
         "preview_id",
         "ALTER TABLE images ADD COLUMN preview_id TEXT",
+    ),
+    // Someone's profile here: what they've written about themselves, and
+    // their picture as the JSON of an ImageInfo, its bytes in R2 like an
+    // image's.
+    (
+        "people",
+        "bio",
+        "ALTER TABLE people ADD COLUMN bio TEXT NOT NULL DEFAULT ''",
+    ),
+    (
+        "people",
+        "picture",
+        "ALTER TABLE people ADD COLUMN picture TEXT",
     ),
 ];
 
@@ -357,6 +371,33 @@ struct NameRow {
 }
 
 #[derive(Deserialize)]
+struct PersonRow {
+    user_id: String,
+    name: String,
+    bio: Option<String>,
+    /// An ImageInfo, as JSON.
+    picture: Option<String>,
+}
+
+impl From<PersonRow> for Person {
+    fn from(row: PersonRow) -> Self {
+        Person {
+            user_id: row.user_id,
+            name: row.name,
+            bio: row.bio.unwrap_or_default(),
+            picture: row
+                .picture
+                .and_then(|picture| serde_json::from_str(&picture).ok()),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct PictureRow {
+    picture: String,
+}
+
+#[derive(Deserialize)]
 struct ValueRow {
     value: String,
 }
@@ -453,6 +494,12 @@ impl DurableObject for Workspace {
             None,
         )
         .expect("index messages by client id");
+        // To find whose picture an id is, as every fetch of one asks.
+        sql.exec(
+            "CREATE INDEX IF NOT EXISTS people_by_picture ON people (json_extract(picture, '$.id'))",
+            None,
+        )
+        .expect("index people by picture");
         let workspace = Self {
             state,
             sql,
@@ -653,6 +700,7 @@ impl Workspace {
         self.remember(&Person {
             user_id: caller.user_id.clone(),
             name: caller.name.clone(),
+            ..Person::default()
         })?;
 
         match (req.method(), segments.as_slice()) {
@@ -669,6 +717,19 @@ impl Workspace {
                 let body: OpenDirect = body(&mut req).await?;
                 self.open_direct(&caller, body)
             }
+            (Method::Post, ["profile"]) => {
+                let update: UpdateProfile = body(&mut req).await?;
+                json(&self.set_bio(&caller, update)?)
+            }
+            // The Worker, once it has stored a picture's bytes, or to go back
+            // to the default figure.
+            (Method::Post, ["pictures"]) => {
+                let picture: ImageInfo = body(&mut req).await?;
+                json(&self.set_picture(&caller, Some(picture)).await?)
+            }
+            (Method::Delete, ["pictures"]) => json(&self.set_picture(&caller, None).await?),
+            // The Worker, before it hands out a picture's bytes.
+            (Method::Get, ["pictures", id]) => json(&self.picture_for(id)?),
             // The Worker, once it has stored an image's bytes.
             (Method::Post, ["images"]) => {
                 let new: NewImage = body(&mut req).await?;
@@ -2092,8 +2153,11 @@ impl Workspace {
     ) -> Api<Vec<ImageRow>> {
         let (most, things, a_thing, thing) = match kind {
             Kind::File => (MAX_FILES_PER_MESSAGE, "files", "A file", "file"),
-            // Files' pictures are sent with them, never by id.
-            Kind::Image | Kind::Preview => (MAX_IMAGES_PER_MESSAGE, "images", "An image", "image"),
+            // Files' pictures are sent with them, never by id, and people's
+            // pictures of themselves never.
+            Kind::Image | Kind::Preview | Kind::Picture => {
+                (MAX_IMAGES_PER_MESSAGE, "images", "An image", "image")
+            }
         };
         if ids.len() > most {
             return fail(400, &format!("A message can have up to {most} {things}."));
@@ -2218,7 +2282,7 @@ impl Workspace {
     // --- People ---
 
     /// Records someone's current name, telling everyone connected if it is
-    /// new or changed.
+    /// new or changed. Their profile stays as it is.
     fn remember(&self, person: &Person) -> Api<()> {
         if self.name_of(&person.user_id)?.as_deref() == Some(person.name.as_str()) {
             return Ok(());
@@ -2230,18 +2294,122 @@ impl Workspace {
              ON CONFLICT (user_id) DO UPDATE SET name = excluded.name",
             vec![person.user_id.clone().into(), person.name.clone().into()],
         )?;
-        let frame = ServerMsg::Person(person.clone()).to_json();
-        for (socket, _) in self.live(self.state.get_websockets()) {
-            let _ = socket.send_with_str(&frame);
+        self.tell_about(&person.user_id)
+    }
+
+    /// Tells everyone connected who `user_id` is now, profile and all.
+    fn tell_about(&self, user_id: &str) -> Api<()> {
+        if let Some(person) = self.person(user_id)? {
+            self.tell(&person);
         }
         Ok(())
     }
 
+    fn tell(&self, person: &Person) {
+        let frame = ServerMsg::Person(person.clone()).to_json();
+        for (socket, _) in self.live(self.state.get_websockets()) {
+            let _ = socket.send_with_str(&frame);
+        }
+    }
+
     fn people(&self) -> Api<Vec<Person>> {
-        Ok(self
+        let rows: Vec<PersonRow> = self
             .sql
-            .exec("SELECT user_id, name FROM people ORDER BY name", None)?
-            .to_array()?)
+            .exec(
+                "SELECT user_id, name, bio, picture FROM people ORDER BY name",
+                None,
+            )?
+            .to_array()?;
+        Ok(rows.into_iter().map(Person::from).collect())
+    }
+
+    fn person(&self, user_id: &str) -> Api<Option<Person>> {
+        let row: Option<PersonRow> = self
+            .sql
+            .exec(
+                "SELECT user_id, name, bio, picture FROM people WHERE user_id = ?",
+                vec![user_id.into()],
+            )?
+            .to_array()?
+            .pop();
+        Ok(row.map(Person::from))
+    }
+
+    /// Changes what `caller` has written about themselves.
+    fn set_bio(&self, caller: &Identity, update: UpdateProfile) -> Api<Person> {
+        let Some(bio) = tidy_bio(&update.bio) else {
+            return fail(
+                400,
+                &format!("A bio can be up to {MAX_BIO_CHARS} characters."),
+            );
+        };
+        self.sql.exec(
+            "UPDATE people SET bio = ? WHERE user_id = ?",
+            vec![bio.into(), caller.user_id.clone().into()],
+        )?;
+        self.tell_about(&caller.user_id)?;
+        self.person(&caller.user_id)?
+            .map_or_else(|| fail(404, "You aren't in this workspace."), Ok)
+    }
+
+    /// Makes `picture`, whose bytes the Worker has just stored, `caller`'s
+    /// picture, or with `None` goes back to the default figure. The one
+    /// before is deleted, bytes and all.
+    async fn set_picture(&self, caller: &Identity, picture: Option<ImageInfo>) -> Api<Person> {
+        if let Some(picture) = &picture {
+            let sensible = PICTURE_TYPES.contains(&picture.content_type.as_str())
+                && (1..=MAX_PICTURE_SIDE).contains(&picture.width)
+                && (1..=MAX_PICTURE_SIDE).contains(&picture.height)
+                && picture.size <= MAX_PICTURE_BYTES;
+            if !sensible {
+                return fail(400, "That picture can’t be used.");
+            }
+        }
+        let Some(before) = self.person(&caller.user_id)? else {
+            return fail(404, "You aren't in this workspace.");
+        };
+        let stored = picture
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|error| Failure(500, error.to_string()))?;
+        self.sql.exec(
+            "UPDATE people SET picture = ? WHERE user_id = ?",
+            vec![stored.into(), caller.user_id.clone().into()],
+        )?;
+        // From here the new picture is set, so nothing may fail the upload:
+        // the Worker would delete its bytes. At worst the old one's stay.
+        let person = Person {
+            picture,
+            ..before.clone()
+        };
+        if let Some(old) = before.picture {
+            let doomed = self.sql.exec(
+                "INSERT OR IGNORE INTO doomed_images (id) VALUES (?)",
+                vec![old.id.into()],
+            );
+            if let Err(error) = doomed {
+                console_error!("dooming an old picture: {error}");
+            } else if let Err(Failure(_, error)) = self.clean_up_if_doomed().await {
+                console_error!("setting the alarm for an old picture: {error}");
+            }
+        }
+        self.tell(&person);
+        Ok(person)
+    }
+
+    /// Someone's current picture: anyone in the workspace may see it.
+    fn picture_for(&self, id: &str) -> Api<ImageInfo> {
+        let row: Option<PictureRow> = self
+            .sql
+            .exec(
+                "SELECT picture FROM people WHERE json_extract(picture, '$.id') = ?",
+                vec![id.into()],
+            )?
+            .to_array()?
+            .pop();
+        row.and_then(|row| serde_json::from_str(&row.picture).ok())
+            .map_or_else(|| fail(404, "That picture has been changed."), Ok)
     }
 
     fn name_of(&self, user_id: &str) -> Api<Option<String>> {
