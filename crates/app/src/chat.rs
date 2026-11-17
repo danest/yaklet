@@ -26,7 +26,7 @@ use gpui::{
 use yaklet_protocol::api::{Invite, Member, Role, Workspace};
 use yaklet_protocol::{
     Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, LinkPreview, MAX_FILES_PER_MESSAGE,
-    MAX_IMAGES_PER_MESSAGE, MAX_UNREAD_COUNTED, Message, Reaction, ServerMsg, channel_name,
+    MAX_IMAGES_PER_MESSAGE, MAX_UNREAD_COUNTED, Message, Reaction, ServerMsg, Unread, channel_name,
     find_links, find_mentions, link_url,
 };
 
@@ -94,6 +94,19 @@ struct Unseen {
     mentions: u32,
     /// The newest of them.
     newest: i64,
+    /// The last message read before them. Mentions after it are new.
+    after: i64,
+}
+
+impl From<Unread> for Unseen {
+    fn from(unread: Unread) -> Self {
+        Unseen {
+            messages: unread.messages,
+            mentions: unread.mentions,
+            newest: unread.newest,
+            after: unread.after,
+        }
+    }
 }
 
 /// Longest a notification's text gets, in characters.
@@ -499,6 +512,11 @@ pub struct Chat {
     /// under its name.
     people_open: bool,
     people_focus: FocusHandle,
+    /// How far you'd read the open channel when you opened it: messages
+    /// after this that mention you are highlighted while it's open, so
+    /// you can find them, and not once you've been away and back. `None`
+    /// until its messages load, if nothing was unread.
+    fresh_after: Option<i64>,
     /// Emoji picked lately, most recent first, shown first in the picker.
     recent_emoji: Vec<String>,
     /// Where each button that opens the picker was drawn, to open it there.
@@ -693,6 +711,7 @@ impl Chat {
             picker: None,
             people_open: false,
             people_focus: cx.focus_handle(),
+            fresh_after: None,
             recent_emoji: STARTING_EMOJI.map(str::to_string).to_vec(),
             anchors: Rc::default(),
             fetching_files: HashMap::new(),
@@ -775,14 +794,7 @@ impl Chat {
                 // The server knows what's been read, here and elsewhere.
                 self.unread = unread
                     .into_iter()
-                    .map(|unread| {
-                        let unseen = Unseen {
-                            messages: unread.messages,
-                            mentions: unread.mentions,
-                            newest: unread.newest,
-                        };
-                        (unread.channel_id, unseen)
-                    })
+                    .map(|unread| (unread.channel_id.clone(), Unseen::from(unread)))
                     .collect();
                 self.read_sent.clear();
                 self.update_badge();
@@ -836,6 +848,17 @@ impl Chat {
                     None => {
                         if showing {
                             self.list.reset(messages.len());
+                            // Opened before any were loaded: read up to where the
+                            // server says, if something came meanwhile, or else
+                            // all of these.
+                            if self.fresh_after.is_none() {
+                                let newest = messages.last().map_or(0, |message| message.id);
+                                self.fresh_after = Some(
+                                    self.unread
+                                        .get(&channel_id)
+                                        .map_or(newest, |unseen| unseen.after.min(newest)),
+                                );
+                            }
                         }
                         self.messages.insert(channel_id.clone(), messages);
                         self.settle_put_back(&channel_id, window, cx);
@@ -882,6 +905,11 @@ impl Chat {
                 let showing = self.selected.as_deref() == Some(message.channel_id.as_str());
                 let mine = self.me.as_deref() == Some(message.author_id.as_str());
                 let seen = self.looking_at(&message.channel_id);
+                // New since the open channel was opened, before its history
+                // came: everything before it was read.
+                if showing && self.fresh_after.is_none() {
+                    self.fresh_after = Some(message.id - 1);
+                }
                 if mine {
                     // The server counts it read for whoever sent it.
                     let sent = self
@@ -927,14 +955,7 @@ impl Chat {
                 }
                 *sent = message_id;
                 let had = match unread {
-                    Some(unread) => self.unread.insert(
-                        channel_id.clone(),
-                        Unseen {
-                            messages: unread.messages,
-                            mentions: unread.mentions,
-                            newest: unread.newest,
-                        },
-                    ),
+                    Some(unread) => self.unread.insert(channel_id.clone(), Unseen::from(unread)),
                     None => self.unread.remove(&channel_id),
                 };
                 self.update_badge();
@@ -1037,6 +1058,15 @@ impl Chat {
             self.close_picker_quietly(cx);
             self.editing = None;
             self.people_open = false;
+            self.fresh_after = match self.unread.get(&channel_id) {
+                Some(unseen) => Some(unseen.after),
+                // Everything here is read: everything loaded, even if that's
+                // nothing yet, or else all that loads.
+                None => self
+                    .messages
+                    .get(&channel_id)
+                    .map(|messages| messages.last().map_or(0, |message| message.id)),
+            };
         }
         if let Some(previous) = self.selected.take() {
             let draft = self.composer.read(cx).text().to_string();
@@ -1136,7 +1166,14 @@ impl Chat {
             .me
             .as_ref()
             .is_some_and(|me| message.mentions.contains(me));
-        let unseen = self.unread.entry(message.channel_id.clone()).or_default();
+        let unseen = self
+            .unread
+            .entry(message.channel_id.clone())
+            // The first unread: everything before it was read.
+            .or_insert_with(|| Unseen {
+                after: message.id - 1,
+                ..Unseen::default()
+            });
         if message.id <= unseen.newest {
             return;
         }
@@ -5145,6 +5182,10 @@ impl Chat {
         // Names mentioned, as the server found them when it was sent.
         let me = self.me.as_deref().unwrap_or_default();
         let mentions_me = message.mentions.iter().any(|id| id == me);
+        // New to you since you last read the channel, and someone else's.
+        let fresh_mention = mentions_me
+            && message.author_id != me
+            && self.fresh_after.is_some_and(|after| message.id > after);
         let mentions: Vec<(Range<usize>, bool)> = if message.mentions.is_empty() {
             Vec::new()
         } else {
@@ -5183,7 +5224,7 @@ impl Chat {
             .flex()
             .gap(px(10.))
             .map(|row| {
-                if mentions_me {
+                if fresh_mention {
                     row.bg(rgb(MENTION_WASH))
                         .hover(|style| style.bg(rgb(MENTION_WASH_HOVER)))
                         .child(
