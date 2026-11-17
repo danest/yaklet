@@ -88,6 +88,10 @@ A channel opens on its latest 100 messages. Scrolling up loads the 100
 before those as you near the top, keeping your place, until a note says
 you've reached the start.
 
+Click a private channel's name, above its messages, to see who's in it.
+Clicking someone there opens a direct message with them, and Add people at
+the bottom adds more. Esc or a click anywhere else closes the list.
+
 ### Images and files
 
 Add images and files to a message with the paperclip beside the box (⌘- or
