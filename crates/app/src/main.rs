@@ -4,6 +4,7 @@ mod chat;
 mod devtools;
 mod emoji;
 mod emoji_picker;
+mod files;
 mod images;
 mod mention;
 mod net;

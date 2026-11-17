@@ -1,8 +1,9 @@
 //! Calls to the yaklet HTTP API. These block, so run them off the UI thread.
 
-use std::io::{Cursor, Read};
+use std::io::{Cursor, Read, Write};
+use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -12,7 +13,7 @@ use yaklet_protocol::api::{
     AddToChannel, ApiError, CreateChannel, CreateInvite, CreateWorkspace, DevSignIn, Invite, Me,
     Member, OpenDirect, RequestCode, ServerInfo, Session, VerifyCode, Workspace,
 };
-use yaklet_protocol::{Channel, ImageInfo, MAX_IMAGE_BYTES};
+use yaklet_protocol::{Channel, FileInfo, ImageInfo, MAX_FILE_BYTES, MAX_IMAGE_BYTES};
 
 use crate::devtools::Logger;
 use crate::images::{Upload, human_size};
@@ -21,6 +22,8 @@ use crate::images::{Upload, human_size};
 const TIMEOUT: Duration = Duration::from_secs(15);
 /// Images can take a while on a slow connection.
 const IMAGE_TIMEOUT: Duration = Duration::from_secs(300);
+/// And other files longer: up to 100 MB.
+const FILE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// An error message that is safe to show the person.
 pub type Result<T> = std::result::Result<T, String>;
@@ -30,6 +33,25 @@ pub const UNREACHABLE: &str = "Can’t reach the yaklet server. Check your conne
 /// The error when the server says the session is over (401): the only one
 /// that means signing in again.
 pub const SIGNED_OUT: &str = "You’ve been signed out. Sign in again.";
+
+/// How far an upload has got, and a way to stop it.
+#[derive(Clone, Default)]
+pub struct Progress {
+    sent: Arc<AtomicU64>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Progress {
+    /// Bytes handed to the connection so far.
+    pub fn sent(&self) -> u64 {
+        self.sent.load(Ordering::Relaxed)
+    }
+
+    /// Stops the upload at the next chunk, failing it.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
 
 #[derive(Clone)]
 pub struct Api {
@@ -174,7 +196,7 @@ impl Api {
         workspace: &str,
         channel_id: &str,
         upload: &Upload,
-        sent: Arc<AtomicU64>,
+        progress: Progress,
     ) -> Result<ImageInfo> {
         let path = format!("/workspaces/{workspace}/images");
         let started = Instant::now();
@@ -189,8 +211,8 @@ impl Api {
             // server needs the length to store it.
             .set("Content-Length", &upload.bytes.len().to_string());
         let result = request.send(Counting {
-            bytes: Cursor::new(&upload.bytes),
-            sent,
+            inner: Cursor::new(&upload.bytes),
+            progress,
         });
         let note = json!({
             "image": upload.name,
@@ -230,6 +252,65 @@ impl Api {
             failed => self
                 .finish("GET", &path, started, None, failed)
                 .map(String::into_bytes),
+        }
+    }
+
+    /// Uploads any other file to a channel, straight from the disk,
+    /// counting into `sent` as it goes.
+    pub fn upload_file(
+        &self,
+        workspace: &str,
+        channel_id: &str,
+        file: &Path,
+        name: &str,
+        content_type: &str,
+        progress: Progress,
+    ) -> Result<FileInfo> {
+        let opened = std::fs::File::open(file).map_err(|_| format!("Couldn’t open {name}."))?;
+        let size = opened
+            .metadata()
+            .map_err(|_| format!("Couldn’t open {name}."))?
+            .len();
+        let path = format!("/workspaces/{workspace}/files");
+        let started = Instant::now();
+        let request = self
+            .request("POST", &path, FILE_TIMEOUT)
+            .query("channel_id", channel_id)
+            .query("name", name)
+            .set("Content-Type", content_type)
+            .set("Content-Length", &size.to_string());
+        // Exactly the length announced, even if the file grows meanwhile.
+        let result = request.send(Counting {
+            inner: opened.take(size),
+            progress,
+        });
+        let note = json!({ "file": name, "type": content_type, "size": human_size(size) });
+        json(self.finish("POST", &path, started, Some(&note), result)?)
+    }
+
+    /// Fetches any other file into `to`, returning how many bytes came.
+    pub fn download_file(&self, workspace: &str, id: &str, to: &mut impl Write) -> Result<u64> {
+        let path = format!("/workspaces/{workspace}/files/{id}");
+        let started = Instant::now();
+        match self.request("GET", &path, FILE_TIMEOUT).call() {
+            Ok(response) => {
+                let status = response.status();
+                let copied =
+                    std::io::copy(&mut response.into_reader().take(MAX_FILE_BYTES + 1), to);
+                if let Some(log) = &self.log {
+                    let size = copied.as_ref().map_or(0, |size| *size);
+                    let note = format!("({} of file)", human_size(size));
+                    log.http("GET", &path, Some(status), started.elapsed(), None, &note);
+                }
+                match copied {
+                    Ok(size) if size > MAX_FILE_BYTES => Err("That file is too big.".to_string()),
+                    Ok(size) => Ok(size),
+                    Err(_) => Err(
+                        "Couldn’t download it. Check your connection and disk space.".to_string(),
+                    ),
+                }
+            }
+            failed => self.finish("GET", &path, started, None, failed).map(|_| 0),
         }
     }
 
@@ -291,16 +372,20 @@ impl Api {
     }
 }
 
-/// An upload's body, counting what has been handed to the connection.
-struct Counting<'a> {
-    bytes: Cursor<&'a Vec<u8>>,
-    sent: Arc<AtomicU64>,
+/// An upload's body, counting what has been handed to the connection, and
+/// failing once it's been cancelled.
+struct Counting<R> {
+    inner: R,
+    progress: Progress,
 }
 
-impl Read for Counting<'_> {
+impl<R: Read> Read for Counting<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let read = self.bytes.read(buf)?;
-        self.sent.fetch_add(read as u64, Ordering::Relaxed);
+        if self.progress.cancelled.load(Ordering::Relaxed) {
+            return Err(std::io::Error::other("cancelled"));
+        }
+        let read = self.inner.read(buf)?;
+        self.progress.sent.fetch_add(read as u64, Ordering::Relaxed);
         Ok(read)
     }
 }

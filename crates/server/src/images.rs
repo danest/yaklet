@@ -1,16 +1,45 @@
-//! Shared images. Their bytes live in the `FILES` R2 bucket under
-//! "<workspace id>/<image id>". The workspace's object records which channel
-//! each one belongs to and decides who may fetch it.
+//! Shared images and other files. Their bytes live in the `FILES` R2
+//! bucket under "<workspace id>/<id>". The workspace's object records which
+//! channel each one belongs to and decides who may fetch it.
 //!
 //! The Worker streams bytes straight between the caller and R2 without
-//! reading them, so even a large image costs it almost no CPU time.
+//! reading them, so even a large file costs it almost no CPU time.
 
 use serde::Deserialize;
 use worker::*;
-use yaklet_protocol::{IMAGE_TYPES, ImageInfo, MAX_IMAGE_BYTES};
+use yaklet_protocol::{
+    FileInfo, IMAGE_TYPES, ImageInfo, MAX_FILE_BYTES, MAX_IMAGE_BYTES, file_type,
+};
 
 use crate::http::{Failure, failure_response, random_hex};
-use crate::{Body, Identity, NewImage, authorize, call_workspace};
+use crate::{Body, Identity, NewFile, NewImage, UploadCheck, authorize, call_workspace};
+
+/// What's shared: images, shown in messages, or any other file, which is
+/// only ever downloaded. The workspace keeps both in its images table, told
+/// apart by [`Kind::as_str`].
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Kind {
+    Image,
+    File,
+}
+
+impl Kind {
+    /// Its routes, in the API and in the workspace's object.
+    pub fn route(self) -> &'static str {
+        match self {
+            Kind::Image => "images",
+            Kind::File => "files",
+        }
+    }
+
+    /// How the images table's `kind` column says it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Image => "image",
+            Kind::File => "file",
+        }
+    }
+}
 
 pub async fn handle(
     req: Request,
@@ -18,14 +47,15 @@ pub async fn handle(
     directory: &Stub,
     workspace: &str,
     rest: &[&str],
+    kind: Kind,
 ) -> Result<Response> {
     let caller = match authorize(&req, directory, workspace).await? {
         Ok(caller) => caller,
         Err(refusal) => return Ok(refusal),
     };
     match (req.method(), rest) {
-        (Method::Post, []) => upload(req, env, workspace, &caller).await,
-        (Method::Get, [id]) => download(env, workspace, &caller, id).await,
+        (Method::Post, []) => upload(req, env, workspace, &caller, kind).await,
+        (Method::Get, [id]) => download(env, workspace, &caller, id, kind).await,
         _ => refuse(404, "not found"),
     }
 }
@@ -34,7 +64,7 @@ fn refuse(status: u16, message: &str) -> Result<Response> {
     failure_response(Failure(status, message.to_string()))
 }
 
-/// The query string of an upload.
+/// The query string of an image's upload.
 #[derive(Deserialize)]
 struct Upload {
     channel_id: String,
@@ -43,15 +73,23 @@ struct Upload {
     height: u32,
 }
 
-async fn upload(req: Request, env: &Env, workspace: &str, caller: &Identity) -> Result<Response> {
-    let content_type = req.headers().get("Content-Type")?.unwrap_or_default();
-    let content_type = content_type
-        .split(';')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    if !IMAGE_TYPES.contains(&content_type.as_str()) {
+/// The query string of any other file's upload.
+#[derive(Deserialize)]
+struct FileUpload {
+    channel_id: String,
+    name: String,
+}
+
+async fn upload(
+    req: Request,
+    env: &Env,
+    workspace: &str,
+    caller: &Identity,
+    kind: Kind,
+) -> Result<Response> {
+    let sent_type = req.headers().get("Content-Type")?.unwrap_or_default();
+    let content_type = file_type(&sent_type);
+    if kind == Kind::Image && !IMAGE_TYPES.contains(&content_type.as_str()) {
         return refuse(415, "Only PNG, JPEG, GIF and WebP images can be shared.");
     }
     // R2 needs the length up front to store a stream.
@@ -62,17 +100,59 @@ async fn upload(req: Request, env: &Env, workspace: &str, caller: &Identity) -> 
     else {
         return refuse(411, "An upload needs a Content-Length.");
     };
-    if size == 0 {
-        return refuse(400, "That image is empty.");
-    }
-    if size > MAX_IMAGE_BYTES {
-        return refuse(413, "Images can be up to 25 MB.");
-    }
-    let Ok(upload) = req.query::<Upload>() else {
-        return refuse(400, "An upload needs channel_id, name, width and height.");
+    let (empty, limit, too_big) = match kind {
+        Kind::Image => (
+            "That image is empty.",
+            MAX_IMAGE_BYTES,
+            "Images can be up to 25 MB.",
+        ),
+        Kind::File => (
+            "That file is empty.",
+            MAX_FILE_BYTES,
+            "Files can be up to 100 MB.",
+        ),
     };
+    if size == 0 {
+        return refuse(400, empty);
+    }
+    if size > limit {
+        return refuse(413, too_big);
+    }
+    // Checked before anything is stored.
+    let record = match kind {
+        Kind::Image => match req.query::<Upload>() {
+            Ok(upload) => Record::Image(upload),
+            Err(_) => return refuse(400, "An upload needs channel_id, name, width and height."),
+        },
+        Kind::File => match req.query::<FileUpload>() {
+            Ok(upload) => Record::File(upload),
+            Err(_) => return refuse(400, "An upload needs channel_id and name."),
+        },
+    };
+    // Asked before a byte is stored: whether they can post in that channel,
+    // and haven't too much waiting unsent already.
+    let channel_id = match &record {
+        Record::Image(upload) => &upload.channel_id,
+        Record::File(upload) => &upload.channel_id,
+    };
+    let check = serde_json::to_string(&UploadCheck {
+        channel_id: channel_id.clone(),
+        size,
+    })?;
+    let allowed = call_workspace(
+        env,
+        workspace,
+        caller,
+        Method::Post,
+        "uploads/check",
+        Body::Json(check),
+    )
+    .await?;
+    if allowed.status_code() != 204 {
+        return Ok(allowed);
+    }
     let Some(body) = req.inner().body() else {
-        return refuse(400, "That image is empty.");
+        return refuse(400, empty);
     };
 
     let id = random_hex(16)?;
@@ -87,24 +167,34 @@ async fn upload(req: Request, env: &Env, workspace: &str, caller: &Identity) -> 
         .execute()
         .await?;
 
-    let new = NewImage {
-        channel_id: upload.channel_id,
-        image: ImageInfo {
-            id,
-            name: upload.name,
-            content_type,
-            size,
-            width: upload.width,
-            height: upload.height,
-        },
+    let json = match record {
+        Record::Image(upload) => serde_json::to_string(&NewImage {
+            channel_id: upload.channel_id,
+            image: ImageInfo {
+                id,
+                name: upload.name,
+                content_type,
+                size,
+                width: upload.width,
+                height: upload.height,
+            },
+        })?,
+        Record::File(upload) => serde_json::to_string(&NewFile {
+            channel_id: upload.channel_id,
+            file: FileInfo {
+                id,
+                name: upload.name,
+                content_type,
+                size,
+            },
+        })?,
     };
-    let json = serde_json::to_string(&new)?;
     let recorded = match call_workspace(
         env,
         workspace,
         caller,
         Method::Post,
-        "images",
+        kind.route(),
         Body::Json(json),
     )
     .await
@@ -123,13 +213,35 @@ async fn upload(req: Request, env: &Env, workspace: &str, caller: &Identity) -> 
     Ok(recorded)
 }
 
-async fn download(env: &Env, workspace: &str, caller: &Identity, id: &str) -> Result<Response> {
-    let path = format!("images/{id}");
+/// What the workspace is told about an upload, once its bytes are stored.
+enum Record {
+    Image(Upload),
+    File(FileUpload),
+}
+
+async fn download(
+    env: &Env,
+    workspace: &str,
+    caller: &Identity,
+    id: &str,
+    kind: Kind,
+) -> Result<Response> {
+    let path = format!("{}/{id}", kind.route());
     let mut found = call_workspace(env, workspace, caller, Method::Get, &path, Body::Empty).await?;
     if found.status_code() != 200 {
         return Ok(found);
     }
-    let image: ImageInfo = found.json().await?;
+    // Images show where they're used; anything else only ever downloads.
+    let (name, content_type, disposition) = match kind {
+        Kind::Image => {
+            let image: ImageInfo = found.json().await?;
+            (image.name, image.content_type, "inline")
+        }
+        Kind::File => {
+            let file: FileInfo = found.json().await?;
+            (file.name, file.content_type, "attachment")
+        }
+    };
 
     let object = env
         .bucket("FILES")?
@@ -137,19 +249,19 @@ async fn download(env: &Env, workspace: &str, caller: &Identity, id: &str) -> Re
         .execute()
         .await?;
     let Some(body) = object.as_ref().and_then(Object::body) else {
-        return refuse(404, "That image is missing.");
+        return refuse(404, "That file is missing.");
     };
 
     let headers = Headers::new();
-    headers.set("Content-Type", &image.content_type)?;
-    // An image never changes once shared.
+    headers.set("Content-Type", &content_type)?;
+    // Nothing shared ever changes.
     headers.set("Cache-Control", "private, max-age=31536000, immutable")?;
-    // A browser must only ever treat it as an image, never as a page.
+    // A browser must never treat it as a page.
     headers.set("X-Content-Type-Options", "nosniff")?;
     headers.set("Content-Security-Policy", "default-src 'none'; sandbox")?;
     headers.set(
         "Content-Disposition",
-        &format!("inline; filename*=UTF-8''{}", percent_encode(&image.name)),
+        &format!("{disposition}; filename*=UTF-8''{}", percent_encode(&name)),
     )?;
     Ok(Response::from_body(body.response_body()?)?.with_headers(headers))
 }

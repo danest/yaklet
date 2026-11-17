@@ -24,6 +24,8 @@
 //! | `POST /workspaces/{id}/dms`               | [`OpenDirect`]      | [`Channel`]      |
 //! | `POST /workspaces/{id}/images?…`          | image bytes         | [`ImageInfo`]    |
 //! | `GET /workspaces/{id}/images/{id}`        |                     | image bytes      |
+//! | `POST /workspaces/{id}/files?…`           | file bytes          | [`FileInfo`]     |
+//! | `GET /workspaces/{id}/files/{id}`         |                     | file bytes, as a download |
 //! | `POST /dev/sign-in` (development only)    | [`DevSignIn`]       | [`Session`]      |
 //! | `GET /dev/mail` (development only)        |                     | the inbox, HTML  |
 //!
@@ -35,10 +37,18 @@
 //! `image_ids`. Until then only the uploader can fetch the image; after, anyone
 //! who can see the channel can.
 //!
+//! Any other file goes the same way through `/files`: any `Content-Type`
+//! (kept tidied, see [`file_type`]), at most [`MAX_FILE_BYTES`], a query
+//! string of `channel_id` and `name`, and its id in the message's
+//! `file_ids`.
+//!
 //! [`Channel`]: crate::Channel
 //! [`ImageInfo`]: crate::ImageInfo
 //! [`IMAGE_TYPES`]: crate::IMAGE_TYPES
 //! [`MAX_IMAGE_BYTES`]: crate::MAX_IMAGE_BYTES
+//! [`FileInfo`]: crate::FileInfo
+//! [`file_type`]: crate::file_type
+//! [`MAX_FILE_BYTES`]: crate::MAX_FILE_BYTES
 
 use serde::{Deserialize, Serialize};
 

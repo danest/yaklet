@@ -10,7 +10,6 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use chrono::{DateTime, Datelike, Local, TimeZone};
@@ -26,9 +25,9 @@ use gpui::{
 };
 use yaklet_protocol::api::{Invite, Member, Role, Workspace};
 use yaklet_protocol::{
-    Channel, ChannelKind, ClientMsg, ImageInfo, LinkPreview, MAX_IMAGES_PER_MESSAGE,
-    MAX_UNREAD_COUNTED, Message, Reaction, ServerMsg, channel_name, find_links, find_mentions,
-    link_url,
+    Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, LinkPreview, MAX_FILES_PER_MESSAGE,
+    MAX_IMAGES_PER_MESSAGE, MAX_UNREAD_COUNTED, Message, Reaction, ServerMsg, channel_name,
+    find_links, find_mentions, link_url,
 };
 
 use crate::ToggleNetwork;
@@ -36,6 +35,7 @@ use crate::api::{self, Api};
 use crate::devtools;
 use crate::emoji;
 use crate::emoji_picker::{EmojiPicker, PickerEvent};
+use crate::files::{self, Tint};
 use crate::images::{self, human_size};
 use crate::mention;
 use crate::net::{self, NetEvent};
@@ -132,7 +132,8 @@ struct PutBack {
     client_id: String,
     channel_id: String,
     body: String,
-    image_ids: Vec<String>,
+    /// The ids of its images and files.
+    attached_ids: Vec<String>,
 }
 
 /// How much memory decoded images in the message list may take. Past it,
@@ -153,16 +154,38 @@ struct History {
 struct Attachment {
     key: usize,
     name: String,
-    /// Small, for the tray above the box. `None` until it has been read.
+    /// A file other than an image, sent as it is and shown as a card.
+    file: bool,
+    /// Whether it's known yet whether it's an image or a file: not until
+    /// it's been read.
+    sorted: bool,
+    /// Small, for the tray above the box. `None` until it has been read,
+    /// and for a file.
     thumbnail: Option<Arc<RenderImage>>,
-    /// Bytes to send, and how many have gone. Zero until it has been read.
+    /// Bytes to send. Zero until it has been read.
     size: u64,
-    sent: Arc<AtomicU64>,
+    /// How many have gone, and a way to stop.
+    progress: api::Progress,
     /// Set once the server has it.
-    uploaded: Option<ImageInfo>,
+    uploaded: Option<Uploaded>,
 }
 
-/// Where an image being added comes from.
+/// An image or other file the server has, ready to send.
+enum Uploaded {
+    Image(ImageInfo),
+    File(FileInfo),
+}
+
+impl Uploaded {
+    fn id(&self) -> &str {
+        match self {
+            Uploaded::Image(image) => &image.id,
+            Uploaded::File(file) => &file.id,
+        }
+    }
+}
+
+/// Where an image or file being added comes from.
 enum Source {
     Path(PathBuf),
     Pasted(gpui::Image),
@@ -236,7 +259,7 @@ impl TextSelection {
         Some(Covered {
             top: start <= top && top < end,
             text: (from < to).then_some(from..to),
-            images: !message.images.is_empty()
+            images: (!message.images.is_empty() || !message.files.is_empty())
                 && start <= Spot::new(id, At::Text(len))
                 && Spot::new(id, At::End) <= end,
         })
@@ -366,6 +389,9 @@ pub struct Chat {
     recent_emoji: Vec<String>,
     /// Where each button that opens the picker was drawn, to open it there.
     anchors: Rc<RefCell<Anchors>>,
+    /// Files being downloaded to open or save, by id, with what to say on
+    /// their cards meanwhile.
+    fetching_files: HashMap<String, &'static str>,
     /// The message of yours being changed in the open channel, in place.
     editing: Option<i64>,
     /// The box it's changed in.
@@ -549,6 +575,7 @@ impl Chat {
             picker: None,
             recent_emoji: STARTING_EMOJI.map(str::to_string).to_vec(),
             anchors: Rc::default(),
+            fetching_files: HashMap::new(),
             editing: None,
             edit_input,
             pane: Pane::Messages,
@@ -769,9 +796,14 @@ impl Chat {
                 channel_id,
                 message_id,
                 unread,
-            }) => {
+            }) => 'read: {
                 let sent = self.read_sent.entry(channel_id.clone()).or_default();
-                *sent = (*sent).max(message_id);
+                // Behind what this window has marked read, whose own read is
+                // on its way: what it says is unread is out of date.
+                if *sent > message_id {
+                    break 'read;
+                }
+                *sent = message_id;
                 let had = match unread {
                     Some(unread) => self.unread.insert(
                         channel_id.clone(),
@@ -1083,10 +1115,14 @@ impl Chat {
             return;
         }
         let attachments = self.attachments.remove(&channel_id).unwrap_or_default();
-        let image_ids = attachments
-            .iter()
-            .filter_map(|attachment| attachment.uploaded.as_ref().map(|image| image.id.clone()))
-            .collect();
+        let mut image_ids = Vec::new();
+        let mut file_ids = Vec::new();
+        for uploaded in attachments.iter().filter_map(|a| a.uploaded.as_ref()) {
+            match uploaded {
+                Uploaded::Image(image) => image_ids.push(image.id.clone()),
+                Uploaded::File(file) => file_ids.push(file.id.clone()),
+            }
+        }
         self.send_when_uploaded.remove(&channel_id);
         let body = self
             .composer
@@ -1120,6 +1156,7 @@ impl Chat {
             channel_id,
             body,
             image_ids,
+            file_ids,
             client_id: Some(client_id),
         });
         cx.notify();
@@ -1158,9 +1195,10 @@ impl Chat {
             self.composer_notes
                 .insert(channel_id.clone(), note.to_string());
         }
-        let image_ids = attachments
+        let attached_ids = attachments
             .iter()
-            .filter_map(|attachment| attachment.uploaded.as_ref().map(|image| image.id.clone()))
+            .filter_map(|attachment| attachment.uploaded.as_ref())
+            .map(|uploaded| uploaded.id().to_string())
             .collect();
         let waiting = self.attachments.entry(channel_id.clone()).or_default();
         attachments.append(waiting);
@@ -1171,7 +1209,7 @@ impl Chat {
             client_id,
             channel_id,
             body,
-            image_ids,
+            attached_ids,
         });
         cx.notify();
     }
@@ -1250,10 +1288,9 @@ impl Chat {
                 let (gone, kept): (Vec<Attachment>, Vec<Attachment>) = std::mem::take(attachments)
                     .into_iter()
                     .partition(|attachment| {
-                        attachment
-                            .uploaded
-                            .as_ref()
-                            .is_some_and(|image| put.image_ids.contains(&image.id))
+                        attachment.uploaded.as_ref().is_some_and(|uploaded| {
+                            put.attached_ids.iter().any(|id| id == uploaded.id())
+                        })
                     });
                 *attachments = kept;
                 for thumbnail in gone
@@ -1297,8 +1334,11 @@ impl Chat {
         .detach();
     }
 
-    /// Adds images to the message being written in the open channel, and
-    /// starts uploading them right away so sending is quick.
+    /// Adds images and other files to the message being written in the
+    /// open channel, and starts uploading them right away so sending is
+    /// quick. Which each is gets found out as it's read, off the UI thread:
+    /// reading a file can take a while, as when it's in iCloud and not
+    /// downloaded yet.
     fn attach(&mut self, sources: Vec<Source>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(channel_id) = self.selected.clone() else {
             return;
@@ -1307,81 +1347,75 @@ impl Chat {
             return;
         }
         let attached = self.attachments.get(&channel_id).map_or(0, Vec::len);
-        let room = MAX_IMAGES_PER_MESSAGE.saturating_sub(attached);
-        self.problem = (sources.len() > room)
-            .then(|| format!("A message can have up to {MAX_IMAGES_PER_MESSAGE} images."));
+        let room = (MAX_IMAGES_PER_MESSAGE + MAX_FILES_PER_MESSAGE).saturating_sub(attached);
+        self.problem = (sources.len() > room).then(|| {
+            format!(
+                "A message can have up to {MAX_IMAGES_PER_MESSAGE} images and {MAX_FILES_PER_MESSAGE} files."
+            )
+        });
         for source in sources.into_iter().take(room) {
             let key = self.next_attachment;
             self.next_attachment += 1;
-            let name = match &source {
-                Source::Path(path) => path
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-                Source::Pasted(_) => "Pasted image".to_string(),
+            let (name, sorted) = match &source {
+                Source::Path(path) => (
+                    path.file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    false,
+                ),
+                Source::Pasted(_) => ("Pasted image".to_string(), true),
             };
-            let sent = Arc::new(AtomicU64::new(0));
+            let progress = api::Progress::default();
             self.attachments
                 .entry(channel_id.clone())
                 .or_default()
                 .push(Attachment {
                     key,
                     name,
+                    file: false,
+                    sorted,
                     thumbnail: None,
                     size: 0,
-                    sent: sent.clone(),
+                    progress: progress.clone(),
                     uploaded: None,
                 });
-            self.upload(key, channel_id.clone(), source, sent, window, cx);
+            self.upload(key, channel_id.clone(), source, progress, window, cx);
         }
         self.tick(cx);
         window.focus(&self.composer.focus_handle(cx), cx);
         cx.notify();
     }
 
+    /// Reads what was added, off the UI thread, then uploads it as an image
+    /// (converted and shrunk as needed) or as a file, as it is.
     fn upload(
         &mut self,
         key: usize,
         channel_id: String,
         source: Source,
-        sent: Arc<AtomicU64>,
+        progress: api::Progress,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let (api, workspace) = (self.api.clone(), self.workspace_id.clone());
         cx.spawn_in(window, async move |this, cx| {
-            // Reading, converting and shrinking happen off the UI thread.
             let prepared = cx
                 .background_executor()
-                .spawn(async move {
-                    let upload = match &source {
-                        Source::Path(path) => images::from_path(path),
-                        Source::Pasted(image) => images::from_clipboard(image),
-                    }?;
-                    let thumbnail =
-                        images::decode(&upload.bytes, upload.content_type, TRAY_IMAGE_PIXELS).ok();
-                    Ok::<_, String>((upload, thumbnail))
-                })
+                .spawn(async move { prepare(source) })
                 .await;
-            let upload = match prepared {
-                Ok((upload, thumbnail)) => {
-                    let wanted = this.update(cx, |chat, cx| {
-                        let Some(attachment) = chat.attachment_mut(key) else {
-                            return false;
-                        };
-                        attachment.name = upload.name.clone();
-                        attachment.size = upload.bytes.len() as u64;
-                        attachment.thumbnail = thumbnail;
-                        cx.notify();
-                        true
-                    });
-                    // Removed while it was being read.
-                    if !matches!(wanted, Ok(true)) {
-                        return;
-                    }
-                    upload
-                }
-                Err(problem) => {
+            // Now it's known which it is, and how big.
+            let fits = match &prepared {
+                Ok(prepared) => this
+                    .update(cx, |chat, cx| chat.sorted(key, prepared, cx))
+                    .ok()
+                    .flatten(),
+                Err(problem) => Some(Err(problem.clone())),
+            };
+            let prepared = match (fits, prepared) {
+                (Some(Ok(())), Ok(prepared)) => prepared,
+                // Removed while it was being read.
+                (None, _) => return,
+                (Some(Err(problem)), _) | (_, Err(problem)) => {
                     this.update_in(cx, |chat, window, cx| {
                         chat.finish_upload(key, Err(problem), window, cx)
                     })
@@ -1393,12 +1427,32 @@ impl Chat {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let image = api
-                        .upload_image(&workspace, &channel_id, &upload, sent)
-                        .map_err(|problem| format!("Couldn’t send {}. {problem}", upload.name))?;
-                    // So the message shows at once, without fetching it back.
-                    images::keep(&image.id, &upload.bytes, generation);
-                    Ok(image)
+                    match prepared {
+                        Prepared::Image { upload, .. } => {
+                            let image = api
+                                .upload_image(&workspace, &channel_id, &upload, progress)
+                                .map_err(|problem| {
+                                    format!("Couldn’t send {}. {problem}", upload.name)
+                                })?;
+                            // So the message shows at once, without fetching
+                            // it back.
+                            images::keep(&image.id, &upload.bytes, generation);
+                            Ok(Uploaded::Image(image))
+                        }
+                        Prepared::File(file) => {
+                            let content_type = files::content_type(&file.name);
+                            api.upload_file(
+                                &workspace,
+                                &channel_id,
+                                &file.path,
+                                &file.name,
+                                content_type,
+                                progress,
+                            )
+                            .map(Uploaded::File)
+                            .map_err(|problem| format!("Couldn’t send {}. {problem}", file.name))
+                        }
+                    }
                 })
                 .await;
             this.update_in(cx, |chat, window, cx| {
@@ -1409,10 +1463,50 @@ impl Chat {
         .detach();
     }
 
+    /// Notes what an added image or file turned out to be once read, if
+    /// it's still there. Refuses it if the message has as many of that
+    /// kind as it can.
+    fn sorted(
+        &mut self,
+        key: usize,
+        prepared: &Prepared,
+        cx: &mut Context<Self>,
+    ) -> Option<Result<(), String>> {
+        let (channel_id, _) = self.find_attachment(key)?;
+        let attachment = self.attachment_mut(key)?;
+        match prepared {
+            Prepared::Image { upload, thumbnail } => {
+                attachment.name = upload.name.clone();
+                attachment.size = upload.bytes.len() as u64;
+                attachment.thumbnail = thumbnail.clone();
+            }
+            Prepared::File(file) => {
+                attachment.file = true;
+                attachment.name = file.name.clone();
+                attachment.size = file.size;
+            }
+        }
+        attachment.sorted = true;
+        let file = attachment.file;
+        cx.notify();
+        let alike = self.attachments.get(&channel_id).map_or(0, |all| {
+            all.iter().filter(|a| a.sorted && a.file == file).count()
+        });
+        Some(match (file, alike) {
+            (true, count) if count > MAX_FILES_PER_MESSAGE => Err(format!(
+                "A message can have up to {MAX_FILES_PER_MESSAGE} files."
+            )),
+            (false, count) if count > MAX_IMAGES_PER_MESSAGE => Err(format!(
+                "A message can have up to {MAX_IMAGES_PER_MESSAGE} images."
+            )),
+            _ => Ok(()),
+        })
+    }
+
     fn finish_upload(
         &mut self,
         key: usize,
-        result: Result<ImageInfo, String>,
+        result: Result<Uploaded, String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1424,7 +1518,7 @@ impl Chat {
             return;
         };
         match result {
-            Ok(image) => attachments[index].uploaded = Some(image),
+            Ok(uploaded) => attachments[index].uploaded = Some(uploaded),
             Err(problem) => {
                 if let Some(thumbnail) = attachments.remove(index).thumbnail {
                     let _ = window.drop_image(thumbnail);
@@ -1451,6 +1545,8 @@ impl Chat {
         };
         if let Some(attachments) = self.attachments.get_mut(&channel_id) {
             let removed = attachments.remove(index);
+            // A big file shouldn't go on uploading for nothing.
+            removed.progress.cancel();
             if let Some(thumbnail) = removed.thumbnail {
                 let _ = window.drop_image(thumbnail);
             }
@@ -1914,11 +2010,14 @@ impl Chat {
         let (Some(message_id), Some(channel_id)) = (self.editing, self.selected.clone()) else {
             return;
         };
-        let Some((before, has_images)) = self
+        let Some((before, has_attachments)) = self
             .messages
             .get(&channel_id)
             .and_then(|messages| messages.iter().find(|message| message.id == message_id))
-            .map(|message| (message.body.clone(), !message.images.is_empty()))
+            .map(|message| {
+                let attached = !message.images.is_empty() || !message.files.is_empty();
+                (message.body.clone(), attached)
+            })
         else {
             return self.stop_editing(window, cx);
         };
@@ -1926,7 +2025,7 @@ impl Chat {
         if body == before {
             return self.stop_editing(window, cx);
         }
-        if body.is_empty() && !has_images {
+        if body.is_empty() && !has_attachments {
             self.stop_editing(window, cx);
             return self.confirm_delete(message_id, window, cx);
         }
@@ -1954,7 +2053,7 @@ impl Chat {
         let answer = window.prompt(
             PromptLevel::Warning,
             "Delete this message?",
-            Some("It’s deleted for everyone, with its images. This can’t be undone."),
+            Some("It’s deleted for everyone, with its images and files. This can’t be undone."),
             &[PromptButton::ok("Delete"), PromptButton::cancel("Cancel")],
             cx,
         );
@@ -3470,7 +3569,7 @@ impl Chat {
                         // The button stays by the last line as the box grows.
                         .items_end()
                         .gap(px(4.))
-                        .child(composer_button("attach", "image").on_click(
+                        .child(composer_button("attach", "paperclip").on_click(
                             cx.listener(|chat, _, window, cx| chat.pick_images(window, cx)),
                         ))
                         // Padded to the buttons' height, so one line sits level
@@ -3555,17 +3654,48 @@ impl Chat {
         let progress = match (&attachment.uploaded, attachment.size) {
             (Some(_), _) => None,
             (None, 0) => Some(0.),
-            (None, size) => {
-                Some((attachment.sent.load(Ordering::Relaxed) as f32 / size as f32).min(1.))
-            }
+            (None, size) => Some((attachment.progress.sent() as f32 / size as f32).min(1.)),
         };
         div()
             .id(("attachment", key))
             .relative()
-            .size(px(56.))
+            .h(px(56.))
             .flex_none()
             .rounded(px(8.))
             .bg(rgb(GROUND))
+            // A file is a small card with its name; an image, a square.
+            .map(|tile| {
+                if attachment.file {
+                    tile.w(px(200.))
+                        .px(px(8.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .bg(rgb(PAPER))
+                        .child(file_badge(&attachment.name))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .text_size(px(12.))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(attachment.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(rgb(INK_SOFT))
+                                        .child(human_size(attachment.size)),
+                                ),
+                        )
+                } else {
+                    tile.w(px(56.))
+                }
+            })
             .children(attachment.thumbnail.clone().map(|thumbnail| {
                 img(ImageSource::Render(thumbnail))
                     .size_full()
@@ -3761,6 +3891,125 @@ impl Chat {
             })
             .children(picture)
             .into_any_element()
+    }
+
+    /// A message's other files, as cards: click one to open it, or the
+    /// arrow beside it to save it to Downloads.
+    fn render_files(&self, message: &Message, selected: bool, cx: &mut Context<Self>) -> Div {
+        div()
+            .pt(px(4.))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .children(message.files.iter().map(|file| {
+                let busy = self.fetching_files.get(&file.id).copied();
+                let detail = busy.map(str::to_string).unwrap_or_else(|| {
+                    format!("{} · {}", files::kind(&file.name), human_size(file.size))
+                });
+                let open = file.clone();
+                let save = file.clone();
+                div()
+                    .id(ElementId::Name(format!("file-{}", file.id).into()))
+                    .w(px(320.))
+                    .max_w_full()
+                    .p(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .bg(rgb(PAPER))
+                    .when(selected, |card| card.bg(rgba(SELECTION)))
+                    .cursor_pointer()
+                    .hover(|style| style.border_color(rgb(FIELD)))
+                    .on_click(cx.listener(move |chat, _, _, cx| chat.open_file(&open, cx)))
+                    .child(file_badge(&file.name))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(file.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(INK_SOFT))
+                                    .child(detail),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(ElementId::Name(format!("save-file-{}", file.id).into()))
+                            .size(px(28.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(6.))
+                            .hover(|style| style.bg(rgb(BLUE_TINT)))
+                            .tooltip(|_, cx| Tip::view("Save to Downloads".into(), cx))
+                            .on_click(cx.listener(move |chat, _, _, cx| {
+                                // The card would open it too.
+                                cx.stop_propagation();
+                                chat.save_file(&save, cx)
+                            }))
+                            .child(icon("download", 16.).text_color(rgb(INK_SOFT))),
+                    )
+            }))
+    }
+
+    /// Downloads a file and opens it in the app the Mac picks for it.
+    fn open_file(&mut self, file: &FileInfo, cx: &mut Context<Self>) {
+        self.fetch_file(file, true, cx);
+    }
+
+    /// Downloads a file into the Downloads folder and shows it in Finder.
+    fn save_file(&mut self, file: &FileInfo, cx: &mut Context<Self>) {
+        self.fetch_file(file, false, cx);
+    }
+
+    /// Downloads a file off the UI thread, saying so on its card, then
+    /// opens it, or shows it in Finder once saved to Downloads.
+    fn fetch_file(&mut self, file: &FileInfo, opening: bool, cx: &mut Context<Self>) {
+        if self.fetching_files.contains_key(&file.id) {
+            return;
+        }
+        let doing = if opening { "Opening…" } else { "Saving…" };
+        self.fetching_files.insert(file.id.clone(), doing);
+        cx.notify();
+        let (api, workspace, file) = (self.api.clone(), self.workspace_id.clone(), file.clone());
+        cx.spawn(async move |this, cx| {
+            let id = file.id.clone();
+            let fetched = cx
+                .background_executor()
+                .spawn(async move {
+                    if opening {
+                        files::copy_for_opening(&api, &workspace, &file)
+                    } else {
+                        files::save_to_downloads(&api, &workspace, &file)
+                    }
+                })
+                .await;
+            this.update(cx, |chat, cx| {
+                chat.fetching_files.remove(&id);
+                match fetched {
+                    Ok(path) if opening => cx.open_with_system(&path),
+                    Ok(path) => cx.reveal_path(&path),
+                    Err(problem) => chat.problem = Some(problem),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// A message's images: one shown at its own shape, or several as
@@ -4058,6 +4307,9 @@ impl Chat {
                     )
                     .when(!message.images.is_empty(), |column| {
                         column.child(self.render_images(&message, images_selected, cx))
+                    })
+                    .when(!message.files.is_empty(), |column| {
+                        column.child(self.render_files(&message, images_selected, cx))
                     })
                     .children(
                         message
@@ -4884,14 +5136,46 @@ fn without_lines(text: &str, block: &str) -> Option<String> {
     None
 }
 
+/// An image or file added to the box, read and ready to upload.
+enum Prepared {
+    Image {
+        upload: images::Upload,
+        thumbnail: Option<Arc<RenderImage>>,
+    },
+    File(files::Checked),
+}
+
+/// Reads what was added: a picture is converted and shrunk as needed, and
+/// anything else, or a picture too big or odd to show, goes as it is.
+fn prepare(source: Source) -> Result<Prepared, String> {
+    let image = |upload: images::Upload| {
+        let thumbnail = images::decode(&upload.bytes, upload.content_type, TRAY_IMAGE_PIXELS).ok();
+        Prepared::Image { upload, thumbnail }
+    };
+    match source {
+        Source::Pasted(pasted) => images::from_clipboard(&pasted).map(image),
+        Source::Path(path) => match files::is_image(&path).then(|| images::from_path(&path)) {
+            Some(Ok(upload)) => Ok(image(upload)),
+            _ => files::check(&path).map(Prepared::File),
+        },
+    }
+}
+
 /// What a notification says of a message: its text, shortened, or what it
 /// shared.
 fn notice_text(message: &Message) -> String {
     let body = message.body.trim();
     if body.is_empty() {
-        return match message.images.len() {
-            1 => "Shared an image".to_string(),
-            count => format!("Shared {count} images"),
+        let images = match message.images.len() {
+            1 => "an image".to_string(),
+            count => format!("{count} images"),
+        };
+        return match (message.images.len(), message.files.as_slice()) {
+            (0, [file]) => format!("Shared {}", file.name),
+            (0, files) => format!("Shared {} files", files.len()),
+            (_, []) => format!("Shared {images}"),
+            (_, [_]) => format!("Shared {images} and a file"),
+            (_, files) => format!("Shared {images} and {} files", files.len()),
         };
     }
     let mut text: String = body.chars().take(NOTICE_CHARS).collect();
@@ -4899,6 +5183,30 @@ fn notice_text(message: &Message) -> String {
         text.push('…');
     }
     text
+}
+
+/// A file's badge: its extension, such as "PDF", in a color for its kind.
+fn file_badge(name: &str) -> impl IntoElement {
+    let (label, tint) = files::badge(name);
+    let (strong, pale) = match tint {
+        Tint::Red => (0xc03a32, 0xfbe4e2),
+        Tint::Blue => (0x1f5fbf, 0xe4eefc),
+        Tint::Green => (0x2e8540, 0xe1f3e5),
+        Tint::Orange => (0xc75a1c, 0xfce9dd),
+        Tint::Slate => (0x4a5872, 0xe8ecf2),
+    };
+    div()
+        .size(px(36.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.))
+        .bg(rgb(pale))
+        .text_color(rgb(strong))
+        .text_size(px(10.))
+        .font_weight(FontWeight::BOLD)
+        .child(label)
 }
 
 /// "a", "a and b", "a, b and c".
@@ -5006,7 +5314,8 @@ fn copied_text(
                 message
                     .images
                     .iter()
-                    .map(|image| format!("[{}]", image.name)),
+                    .map(|image| format!("[{}]", image.name))
+                    .chain(message.files.iter().map(|file| format!("[{}]", file.name))),
             );
         }
     }
@@ -5189,6 +5498,7 @@ mod tests {
                     height: 1,
                 })
                 .collect(),
+            files: vec![],
             previews: vec![],
             reactions: vec![],
             client_id: None,

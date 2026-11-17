@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use gpui::{AssetSource, Result, SharedString};
 
-const ICONS: [(&str, &str); 12] = [
+const ICONS: [(&str, &str); 14] = [
     // The figure on a default profile picture. Clipped to the picture's
     // rounded corners (see `theme::avatar`), so the shoulders follow them.
     // web/src/components/Avatar.tsx draws the same shapes.
@@ -45,6 +45,16 @@ const ICONS: [(&str, &str); 12] = [
     (
         "icons/chevron-left.svg",
         r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m14.5 5-7 7 7 7"/></svg>"##,
+    ),
+    // Adding images and files to a message.
+    (
+        "icons/paperclip.svg",
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m20 11.5-8.2 8.2a5 5 0 0 1-7.1-7.1l8.6-8.6a3.4 3.4 0 0 1 4.8 4.8l-8.6 8.6a1.7 1.7 0 0 1-2.4-2.4l7.9-7.9"/></svg>"##,
+    ),
+    // Saving a file to Downloads.
+    (
+        "icons/download.svg",
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11M7 10.5l5 5 5-5M5 20h14"/></svg>"##,
     ),
     // Editing and deleting a message.
     (

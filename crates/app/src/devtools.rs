@@ -167,7 +167,7 @@ impl Logger {
                 "message from {} {}{}{}",
                 message.author,
                 quote(&message.body),
-                images(message.images.len()),
+                images(message.images.len()) + &files(message.files.len()),
                 match message.mentions.len() {
                     0 => String::new(),
                     1 => " · mentions 1".to_string(),
@@ -284,6 +284,14 @@ fn images(count: usize) -> String {
         0 => String::new(),
         1 => " + 1 image".to_string(),
         count => format!(" + {count} images"),
+    }
+}
+
+fn files(count: usize) -> String {
+    match count {
+        0 => String::new(),
+        1 => " + 1 file".to_string(),
+        count => format!(" + {count} files"),
     }
 }
 

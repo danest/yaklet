@@ -23,7 +23,12 @@ pub const MAX_IMAGE_BYTES: u64 = 25 * 1024 * 1024;
 pub const MAX_IMAGES_PER_MESSAGE: usize = 10;
 /// Most different emoji one message can be reacted with.
 pub const MAX_REACTIONS: usize = 20;
-/// Longest image file name the server keeps, in characters.
+/// Largest file other than an image the server accepts, in bytes: as much
+/// as Cloudflare lets one request carry on its free plan.
+pub const MAX_FILE_BYTES: u64 = 100 * 1024 * 1024;
+/// Most files other than images one message can carry.
+pub const MAX_FILES_PER_MESSAGE: usize = 10;
+/// Longest image or file name the server keeps, in characters.
 pub const MAX_FILE_NAME_CHARS: usize = 120;
 /// The image types the server stores, which every browser and the desktop
 /// app can show. The app converts other types before sending them: HEIC and
@@ -82,6 +87,10 @@ pub struct Message {
     /// Images shared with the message, in the order they were added.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ImageInfo>,
+    /// Other files shared with it, such as PDFs, in the order they were
+    /// added.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<FileInfo>,
     /// What the links in it point to. Empty when sent; the server fills
     /// them in a moment later with [`ServerMsg::Previews`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -249,6 +258,41 @@ pub struct ImageInfo {
     pub height: u32,
 }
 
+/// A file someone shared that isn't an image, such as an invoice as a PDF.
+/// Its bytes are at `GET /workspaces/{workspace}/files/{id}`, which always
+/// downloads it rather than showing it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileInfo {
+    pub id: String,
+    /// The name it was shared under, such as "invoice-1042.pdf".
+    pub name: String,
+    /// What the sender's computer said it is, such as "application/pdf";
+    /// see [`file_type`].
+    pub content_type: String,
+    /// In bytes.
+    pub size: u64,
+}
+
+/// A file's type as the server keeps it: `type/subtype` in lowercase, from
+/// what was sent, or "application/octet-stream" (bytes of no particular
+/// kind) when that doesn't look like a type.
+pub fn file_type(sent: &str) -> String {
+    let essence = sent.split(';').next().unwrap_or_default().trim();
+    let plausible = |part: &str| {
+        !part.is_empty()
+            && part.len() <= 100
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '-' | '_'))
+    };
+    match essence.split_once('/') {
+        Some((kind, subtype)) if plausible(kind) && plausible(subtype) => {
+            essence.to_ascii_lowercase()
+        }
+        _ => "application/octet-stream".to_string(),
+    }
+}
+
 /// Sent by the app.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -261,6 +305,9 @@ pub enum ClientMsg {
         /// channel by the sender and not yet sent.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         image_ids: Vec<String>,
+        /// Other files to share with it, uploaded the same way.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        file_ids: Vec<String>,
         /// A unique id the app makes up, sent back on the posted message
         /// (or an [`ServerMsg::Error`]). Sending the same id twice posts it
         /// once, so an app unsure whether it arrived can send it again.
@@ -384,11 +431,21 @@ impl ServerMsg {
 /// characters, and at most [`MAX_FILE_NAME_CHARS`] characters, keeping the
 /// extension when it has to shorten it.
 pub fn image_name(raw: &str) -> String {
+    tidy_name(raw, "image")
+}
+
+/// Tidies the name any other file is shared under, as [`image_name`] does.
+pub fn file_name(raw: &str) -> String {
+    tidy_name(raw, "file")
+}
+
+fn tidy_name(raw: &str, unnamed: &str) -> String {
     let base = raw.rsplit(['/', '\\']).next().unwrap_or_default();
     let clean = visible(base);
     let clean = clean.trim();
-    if clean.is_empty() {
-        return "image".to_string();
+    // "." and ".." name folders, not files, wherever it's saved.
+    if clean.is_empty() || clean == "." || clean == ".." {
+        return unnamed.to_string();
     }
     if clean.chars().count() <= MAX_FILE_NAME_CHARS {
         return clean.to_string();
@@ -582,6 +639,7 @@ mod tests {
                 channel_id: "c1".into(),
                 body: "hi".into(),
                 image_ids: vec![],
+                file_ids: vec![],
                 client_id: None,
             }
             .to_json(),
@@ -595,6 +653,7 @@ mod tests {
             body: "hi".into(),
             sent_at_ms: 5,
             images: vec![],
+            files: vec![],
             previews: vec![],
             reactions: vec![],
             client_id: None,
@@ -639,6 +698,7 @@ mod tests {
             channel_id: "c1".into(),
             body: String::new(),
             image_ids: vec!["f1".into()],
+            file_ids: vec![],
             client_id: None,
         };
         assert_eq!(
@@ -661,6 +721,7 @@ mod tests {
                 width: 480,
                 height: 270,
             }],
+            files: vec![],
             previews: vec![],
             reactions: vec![],
             client_id: None,
@@ -773,6 +834,54 @@ mod tests {
             .to_json(),
             r#"{"type":"deleted","channel_id":"c1","message_id":4}"#
         );
+    }
+
+    #[test]
+    fn files_ride_along_with_messages() {
+        let send: ClientMsg = serde_json::from_str(
+            r#"{"type":"send","channel_id":"c1","body":"","file_ids":["f9"]}"#,
+        )
+        .unwrap();
+        assert!(matches!(send, ClientMsg::Send { file_ids, .. } if file_ids == ["f9"]));
+        let message: Message = serde_json::from_str(
+            r#"{"id":1,"channel_id":"c1","author_id":"u1","author":"Ana","body":"","sent_at_ms":5,"files":[{"id":"f9","name":"invoice.pdf","content_type":"application/pdf","size":2048}]}"#,
+        )
+        .unwrap();
+        assert_eq!(message.files[0].name, "invoice.pdf");
+    }
+
+    #[test]
+    fn file_names_are_tidied_like_image_names() {
+        assert_eq!(
+            file_name("~/Documents/invoice 1042.pdf"),
+            "invoice 1042.pdf"
+        );
+        assert_eq!(file_name("  "), "file");
+        assert_eq!(file_name(".."), "file");
+        assert_eq!(file_name("a/.."), "file");
+        assert_eq!(file_name("..."), "...");
+        assert_eq!(image_name(""), "image");
+    }
+
+    #[test]
+    fn file_types_are_kept_tidy() {
+        assert_eq!(file_type("application/pdf"), "application/pdf");
+        assert_eq!(file_type("Text/CSV; charset=utf-8"), "text/csv");
+        assert_eq!(
+            file_type("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        );
+        for odd in [
+            "",
+            "pdf",
+            "text/",
+            "/html",
+            "text/html<script>",
+            "a/b/c",
+            "x y/z",
+        ] {
+            assert_eq!(file_type(odd), "application/octet-stream", "{odd}");
+        }
     }
 
     #[test]

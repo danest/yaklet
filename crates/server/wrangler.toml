@@ -4,6 +4,9 @@ compatibility_date = "2026-09-01"
 
 [build]
 command = "cargo install -q \"worker-build@^0.9\" && worker-build --release"
+# `wrangler dev` rebuilds when these change: the server's own code and the
+# protocol it shares with the app.
+watch_dir = ["src", "../protocol/src"]
 
 [vars]
 # "false": this server is one team's own. The first person to sign in creates

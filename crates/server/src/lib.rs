@@ -7,12 +7,12 @@
 //!
 //! The Worker itself mostly routes. Before anything reaches a workspace it
 //! asks the directory who is calling and whether they belong there. It also
-//! moves shared images in and out of R2 (see [`images`]).
+//! moves shared images and other files in and out of R2 (see [`images`]).
 
 use serde::{Deserialize, Serialize};
 use worker::wasm_bindgen::JsValue;
 use worker::*;
-use yaklet_protocol::ImageInfo;
+use yaklet_protocol::{FileInfo, ImageInfo};
 
 mod directory;
 mod http;
@@ -57,6 +57,21 @@ struct NewImage {
     image: ImageInfo,
 }
 
+/// Any other file the Worker has just stored in R2, likewise.
+#[derive(Serialize, Deserialize)]
+struct NewFile {
+    channel_id: String,
+    file: FileInfo,
+}
+
+/// An upload the Worker is about to store, for its workspace to allow
+/// first: the channel it's for and its size in bytes.
+#[derive(Serialize, Deserialize)]
+struct UploadCheck {
+    channel_id: String,
+    size: u64,
+}
+
 /// Whether this server runs under `wrangler dev` with `DEV_TOOLS=true`, as
 /// `script/dev` starts it. Turns on signing in without a code and logging
 /// every socket message.
@@ -81,7 +96,10 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
             Response::error("not found", 404)
         }
         ["workspaces", workspace, "images", rest @ ..] => {
-            images::handle(req, &env, &directory, workspace, rest).await
+            images::handle(req, &env, &directory, workspace, rest, images::Kind::Image).await
+        }
+        ["workspaces", workspace, "files", rest @ ..] => {
+            images::handle(req, &env, &directory, workspace, rest, images::Kind::File).await
         }
         ["workspaces", workspace, rest @ ..]
             if matches!(rest.first(), Some(&"ws" | &"channels" | &"dms")) =>
