@@ -5,7 +5,9 @@ mod devtools;
 mod emoji;
 mod emoji_picker;
 mod images;
+mod mention;
 mod net;
+mod notify;
 mod selectable_text;
 mod session;
 mod text_input;
@@ -799,6 +801,16 @@ fn main() {
             }
             cx.set_menus(menus);
 
+            // A clicked notification opens its conversation, in the window
+            // of the person it was for.
+            let clicks = notify::start();
+            cx.spawn(async move |cx| {
+                while let Ok(thread) = clicks.recv().await {
+                    cx.update(|cx| open_thread(&thread, cx));
+                }
+            })
+            .detach();
+
             // Reopen everyone who was signed in last time. A release build
             // has one window.
             let mut saved: Vec<Option<String>> =
@@ -822,6 +834,31 @@ fn main() {
             );
             cx.activate(true);
         });
+}
+
+/// Opens a conversation a notification was about, bringing its window to
+/// the front.
+fn open_thread(thread: &notify::Thread, cx: &mut App) {
+    for handle in cx.windows() {
+        let Some(shell) = handle.downcast::<Shell>() else {
+            continue;
+        };
+        let opened = shell
+            .update(cx, |shell, window, cx| {
+                let Screen::Chat(chat) = &shell.screen else {
+                    return false;
+                };
+                let opened = chat.update(cx, |chat, cx| chat.open_thread(thread, window, cx));
+                if opened {
+                    window.activate_window();
+                }
+                opened
+            })
+            .unwrap_or(false);
+        if opened {
+            return;
+        }
+    }
 }
 
 fn open_window(server: &str, token: Option<String>, cx: &mut App) {

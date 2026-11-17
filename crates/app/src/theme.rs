@@ -57,6 +57,14 @@ pub const ON_BAR_SOFT: u32 = if cfg!(debug_assertions) {
 };
 pub const CORAL: u32 = 0xb3261e;
 pub const CORAL_WASH: u32 = 0xfdecea;
+/// A message that mentions you: its background, under the mouse, and the
+/// bar down its left side.
+pub const MENTION_WASH: u32 = 0xfff8e6;
+pub const MENTION_WASH_HOVER: u32 = 0xfff1d1;
+pub const MENTION_BAR: u32 = 0xe2a112;
+/// Your name where a message mentions you.
+pub const MENTION_YOU: u32 = 0x6e4300;
+pub const MENTION_YOU_WASH: u32 = 0xfde3a7;
 
 /// The colors of default profile pictures, each a strong and a pale shade.
 /// A picture is a strong figure on the pale shade, or the other way round,

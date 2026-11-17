@@ -1,0 +1,12 @@
+#!/bin/sh
+# Runs the desktop app the way `cargo run` does, but as a Mac app
+# (target/debug/yaklet.app), which macOS lets post notifications. Its log
+# stays in this terminal, and Ctrl-C quits it. YAKLET_SERVER works as with
+# `cargo run`.
+#
+# The first time, macOS asks whether "yaklet dev" may send notifications.
+set -eu
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+"$root/crates/app/bundle-macos.sh" debug
+exec "$root/target/debug/yaklet.app/Contents/MacOS/yaklet" "$@"

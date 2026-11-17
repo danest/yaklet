@@ -52,6 +52,14 @@ pub struct Channel {
     pub member_ids: Vec<String>,
 }
 
+impl Channel {
+    /// Whether `user_id` can see it: anyone can see a public channel, and
+    /// only its members a private channel or direct message.
+    pub fn visible_to(&self, user_id: &str) -> bool {
+        self.kind == ChannelKind::Public || self.member_ids.iter().any(|id| id == user_id)
+    }
+}
+
 /// Someone in the workspace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Person {
@@ -85,6 +93,29 @@ pub struct Message {
     /// knows it arrived.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_id: Option<String>,
+    /// Who it mentions, by user id, as the server found them with
+    /// [`find_mentions`] when it was sent: only people who can see the
+    /// channel, and never the author.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<String>,
+}
+
+/// Most unread messages counted in a channel; the app shows more as "99+".
+pub const MAX_UNREAD_COUNTED: u32 = 100;
+
+/// What you haven't read of a channel yet, as of connecting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unread {
+    pub channel_id: String,
+    /// Messages from other people since you last read it, up to
+    /// [`MAX_UNREAD_COUNTED`].
+    pub messages: u32,
+    /// How many of those mention you, up to [`MAX_UNREAD_COUNTED`].
+    #[serde(default)]
+    pub mentions: u32,
+    /// The id of the newest of them, so a [`ServerMsg::Read`] can tell
+    /// whether it covers them all.
+    pub newest: i64,
 }
 
 /// One emoji on a message, and who reacted with it.
@@ -249,6 +280,9 @@ pub enum ClientMsg {
         emoji: String,
         on: bool,
     },
+    /// You've seen a channel up to this message. The server remembers it, so
+    /// unread counts come back right after a restart and on other devices.
+    Read { channel_id: String, message_id: i64 },
 }
 
 /// Sent by the server.
@@ -261,6 +295,9 @@ pub enum ServerMsg {
         user_id: String,
         channels: Vec<Channel>,
         people: Vec<Person>,
+        /// The channels with messages you haven't read.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unread: Vec<Unread>,
     },
     /// A page of a channel's messages, oldest first.
     History {
@@ -290,6 +327,16 @@ pub enum ServerMsg {
         channel_id: String,
         message_id: i64,
         reactions: Vec<Reaction>,
+    },
+    /// You read a channel up to this message, maybe on another device, or
+    /// by sending a message to it.
+    Read {
+        channel_id: String,
+        message_id: i64,
+        /// What's still unread after it, as of now: messages that came in
+        /// after it. `None` when there are none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unread: Option<Unread>,
     },
     /// Something this app asked for that the server refused, such as a
     /// message it couldn't post. Sent only to the socket that asked.
@@ -397,6 +444,75 @@ pub fn find_links(text: &str) -> Vec<std::ops::Range<usize>> {
     links
 }
 
+/// Where `text` mentions people: an `@` at the start of a word, and not in
+/// a link, followed by someone's name, in any case, ending where a word
+/// ends. `people` are
+/// (user id, name) pairs. Gives the byte range of each mention, `@` and
+/// all, with the ids of everyone by that name. Where one name starts
+/// another, as "Ana" and "Ana Lopez" do, the longest that fits wins. The
+/// server decides who is notified with this, and the app highlights with
+/// it, so both agree.
+pub fn find_mentions<'a>(
+    text: &str,
+    people: &[(&'a str, &'a str)],
+) -> Vec<(std::ops::Range<usize>, Vec<&'a str>)> {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let links = find_links(text);
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(offset) = text[from..].find('@') {
+        let at = from + offset;
+        from = at + 1;
+        // Not in an email address, the middle of a word, or a link such as
+        // https://medium.com/@ana.
+        if text[..at].chars().next_back().is_some_and(word)
+            || links.iter().any(|link| link.contains(&at))
+        {
+            continue;
+        }
+        let rest = &text[at + 1..];
+        let mut longest = 0;
+        let mut ids = Vec::new();
+        for &(id, name) in people {
+            let Some(len) = starts_with_name(rest, name) else {
+                continue;
+            };
+            if rest[len..].chars().next().is_some_and(word) {
+                continue;
+            }
+            if len > longest {
+                longest = len;
+                ids.clear();
+            }
+            if len == longest && !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        if longest > 0 {
+            found.push((at..at + 1 + longest, ids));
+            from = at + 1 + longest;
+        }
+    }
+    found
+}
+
+/// How many bytes of `text` spell `name` at its start, in any case.
+fn starts_with_name(text: &str, name: &str) -> Option<usize> {
+    if name.trim().is_empty() {
+        return None;
+    }
+    let mut len = 0;
+    let mut chars = text.chars();
+    for wanted in name.chars() {
+        let c = chars.next()?;
+        if c != wanted && !c.to_lowercase().eq(wanted.to_lowercase()) {
+            return None;
+        }
+        len += c.len_utf8();
+    }
+    Some(len)
+}
+
 /// The address to open for a link [`find_links`] found: `www.` ones get
 /// `https://` in front.
 pub fn link_url(link: &str) -> String {
@@ -462,6 +578,7 @@ mod tests {
             previews: vec![],
             reactions: vec![],
             client_id: None,
+            mentions: vec![],
         };
         assert_eq!(
             ServerMsg::Message(msg.clone()).to_json(),
@@ -526,12 +643,127 @@ mod tests {
             previews: vec![],
             reactions: vec![],
             client_id: None,
+            mentions: vec![],
         });
         let json = message.to_json();
         assert!(json.ends_with(
             r#""images":[{"id":"f1","name":"cat.gif","content_type":"image/gif","size":2048,"width":480,"height":270}]}"#
         ));
         assert_eq!(serde_json::from_str::<ServerMsg>(&json).unwrap(), message);
+    }
+
+    #[test]
+    fn reading_and_unread_counts_on_the_wire() {
+        assert_eq!(
+            ClientMsg::Read {
+                channel_id: "c1".into(),
+                message_id: 9,
+            }
+            .to_json(),
+            r#"{"type":"read","channel_id":"c1","message_id":9}"#
+        );
+        assert_eq!(
+            ServerMsg::Read {
+                channel_id: "c1".into(),
+                message_id: 9,
+                unread: None,
+            }
+            .to_json(),
+            r#"{"type":"read","channel_id":"c1","message_id":9}"#
+        );
+        // A server from before unread counts says hello without them.
+        let old: ServerMsg =
+            serde_json::from_str(r#"{"type":"hello","user_id":"u1","channels":[],"people":[]}"#)
+                .unwrap();
+        assert!(matches!(old, ServerMsg::Hello { unread, .. } if unread.is_empty()));
+        let hello = ServerMsg::Hello {
+            user_id: "u1".into(),
+            channels: vec![],
+            people: vec![],
+            unread: vec![Unread {
+                channel_id: "c1".into(),
+                messages: 3,
+                mentions: 1,
+                newest: 12,
+            }],
+        };
+        assert_eq!(
+            hello.to_json(),
+            r#"{"type":"hello","user_id":"u1","channels":[],"people":[],"unread":[{"channel_id":"c1","messages":3,"mentions":1,"newest":12}]}"#
+        );
+        let message: Message = serde_json::from_str(
+            r#"{"id":1,"channel_id":"c1","author_id":"u1","author":"Ana","body":"@Bob hi","sent_at_ms":5,"mentions":["u2"]}"#,
+        )
+        .unwrap();
+        assert_eq!(message.mentions, ["u2"]);
+    }
+
+    #[test]
+    fn channels_are_visible_to_their_members() {
+        let mut channel = Channel {
+            id: "c1".into(),
+            kind: ChannelKind::Public,
+            name: "general".into(),
+            member_ids: vec![],
+        };
+        assert!(channel.visible_to("anyone"));
+        channel.kind = ChannelKind::Private;
+        channel.member_ids = vec!["u1".into()];
+        assert!(channel.visible_to("u1"));
+        assert!(!channel.visible_to("u2"));
+    }
+
+    #[test]
+    fn mentions_are_found_by_name() {
+        let people = [
+            ("u1", "Ana"),
+            ("u2", "Ana Lopez"),
+            ("u3", "Bob"),
+            ("u4", "José"),
+            ("u5", "bob"),
+        ];
+        let found = |text: &str| -> Vec<(String, Vec<&str>)> {
+            find_mentions(text, &people)
+                .into_iter()
+                .map(|(range, ids)| (text[range].to_string(), ids))
+                .collect()
+        };
+        assert_eq!(found("hi @Ana"), [("@Ana".into(), vec!["u1"])]);
+        // The longest name that fits, in any case.
+        assert_eq!(
+            found("@ana lopez, lunch?"),
+            [("@ana lopez".into(), vec!["u2"])]
+        );
+        assert_eq!(found("@Ana Lo"), [("@Ana".into(), vec!["u1"])]);
+        // Two people with one name are both mentioned.
+        assert_eq!(found("@BOB!"), [("@BOB".into(), vec!["u3", "u5"])]);
+        assert_eq!(found("thanks @josé"), [("@josé".into(), vec!["u4"])]);
+        assert_eq!(
+            found("@Bob and @Ana's"),
+            [
+                ("@Bob".into(), vec!["u3", "u5"]),
+                ("@Ana".into(), vec!["u1"])
+            ]
+        );
+        // Not part of a longer word, an email address, a link, or a bare @.
+        assert!(found("@Anastasia").is_empty());
+        assert!(found("see https://medium.com/@ana and www.x.com/@bob").is_empty());
+        assert_eq!(
+            found("@Ana: https://medium.com/@ana"),
+            [("@Ana".into(), vec!["u1"])]
+        );
+        assert!(found("mail ana@bob.com").is_empty());
+        assert!(found("@ @@ a@").is_empty());
+        assert!(find_mentions("@", &[("u9", "")]).is_empty());
+        assert!(find_mentions("@ ", &[("u9", " ")]).is_empty());
+    }
+
+    #[test]
+    fn finding_mentions_never_panics() {
+        let people = [("u1", "é"), ("u2", "İ"), ("u3", "ß")];
+        for text in ["@", "@é", "@İ̇", "x@é", "@ß@ß", "@\u{301}", "@ss", "é@"] {
+            let _ = find_mentions(text, &people);
+        }
     }
 
     #[test]

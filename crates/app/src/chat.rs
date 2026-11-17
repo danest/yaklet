@@ -25,8 +25,9 @@ use gpui::{
 };
 use yaklet_protocol::api::{Invite, Member, Role, Workspace};
 use yaklet_protocol::{
-    Channel, ChannelKind, ClientMsg, ImageInfo, LinkPreview, MAX_IMAGES_PER_MESSAGE, Message,
-    Reaction, ServerMsg, channel_name, find_links, link_url,
+    Channel, ChannelKind, ClientMsg, ImageInfo, LinkPreview, MAX_IMAGES_PER_MESSAGE,
+    MAX_UNREAD_COUNTED, Message, Reaction, ServerMsg, channel_name, find_links, find_mentions,
+    link_url,
 };
 
 use crate::ToggleNetwork;
@@ -35,7 +36,9 @@ use crate::devtools;
 use crate::emoji;
 use crate::emoji_picker::{EmojiPicker, PickerEvent};
 use crate::images::{self, human_size};
+use crate::mention;
 use crate::net::{self, NetEvent};
+use crate::notify::{self, Notice, Thread};
 use crate::selectable_text::{At, Painted, SelectableText, Spot, TextColors, word_at};
 use crate::text_input::{
     Copy, PastedFiles, SelectAll, Submitted, SuggestionAccept, SuggestionDismiss, SuggestionDown,
@@ -66,6 +69,27 @@ const PREVIEW_IMAGE_PIXELS: u32 = 4096;
 const STARTING_EMOJI: [&str; 8] = ["👍", "❤️", "😂", "🎉", "👀", "🙏", "🔥", "✅"];
 /// Text and controls on the dark preview.
 const ON_DARK_SOFT: u32 = 0xaab6c8;
+
+/// What's suggested above the box as a `:name` or `@name` is typed.
+#[derive(Clone, PartialEq)]
+enum Suggestion {
+    Emoji(&'static Emoji),
+    Person { user_id: String, name: String },
+}
+
+/// What you haven't read of a channel.
+#[derive(Default, Clone, Copy)]
+struct Unseen {
+    /// Messages from other people, up to [`MAX_UNREAD_COUNTED`].
+    messages: u32,
+    /// Those that mention you.
+    mentions: u32,
+    /// The newest of them.
+    newest: i64,
+}
+
+/// Longest a notification's text gets, in characters.
+const NOTICE_CHARS: usize = 300;
 
 /// What a picked emoji goes to.
 #[derive(Clone, Copy, PartialEq)]
@@ -278,8 +302,17 @@ pub struct Chat {
     messages: HashMap<String, Vec<Message>>,
     /// For each loaded channel, whether older messages are left to load.
     history: HashMap<String, History>,
-    /// Channels with messages posted since you last looked at them.
-    unread: HashSet<String>,
+    /// What you haven't read, by channel. The server says in its hello,
+    /// and the app counts from there.
+    unread: HashMap<String, Unseen>,
+    /// The message each channel was last marked read up to, so it's
+    /// marked once.
+    read_sent: HashMap<String, i64>,
+    /// Whether this window is the one in front, so its open channel is
+    /// being read.
+    window_active: bool,
+    /// This window's count on the Dock icon.
+    badge: notify::Badge,
     /// Unsent text per channel, kept while you look at another one.
     drafts: HashMap<String, String>,
     /// Images being added to the message in each channel.
@@ -315,13 +348,15 @@ pub struct Chat {
     hovered_message: Option<i64>,
     /// The link a press landed on, opened if it's let go without a drag.
     pressed_link: Option<String>,
-    /// Emoji named like what's being typed after a `:`, shown above the box.
-    suggestions: Vec<&'static Emoji>,
+    /// Emoji named like what's being typed after a `:`, or people after an
+    /// `@`, shown above the box.
+    suggestions: Vec<Suggestion>,
     suggestion_index: usize,
-    /// Where the `:name` being typed is in the box.
+    /// Where the `:name` or `@name` being typed is in the box.
     suggestion_range: Range<usize>,
-    /// Where a `:name` started that Escape closed suggestions for, so they
-    /// stay closed while it's finished.
+    /// Where a `:name` or `@name` started that Escape closed suggestions
+    /// for, or a person was chosen at, so they stay closed while it's
+    /// finished.
     dismissed_at: Option<usize>,
     /// The emoji picker, while it's open.
     picker: Option<OpenPicker>,
@@ -416,6 +451,14 @@ impl Chat {
             }
         });
 
+        // Coming to the front reads the open channel.
+        cx.observe_window_activation(window, |chat, window, cx| {
+            chat.window_active = window.is_window_active();
+            chat.mark_read();
+            cx.notify();
+        })
+        .detach();
+
         let connection = net::connect(url, token, api.log().cloned());
         let events = connection.events;
         cx.spawn_in(window, async move |this, cx| {
@@ -447,7 +490,10 @@ impl Chat {
             selected: None,
             messages: HashMap::new(),
             history: HashMap::new(),
-            unread: HashSet::new(),
+            unread: HashMap::new(),
+            read_sent: HashMap::new(),
+            window_active: window.is_window_active(),
+            badge: notify::Badge::new(),
             drafts: HashMap::new(),
             attachments: HashMap::new(),
             next_attachment: 0,
@@ -528,6 +574,7 @@ impl Chat {
                 user_id,
                 channels,
                 people,
+                unread,
             }) => {
                 self.me = Some(user_id);
                 self.channels = channels;
@@ -546,7 +593,28 @@ impl Chat {
                     .iter()
                     .map(|channel| channel.id.clone())
                     .collect();
-                self.unread.retain(|id| visible.contains(id));
+                // The server knows what's been read, here and elsewhere.
+                self.unread = unread
+                    .into_iter()
+                    .map(|unread| {
+                        let unseen = Unseen {
+                            messages: unread.messages,
+                            mentions: unread.mentions,
+                            newest: unread.newest,
+                        };
+                        (unread.channel_id, unseen)
+                    })
+                    .collect();
+                self.read_sent.clear();
+                self.update_badge();
+                notify::ask_permission();
+                if let Some(me) = &self.me {
+                    notify::tidy(
+                        me,
+                        &self.workspace_id,
+                        self.unread.keys().cloned().collect(),
+                    );
+                }
 
                 let keep = self.selected.clone().filter(|id| visible.contains(id));
                 let general = self
@@ -592,6 +660,9 @@ impl Chat {
                         }
                         self.messages.insert(channel_id.clone(), messages);
                         self.settle_put_back(&channel_id, window, cx);
+                        if showing {
+                            self.mark_read();
+                        }
                     }
                     // Older messages, to go above those loaded, if they still
                     // follow on from them.
@@ -626,8 +697,16 @@ impl Chat {
             NetEvent::Server(ServerMsg::Message(message)) => {
                 let showing = self.selected.as_deref() == Some(message.channel_id.as_str());
                 let mine = self.me.as_deref() == Some(message.author_id.as_str());
-                if !showing && !mine {
-                    self.unread.insert(message.channel_id.clone());
+                let seen = self.looking_at(&message.channel_id);
+                if mine {
+                    // The server counts it read for whoever sent it.
+                    let sent = self
+                        .read_sent
+                        .entry(message.channel_id.clone())
+                        .or_default();
+                    *sent = (*sent).max(message.id);
+                } else if !seen {
+                    self.note_unread(&message);
                 }
                 match &message.client_id {
                     Some(client_id) => self.confirm(client_id, window),
@@ -644,6 +723,36 @@ impl Chat {
                         let end = stored.len() - 1;
                         self.list.splice(end..end, 1);
                     }
+                }
+                if seen && !mine {
+                    self.mark_read();
+                }
+            }
+            // Read here or elsewhere: the server says what's still unread,
+            // which is exact, as later messages come after this.
+            NetEvent::Server(ServerMsg::Read {
+                channel_id,
+                message_id,
+                unread,
+            }) => {
+                let sent = self.read_sent.entry(channel_id.clone()).or_default();
+                *sent = (*sent).max(message_id);
+                let had = match unread {
+                    Some(unread) => self.unread.insert(
+                        channel_id.clone(),
+                        Unseen {
+                            messages: unread.messages,
+                            mentions: unread.mentions,
+                            newest: unread.newest,
+                        },
+                    ),
+                    None => self.unread.remove(&channel_id),
+                };
+                self.update_badge();
+                if had.is_some()
+                    && let Some(thread) = self.thread(&channel_id)
+                {
+                    notify::forget(&thread, message_id);
                 }
             }
             NetEvent::Server(ServerMsg::Previews {
@@ -725,7 +834,6 @@ impl Chat {
                 self.drafts.insert(previous, draft);
             }
         }
-        self.unread.remove(&channel_id);
         let draft = self.drafts.remove(&channel_id).unwrap_or_default();
         let placeholder = self
             .channel(&channel_id)
@@ -753,10 +861,141 @@ impl Chat {
         self.selected = Some(channel_id);
         self.text_selection = None;
         self.drag_pointer = None;
+        self.mark_read();
         if focus {
             window.focus(&self.composer.focus_handle(cx), cx);
         }
         cx.notify();
+    }
+
+    // --- Reading and notifications ---
+
+    /// Whether you can see `channel_id`'s newest messages: it's open, in the
+    /// window in front.
+    fn looking_at(&self, channel_id: &str) -> bool {
+        self.window_active
+            && self.pane == Pane::Messages
+            && self.selected.as_deref() == Some(channel_id)
+    }
+
+    /// Marks the open channel read up to its newest message, if you're
+    /// looking at it, and takes away its notifications.
+    fn mark_read(&mut self) {
+        let Some(channel_id) = self.selected.clone() else {
+            return;
+        };
+        if !self.looking_at(&channel_id) {
+            return;
+        }
+        let loaded = self
+            .messages
+            .get(&channel_id)
+            .and_then(|messages| messages.last())
+            .map(|message| message.id);
+        let unseen = self.unread.remove(&channel_id).map(|unseen| unseen.newest);
+        let Some(newest) = loaded.max(unseen) else {
+            return;
+        };
+        // Only something unread can have notifications to take away.
+        if unseen.is_some() {
+            self.update_badge();
+            if let Some(thread) = self.thread(&channel_id) {
+                notify::forget(&thread, newest);
+            }
+        }
+        if self
+            .read_sent
+            .get(&channel_id)
+            .is_some_and(|sent| *sent >= newest)
+        {
+            return;
+        }
+        self.read_sent.insert(channel_id.clone(), newest);
+        let _ = self.outgoing.try_send(ClientMsg::Read {
+            channel_id,
+            message_id: newest,
+        });
+    }
+
+    /// Counts a message you haven't seen, and tells you about it if it's a
+    /// direct message or mentions you.
+    fn note_unread(&mut self, message: &Message) {
+        let mentions_me = self
+            .me
+            .as_ref()
+            .is_some_and(|me| message.mentions.contains(me));
+        let unseen = self.unread.entry(message.channel_id.clone()).or_default();
+        if message.id <= unseen.newest {
+            return;
+        }
+        unseen.messages = (unseen.messages + 1).min(MAX_UNREAD_COUNTED);
+        if mentions_me {
+            unseen.mentions = (unseen.mentions + 1).min(MAX_UNREAD_COUNTED);
+        }
+        unseen.newest = message.id;
+        self.update_badge();
+
+        let Some(channel) = self.channel(&message.channel_id) else {
+            return;
+        };
+        let title = match channel.kind {
+            ChannelKind::Direct => self.author_of(message),
+            _ if mentions_me => format!("{} in #{}", self.author_of(message), channel.name),
+            _ => return,
+        };
+        let Some(thread) = self.thread(&message.channel_id) else {
+            return;
+        };
+        notify::show(Notice {
+            to: &thread,
+            message_id: message.id,
+            title,
+            body: notice_text(message),
+        });
+    }
+
+    /// Puts what you haven't read on the Dock icon: every direct message,
+    /// and in channels the messages that mention you.
+    fn update_badge(&self) {
+        let count = self
+            .unread
+            .iter()
+            .map(
+                |(id, unseen)| match self.channel(id).map(|channel| channel.kind) {
+                    Some(ChannelKind::Direct) => unseen.messages,
+                    Some(_) => unseen.mentions,
+                    None => 0,
+                },
+            )
+            .sum();
+        self.badge.set(count);
+    }
+
+    /// A channel as its notifications know it.
+    fn thread(&self, channel_id: &str) -> Option<Thread> {
+        Some(Thread {
+            user_id: self.me.clone()?,
+            workspace_id: self.workspace_id.clone(),
+            channel_id: channel_id.to_string(),
+        })
+    }
+
+    /// Opens the conversation a clicked notification was about, if it's in
+    /// this window. Says whether it was.
+    pub fn open_thread(
+        &mut self,
+        thread: &Thread,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let here = self.me.as_deref() == Some(thread.user_id.as_str())
+            && self.workspace_id == thread.workspace_id
+            && self.channel(&thread.channel_id).is_some();
+        if here {
+            self.close_preview(window, cx);
+            self.select(thread.channel_id.clone(), window, cx);
+        }
+        here
     }
 
     fn send(
@@ -1343,14 +1582,22 @@ impl Chat {
             });
             return self.close_suggestions(cx);
         }
-        let Some((range, name)) = emoji::typing_name(&text, cursor) else {
+        // A `:name` for an emoji, or else an `@name` for a person.
+        let (range, found) = if let Some((range, name)) = emoji::typing_name(&text, cursor) {
+            let found: Vec<Suggestion> = emoji::suggestions(name)
+                .into_iter()
+                .map(Suggestion::Emoji)
+                .collect();
+            (range, found)
+        } else if let Some((range, typed)) = mention::typing_mention(&text, cursor) {
+            (range, self.people_named(typed))
+        } else {
             self.dismissed_at = None;
             return self.close_suggestions(cx);
         };
         if self.dismissed_at == Some(range.start) {
-            return;
+            return self.close_suggestions(cx);
         }
-        let found = emoji::suggestions(name);
         if found.is_empty() {
             return self.close_suggestions(cx);
         }
@@ -1362,6 +1609,28 @@ impl Chat {
         self.composer
             .update(cx, |input, cx| input.set_suggesting(true, cx));
         cx.notify();
+    }
+
+    /// The people who can see the open channel, other than you, whose names
+    /// fit what's typed after an `@`.
+    fn people_named(&self, typed: &str) -> Vec<Suggestion> {
+        let Some(channel) = self.selected_channel() else {
+            return Vec::new();
+        };
+        let people: Vec<(&str, &str)> = self
+            .people
+            .iter()
+            .filter(|(id, _)| Some(id.as_str()) != self.me.as_deref())
+            .filter(|(id, _)| channel.visible_to(id))
+            .map(|(id, name)| (id.as_str(), name.as_str()))
+            .collect();
+        mention::suggestions(typed, &people)
+            .into_iter()
+            .map(|(user_id, name)| Suggestion::Person {
+                user_id: user_id.to_string(),
+                name: name.to_string(),
+            })
+            .collect()
     }
 
     fn close_suggestions(&mut self, cx: &mut Context<Self>) {
@@ -1405,13 +1674,22 @@ impl Chat {
         self.close_suggestions(cx);
     }
 
-    /// Puts the chosen emoji in place of the `:name` typed so far.
+    /// Puts the chosen emoji in place of the `:name` typed so far, or the
+    /// chosen person's name after the `@`.
     fn accept_suggestion(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(emoji) = self.suggestions.get(index) else {
+        let Some(chosen) = self.suggestions.get(index) else {
             return;
         };
-        let replacement = format!("{} ", emoji.as_str());
         let range = self.suggestion_range.clone();
+        let replacement = match chosen {
+            Suggestion::Emoji(emoji) => format!("{} ", emoji.as_str()),
+            Suggestion::Person { name, .. } => {
+                // A name can go on to look like the start of a longer one,
+                // as "Ana " does "Ana Lopez": it's chosen, so stay closed.
+                self.dismissed_at = Some(range.start);
+                format!("@{name} ")
+            }
+        };
         self.close_suggestions(cx);
         self.composer.update(cx, |input, cx| {
             input.replace(range, &replacement, window, cx)
@@ -2435,7 +2713,15 @@ impl Chat {
     fn sidebar_row(&self, channel: &Channel, cx: &mut Context<Self>) -> Stateful<Div> {
         let selected =
             self.selected.as_deref() == Some(channel.id.as_str()) && self.pane == Pane::Messages;
-        let unread = self.unread.contains(&channel.id);
+        let unseen = self.unread.get(&channel.id).copied();
+        let unread = unseen.is_some();
+        // Direct messages count every message; channels only mentions.
+        let count = unseen
+            .map(|unseen| match channel.kind {
+                ChannelKind::Direct => unseen.messages,
+                _ => unseen.mentions,
+            })
+            .unwrap_or(0);
         let id = channel.id.clone();
 
         // Icons sit in a box as wide as a DM avatar so every name lines up.
@@ -2498,8 +2784,31 @@ impl Chat {
                     .truncate()
                     .child(self.title(channel)),
             )
-            .when(unread && !selected, |row| {
+            .when(unread && !selected && count == 0, |row| {
                 row.child(div().size(px(7.)).flex_none().rounded_full().bg(rgb(BLUE)))
+            })
+            .when(!selected && count > 0, |row| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .min_w(px(18.))
+                        .h(px(16.))
+                        .px(px(5.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .bg(rgb(BLUE))
+                        .text_color(rgb(PAPER))
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::BOLD)
+                        .font_features(tabular_digits())
+                        .child(if count >= MAX_UNREAD_COUNTED {
+                            "99+".to_string()
+                        } else {
+                            count.to_string()
+                        }),
+                )
             })
     }
 
@@ -3029,9 +3338,10 @@ impl Chat {
         if self.suggestions.is_empty() {
             return None;
         }
-        let rows = self.suggestions.iter().enumerate().map(|(ix, emoji)| {
+        let people = matches!(self.suggestions.first(), Some(Suggestion::Person { .. }));
+        let rows = self.suggestions.iter().enumerate().map(|(ix, suggestion)| {
             let chosen = ix == self.suggestion_index;
-            div()
+            let row = div()
                 .id(ElementId::NamedInteger("suggestion".into(), ix as u64))
                 .h(px(32.))
                 .px(px(10.))
@@ -3044,9 +3354,15 @@ impl Chat {
                 .when(!chosen, |row| row.hover(|style| style.bg(rgb(BLUE_TINT))))
                 .on_click(
                     cx.listener(move |chat, _, window, cx| chat.accept_suggestion(ix, window, cx)),
-                )
-                .child(div().text_size(px(18.)).child(emoji.as_str()))
-                .child(format!(":{}:", emoji.shortcode().unwrap_or_default()))
+                );
+            match suggestion {
+                Suggestion::Emoji(emoji) => row
+                    .child(div().text_size(px(18.)).child(emoji.as_str()))
+                    .child(format!(":{}:", emoji.shortcode().unwrap_or_default())),
+                Suggestion::Person { user_id, name } => row
+                    .child(avatar(user_id, 20.))
+                    .child(div().min_w_0().truncate().child(name.clone())),
+            }
         });
         Some(
             div()
@@ -3068,7 +3384,11 @@ impl Chat {
                         .pb(px(2.))
                         .text_size(px(12.))
                         .text_color(rgb(INK_SOFT))
-                        .child("Emoji · ↑↓ to choose, Return or Tab to add, Esc to close"),
+                        .child(if people {
+                            "People · ↑↓ to choose, Return or Tab to mention, Esc to close"
+                        } else {
+                            "Emoji · ↑↓ to choose, Return or Tab to add, Esc to close"
+                        }),
                 )
                 .children(rows),
         )
@@ -3303,6 +3623,27 @@ impl Chat {
             avatar(&message.author_id, 32.)
         };
 
+        // Names mentioned, as the server found them when it was sent.
+        let me = self.me.as_deref().unwrap_or_default();
+        let mentions_me = message.mentions.iter().any(|id| id == me);
+        let mentions: Vec<(Range<usize>, bool)> = if message.mentions.is_empty() {
+            Vec::new()
+        } else {
+            let named: Vec<(&str, &str)> = self
+                .people
+                .iter()
+                .map(|(id, name)| (id.as_str(), name.as_str()))
+                .collect();
+            find_mentions(&message.body, &named)
+                .into_iter()
+                .filter(|(_, ids)| {
+                    ids.iter()
+                        .any(|id| message.mentions.iter().any(|m| m == id))
+                })
+                .map(|(range, ids)| (range, ids.contains(&me)))
+                .collect()
+        };
+
         let id = message.id;
         let row = div()
             .id(ElementId::NamedInteger("message".into(), id as u64))
@@ -3318,7 +3659,23 @@ impl Chat {
             .pb(px(1.))
             .flex()
             .gap(px(10.))
-            .hover(|style| style.bg(rgb(BLUE_TINT)))
+            .map(|row| {
+                if mentions_me {
+                    row.bg(rgb(MENTION_WASH))
+                        .hover(|style| style.bg(rgb(MENTION_WASH_HOVER)))
+                        .child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top_0()
+                                .bottom_0()
+                                .w(px(3.))
+                                .bg(rgb(MENTION_BAR)),
+                        )
+                } else {
+                    row.hover(|style| style.bg(rgb(BLUE_TINT)))
+                }
+            })
             .child(gutter)
             .child(
                 div()
@@ -3367,12 +3724,17 @@ impl Chat {
                                     message.body.clone(),
                                     text_selected,
                                     links,
+                                    mentions,
                                     self.hovered_link
                                         .filter(|(message_id, _)| *message_id == id)
                                         .map(|(_, start)| start),
                                     TextColors {
                                         selection: rgba(SELECTION).into(),
                                         link: rgb(BLUE).into(),
+                                        mention: rgb(BLUE_DEEP).into(),
+                                        mention_wash: rgb(BLUE_WASH).into(),
+                                        you: rgb(MENTION_YOU).into(),
+                                        you_wash: rgb(MENTION_YOU_WASH).into(),
                                     },
                                     id,
                                     self.painted.clone(),
@@ -4163,6 +4525,23 @@ fn without_lines(text: &str, block: &str) -> Option<String> {
     None
 }
 
+/// What a notification says of a message: its text, shortened, or what it
+/// shared.
+fn notice_text(message: &Message) -> String {
+    let body = message.body.trim();
+    if body.is_empty() {
+        return match message.images.len() {
+            1 => "Shared an image".to_string(),
+            count => format!("Shared {count} images"),
+        };
+    }
+    let mut text: String = body.chars().take(NOTICE_CHARS).collect();
+    if body.chars().count() > NOTICE_CHARS {
+        text.push('…');
+    }
+    text
+}
+
 /// "a", "a and b", "a, b and c".
 fn and_list(items: &[String]) -> String {
     match items {
@@ -4454,6 +4833,7 @@ mod tests {
             previews: vec![],
             reactions: vec![],
             client_id: None,
+            mentions: vec![],
         }
     }
 

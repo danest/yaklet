@@ -127,6 +127,7 @@ impl Logger {
             ClientMsg::React {
                 emoji, on: false, ..
             } => format!("take back {emoji}"),
+            ClientMsg::Read { message_id, .. } => format!("read up to message {message_id}"),
         };
         self.record(Entry {
             at: Local::now(),
@@ -143,11 +144,15 @@ impl Logger {
     pub fn received(&self, text: &str) {
         let summary = match serde_json::from_str::<ServerMsg>(text) {
             Ok(ServerMsg::Hello {
-                channels, people, ..
+                channels,
+                people,
+                unread,
+                ..
             }) => format!(
-                "hello · {} channels · {} people",
+                "hello · {} channels · {} people · {} unread",
                 channels.len(),
-                people.len()
+                people.len(),
+                unread.len()
             ),
             Ok(ServerMsg::History { messages, more, .. }) => format!(
                 "history · {} messages{}",
@@ -155,10 +160,15 @@ impl Logger {
                 if more { " · more before" } else { "" }
             ),
             Ok(ServerMsg::Message(message)) => format!(
-                "message from {} {}{}",
+                "message from {} {}{}{}",
                 message.author,
                 quote(&message.body),
-                images(message.images.len())
+                images(message.images.len()),
+                match message.mentions.len() {
+                    0 => String::new(),
+                    1 => " · mentions 1".to_string(),
+                    count => format!(" · mentions {count}"),
+                }
             ),
             Ok(ServerMsg::Channel(channel)) if channel.name.is_empty() => {
                 "channel · direct message".to_string()
@@ -173,6 +183,9 @@ impl Logger {
                 format!("reactions · {}", shown.join(" "))
             }
             Ok(ServerMsg::Error { message, .. }) => format!("refused: {message}"),
+            Ok(ServerMsg::Read { message_id, .. }) => {
+                format!("read up to message {message_id}")
+            }
             Ok(ServerMsg::Previews { previews, .. }) => match previews.len() {
                 1 => "previews · 1 link".to_string(),
                 count => format!("previews · {count} links"),
