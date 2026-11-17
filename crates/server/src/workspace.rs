@@ -822,6 +822,7 @@ impl Workspace {
             channels,
             people: self.people()?,
             user_id: caller.user_id,
+            search: true,
         };
         pair.server.send_with_str(hello.to_json())?;
         Ok(Response::from_websocket(pair.client)?)
@@ -2658,20 +2659,13 @@ impl Workspace {
     }
 }
 
-/// Makes the search index, the first time: every message's text and the
+/// Makes the search index if there isn't one: every message's text and the
 /// names of the files sent with it, which `post`, `edit` and `delete` keep
-/// up to date. Messages from before it are added as it's made.
+/// up to date. Then adds any messages newer than the newest it has: all of
+/// them the first time, and any sent by a version of the server from
+/// before search, if one ran since. One that fails is tried again the next
+/// time the workspace starts.
 fn create_search_index(sql: &SqlStorage) {
-    let made = sql
-        .exec(
-            "SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'message_search'",
-            None,
-        )
-        .and_then(|cursor| cursor.one::<Count>())
-        .is_ok_and(|row| row.n > 0);
-    if made {
-        return;
-    }
     // Accents are ignored, so "cafe" finds "café".
     sql.exec(
         "CREATE VIRTUAL TABLE IF NOT EXISTS message_search
@@ -2685,7 +2679,10 @@ fn create_search_index(sql: &SqlStorage) {
              (SELECT group_concat(name, char(10)) FROM images
               WHERE message_id = m.id AND kind = ?),
              '')
-         FROM messages m",
+         FROM messages m
+         WHERE m.id > COALESCE(
+             (SELECT rowid FROM message_search ORDER BY rowid DESC LIMIT 1),
+             0)",
         vec![Kind::File.as_str().into()],
     );
     if let Err(error) = filled {

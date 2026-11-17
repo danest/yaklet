@@ -644,6 +644,9 @@ pub struct Chat {
     search: Search,
     /// Scrolls the results to keep the chosen one in view.
     search_scroll: ScrollHandle,
+    /// Whether the server can search: one from before search can't, and
+    /// the box isn't shown.
+    server_searches: bool,
     /// A message to open its channel at, once the page around it comes.
     jump: Option<(String, i64)>,
     /// The message a search result opened at, lit up for a moment.
@@ -767,13 +770,6 @@ impl Chat {
             chat.search_changed(window, cx)
         })
         .detach();
-        // Coming back to it shows what it found, again.
-        cx.on_focus(
-            &search_input.focus_handle(cx),
-            window,
-            |chat, window, cx| chat.search_focused(window, cx),
-        )
-        .detach();
 
         // Nearing the top loads the page of messages before, and nearing
         // the bottom the page after, if the newest aren't loaded. The list
@@ -889,6 +885,7 @@ impl Chat {
             search_edits: 0,
             search: Search::default(),
             search_scroll: ScrollHandle::new(),
+            server_searches: false,
             jump: None,
             lit: None,
             lits: 0,
@@ -937,9 +934,19 @@ impl Chat {
                 channels,
                 people,
                 unread,
+                search,
             }) => {
                 self.me = Some(user_id);
                 self.channels = channels;
+                self.server_searches = search;
+                // A search whose answer the connection dropped is asked
+                // again.
+                if self.search.loading {
+                    self.search.loading = false;
+                    if search && self.pane == Pane::Search {
+                        self.run_search(None, cx);
+                    }
+                }
                 // Pictures nobody has now go, and those that failed may load.
                 let pictures: HashSet<String> = people
                     .iter()
@@ -1049,18 +1056,21 @@ impl Chat {
                             self.list.reset(messages.len());
                             // Opened before any were loaded: read up to where the
                             // server says, if something came meanwhile, or else
-                            // all of these. Around a search result, nothing's
-                            // new unless the server says so.
+                            // all of these. Around a search result, only what the
+                            // server says: until then, whatever comes next.
                             if self.fresh_after.is_none() {
-                                let newest = match around {
-                                    Some(_) => i64::MAX,
-                                    None => messages.last().map_or(0, |message| message.id),
+                                let unread = self.unread.get(&channel_id);
+                                self.fresh_after = match around {
+                                    Some(_) => unread.map(|unseen| unseen.after),
+                                    None => {
+                                        let newest =
+                                            messages.last().map_or(0, |message| message.id);
+                                        Some(
+                                            unread
+                                                .map_or(newest, |unseen| unseen.after.min(newest)),
+                                        )
+                                    }
                                 };
-                                self.fresh_after = Some(
-                                    self.unread
-                                        .get(&channel_id)
-                                        .map_or(newest, |unseen| unseen.after.min(newest)),
-                                );
                             }
                         }
                         let found = around.map(|at| {
@@ -1080,7 +1090,11 @@ impl Chat {
                                 ..History::default()
                             },
                         );
-                        self.settle_put_back(&channel_id, window, cx);
+                        // Messages put back in the box arrived if they're among
+                        // the newest; around a search result, that can't be told.
+                        if around.is_none() {
+                            self.settle_put_back(&channel_id, window, cx);
+                        }
                         if let Some((ix, at)) = found {
                             self.jump = None;
                             if showing {
@@ -1132,7 +1146,19 @@ impl Chat {
                         let start = stored.len();
                         stored.extend(messages);
                         if showing {
+                            // Where it was, even if that's the very end, which the
+                            // list would otherwise follow to the new end, past
+                            // these.
+                            let top = self.list.logical_scroll_top();
                             self.list.splice(start..start, stored.len() - start);
+                            self.list.scroll_to(if top.item_ix < start {
+                                top
+                            } else {
+                                ListOffset {
+                                    item_ix: start.saturating_sub(1),
+                                    offset_in_item: px(0.),
+                                }
+                            });
                             if !newer {
                                 // Caught up with the newest: they're read.
                                 self.mark_read();
@@ -1422,8 +1448,10 @@ impl Chat {
         self.window_active
             && self.pane == Pane::Messages
             && self.selected.as_deref() == Some(channel_id)
-            // Not when it's open at a search result, short of the newest.
+            // Not when it's open at a search result, short of the newest,
+            // or on its way there.
             && !self.short_of_newest(channel_id)
+            && !self.jump.as_ref().is_some_and(|(id, _)| id == channel_id)
     }
 
     /// Marks the open channel read up to its newest message, if you're
@@ -2307,9 +2335,13 @@ impl Chat {
     // --- Search ---
 
     fn focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.server_searches {
+            return;
+        }
         window.focus(&self.search_input.focus_handle(cx), cx);
         self.search_input
             .update(cx, |input, cx| input.select_all_text(window, cx));
+        self.search_focused(window, cx);
     }
 
     fn search_focused_now(&self, window: &Window, cx: &gpui::App) -> bool {
@@ -2350,10 +2382,11 @@ impl Chat {
         .detach();
     }
 
-    /// Back in the search box with something in it: shows what it finds
-    /// now, which may be more than before.
+    /// Back in the search box with something in it, by ⌘F or a click:
+    /// shows what it finds now, which may be more than before. Not on the
+    /// window coming to the front with the cursor still in the box.
     fn search_focused(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.search_typed.trim().is_empty() {
+        if self.search_typed.trim().is_empty() || self.pane == Pane::Search {
             return;
         }
         if self.pane != Pane::Search {
@@ -4577,11 +4610,15 @@ impl Chat {
         div()
             .id("search-box")
             // A press here is for the box, not the start of dragging the
-            // window.
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|chat, _, window, cx| {
-                window.focus(&chat.search_input.focus_handle(cx), cx);
-            }))
+            // window, and shows what it found again.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|chat, _, window, cx| {
+                    cx.stop_propagation();
+                    window.focus(&chat.search_input.focus_handle(cx), cx);
+                    chat.search_focused(window, cx);
+                }),
+            )
             .w(px(400.))
             .min_w(px(120.))
             .flex_shrink(1.)
@@ -7470,7 +7507,9 @@ impl Render for Chat {
                             .text_size(px(14.))
                             .child(self.workspace_name.clone()),
                     )
-                    .child(self.render_search_box(window, cx))
+                    .when(self.server_searches, |bar| {
+                        bar.child(self.render_search_box(window, cx))
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -7746,9 +7785,12 @@ fn snippet(body: &str, found: &[Range<usize>]) -> (String, Vec<Range<usize>>) {
         .map_or(0, |(at, _)| at);
     let start = match lead {
         0 => 0,
+        // After the space, which may be more than a byte, as a no-break
+        // space is.
         lead => body[lead..first]
-            .find(char::is_whitespace)
-            .map_or(lead, |space| lead + space + 1),
+            .char_indices()
+            .find(|(_, c)| c.is_whitespace())
+            .map_or(lead, |(at, space)| lead + at + space.len_utf8()),
     };
     let end = body[start..]
         .char_indices()
@@ -8092,6 +8134,21 @@ mod tests {
             found.iter().map(|r| &text[r.clone()]).collect::<Vec<_>>(),
             ["invoice"]
         );
+
+        // Spaces of more than a byte before it, as pasted times and CJK
+        // text have.
+        for space in ['\u{a0}', '\u{202f}', '\u{3000}'] {
+            let body = format!(
+                "{}invoice{}",
+                format!("word{space}").repeat(40),
+                " more".repeat(80)
+            );
+            let (text, found) = snippet(&body, &search_matches(&body, &query));
+            assert_eq!(
+                found.iter().map(|r| &text[r.clone()]).collect::<Vec<_>>(),
+                ["invoice"]
+            );
+        }
 
         // Found only in a file's name: the start of the text.
         let body = "é".repeat(400);

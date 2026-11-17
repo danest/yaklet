@@ -423,6 +423,11 @@ pub enum ServerMsg {
         /// The channels with messages you haven't read.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         unread: Vec<Unread>,
+        /// Whether the server takes [`ClientMsg::Search`] and pages of
+        /// history `after` and `around` a message. A server from before
+        /// them says nothing, which is false.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        search: bool,
     },
     /// A page of a channel's messages, oldest first.
     History {
@@ -789,7 +794,7 @@ pub fn search_matches(text: &str, query: &SearchQuery) -> Vec<std::ops::Range<us
         }
         let longest = terms
             .iter()
-            .filter_map(|term| starts_with_name(&text[at..], term))
+            .filter_map(|term| starts_with_folded(&text[at..], term))
             .max();
         if let Some(len) = longest {
             // To the end of the word it starts.
@@ -801,6 +806,42 @@ pub fn search_matches(text: &str, query: &SearchQuery) -> Vec<std::ops::Range<us
         }
     }
     found
+}
+
+/// How many bytes of `text` spell `term` at its start, in any case and
+/// ignoring accents, as the server's search does.
+fn starts_with_folded(text: &str, term: &str) -> Option<usize> {
+    let mut len = 0;
+    let mut chars = text.chars();
+    for wanted in term.chars() {
+        let c = chars.next()?;
+        if !unaccented(c)
+            .to_lowercase()
+            .eq(unaccented(wanted).to_lowercase())
+        {
+            return None;
+        }
+        len += c.len_utf8();
+    }
+    Some(len)
+}
+
+/// A Latin letter without its accent: "é" is "e", and "Ł" is "L". Others
+/// are as they are.
+fn unaccented(c: char) -> char {
+    const LATIN_1: &str = "AAAAAAACEEEEIIIIDNOOOOOxOUUUUYTsaaaaaaaceeeeiiiidnooooo/ouuuuyty";
+    const EXTENDED_A: &str = "AaAaAaCcCcCcCcDdDdEeEeEeEeEeGgGgGgGgHhHhIiIiIiIiIiJjJjKkkLlLlLlLlLlNnNnNnnNnOoOoOoOoRrRrRrSsSsSsSsTtTtTtUuUuUuUuUuUuWwYyYZzZzZzs";
+    let code = c as u32;
+    let plain = match code {
+        0xC0..=0xFF => LATIN_1.chars().nth((code - 0xC0) as usize),
+        0x100..=0x17F => EXTENDED_A.chars().nth((code - 0x100) as usize),
+        _ => None,
+    };
+    // Letters only: × and ÷ stay themselves.
+    match plain {
+        Some(plain) if plain.is_alphabetic() && c.is_alphabetic() => plain,
+        _ => c,
+    }
 }
 
 /// The address to open for a link [`find_links`] found: `www.` ones get
@@ -989,14 +1030,19 @@ mod tests {
             .map(|range| &text[range])
             .collect();
         assert_eq!(found, ["Invoices", "MARCH", "total", "O'Brien", "marching"]);
-        // Inside a word isn't a match, and accents and emoji don't break it.
-        let query = parse_search("ana");
-        let text = "banana Ána café ana🎉";
+        // Inside a word isn't a match; accents are ignored, either way, as
+        // the search ignores them; and emoji don't break it.
+        let query = parse_search("ana cafe Łódź");
+        let text = "banana Ána café CAFÉS ana🎉 lodz";
         let found: Vec<&str> = search_matches(text, &query)
             .into_iter()
             .map(|range| &text[range])
             .collect();
-        assert_eq!(found, ["ana"]);
+        assert_eq!(found, ["Ána", "café", "CAFÉS", "ana", "lodz"]);
+        assert_eq!(unaccented('×'), '×');
+        assert_eq!(unaccented('ß'), 's');
+        assert_eq!(unaccented('ž'), 'z');
+        assert_eq!(unaccented('ſ'), 's');
         assert!(search_matches("anything", &SearchQuery::default()).is_empty());
     }
 
@@ -1071,7 +1117,10 @@ mod tests {
         let old: ServerMsg =
             serde_json::from_str(r#"{"type":"hello","user_id":"u1","channels":[],"people":[]}"#)
                 .unwrap();
-        assert!(matches!(old, ServerMsg::Hello { unread, .. } if unread.is_empty()));
+        assert!(matches!(
+            old,
+            ServerMsg::Hello { unread, search: false, .. } if unread.is_empty()
+        ));
         let hello = ServerMsg::Hello {
             user_id: "u1".into(),
             channels: vec![],
@@ -1083,10 +1132,11 @@ mod tests {
                 newest: 12,
                 after: 8,
             }],
+            search: true,
         };
         assert_eq!(
             hello.to_json(),
-            r#"{"type":"hello","user_id":"u1","channels":[],"people":[],"unread":[{"channel_id":"c1","messages":3,"mentions":1,"newest":12,"after":8}]}"#
+            r#"{"type":"hello","user_id":"u1","channels":[],"people":[],"unread":[{"channel_id":"c1","messages":3,"mentions":1,"newest":12,"after":8}],"search":true}"#
         );
         let old: Unread =
             serde_json::from_str(r#"{"channel_id":"c1","messages":3,"newest":12}"#).unwrap();

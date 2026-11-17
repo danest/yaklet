@@ -231,8 +231,11 @@ They work without words too: `from:bob in:#sales` is everything Bob said in
 
 The server keeps a full-text index of every message (SQLite's FTS5, in each
 workspace's Durable Object) and only ever looks in channels the person
-searching can see. Messages sent before search came in are added to it the
-first time the workspace starts after.
+searching can see. Messages sent before search came in, or while an older
+version of the server ran, are added to it when the workspace next starts.
+Opening a result doesn't count as reading its channel: that waits until its
+newest messages are in front of you. The app shows the box only when its
+server can search.
 
 ### Mentions, unread messages and notifications
 
