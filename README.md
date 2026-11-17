@@ -6,8 +6,9 @@ that fits in Cloudflare's free plan.
 
 **Status: early.** You can sign in by email, create a workspace, invite people,
 and chat in public channels, private channels and direct messages from the
-desktop app, sharing images and GIFs as you go. No other files yet, and no
-chat in the browser.
+desktop app, sharing images and GIFs as you go, with Mac notifications for
+direct messages and @mentions. No other files yet, and no chat in the
+browser.
 
 ## Layout
 
@@ -39,6 +40,9 @@ version is pinned in `rust-toolchain.toml` and installs itself on first build.
 script/dev    # the API on :8787 and the web app on :3000, in one terminal
 cargo run     # the desktop app, in another
 ```
+
+`script/app` runs the desktop app as `cargo run` does, but as a Mac app, which
+it needs to be to post notifications (see [Notifications](#notifications)).
 
 The first run compiles the API to WebAssembly and installs the web app's
 packages, so it takes a minute. That's development mode; see the next section
@@ -140,13 +144,41 @@ when one is yours; click it to add yours or take it back, point at it to see
 who, or use the smiley after them for another. A message can have up to 20
 different emoji.
 
+### Mentions, unread messages and notifications
+
+Type `@` in the box and the people who can see the channel are suggested
+(↑ ↓ to choose, Return or Tab to mention, Esc to close); keep typing to
+narrow them down, by first name or any later one. Choosing someone puts
+`@Their Name` in the message, and that's all a mention is: the server finds
+`@` and a name at the start of a word, in any case, preferring the longest
+name that fits ("@Ana Lopez" over "@Ana"). Only people who can see the
+channel are mentioned. Mentions show in blue, or amber when they're you, and
+a message that mentions you has an amber bar down its side.
+
+The sidebar shows what you haven't read: a channel in bold with a dot, and a
+count where it matters, every message in a direct message and only the
+mentions in a channel. The Dock icon shows the total. The server remembers how
+far each person has read each channel, so the counts survive a restart and
+are the same on every device; a channel counts as read once its latest
+messages have been on screen in the window in front, or once you write in it.
+Someone joining a workspace starts with everything before them read.
+
+A direct message or a mention you aren't looking at also comes as a Mac
+notification, with a sound; clicking it opens the conversation. Reading the
+conversation takes its notifications out of the Notification Center. The first
+time, macOS asks whether yaklet may send notifications. They come only while
+yaklet is open: nothing is sent to a closed app yet.
+
 ### A double-clickable Mac app
 
 ```sh
 crates/app/bundle-macos.sh
 ```
 
-builds `target/release/yaklet.app` with its icon. The icon's source is
+builds `target/release/yaklet.app` with its icon, signed ad hoc so macOS lets
+it post notifications. (Signed this way it runs on the Mac that built it; to
+hand it to others it needs signing with an Apple Developer ID and notarizing.)
+The icon's source is
 `crates/app/assets/icon.svg`; after changing it, rebuild `yaklet.icns` with
 `crates/app/assets/make-icon.sh` (needs `cargo install resvg`).
 
@@ -154,8 +186,8 @@ builds `target/release/yaklet.app` with its icon. The icon's source is
 
 Chat is about more than one person, so development mode makes it easy to be
 several people on one computer and to see everything that passes between
-them. You are in it whenever you run `script/dev` and `cargo run` (any debug
-build). The top bar is deep orange instead of blue, in the desktop app and in
+them. You are in it whenever you run `script/dev` and `cargo run` or
+`script/app` (any debug build). The top bar is deep orange instead of blue, in the desktop app and in
 the local web app, so a development build is never mistaken for the real one.
 
 > Keep this section up to date: when you change any of the tools below, change
@@ -188,6 +220,25 @@ the local web app, so a development build is never mistaken for the real one.
   closing the last window, keeps everyone.
 - **Start in any order.** If the app starts before the server, it waits and
   signs everyone in once the server is up.
+
+### Notifications
+
+macOS lets only an app post notifications, so `cargo run`, which starts a bare
+program, gets the counts in the sidebar and on the Dock but no notifications.
+`script/app` builds the same development build into
+`target/debug/yaklet.app`, signs it, and runs it, with its log in the terminal
+as usual. It's called "yaklet dev" in the menu bar and in System Settings ›
+Notifications, apart from a release build.
+
+To try them: sign in as two people (⌘N), click into one window, and send the
+other person a direct message or an @mention from it. The other window isn't
+in front, so it notifies; click the notification to open the conversation.
+Each window counts on the Dock separately, so with several people signed in
+the Dock shows them added up.
+
+If macOS never asks, or notifications stop, check System Settings ›
+Notifications › yaklet dev. macOS remembers a refusal for good, including one
+from a bundle that wasn't signed.
 
 ### A long conversation
 
@@ -227,10 +278,11 @@ window, sign in with that address using the code from the inbox, and join.
   ```
   23:02:28.081 -      → POST /dev/sign-in              200    9ms
   23:02:28.099 Ana    • socket connected to ws://localhost:8787/workspaces/dev-team/ws
-  23:02:28.100 Ana    ↓ hello · 2 channels · 3 people
+  23:02:28.100 Ana    ↓ hello · 2 channels · 3 people · 1 unread
   23:02:55.881 Cara   ↑ send “how are you?”
   23:02:55.885 Cara   ↓ message from Cara “how are you?”
   23:02:55.885 Ana    ↓ message from Cara “how are you?”
+  23:02:55.886 Ana    ↑ read up to message 1203
   ```
 
   `→` is an HTTP request with its status and time, `↑` a message the app sent
@@ -244,6 +296,10 @@ window, sign in with that address using the code from the inbox, and join.
   (`↓ history · 100 messages · more before`); scrolling up asks for the one
   before (`↑ load history before message 1101`). A send the server turns
   down comes back as `↓ refused: …`, and the message goes back in the box.
+  The hello says how many channels have something unread; a message that
+  mentions people ends in `· mentions 2`. Reading a channel sends
+  `↑ read up to message 1203`, and the server tells that person's other
+  windows and devices with `↓ read up to message 1203`.
 - **In the app.** The network panel lists the same events along the bottom of
   its window, filtered to All, HTTP or Socket. Click one to see the full
   request and response, or the full message.
@@ -280,6 +336,8 @@ The next sign-in as Ana, Bob or Cara creates them and Dev Team again.
 | The development inbox    | `/dev/mail` routes and `deliver` in `crates/server/src/directory.rs`; the page and the emails in `crates/server/src/mail.rs` |
 | The **Mail** link        | `dev_inbox` in `GET /info`, read in `crates/app/src/main.rs` and `web/src/routes/signin.tsx` |
 | The long conversation    | `script/seed-long-thread`                                   |
+| Running as an app, for notifications | `script/app`, which builds with `crates/app/bundle-macos.sh debug` |
+| Notifications and the Dock count | `crates/app/src/notify.rs`                          |
 
 The app turns its tools on in debug builds (`devtools::ENABLED`), so a release
 build has none of them. The server offers the code-free sign-in only when

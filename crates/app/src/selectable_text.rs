@@ -13,9 +13,9 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    App, Bounds, CursorStyle, DispatchPhase, Element, ElementId, GlobalElementId, HighlightStyle,
-    Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId, MouseMoveEvent, Pixels, Point,
-    SharedString, StyledText, TextLayout, UnderlineStyle, Window, px,
+    App, Bounds, CursorStyle, DispatchPhase, Element, ElementId, FontWeight, GlobalElementId,
+    HighlightStyle, Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId, MouseMoveEvent,
+    Pixels, Point, SharedString, StyledText, TextLayout, UnderlineStyle, Window, px,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -135,11 +135,18 @@ fn link_under<'a>(
 pub struct TextColors {
     pub selection: Hsla,
     pub link: Hsla,
+    /// Someone's name where they're mentioned, and behind it.
+    pub mention: Hsla,
+    pub mention_wash: Hsla,
+    /// Yours.
+    pub you: Hsla,
+    pub you_wash: Hsla,
 }
 
 type HoverListener = Rc<dyn Fn(Option<usize>, &mut Window, &mut App)>;
 
-/// A message's text, with links and the `selected` part highlighted.
+/// A message's text, with links, mentions and the `selected` part
+/// highlighted.
 pub struct SelectableText {
     text: StyledText,
     message_id: i64,
@@ -152,13 +159,15 @@ pub struct SelectableText {
 
 impl SelectableText {
     /// `links` are byte ranges of the text with the address each opens.
-    /// `on_hover` hears the start of the link the mouse moves onto, or
-    /// `None` as it leaves one, to underline it.
+    /// `mentions` are byte ranges of names mentioned, each with whether
+    /// it's you. `on_hover` hears the start of the link the mouse moves
+    /// onto, or `None` as it leaves one, to underline it.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         text: impl Into<SharedString>,
         selected: Option<Range<usize>>,
         links: Vec<(Range<usize>, String)>,
+        mentions: Vec<(Range<usize>, bool)>,
         hovered_link: Option<usize>,
         colors: TextColors,
         message_id: i64,
@@ -177,12 +186,21 @@ impl SelectableText {
             .into_iter()
             .filter(|(range, _)| usable(range))
             .collect();
+        let mentions: Vec<_> = mentions
+            .into_iter()
+            .filter(|(range, _)| usable(range))
+            .collect();
 
-        // Cut the text wherever a link or the selection starts or ends, and
-        // style each piece for whichever it's in.
+        // Cut the text wherever a link, a mention or the selection starts
+        // or ends, and style each piece for whichever it's in.
         let mut cuts: Vec<usize> = links
             .iter()
             .flat_map(|(range, _)| [range.start, range.end])
+            .chain(
+                mentions
+                    .iter()
+                    .flat_map(|(range, _)| [range.start, range.end]),
+            )
             .chain(selected.iter().flat_map(|range| [range.start, range.end]))
             .collect();
         cuts.sort_unstable();
@@ -192,23 +210,37 @@ impl SelectableText {
             let link = links
                 .iter()
                 .find(|(range, _)| range.start <= piece.start && piece.end <= range.end);
+            let mention = mentions
+                .iter()
+                .find(|(range, _)| range.start <= piece.start && piece.end <= range.end)
+                .map(|(_, you)| *you);
             let in_selection = selected
                 .as_ref()
                 .is_some_and(|range| range.start <= piece.start && piece.end <= range.end);
-            if link.is_none() && !in_selection {
+            if link.is_none() && mention.is_none() && !in_selection {
                 return None;
             }
             let underlined = link.is_some_and(|(range, _)| Some(range.start) == hovered_link);
+            let (mention_color, mention_wash) = match mention {
+                Some(true) => (Some(colors.you), Some(colors.you_wash)),
+                Some(false) => (Some(colors.mention), Some(colors.mention_wash)),
+                None => (None, None),
+            };
             Some((
                 piece,
                 HighlightStyle {
-                    color: link.map(|_| colors.link),
+                    color: link.map(|_| colors.link).or(mention_color),
+                    font_weight: mention.map(|_| FontWeight::SEMIBOLD),
                     underline: underlined.then(|| UnderlineStyle {
                         color: Some(colors.link),
                         thickness: px(1.),
                         wavy: false,
                     }),
-                    background_color: in_selection.then_some(colors.selection),
+                    background_color: if in_selection {
+                        Some(colors.selection)
+                    } else {
+                        mention_wash
+                    },
                     ..Default::default()
                 },
             ))

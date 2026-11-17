@@ -9,24 +9,39 @@
 # Opened from Finder, the app connects to that server. Started from a
 # terminal, YAKLET_SERVER set then wins. Without it, the app looks for a
 # development server on localhost:8787.
+#
+# `bundle-macos.sh debug` builds a development build into
+# target/debug/yaklet.app instead, quietly: script/app runs it that way so it
+# can post notifications.
 set -eu
-
-if [ -z "${YAKLET_SERVER:-}" ]; then
-  echo "note: YAKLET_SERVER isn't set, so this app will look for a server on localhost:8787." >&2
-fi
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$root"
 
-cargo build --release -p yaklet
+if [ "${1:-}" = "debug" ]; then
+  profile="debug"
+  name="yaklet dev"
+  identifier="dev.yaklet.desktop.dev"
+  cargo build -p yaklet
+else
+  profile="release"
+  name="yaklet"
+  identifier="dev.yaklet.desktop"
+  if [ -z "${YAKLET_SERVER:-}" ]; then
+    echo "note: YAKLET_SERVER isn't set, so this app will look for a server on localhost:8787." >&2
+  fi
+  cargo build --release -p yaklet
+fi
 
 version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
-app="target/release/yaklet.app"
+app="target/$profile/yaklet.app"
 
-# Start from a clean bundle each time.
+# Start from a clean bundle each time. `cp -c` clones the file rather than
+# copying it, which is instant for a large development build.
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp target/release/yaklet "$app/Contents/MacOS/yaklet"
+cp -c "target/$profile/yaklet" "$app/Contents/MacOS/yaklet" 2>/dev/null ||
+  cp "target/$profile/yaklet" "$app/Contents/MacOS/yaklet"
 cp crates/app/assets/yaklet.icns "$app/Contents/Resources/yaklet.icns"
 
 cat > "$app/Contents/Info.plist" <<EOF
@@ -35,11 +50,11 @@ cat > "$app/Contents/Info.plist" <<EOF
 <plist version="1.0">
 <dict>
   <key>CFBundleName</key>
-  <string>yaklet</string>
+  <string>$name</string>
   <key>CFBundleDisplayName</key>
-  <string>yaklet</string>
+  <string>$name</string>
   <key>CFBundleIdentifier</key>
-  <string>dev.yaklet.desktop</string>
+  <string>$identifier</string>
   <key>CFBundleExecutable</key>
   <string>yaklet</string>
   <key>CFBundleIconFile</key>
@@ -60,4 +75,8 @@ cat > "$app/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-echo "built $root/$app"
+# Sign it as a whole, ad hoc, so macOS knows it by its bundle identifier.
+# Unsigned, it refuses the app notifications, and remembers refusing.
+codesign --force --sign - "$app"
+
+[ "$profile" = "debug" ] || echo "built $root/$app"

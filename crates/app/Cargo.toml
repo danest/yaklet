@@ -26,11 +26,14 @@ tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "ico"] }
 emojis = "0.9"
 
-# Set the Dock icon when running unbundled (`cargo run`), tile windows in
-# development builds, and follow the Reduce Motion setting. gpui already
-# builds these, so they add nothing to compile.
+# Set the Dock icon when running unbundled (`cargo run`) and its count of
+# unread messages, tile windows in development builds, and follow the Reduce
+# Motion setting. gpui already builds these, so they add nothing to compile.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSImage", "NSResponder", "NSScreen", "NSView", "NSWindow", "NSWorkspace"] }
-objc2-foundation = { version = "0.3", features = ["NSData", "NSGeometry"] }
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSDockTile", "NSImage", "NSResponder", "NSScreen", "NSView", "NSWindow", "NSWorkspace"] }
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSBundle", "NSData", "NSError", "NSGeometry", "NSString"] }
 raw-window-handle = "0.6"
+# Notifications for direct messages and mentions.
+block2 = "0.6"
+objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "bitflags", "block2", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSound", "UNNotificationTrigger", "UNUserNotificationCenter"] }
