@@ -149,7 +149,38 @@ pub struct Message {
     /// since the Unix epoch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edited_at_ms: Option<i64>,
+    /// For a reply in a thread: the message it replies to, in the same
+    /// channel. Replies aren't in a channel's history, only in their
+    /// thread's (see [`ClientMsg::LoadThread`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<i64>,
+    /// For a message with replies: how many, and who wrote them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replies: Option<Replies>,
+    /// For a reply just sent: who's in its thread, besides whoever sent it
+    /// (who started it and who replied before), so their apps can tell
+    /// them. Empty in history.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thread_people: Vec<String>,
 }
+
+/// The replies to a message, as shown under it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Replies {
+    pub count: u32,
+    /// The newest reply's id, and when it was sent.
+    pub newest_id: i64,
+    pub newest_at_ms: i64,
+    /// Who has replied, most recently first, each once, up to
+    /// [`MAX_REPLIERS`].
+    pub user_ids: Vec<String>,
+}
+
+/// Most people listed as having replied to a message.
+pub const MAX_REPLIERS: usize = 50;
+/// Most replies a thread's history holds: its oldest past this aren't
+/// sent.
+pub const MAX_THREAD_REPLIES: usize = 1000;
 
 /// Most unread messages counted in a channel; the app shows more as "99+".
 pub const MAX_UNREAD_COUNTED: u32 = 100;
@@ -359,7 +390,14 @@ pub enum ClientMsg {
         /// once, so an app unsure whether it arrived can send it again.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         client_id: Option<String>,
+        /// Replies in the thread of this message, which must be in the same
+        /// channel and not a reply itself.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_id: Option<i64>,
     },
+    /// Asks for a message and its replies, oldest first; answered with
+    /// [`ServerMsg::Thread`], or [`ServerMsg::Deleted`] if it's gone.
+    LoadThread { channel_id: String, parent_id: i64 },
     /// Asks for a page of a channel's messages; answered with
     /// [`ServerMsg::History`]. With none of `before`, `after` and `around`,
     /// the most recent; with more than one, `around` wins, then `after`.
@@ -449,8 +487,24 @@ pub enum ServerMsg {
         #[serde(default)]
         newer: bool,
     },
+    /// A message and its replies, oldest first, answering
+    /// [`ClientMsg::LoadThread`]. At most [`MAX_THREAD_REPLIES`], the
+    /// newest.
+    Thread {
+        channel_id: String,
+        parent: Message,
+        replies: Vec<Message>,
+    },
+    /// A message's replies after one was sent or deleted: `None` once there
+    /// are none. A reply itself comes as a [`ServerMsg::Message`] first.
+    Replies {
+        channel_id: String,
+        message_id: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replies: Option<Replies>,
+    },
     /// What a [`ClientMsg::Search`] found, newest first, from channels you
-    /// can see.
+    /// can see. Replies are found too, and have their `parent_id`.
     SearchResults {
         /// The search, as it was sent, so an answer to an older one can be
         /// told apart.
@@ -495,7 +549,8 @@ pub enum ServerMsg {
     Edited(Message),
     /// A message its author deleted. Anyone who hadn't read it also gets a
     /// [`ServerMsg::Read`] with what's unread now; the same goes for an
-    /// edit that changes who a message mentions.
+    /// edit that changes who a message mentions. Deleting a message with
+    /// replies deletes them too, each with one of these, before it.
     Deleted { channel_id: String, message_id: i64 },
     /// Something this app asked for that the server refused, such as a
     /// message it couldn't post. Sent only to the socket that asked.
@@ -895,6 +950,7 @@ mod tests {
                 image_ids: vec![],
                 file_ids: vec![],
                 client_id: None,
+                parent_id: None,
             }
             .to_json(),
             r#"{"type":"send","channel_id":"c1","body":"hi"}"#
@@ -913,6 +969,9 @@ mod tests {
             client_id: None,
             mentions: vec![],
             edited_at_ms: None,
+            parent_id: None,
+            replies: None,
+            thread_people: vec![],
         };
         assert_eq!(
             ServerMsg::Message(msg.clone()).to_json(),
@@ -994,6 +1053,99 @@ mod tests {
     }
 
     #[test]
+    fn threads_on_the_wire() {
+        // A reply names its parent; an older app's messages have none.
+        let reply: ClientMsg = serde_json::from_str(
+            r#"{"type":"send","channel_id":"c1","body":"yes","parent_id":7,"client_id":"x"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            reply,
+            ClientMsg::Send {
+                parent_id: Some(7),
+                ..
+            }
+        ));
+        let old: ServerMsg = serde_json::from_str(
+            r#"{"type":"message","id":1,"channel_id":"c1","author_id":"u1","author":"Ana","body":"hi","sent_at_ms":5}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            old,
+            ServerMsg::Message(Message { parent_id: None, replies: None, ref thread_people, .. })
+                if thread_people.is_empty()
+        ));
+        assert_eq!(
+            ClientMsg::LoadThread {
+                channel_id: "c1".into(),
+                parent_id: 7,
+            }
+            .to_json(),
+            r#"{"type":"load_thread","channel_id":"c1","parent_id":7}"#
+        );
+        let replies = Replies {
+            count: 2,
+            newest_id: 9,
+            newest_at_ms: 50,
+            user_ids: vec!["u2".into(), "u1".into()],
+        };
+        assert_eq!(
+            ServerMsg::Replies {
+                channel_id: "c1".into(),
+                message_id: 7,
+                replies: Some(replies.clone()),
+            }
+            .to_json(),
+            r#"{"type":"replies","channel_id":"c1","message_id":7,"replies":{"count":2,"newest_id":9,"newest_at_ms":50,"user_ids":["u2","u1"]}}"#
+        );
+        assert_eq!(
+            ServerMsg::Replies {
+                channel_id: "c1".into(),
+                message_id: 7,
+                replies: None,
+            }
+            .to_json(),
+            r#"{"type":"replies","channel_id":"c1","message_id":7}"#
+        );
+        let thread = ServerMsg::Thread {
+            channel_id: "c1".into(),
+            parent: Message {
+                replies: Some(replies),
+                ..message_for_tests(7, None)
+            },
+            replies: vec![message_for_tests(8, Some(7)), message_for_tests(9, Some(7))],
+        }
+        .to_json();
+        assert_eq!(
+            serde_json::from_str::<ServerMsg>(&thread)
+                .unwrap()
+                .to_json(),
+            thread
+        );
+    }
+
+    fn message_for_tests(id: i64, parent_id: Option<i64>) -> Message {
+        Message {
+            id,
+            channel_id: "c1".into(),
+            author_id: "u1".into(),
+            author: "Ana".into(),
+            body: "hi".into(),
+            sent_at_ms: id * 10,
+            images: vec![],
+            files: vec![],
+            previews: vec![],
+            reactions: vec![],
+            client_id: None,
+            mentions: vec![],
+            edited_at_ms: None,
+            parent_id,
+            replies: None,
+            thread_people: vec![],
+        }
+    }
+
+    #[test]
     fn searches_are_read_as_typed() {
         let query = parse_search(r#"  Invoice "next week"  in:#Sales from:@ana  "#);
         assert_eq!(query.words, ["Invoice"]);
@@ -1059,6 +1211,7 @@ mod tests {
             image_ids: vec!["f1".into()],
             file_ids: vec![],
             client_id: None,
+            parent_id: None,
         };
         assert_eq!(
             send.to_json(),
@@ -1086,6 +1239,9 @@ mod tests {
             client_id: None,
             mentions: vec![],
             edited_at_ms: None,
+            parent_id: None,
+            replies: None,
+            thread_people: vec![],
         });
         let json = message.to_json();
         assert!(json.ends_with(

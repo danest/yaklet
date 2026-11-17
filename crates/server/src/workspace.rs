@@ -19,9 +19,10 @@ use yaklet_protocol::api::{AddToChannel, CreateChannel, OpenDirect, UpdateProfil
 use yaklet_protocol::{
     Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, LinkPreview, MAX_BIO_CHARS,
     MAX_BODY_CHARS, MAX_FILES_PER_MESSAGE, MAX_IMAGES_PER_MESSAGE, MAX_PICTURE_BYTES,
-    MAX_PICTURE_SIDE, MAX_REACTIONS, MAX_UNREAD_COUNTED, Message, PICTURE_TYPES, Person, Reaction,
-    SEARCH_PAGE, SearchQuery, ServerMsg, Unread, channel_name, file_name, file_type, find_links,
-    find_mentions, image_name, is_reaction, link_url, parse_search, tidy_bio,
+    MAX_PICTURE_SIDE, MAX_REACTIONS, MAX_REPLIERS, MAX_THREAD_REPLIES, MAX_UNREAD_COUNTED, Message,
+    PICTURE_TYPES, Person, Reaction, Replies, SEARCH_PAGE, SearchQuery, ServerMsg, Unread,
+    channel_name, file_name, file_type, find_links, find_mentions, image_name, is_reaction,
+    link_url, parse_search, tidy_bio,
 };
 
 use crate::http::*;
@@ -161,17 +162,27 @@ const CHANNEL_COLUMNS: &str = "
     FROM channels c";
 
 const MESSAGE_COLUMNS: &str =
-    "id, channel_id, author_id, author, body, sent_at_ms, client_id, edited_at_ms";
+    "id, channel_id, author_id, author, body, sent_at_ms, client_id, edited_at_ms, parent_id";
 
 /// The same, from `messages m` joined to another table.
 const JOINED_MESSAGE_COLUMNS: &str = "m.id AS id, m.channel_id AS channel_id,
     m.author_id AS author_id, m.author AS author, m.body AS body, m.sent_at_ms AS sent_at_ms,
-    m.client_id AS client_id, m.edited_at_ms AS edited_at_ms";
+    m.client_id AS client_id, m.edited_at_ms AS edited_at_ms, m.parent_id AS parent_id";
 
 /// Longest search read, in characters: far more than anyone types.
 const MAX_SEARCH_CHARS: usize = 200;
 /// Most words and phrases one search looks for.
 const MAX_SEARCH_TERMS: usize = 12;
+
+/// What a [`ClientMsg::Send`] asks to post.
+struct Posting<'a> {
+    channel_id: &'a str,
+    body: &'a str,
+    image_ids: &'a [String],
+    file_ids: &'a [String],
+    client_id: Option<String>,
+    parent_id: Option<i64>,
+}
 
 /// Which page of a channel's history to send.
 #[derive(Clone, Copy)]
@@ -184,7 +195,7 @@ enum Page {
 
 /// Changes to tables made by earlier versions, run after [`SCHEMA`]. Each
 /// runs once: it's skipped when what it adds is already there.
-const MIGRATIONS: [(&str, &str, &str); 7] = [
+const MIGRATIONS: [(&str, &str, &str); 8] = [
     (
         "messages",
         "client_id",
@@ -229,6 +240,13 @@ const MIGRATIONS: [(&str, &str, &str); 7] = [
         "people",
         "picture",
         "ALTER TABLE people ADD COLUMN picture TEXT",
+    ),
+    // For a reply, the message whose thread it's in. Replies are left out
+    // of a channel's history.
+    (
+        "messages",
+        "parent_id",
+        "ALTER TABLE messages ADD COLUMN parent_id INTEGER",
     ),
 ];
 
@@ -455,6 +473,26 @@ struct MentionRow {
     user_id: String,
 }
 
+/// How many replies a message has, and the newest.
+#[derive(Deserialize)]
+struct ReplyCountRow {
+    parent_id: i64,
+    n: i64,
+    newest_id: i64,
+    newest_at_ms: i64,
+}
+
+#[derive(Deserialize)]
+struct ReplierRow {
+    parent_id: i64,
+    author_id: String,
+}
+
+#[derive(Deserialize)]
+struct AuthorRow {
+    author_id: String,
+}
+
 /// How many unread messages a channel has, the newest one's id (null when
 /// there are none), and how many mention the reader.
 #[derive(Deserialize)]
@@ -519,6 +557,12 @@ impl DurableObject for Workspace {
             None,
         )
         .expect("index people by picture");
+        // A thread's replies, and a channel's messages that aren't replies.
+        sql.exec(
+            "CREATE INDEX IF NOT EXISTS messages_by_parent ON messages (parent_id, id)",
+            None,
+        )
+        .expect("index replies by thread");
         create_search_index(&sql);
         let workspace = Self {
             state,
@@ -578,16 +622,18 @@ impl DurableObject for Workspace {
                 image_ids,
                 file_ids,
                 client_id,
+                parent_id,
             }) => {
                 about = client_id.clone();
-                match self.post(
-                    &ws,
-                    &sender.user_id,
-                    &channel_id,
-                    &body,
-                    (&image_ids, &file_ids),
+                let posting = Posting {
+                    channel_id: &channel_id,
+                    body: &body,
+                    image_ids: &image_ids,
+                    file_ids: &file_ids,
                     client_id,
-                ) {
+                    parent_id,
+                };
+                match self.post(&ws, &sender.user_id, posting) {
                     Ok(Some((channel, message))) => self.add_previews(&channel, &message).await,
                     Ok(None) => Ok(()),
                     Err(failure) => Err(failure),
@@ -626,6 +672,10 @@ impl DurableObject for Workspace {
             Ok(ClientMsg::Search { query, before }) => {
                 self.search(&ws, &sender.user_id, &query, before)
             }
+            Ok(ClientMsg::LoadThread {
+                channel_id,
+                parent_id,
+            }) => self.send_thread(&ws, &sender.user_id, &channel_id, parent_id),
             Ok(ClientMsg::React {
                 channel_id,
                 message_id,
@@ -1047,11 +1097,16 @@ impl Workspace {
         &self,
         ws: &WebSocket,
         user_id: &str,
-        channel_id: &str,
-        body: &str,
-        (image_ids, file_ids): (&[String], &[String]),
-        client_id: Option<String>,
+        posting: Posting,
     ) -> Api<Option<(Channel, Message)>> {
+        let Posting {
+            channel_id,
+            body,
+            image_ids,
+            file_ids,
+            client_id,
+            parent_id,
+        } = posting;
         let channel = self.visible_channel(channel_id, user_id)?;
         let client_id = client_id.filter(|id| !id.is_empty() && id.len() <= 64);
         // Sent again by an app that never heard it arrive: answer with the
@@ -1079,6 +1134,18 @@ impl Workspace {
                 return Ok(None);
             }
         }
+        // A reply goes in the thread of a message in the same channel that
+        // isn't a reply itself.
+        if let Some(parent_id) = parent_id {
+            let parent = self.count(
+                "SELECT COUNT(*) AS n FROM messages
+                 WHERE id = ? AND channel_id = ? AND parent_id IS NULL",
+                vec![parent_id.into(), channel.id.clone().into()],
+            )?;
+            if parent == 0 {
+                return fail(404, "The message you’re replying to is gone.");
+            }
+        }
         let body: String = body.trim().chars().take(MAX_BODY_CHARS).collect();
         let images = self.unsent(Kind::Image, &channel.id, user_id, image_ids)?;
         let files = self.unsent(Kind::File, &channel.id, user_id, file_ids)?;
@@ -1092,8 +1159,9 @@ impl Workspace {
             .sql
             .exec(
                 &format!(
-                    "INSERT INTO messages (channel_id, author_id, author, body, sent_at_ms, client_id)
-                     VALUES (?, ?, ?, ?, ?, ?) RETURNING {MESSAGE_COLUMNS}"
+                    "INSERT INTO messages
+                         (channel_id, author_id, author, body, sent_at_ms, client_id, parent_id)
+                     VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING {MESSAGE_COLUMNS}"
                 ),
                 vec![
                     channel.id.clone().into(),
@@ -1102,6 +1170,7 @@ impl Workspace {
                     body.into(),
                     now_ms().into(),
                     client_id.into(),
+                    parent_id.into(),
                 ],
             )?
             .one()?;
@@ -1168,7 +1237,17 @@ impl Workspace {
                 ],
             )?;
         }
+        if let Some(parent_id) = parent_id {
+            message.thread_people = self
+                .thread_people(parent_id, message.id)?
+                .into_iter()
+                .filter(|person| person != user_id)
+                .collect();
+        }
         self.send_message(&channel, &message);
+        if let Some(parent_id) = parent_id {
+            self.tell_replies(&channel, parent_id);
+        }
         // Writing in a channel means you've read it, and it's the newest
         // message, so nothing's left unread. It has gone out, so failing
         // here mustn't tell the app it didn't.
@@ -1274,7 +1353,9 @@ impl Workspace {
             Ok(self.count(
                 &format!(
                     "SELECT COUNT(*) AS n FROM (
-                         SELECT 1 FROM messages WHERE channel_id = ? AND id {condition} ? LIMIT 1
+                         SELECT 1 FROM messages
+                         WHERE channel_id = ? AND parent_id IS NULL AND id {condition} ?
+                         LIMIT 1
                      )"
                 ),
                 vec![channel.id.clone().into(), id.into()],
@@ -1342,7 +1423,7 @@ impl Workspace {
             .exec(
                 &format!(
                     "SELECT {MESSAGE_COLUMNS} FROM messages WHERE channel_id = ?
-                     AND id < ? ORDER BY id DESC LIMIT ?"
+                     AND parent_id IS NULL AND id < ? ORDER BY id DESC LIMIT ?"
                 ),
                 vec![channel_id.into(), before.into(), limit.into()],
             )?
@@ -1359,7 +1440,7 @@ impl Workspace {
             .exec(
                 &format!(
                     "SELECT {MESSAGE_COLUMNS} FROM messages WHERE channel_id = ?
-                     AND id > ? ORDER BY id LIMIT ?"
+                     AND parent_id IS NULL AND id > ? ORDER BY id LIMIT ?"
                 ),
                 vec![channel_id.into(), after.into(), limit.into()],
             )?
@@ -1579,6 +1660,159 @@ impl Workspace {
         for message in messages.iter_mut() {
             message.mentions = by_message.remove(&message.id).unwrap_or_default();
         }
+
+        if messages.iter().any(|message| message.parent_id.is_none()) {
+            let mut summaries = self.reply_summaries(channel_id, oldest, newest)?;
+            for message in messages.iter_mut().filter(|m| m.parent_id.is_none()) {
+                message.replies = summaries.remove(&message.id);
+            }
+        }
+        Ok(())
+    }
+
+    /// The replies to each message in `channel_id` from `oldest` to
+    /// `newest` that has any.
+    fn reply_summaries(
+        &self,
+        channel_id: &str,
+        oldest: i64,
+        newest: i64,
+    ) -> Api<HashMap<i64, Replies>> {
+        let counts: Vec<ReplyCountRow> = self
+            .sql
+            .exec(
+                "SELECT parent_id, COUNT(*) AS n, MAX(id) AS newest_id,
+                     MAX(sent_at_ms) AS newest_at_ms
+                 FROM messages WHERE channel_id = ? AND parent_id BETWEEN ? AND ?
+                 GROUP BY parent_id",
+                vec![channel_id.into(), oldest.into(), newest.into()],
+            )?
+            .to_array()?;
+        if counts.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut summaries: HashMap<i64, Replies> = counts
+            .into_iter()
+            .map(|row| {
+                let replies = Replies {
+                    count: row.n as u32,
+                    newest_id: row.newest_id,
+                    newest_at_ms: row.newest_at_ms,
+                    user_ids: Vec::new(),
+                };
+                (row.parent_id, replies)
+            })
+            .collect();
+        // Who replied, by their latest reply, most recent first.
+        let repliers: Vec<ReplierRow> = self
+            .sql
+            .exec(
+                "SELECT parent_id, author_id, MAX(id) AS latest
+                 FROM messages WHERE channel_id = ? AND parent_id BETWEEN ? AND ?
+                 GROUP BY parent_id, author_id ORDER BY latest DESC",
+                vec![channel_id.into(), oldest.into(), newest.into()],
+            )?
+            .to_array()?;
+        for row in repliers {
+            if let Some(summary) = summaries.get_mut(&row.parent_id)
+                && summary.user_ids.len() < MAX_REPLIERS
+            {
+                summary.user_ids.push(row.author_id);
+            }
+        }
+        Ok(summaries)
+    }
+
+    /// Tells everyone who can see `channel` how many replies `parent_id`
+    /// has now. It's gone out by the time this is called, so a failure is
+    /// only logged.
+    fn tell_replies(&self, channel: &Channel, parent_id: i64) {
+        match self.reply_summaries(&channel.id, parent_id, parent_id) {
+            Ok(mut summaries) => {
+                let frame = ServerMsg::Replies {
+                    channel_id: channel.id.clone(),
+                    message_id: parent_id,
+                    replies: summaries.remove(&parent_id),
+                };
+                self.send_to_channel(channel, &frame.to_json());
+            }
+            Err(Failure(_, error)) => console_error!("counting a thread's replies: {error}"),
+        }
+    }
+
+    /// Who's in the thread of `parent_id` before `before`: whoever wrote it
+    /// and whoever replied, each once.
+    fn thread_people(&self, parent_id: i64, before: i64) -> Api<Vec<String>> {
+        let rows: Vec<AuthorRow> = self
+            .sql
+            .exec(
+                "SELECT author_id FROM messages WHERE id = ?
+                 UNION SELECT author_id FROM messages WHERE parent_id = ? AND id < ?",
+                vec![parent_id.into(), parent_id.into(), before.into()],
+            )?
+            .to_array()?;
+        Ok(rows.into_iter().map(|row| row.author_id).collect())
+    }
+
+    /// Sends a message and its replies, oldest first, to `ws`: the newest
+    /// [`MAX_THREAD_REPLIES`] of them. If it's gone, says so instead.
+    fn send_thread(
+        &self,
+        ws: &WebSocket,
+        user_id: &str,
+        channel_id: &str,
+        parent_id: i64,
+    ) -> Api<()> {
+        let channel = self.visible_channel(channel_id, user_id)?;
+        let parent: Option<Message> = self
+            .sql
+            .exec(
+                &format!(
+                    "SELECT {MESSAGE_COLUMNS} FROM messages
+                     WHERE id = ? AND channel_id = ? AND parent_id IS NULL"
+                ),
+                vec![parent_id.into(), channel.id.clone().into()],
+            )?
+            .to_array()?
+            .pop();
+        let Some(mut parent) = parent else {
+            let gone = ServerMsg::Deleted {
+                channel_id: channel.id,
+                message_id: parent_id,
+            };
+            ws.send_with_str(gone.to_json())?;
+            return Ok(());
+        };
+        let mut replies: Vec<Message> = self
+            .sql
+            .exec(
+                &format!(
+                    "SELECT {MESSAGE_COLUMNS} FROM messages
+                     WHERE parent_id = ? AND channel_id = ? ORDER BY id DESC LIMIT ?"
+                ),
+                vec![
+                    parent_id.into(),
+                    channel.id.clone().into(),
+                    (MAX_THREAD_REPLIES as i64).into(),
+                ],
+            )?
+            .to_array()?;
+        replies.reverse();
+        self.attach_extras(&channel.id, std::slice::from_mut(&mut parent))?;
+        self.attach_extras(&channel.id, &mut replies)?;
+        for message in std::iter::once(&mut parent).chain(replies.iter_mut()) {
+            if message.author_id != user_id {
+                message.client_id = None;
+            }
+        }
+        ws.send_with_str(
+            ServerMsg::Thread {
+                channel_id: channel.id,
+                parent,
+                replies,
+            }
+            .to_json(),
+        )?;
         Ok(())
     }
 
@@ -1669,37 +1903,38 @@ impl Workspace {
 
     /// What `user_id` hasn't read of `channel_id` after message `read`:
     /// other people's messages and those that mention them, each counted
-    /// up to [`MAX_UNREAD_COUNTED`]. One statement, as the hello asks this
-    /// of every channel.
+    /// up to [`MAX_UNREAD_COUNTED`]. Replies count only for those in their
+    /// thread or mentioned. One statement, as the hello asks this of every
+    /// channel.
     fn unread_after(&self, user_id: &str, channel_id: &str, read: i64) -> Api<Option<Unread>> {
         let limit = i64::from(MAX_UNREAD_COUNTED);
+        // A reply counts only if it mentions them, or is in a thread they
+        // started or had replied in by then.
+        let theirs = "(m.parent_id IS NULL
+            OR EXISTS (SELECT 1 FROM mentions x WHERE x.message_id = m.id AND x.user_id = ?3)
+            OR EXISTS (SELECT 1 FROM messages t WHERE t.id = m.parent_id AND t.author_id = ?3)
+            OR EXISTS (SELECT 1 FROM messages t
+                WHERE t.parent_id = m.parent_id AND t.author_id = ?3 AND t.id < m.id))";
         let row: UnreadRow = self
             .sql
             .exec(
-                "SELECT
-                     (SELECT COUNT(*) FROM (
-                         SELECT 1 FROM messages
-                         WHERE channel_id = ? AND id > ? AND author_id != ? LIMIT ?
-                     )) AS n,
-                     (SELECT MAX(id) FROM messages
-                         WHERE channel_id = ? AND id > ? AND author_id != ?) AS newest,
-                     (SELECT COUNT(*) FROM (
-                         SELECT 1 FROM mentions
-                         WHERE user_id = ? AND channel_id = ? AND message_id > ? LIMIT ?
-                     )) AS mentions",
-                vec![
-                    channel_id.into(),
-                    read.into(),
-                    user_id.into(),
-                    limit.into(),
-                    channel_id.into(),
-                    read.into(),
-                    user_id.into(),
-                    user_id.into(),
-                    channel_id.into(),
-                    read.into(),
-                    limit.into(),
-                ],
+                &format!(
+                    "SELECT
+                         (SELECT COUNT(*) FROM (
+                             SELECT 1 FROM messages m
+                             WHERE m.channel_id = ?1 AND m.id > ?2 AND m.author_id != ?3
+                                 AND {theirs}
+                             LIMIT ?4
+                         )) AS n,
+                         (SELECT MAX(m.id) FROM messages m
+                             WHERE m.channel_id = ?1 AND m.id > ?2 AND m.author_id != ?3
+                                 AND {theirs}) AS newest,
+                         (SELECT COUNT(*) FROM (
+                             SELECT 1 FROM mentions
+                             WHERE user_id = ?3 AND channel_id = ?1 AND message_id > ?2 LIMIT ?4
+                         )) AS mentions"
+                ),
+                vec![channel_id.into(), read.into(), user_id.into(), limit.into()],
             )?
             .one()?;
         Ok(row.newest.map(|newest| Unread {
@@ -1916,12 +2151,51 @@ impl Workspace {
     }
 
     /// Deletes `user_id`'s message for everyone, with its images, previews,
-    /// reactions and mentions, and tells the channel.
+    /// reactions and mentions, and its replies if it has any, and tells the
+    /// channel.
     async fn delete(&self, user_id: &str, channel_id: &str, message_id: i64) -> Api<()> {
         let channel = self.visible_channel(channel_id, user_id)?;
-        self.own_message(&channel, message_id, user_id, "delete")?;
-        // The rows go, and the bytes of its images wait in doomed_images for
-        // the alarm, as unsent images' do.
+        let message = self.own_message(&channel, message_id, user_id, "delete")?;
+        // Its replies go with it, first.
+        let replies: Vec<i64> = match message.parent_id {
+            Some(_) => Vec::new(),
+            None => self
+                .sql
+                .exec(
+                    "SELECT id AS n FROM messages WHERE parent_id = ? ORDER BY id",
+                    vec![message_id.into()],
+                )?
+                .to_array::<Count>()?
+                .into_iter()
+                .map(|row| row.n)
+                .collect(),
+        };
+        for reply in &replies {
+            self.delete_rows(*reply)?;
+        }
+        self.delete_rows(message_id)?;
+        for gone in replies.iter().copied().chain([message_id]) {
+            let frame = ServerMsg::Deleted {
+                channel_id: channel.id.clone(),
+                message_id: gone,
+            };
+            self.send_to_channel(&channel, &frame.to_json());
+        }
+        if let Some(parent_id) = message.parent_id {
+            self.tell_replies(&channel, parent_id);
+        }
+        let newest = replies.last().copied().unwrap_or(message_id);
+        self.recount_unread(&channel, newest, user_id)?;
+        if let Err(Failure(_, error)) = self.clean_up_if_doomed().await {
+            console_error!("setting the alarm for a deleted message's images: {error}");
+        }
+        Ok(())
+    }
+
+    /// Deletes a message's rows: it, its images, previews, reactions and
+    /// mentions, and its place in the search index. The bytes of its images
+    /// wait in doomed_images for the alarm, as unsent images' do.
+    fn delete_rows(&self, message_id: i64) -> Api<()> {
         self.sql.exec(
             "INSERT OR IGNORE INTO doomed_images (id) SELECT id FROM images WHERE message_id = ?",
             vec![message_id.into()],
@@ -1945,15 +2219,6 @@ impl Workspace {
         );
         if let Err(error) = unindexed {
             console_error!("taking a message out of the search index: {error}");
-        }
-        let frame = ServerMsg::Deleted {
-            channel_id: channel.id.clone(),
-            message_id,
-        };
-        self.send_to_channel(&channel, &frame.to_json());
-        self.recount_unread(&channel, message_id, user_id)?;
-        if let Err(Failure(_, error)) = self.clean_up_if_doomed().await {
-            console_error!("setting the alarm for a deleted message's images: {error}");
         }
         Ok(())
     }

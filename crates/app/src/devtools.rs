@@ -115,6 +115,16 @@ impl Logger {
     pub fn sent(&self, msg: &ClientMsg) {
         let summary = match msg {
             ClientMsg::Send {
+                body,
+                image_ids,
+                parent_id: Some(parent_id),
+                ..
+            } => format!(
+                "reply to message {parent_id}: {}{}",
+                quote(body),
+                images(image_ids.len())
+            ),
+            ClientMsg::Send {
                 body, image_ids, ..
             } => format!("send {}{}", quote(body), images(image_ids.len())),
             ClientMsg::LoadHistory {
@@ -146,6 +156,9 @@ impl Logger {
                 message_id, body, ..
             } => format!("edit message {message_id} to {}", quote(body)),
             ClientMsg::Delete { message_id, .. } => format!("delete message {message_id}"),
+            ClientMsg::LoadThread { parent_id, .. } => {
+                format!("load thread of message {parent_id}")
+            }
         };
         self.record(Entry {
             at: Local::now(),
@@ -183,13 +196,33 @@ impl Logger {
                 if more { " · more before" } else { "" },
                 if newer { " · more after" } else { "" }
             ),
+            Ok(ServerMsg::Thread {
+                parent, replies, ..
+            }) => format!(
+                "thread of message {} · {} replies",
+                parent.id,
+                replies.len()
+            ),
+            Ok(ServerMsg::Replies {
+                message_id,
+                replies,
+                ..
+            }) => format!(
+                "message {message_id} has {} replies",
+                replies.map_or(0, |replies| replies.count)
+            ),
             Ok(ServerMsg::SearchResults { messages, more, .. }) => format!(
                 "search results · {} messages{}",
                 messages.len(),
                 if more { " · more" } else { "" }
             ),
             Ok(ServerMsg::Message(message)) => format!(
-                "message from {} {}{}{}",
+                "{} from {} {}{}{}",
+                if message.parent_id.is_some() {
+                    "reply"
+                } else {
+                    "message"
+                },
                 message.author,
                 quote(&message.body),
                 images(message.images.len()) + &files(message.files.len()),
