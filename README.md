@@ -192,7 +192,8 @@ Point at a message for a speech bubble beside the pencil, and click it to
 reply in a thread: the message and its replies open beside the channel, with
 a box of their own. Return sends, Shift-Return starts a new line, and `@` and
 `:` suggest as in the main box. Escape, or the cross, closes the thread, and
-what you'd typed waits there for next time. Replies are text, emoji and
+what you'd typed waits there for next time; if the message is deleted, it
+moves to the channel's box instead. Replies are text, emoji and
 mentions for now; images and files go in the channel.
 
 In the channel, a message with replies says how many, who wrote them and when

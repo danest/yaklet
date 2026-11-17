@@ -710,6 +710,12 @@ pub struct Chat {
     /// The newest message, reply or not, heard of in each channel, so
     /// reading the channel covers replies that came while it was open.
     newest_heard: HashMap<String, i64>,
+    /// Why replies were put back in the box of a thread that wasn't open,
+    /// shown when it is.
+    reply_notes: HashMap<i64, String>,
+    /// Messages deleted since connecting, so a reply to one put back goes
+    /// in the channel's box instead.
+    gone: HashSet<i64>,
 }
 
 impl Chat {
@@ -985,6 +991,8 @@ impl Chat {
             reply_problem: None,
             suggesting_for: Writing::Message,
             newest_heard: HashMap::new(),
+            reply_notes: HashMap::new(),
+            gone: HashSet::new(),
         }
     }
 
@@ -1420,6 +1428,11 @@ impl Chat {
                     && thread.channel_id == channel_id
                 {
                     let newest = replies.last().map_or(parent.id, |reply| reply.id);
+                    let parent_id = parent.id;
+                    let arrived: HashSet<String> = replies
+                        .iter()
+                        .filter_map(|reply| reply.client_id.clone())
+                        .collect();
                     thread.parent = Some(parent);
                     thread.replies = replies;
                     thread.loaded = true;
@@ -1430,6 +1443,7 @@ impl Chat {
                     }
                     self.heard(&channel_id, newest);
                     self.mark_read();
+                    self.settle_reply_put_back(parent_id, &arrived, window, cx);
                 }
             }
             NetEvent::Server(ServerMsg::Replies {
@@ -1848,6 +1862,94 @@ impl Chat {
 
     // --- Threads ---
 
+    /// Replies put back in their box when the connection dropped, which
+    /// the thread's history shows arrived after all: out of the box, so
+    /// they aren't sent twice.
+    fn settle_reply_put_back(
+        &mut self,
+        parent_id: i64,
+        arrived: &HashSet<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (settled, waiting): (Vec<PutBack>, Vec<PutBack>) = std::mem::take(&mut self.put_back)
+            .into_iter()
+            .partition(|put| put.parent_id == Some(parent_id));
+        self.put_back = waiting;
+        if settled.is_empty() {
+            return;
+        }
+        let open = self
+            .thread
+            .as_ref()
+            .is_some_and(|thread| thread.parent_id == parent_id);
+        let mut left = false;
+        for put in settled {
+            if !arrived.contains(&put.client_id) {
+                left = true;
+                continue;
+            }
+            let typed = if open {
+                self.reply_input.read(cx).text().to_string()
+            } else {
+                self.reply_drafts
+                    .get(&parent_id)
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            // Only where it still stands as it was put back.
+            if let Some(rest) = without_lines(&typed, &put.body) {
+                if open {
+                    self.reply_input
+                        .update(cx, |input, cx| input.set_text(rest, window, cx));
+                } else if rest.is_empty() {
+                    self.reply_drafts.remove(&parent_id);
+                } else {
+                    self.reply_drafts.insert(parent_id, rest);
+                }
+            }
+        }
+        if !left {
+            self.reply_notes.remove(&parent_id);
+            if open {
+                self.reply_problem = None;
+            }
+        }
+        cx.notify();
+    }
+
+    /// Puts `text` in a channel's box, after what's typed there, with a
+    /// note under it saying why.
+    fn put_in_channel_box(
+        &mut self,
+        channel_id: &str,
+        text: &str,
+        note: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if text.trim().is_empty() {
+            return;
+        }
+        let combine = |typed: &str| match typed.is_empty() {
+            true => text.to_string(),
+            false => format!("{typed}\n{text}"),
+        };
+        if self.selected.as_deref() == Some(channel_id) {
+            let typed = self.composer.read(cx).text().to_string();
+            let combined = combine(&typed);
+            self.composer
+                .update(cx, |input, cx| input.set_text(combined, window, cx));
+            self.problem = Some(note.to_string());
+        } else {
+            let typed = self.drafts.remove(channel_id).unwrap_or_default();
+            self.drafts.insert(channel_id.to_string(), combine(&typed));
+            self.composer_notes
+                .insert(channel_id.to_string(), note.to_string());
+        }
+        cx.notify();
+    }
+
     /// Changes a message shown in the open thread, if it is, and measures
     /// it again.
     fn change_in_thread(&mut self, message_id: i64, change: impl FnOnce(&mut Message)) {
@@ -1889,11 +1991,9 @@ impl Chat {
         }
         self.heard(&channel_id, message.id);
         let looking = self.looking_at(&channel_id);
-        if mine {
-            // The server counts it read for whoever sent it.
-            let sent = self.read_sent.entry(channel_id.clone()).or_default();
-            *sent = (*sent).max(message.id);
-        } else if !looking {
+        // Your own replies are never unread to you, and sending one doesn't
+        // count as reading the channel.
+        if !mine && !looking {
             // Only for those it mentions, and those in its thread.
             let for_me = self.me.as_ref().is_some_and(|me| {
                 message.mentions.contains(me) || message.thread_people.contains(me)
@@ -1964,6 +2064,7 @@ impl Chat {
         let draft = self.reply_drafts.remove(&parent_id).unwrap_or_default();
         self.reply_input
             .update(cx, |input, cx| input.set_text(draft, window, cx));
+        self.reply_problem = self.reply_notes.remove(&parent_id);
         let _ = self.outgoing.try_send(ClientMsg::LoadThread {
             channel_id,
             parent_id,
@@ -2102,8 +2203,12 @@ impl Chat {
             (true, false) => typed.to_string(),
             (false, false) => format!("{body}\n{typed}"),
         };
-        // A reply goes back in its thread's box.
-        if let Some(parent_id) = parent_id {
+        // A reply goes back in its thread's box, with the note shown there,
+        // now or when it's next opened; or in the channel's box, if what it
+        // replied to has gone.
+        if let Some(parent_id) = parent_id
+            && !self.gone.contains(&parent_id)
+        {
             let open = self
                 .thread
                 .as_ref()
@@ -2117,6 +2222,7 @@ impl Chat {
             } else {
                 let typed = self.reply_drafts.remove(&parent_id).unwrap_or_default();
                 self.reply_drafts.insert(parent_id, combine(&typed));
+                self.reply_notes.insert(parent_id, note.to_string());
             }
             self.put_back.push(PutBack {
                 client_id,
@@ -2128,6 +2234,10 @@ impl Chat {
             cx.notify();
             return;
         }
+        let note = match parent_id {
+            Some(_) => "What you replied to was deleted, so your reply is back here.",
+            None => note,
+        };
         let open = self.selected.as_deref() == Some(channel_id.as_str());
         if open {
             let typed = self.composer.read(cx).text().to_string();
@@ -2964,6 +3074,7 @@ impl Chat {
             }
             self.close_suggestions(cx);
             self.suggesting_for = writing;
+            self.dismissed_at = None;
         }
         let (text, cursor) = {
             let input = input.read(cx);
@@ -3217,8 +3328,12 @@ impl Chat {
     }
 
     fn close_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.picker.take().is_some() {
-            window.focus(&self.composer.focus_handle(cx), cx);
+        if let Some(open) = self.picker.take() {
+            let in_thread = matches!(
+                open.target,
+                PickerTarget::Reply | PickerTarget::Reaction(_, Place::Thread)
+            ) && self.thread.is_some();
+            window.focus(&self.box_in(in_thread).focus_handle(cx), cx);
             cx.notify();
         }
     }
@@ -3487,9 +3602,7 @@ impl Chat {
             .as_ref()
             .is_some_and(|thread| thread.channel_id == channel_id && thread.parent_id == message_id)
         {
-            self.reply_drafts.remove(&message_id);
             self.close_thread_quietly(window, cx);
-            self.reply_drafts.remove(&message_id);
             if showing {
                 window.focus(&self.composer.focus_handle(cx), cx);
             }
@@ -3502,6 +3615,19 @@ impl Chat {
             if ix < self.thread_list.item_count() {
                 self.thread_list.remeasure_items(ix..ix + 1);
             }
+        }
+        // A reply being written to it goes in the channel's box instead,
+        // rather than nowhere.
+        self.gone.insert(message_id);
+        self.reply_notes.remove(&message_id);
+        if let Some(draft) = self.reply_drafts.remove(&message_id) {
+            self.put_in_channel_box(
+                channel_id,
+                &draft,
+                "What you were replying to was deleted, so your reply is here.",
+                window,
+                cx,
+            );
         }
         self.search.results.retain(|found| found.id != message_id);
         self.search.chosen = self
@@ -3542,17 +3668,12 @@ impl Chat {
 
     /// Adds `emoji` unless it's already mine, then takes it back.
     fn toggle_reaction(&mut self, message_id: i64, emoji: &str) {
-        let mine = self
-            .selected
-            .as_ref()
-            .and_then(|id| self.messages.get(id))
-            .and_then(|messages| messages.iter().find(|m| m.id == message_id))
-            .is_some_and(|message| {
-                message
-                    .reactions
-                    .iter()
-                    .any(|reaction| reaction.emoji == emoji && self.is_mine(reaction))
-            });
+        let mine = self.find_loaded(message_id).is_some_and(|message| {
+            message
+                .reactions
+                .iter()
+                .any(|reaction| reaction.emoji == emoji && self.is_mine(reaction))
+        });
         self.react(message_id, emoji, !mine);
     }
 

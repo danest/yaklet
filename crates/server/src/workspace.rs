@@ -563,6 +563,13 @@ impl DurableObject for Workspace {
             None,
         )
         .expect("index replies by thread");
+        // Whether someone had replied in a thread before a reply, for
+        // counting it unread, without reading the whole thread each time.
+        sql.exec(
+            "CREATE INDEX IF NOT EXISTS messages_by_replier ON messages (parent_id, author_id, id)",
+            None,
+        )
+        .expect("index replies by who wrote them");
         create_search_index(&sql);
         let workspace = Self {
             state,
@@ -1250,10 +1257,14 @@ impl Workspace {
         }
         // Writing in a channel means you've read it, and it's the newest
         // message, so nothing's left unread. It has gone out, so failing
-        // here mustn't tell the app it didn't.
-        match self.save_read(user_id, &channel.id, message.id) {
-            Ok(()) => self.tell_read(user_id, &channel.id, message.id, None),
-            Err(Failure(_, error)) => console_error!("marking a channel read: {error}"),
+        // here mustn't tell the app it didn't. Not so a reply, which can be
+        // written in a thread opened from a search, well short of the
+        // channel's newest; your own replies are never unread to you anyway.
+        if parent_id.is_none() {
+            match self.save_read(user_id, &channel.id, message.id) {
+                Ok(()) => self.tell_read(user_id, &channel.id, message.id, None),
+                Err(Failure(_, error)) => console_error!("marking a channel read: {error}"),
+            }
         }
         Ok(Some((channel, message)))
     }
@@ -1671,7 +1682,8 @@ impl Workspace {
     }
 
     /// The replies to each message in `channel_id` from `oldest` to
-    /// `newest` that has any.
+    /// `newest` that has any. Looked up by parent: `+channel_id` keeps
+    /// SQLite from scanning the whole channel instead.
     fn reply_summaries(
         &self,
         channel_id: &str,
@@ -1683,7 +1695,7 @@ impl Workspace {
             .exec(
                 "SELECT parent_id, COUNT(*) AS n, MAX(id) AS newest_id,
                      MAX(sent_at_ms) AS newest_at_ms
-                 FROM messages WHERE channel_id = ? AND parent_id BETWEEN ? AND ?
+                 FROM messages WHERE +channel_id = ? AND parent_id BETWEEN ? AND ?
                  GROUP BY parent_id",
                 vec![channel_id.into(), oldest.into(), newest.into()],
             )?
@@ -1708,7 +1720,7 @@ impl Workspace {
             .sql
             .exec(
                 "SELECT parent_id, author_id, MAX(id) AS latest
-                 FROM messages WHERE channel_id = ? AND parent_id BETWEEN ? AND ?
+                 FROM messages WHERE +channel_id = ? AND parent_id BETWEEN ? AND ?
                  GROUP BY parent_id, author_id ORDER BY latest DESC",
                 vec![channel_id.into(), oldest.into(), newest.into()],
             )?
@@ -2184,8 +2196,11 @@ impl Workspace {
         if let Some(parent_id) = message.parent_id {
             self.tell_replies(&channel, parent_id);
         }
+        // Replies by others may have been unread for whoever deletes, as
+        // the thread's starter, so they're counted again too.
         let newest = replies.last().copied().unwrap_or(message_id);
-        self.recount_unread(&channel, newest, user_id)?;
+        let skip = if replies.is_empty() { user_id } else { "" };
+        self.recount_unread(&channel, newest, skip)?;
         if let Err(Failure(_, error)) = self.clean_up_if_doomed().await {
             console_error!("setting the alarm for a deleted message's images: {error}");
         }
