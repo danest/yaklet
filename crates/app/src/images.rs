@@ -91,6 +91,12 @@ enum Kind {
 }
 
 /// What an image is, from its first bytes rather than its name.
+/// Whether bytes starting like `head` are an image yaklet can share,
+/// perhaps after converting it: a few dozen bytes are enough to tell.
+pub fn is_image(head: &[u8]) -> bool {
+    kind(head).is_some()
+}
+
 fn kind(bytes: &[u8]) -> Option<Kind> {
     // HEIC and AVIF are both in an ISO media file: "ftyp" and a brand.
     if bytes.get(4..8) == Some(b"ftyp".as_slice()) {
@@ -460,7 +466,7 @@ pub fn clear_cache() {
 }
 
 /// Where copies made for opening in other apps go.
-fn open_folder() -> PathBuf {
+pub fn open_folder() -> PathBuf {
     std::env::temp_dir().join("yaklet-open")
 }
 
@@ -535,7 +541,7 @@ fn kept_as(id: &str, content_type: &str) -> Option<Vec<u8>> {
 
 /// Marks a file as downloaded, so macOS treats it as it would any file from
 /// the internet.
-fn quarantine(path: &Path) {
+pub fn quarantine(path: &Path) {
     #[cfg(target_os = "macos")]
     {
         let seconds = std::time::SystemTime::now()
@@ -570,15 +576,28 @@ pub fn copy_for_opening(id: &str, name: &str, content_type: &str) -> Option<Path
 /// Saves a kept image to the Downloads folder without replacing anything
 /// there, numbering the name as Finder does: "cat.gif", "cat 2.gif", ….
 pub fn save_to_downloads(id: &str, name: &str, content_type: &str) -> Option<PathBuf> {
-    let folder = dirs::download_dir()?;
     let name = file_name(name, content_type)?;
-    let (stem, extension) = name.rsplit_once('.')?;
     let bytes = kept_as(id, content_type)?;
+    save_new(&name, |file| std::io::Write::write_all(file, &bytes))
+}
+
+/// Writes a new file in the Downloads folder with `write`, without
+/// replacing anything there: "cat.gif", then "cat 2.gif" and so on, as
+/// Finder numbers them. Marks it as downloaded.
+pub fn save_new(
+    name: &str,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> Option<PathBuf> {
+    let folder = dirs::download_dir()?;
+    let (stem, extension) = match name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => (stem, format!(".{extension}")),
+        _ => (name, String::new()),
+    };
     for n in 1..1000 {
         let candidate = if n == 1 {
-            folder.join(&name)
+            folder.join(name)
         } else {
-            folder.join(format!("{stem} {n}.{extension}"))
+            folder.join(format!("{stem} {n}{extension}"))
         };
         let mut file = match std::fs::OpenOptions::new()
             .write(true)
@@ -591,7 +610,7 @@ pub fn save_to_downloads(id: &str, name: &str, content_type: &str) -> Option<Pat
             Err(_) => return None,
         };
         // A full disk, say: don't leave half a file, or try 999 more.
-        if std::io::Write::write_all(&mut file, &bytes).is_err() {
+        if write(&mut file).is_err() {
             let _ = std::fs::remove_file(&candidate);
             return None;
         }

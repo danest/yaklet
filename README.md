@@ -6,9 +6,9 @@ that fits in Cloudflare's free plan.
 
 **Status: early.** You can sign in by email, create a workspace, invite people,
 and chat in public channels, private channels and direct messages from the
-desktop app, sharing images and GIFs as you go and editing or deleting what
-you sent, with Mac notifications for direct messages and @mentions. No other
-files yet, and no chat in the browser.
+desktop app, sharing images, GIFs and files such as PDFs as you go and
+editing or deleting what you sent, with Mac notifications for direct messages
+and @mentions. No chat in the browser yet.
 
 ## Layout
 
@@ -88,9 +88,9 @@ A channel opens on its latest 100 messages. Scrolling up loads the 100
 before those as you near the top, keeping your place, until a note says
 you've reached the start.
 
-### Images
+### Images and files
 
-Add images to a message with the picture button beside the box (⌘- or
+Add images and files to a message with the paperclip beside the box (⌘- or
 Shift-click to pick several), by pasting (a screenshot, or files copied in
 Finder), or by dropping them on the channel. They all start uploading as
 soon as they're added, so Enter sends right away; if
@@ -102,13 +102,23 @@ GIFs play, unless Reduce Motion is on in System Settings.
 Up to 10 images a message, 25 MB each. The server keeps PNG, JPEG, GIF and
 WebP, which browsers can show too. The app converts the rest before sending:
 HEIC and AVIF photos from iPhones and Macs to JPEG (with macOS's `sips`),
-TIFF, BMP and ICO to PNG. SVG isn't accepted.
+TIFF, BMP and ICO to PNG.
+
+Anything that isn't a picture (a PDF, a Word or Excel file, a ZIP, an SVG)
+goes as it is, as a file: up to 10 a message, 100 MB each, which is as much
+as Cloudflare lets one request carry. Pictures are told from other files by
+their bytes, not their names. A file shows as a card with its name, kind and
+size. Click it to open it in whichever app the Mac picks for it, or click
+the arrow on it to save it to Downloads. Either way it's downloaded first and
+marked as downloaded, so macOS checks it as it would anything from the
+internet before it runs. The server only ever hands a file out as a
+download, never as a page.
 
 The bytes go to an R2 bucket (`FILES` in `crates/server/wrangler.toml`), and
-the workspace's Durable Object records which channel each image belongs to.
-Only people who can see that channel can fetch it, and an image nobody has
-sent yet is visible only to whoever uploaded it; one still unsent a day later
-is deleted. The app keeps fetched images in `~/Library/Caches/yaklet/images`,
+the workspace's Durable Object records which channel each image and file
+belongs to. Only people who can see that channel can fetch it, and one nobody
+has sent yet is visible only to whoever uploaded it; one still unsent a day
+later is deleted. The app keeps fetched images in `~/Library/Caches/yaklet/images`,
 deleting those not shown for a month, and those shown longest ago past 1 GB,
 as it starts. Signing out deletes them all.
 
@@ -303,8 +313,8 @@ window, sign in with that address using the code from the inbox, and join.
   on its socket, `↓` one the server sent it, and `•` the socket connecting or
   dropping. A `-` in the name column is a window nobody is signed in to yet.
   Image uploads and downloads are HTTP requests (`POST` and
-  `GET /workspaces/…/images`), and a message with images ends in
-  `+ 2 images`. Link previews arrive as `↓ previews · 2 links` just after
+  `GET /workspaces/…/images`), as are other files' (`…/files`), and a
+  message with them ends in `+ 2 images` or `+ 1 file`. Link previews arrive as `↓ previews · 2 links` just after
   their message, and reactions as `↑ react 🎉` and
   `↓ reactions · 🎉 2 👍 1`. Opening a channel loads its latest page
   (`↓ history · 100 messages · more before`); scrolling up asks for the one
@@ -341,7 +351,7 @@ The next sign-in as Ana, Bob or Cara creates them and Dev Team again.
 
 | Piece                    | Where                                                       |
 | ------------------------ | ----------------------------------------------------------- |
-| Starting both servers    | `script/dev`: runs wrangler with `DEV_TOOLS=true`           |
+| Starting both servers    | `script/dev`: runs wrangler with `DEV_TOOLS=true`, which rebuilds the API when `crates/server/src` or `crates/protocol/src` changes (`watch_dir` in `crates/server/wrangler.toml`) |
 | Signing in without a code | `POST /dev/sign-in` in `crates/server/src/directory.rs`; it creates the people and Dev Team the first time |
 | The #managers channel    | `/internal/dev-seed` in `crates/server/src/workspace.rs`    |
 | The server's socket log  | `trace` in `crates/server/src/workspace.rs`                 |

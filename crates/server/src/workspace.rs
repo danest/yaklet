@@ -17,14 +17,15 @@ use serde::Deserialize;
 use worker::*;
 use yaklet_protocol::api::{AddToChannel, CreateChannel, OpenDirect};
 use yaklet_protocol::{
-    Channel, ChannelKind, ClientMsg, ImageInfo, LinkPreview, MAX_BODY_CHARS,
-    MAX_IMAGES_PER_MESSAGE, MAX_REACTIONS, MAX_UNREAD_COUNTED, Message, Person, Reaction,
-    ServerMsg, Unread, channel_name, find_links, find_mentions, image_name, is_reaction, link_url,
+    Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, LinkPreview, MAX_BODY_CHARS,
+    MAX_FILES_PER_MESSAGE, MAX_IMAGES_PER_MESSAGE, MAX_REACTIONS, MAX_UNREAD_COUNTED, Message,
+    Person, Reaction, ServerMsg, Unread, channel_name, file_name, file_type, find_links,
+    find_mentions, image_name, is_reaction, link_url,
 };
 
 use crate::http::*;
 use crate::previews::previews_for;
-use crate::{DevSeed, Identity, NewImage, dev_tools};
+use crate::{DevSeed, Identity, NewFile, NewImage, dev_tools};
 
 /// Past any message id, for asking for the most recent page: JavaScript's
 /// largest exact integer, as SQL values cross into JavaScript.
@@ -159,7 +160,7 @@ const MESSAGE_COLUMNS: &str =
 
 /// Changes to tables made by earlier versions, run after [`SCHEMA`]. Each
 /// runs once: it's skipped when what it adds is already there.
-const MIGRATIONS: [(&str, &str, &str); 3] = [
+const MIGRATIONS: [(&str, &str, &str); 4] = [
     (
         "messages",
         "client_id",
@@ -178,14 +179,28 @@ const MIGRATIONS: [(&str, &str, &str); 3] = [
         "edited_at_ms",
         "ALTER TABLE messages ADD COLUMN edited_at_ms INTEGER",
     ),
+    // The images table holds every shared file: 'image' for images, shown
+    // in messages, and 'file' for anything else, with a width and height
+    // of 0.
+    (
+        "images",
+        "kind",
+        "ALTER TABLE images ADD COLUMN kind TEXT NOT NULL DEFAULT 'image'",
+    ),
 ];
 
+/// The two kinds of row in the images table.
+const IMAGE: &str = "image";
+const FILE: &str = "file";
+
 const IMAGE_COLUMNS: &str =
-    "id, name, content_type, size, width, height, channel_id, uploader_id, message_id";
+    "id, kind, name, content_type, size, width, height, channel_id, uploader_id, message_id";
 
 #[derive(Deserialize)]
 struct ImageRow {
     id: String,
+    /// [`IMAGE`] or [`FILE`].
+    kind: String,
     name: String,
     content_type: String,
     size: u64,
@@ -205,6 +220,17 @@ impl From<ImageRow> for ImageInfo {
             size: row.size,
             width: row.width,
             height: row.height,
+        }
+    }
+}
+
+impl From<ImageRow> for FileInfo {
+    fn from(row: ImageRow) -> Self {
+        FileInfo {
+            id: row.id,
+            name: row.name,
+            content_type: row.content_type,
+            size: row.size,
         }
     }
 }
@@ -460,6 +486,7 @@ impl DurableObject for Workspace {
                 channel_id,
                 body,
                 image_ids,
+                file_ids,
                 client_id,
             }) => {
                 about = client_id.clone();
@@ -468,7 +495,7 @@ impl DurableObject for Workspace {
                     &sender.user_id,
                     &channel_id,
                     &body,
-                    &image_ids,
+                    (&image_ids, &file_ids),
                     client_id,
                 ) {
                     Ok(Some((channel, message))) => self.add_previews(&channel, &message).await,
@@ -630,6 +657,16 @@ impl Workspace {
             }
             // The Worker, before it hands out an image's bytes.
             (Method::Get, ["images", id]) => json(&self.image_for(&caller, id)?),
+            // The same, for any other file.
+            (Method::Post, ["files"]) => {
+                let new: NewFile = body(&mut req).await?;
+                let file = self.add_file(&caller, new)?;
+                if let Err(Failure(_, error)) = self.forget_unsent_later().await {
+                    console_error!("setting the alarm for unsent files: {error}");
+                }
+                json(&file)
+            }
+            (Method::Get, ["files", id]) => json(&self.file_for(&caller, id)?),
             _ => fail(404, "not found"),
         }
     }
@@ -879,14 +916,15 @@ impl Workspace {
     // --- Messages ---
 
     /// Saves and sends a message, returning it so its links can be
-    /// previewed. `None` when there was nothing to send.
+    /// previewed. `None` when there was nothing to send. The ids are of its
+    /// images and of its other files.
     fn post(
         &self,
         ws: &WebSocket,
         user_id: &str,
         channel_id: &str,
         body: &str,
-        image_ids: &[String],
+        (image_ids, file_ids): (&[String], &[String]),
         client_id: Option<String>,
     ) -> Api<Option<(Channel, Message)>> {
         let channel = self.visible_channel(channel_id, user_id)?;
@@ -917,8 +955,9 @@ impl Workspace {
             }
         }
         let body: String = body.trim().chars().take(MAX_BODY_CHARS).collect();
-        let images = self.unsent_images(&channel.id, user_id, image_ids)?;
-        if body.is_empty() && images.is_empty() {
+        let images = self.unsent(IMAGE, &channel.id, user_id, image_ids)?;
+        let files = self.unsent(FILE, &channel.id, user_id, file_ids)?;
+        if body.is_empty() && images.is_empty() && files.is_empty() {
             return Ok(None);
         }
         let author = self
@@ -941,17 +980,20 @@ impl Workspace {
                 ],
             )?
             .one()?;
-        for (position, image) in images.iter().enumerate() {
-            self.sql.exec(
-                "UPDATE images SET message_id = ?, position = ? WHERE id = ?",
-                vec![
-                    message.id.into(),
-                    (position as i64).into(),
-                    image.id.clone().into(),
-                ],
-            )?;
+        for attached in [&images, &files] {
+            for (position, row) in attached.iter().enumerate() {
+                self.sql.exec(
+                    "UPDATE images SET message_id = ?, position = ? WHERE id = ?",
+                    vec![
+                        message.id.into(),
+                        (position as i64).into(),
+                        row.id.clone().into(),
+                    ],
+                )?;
+            }
         }
-        message.images = images;
+        message.images = images.into_iter().map(ImageInfo::from).collect();
+        message.files = files.into_iter().map(FileInfo::from).collect();
         message.mentions = self.mentioned(&channel, user_id, &message.body)?;
         for mentioned in &message.mentions {
             self.sql.exec(
@@ -1105,8 +1147,8 @@ impl Workspace {
         Ok(())
     }
 
-    /// Fills in the images, link previews and reactions of `messages`, which
-    /// are in order and all from `channel_id`.
+    /// Fills in the images, files, link previews, reactions and mentions of
+    /// `messages`, which are in order and all from `channel_id`.
     fn attach_extras(&self, channel_id: &str, messages: &mut [Message]) -> Api<()> {
         let (Some(oldest), Some(newest)) = (
             messages.first().map(|message| message.id),
@@ -1125,14 +1167,21 @@ impl Workspace {
                 vec![channel_id.into(), oldest.into(), newest.into()],
             )?
             .to_array()?;
-        let mut by_message: HashMap<i64, Vec<ImageInfo>> = HashMap::new();
+        let mut images: HashMap<i64, Vec<ImageInfo>> = HashMap::new();
+        let mut files: HashMap<i64, Vec<FileInfo>> = HashMap::new();
         for row in rows {
-            if let Some(message_id) = row.message_id {
-                by_message.entry(message_id).or_default().push(row.into());
+            let Some(message_id) = row.message_id else {
+                continue;
+            };
+            if row.kind == FILE {
+                files.entry(message_id).or_default().push(row.into());
+            } else {
+                images.entry(message_id).or_default().push(row.into());
             }
         }
         for message in messages.iter_mut() {
-            message.images = by_message.remove(&message.id).unwrap_or_default();
+            message.images = images.remove(&message.id).unwrap_or_default();
+            message.files = files.remove(&message.id).unwrap_or_default();
         }
 
         let rows: Vec<PreviewRow> = self
@@ -1760,6 +1809,61 @@ impl Workspace {
     /// its channel.
     fn add_image(&self, caller: &Identity, new: NewImage) -> Api<ImageInfo> {
         let channel = self.visible_channel(&new.channel_id, &caller.user_id)?;
+        self.check_unsent(caller)?;
+        let mut image = new.image;
+        image.name = image_name(&image.name);
+        let sensible = 1..=MAX_IMAGE_SIDE;
+        if !sensible.contains(&image.width) || !sensible.contains(&image.height) {
+            return fail(400, "That image’s width and height don’t look right.");
+        }
+        self.sql.exec(
+            "INSERT INTO images (id, kind, channel_id, uploader_id, name, content_type, size,
+                                 width, height, uploaded_at_ms)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            vec![
+                image.id.clone().into(),
+                IMAGE.into(),
+                channel.id.into(),
+                caller.user_id.clone().into(),
+                image.name.clone().into(),
+                image.content_type.clone().into(),
+                (image.size as i64).into(),
+                i64::from(image.width).into(),
+                i64::from(image.height).into(),
+                now_ms().into(),
+            ],
+        )?;
+        Ok(image)
+    }
+
+    /// Records any other file the Worker stored for `caller`, likewise.
+    fn add_file(&self, caller: &Identity, new: NewFile) -> Api<FileInfo> {
+        let channel = self.visible_channel(&new.channel_id, &caller.user_id)?;
+        self.check_unsent(caller)?;
+        let mut file = new.file;
+        file.name = file_name(&file.name);
+        file.content_type = file_type(&file.content_type);
+        self.sql.exec(
+            "INSERT INTO images (id, kind, channel_id, uploader_id, name, content_type, size,
+                                 width, height, uploaded_at_ms)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?)",
+            vec![
+                file.id.clone().into(),
+                FILE.into(),
+                channel.id.into(),
+                caller.user_id.clone().into(),
+                file.name.clone().into(),
+                file.content_type.clone().into(),
+                (file.size as i64).into(),
+                now_ms().into(),
+            ],
+        )?;
+        Ok(file)
+    }
+
+    /// Refuses another upload from someone who's added a great many images
+    /// and files lately without sending them.
+    fn check_unsent(&self, caller: &Identity) -> Api<()> {
         let unsent = self
             .sql
             .exec(
@@ -1775,38 +1879,34 @@ impl Workspace {
         if unsent >= MAX_UNSENT_IMAGES {
             return fail(
                 429,
-                "You’ve added a lot of images without sending them. Try again tomorrow.",
+                "You’ve added a lot of images and files without sending them. Try again tomorrow.",
             );
         }
-        let mut image = new.image;
-        image.name = image_name(&image.name);
-        let sensible = 1..=MAX_IMAGE_SIDE;
-        if !sensible.contains(&image.width) || !sensible.contains(&image.height) {
-            return fail(400, "That image’s width and height don’t look right.");
-        }
-        self.sql.exec(
-            "INSERT INTO images (id, channel_id, uploader_id, name, content_type, size,
-                                 width, height, uploaded_at_ms)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            vec![
-                image.id.clone().into(),
-                channel.id.into(),
-                caller.user_id.clone().into(),
-                image.name.clone().into(),
-                image.content_type.clone().into(),
-                (image.size as i64).into(),
-                i64::from(image.width).into(),
-                i64::from(image.height).into(),
-                now_ms().into(),
-            ],
-        )?;
-        Ok(image)
+        Ok(())
     }
 
     /// The image, if `caller` may see it: anyone who can see its channel once
     /// it is sent, and only its uploader before then. Fails the same way for
     /// an image that does not exist, so nobody learns which ids are real.
     fn image_for(&self, caller: &Identity, id: &str) -> Api<ImageInfo> {
+        match self.shared_row(caller, id)? {
+            Some(row) if row.kind == IMAGE => Ok(row.into()),
+            Some(_) => fail(404, "No such image."),
+            None => self.preview_image_for(caller, id),
+        }
+    }
+
+    /// Any other file, on the same terms as an image.
+    fn file_for(&self, caller: &Identity, id: &str) -> Api<FileInfo> {
+        match self.shared_row(caller, id)? {
+            Some(row) if row.kind == FILE => Ok(row.into()),
+            _ => fail(404, "No such file."),
+        }
+    }
+
+    /// The images table's row for `id`, if there is one; fails if `caller`
+    /// mayn't see it.
+    fn shared_row(&self, caller: &Identity, id: &str) -> Api<Option<ImageRow>> {
         let row = self
             .sql
             .exec(
@@ -1816,7 +1916,7 @@ impl Workspace {
             .to_array::<ImageRow>()?
             .pop();
         let Some(row) = row else {
-            return self.preview_image_for(caller, id);
+            return Ok(None);
         };
         let visible = match row.message_id {
             Some(_) => self
@@ -1825,9 +1925,9 @@ impl Workspace {
             None => row.uploader_id == caller.user_id,
         };
         if visible {
-            Ok(row.into())
+            Ok(Some(row))
         } else {
-            fail(404, "No such image.")
+            fail(404, "No such file.")
         }
     }
 
@@ -1857,23 +1957,26 @@ impl Workspace {
         }
     }
 
-    /// The images `user_id` uploaded to `channel_id` and hasn't sent yet,
-    /// in the order asked for.
-    fn unsent_images(
+    /// The images, or other files (`kind`), that `user_id` uploaded to
+    /// `channel_id` and hasn't sent yet, in the order asked for.
+    fn unsent(
         &self,
+        kind: &str,
         channel_id: &str,
         user_id: &str,
         ids: &[String],
-    ) -> Api<Vec<ImageInfo>> {
-        if ids.len() > MAX_IMAGES_PER_MESSAGE {
-            return fail(
-                400,
-                &format!("A message can have up to {MAX_IMAGES_PER_MESSAGE} images."),
-            );
+    ) -> Api<Vec<ImageRow>> {
+        let (most, things, a_thing, thing) = if kind == FILE {
+            (MAX_FILES_PER_MESSAGE, "files", "A file", "file")
+        } else {
+            (MAX_IMAGES_PER_MESSAGE, "images", "An image", "image")
+        };
+        if ids.len() > most {
+            return fail(400, &format!("A message can have up to {most} {things}."));
         }
-        let mut images: Vec<ImageInfo> = Vec::new();
+        let mut rows: Vec<ImageRow> = Vec::new();
         for id in ids {
-            if images.iter().any(|image| &image.id == id) {
+            if rows.iter().any(|row| &row.id == id) {
                 continue;
             }
             let row = self
@@ -1881,15 +1984,20 @@ impl Workspace {
                 .exec(
                     &format!(
                         "SELECT {IMAGE_COLUMNS} FROM images
-                         WHERE id = ? AND channel_id = ? AND uploader_id = ?
+                         WHERE id = ? AND kind = ? AND channel_id = ? AND uploader_id = ?
                            AND message_id IS NULL"
                     ),
-                    vec![id.as_str().into(), channel_id.into(), user_id.into()],
+                    vec![
+                        id.as_str().into(),
+                        kind.into(),
+                        channel_id.into(),
+                        user_id.into(),
+                    ],
                 )?
                 .to_array::<ImageRow>()?
                 .pop();
             match row {
-                Some(row) => images.push(row.into()),
+                Some(row) => rows.push(row),
                 None if self.count(
                     "SELECT COUNT(*) AS n FROM images WHERE id = ?",
                     vec![id.as_str().into()],
@@ -1897,13 +2005,15 @@ impl Workspace {
                 {
                     return fail(
                         400,
-                        "An image was added over a day ago and is gone. Remove it and add it again.",
+                        &format!(
+                            "{a_thing} was added over a day ago and is gone. Remove it and add it again."
+                        ),
                     );
                 }
-                None => return fail(400, "That image can’t be sent here."),
+                None => return fail(400, &format!("That {thing} can’t be sent here.")),
             }
         }
-        Ok(images)
+        Ok(rows)
     }
 
     /// The open sockets of everyone who can see `channel`, with who each
