@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use gpui::{AssetSource, Result, SharedString};
 
-const ICONS: [(&str, &str); 16] = [
+const ICONS: [(&str, &str); 17] = [
     // The figure on a default profile picture. Clipped to the picture's
     // rounded corners (see `theme::avatar`), so the shoulders follow them.
     // web/src/components/Avatar.tsx draws the same shapes.
@@ -68,6 +68,11 @@ const ICONS: [(&str, &str); 16] = [
     (
         "icons/chevron-down.svg",
         r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m5 9.5 7 7 7-7"/></svg>"##,
+    ),
+    // Replying in a thread.
+    (
+        "icons/thread.svg",
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11.5a7.5 7.5 0 0 1-11 6.6L4.5 19.5l1.3-4A7.5 7.5 0 1 1 20 11.5Z"/><path d="M9 10h6M9 13.5h4"/></svg>"##,
     ),
     // Searching messages.
     (

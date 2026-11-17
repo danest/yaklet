@@ -181,9 +181,31 @@ mentions are found again, and if its links changed they're previewed again.
 Saving it empty asks whether to delete it instead.
 
 The bin asks first, then deletes the message for everyone, with its images
-and link previews (their bytes leave R2 a moment later). It stops counting
-as unread, and anyone notified about it has the notification taken away. Only
-whoever sent a message can change or delete it.
+and link previews (their bytes leave R2 a moment later), and its replies if
+it has any; the question says how many. It stops counting as unread, and
+anyone notified about it has the notification taken away. Only whoever sent a
+message can change or delete it.
+
+### Threads
+
+Point at a message for a speech bubble beside the pencil, and click it to
+reply in a thread: the message and its replies open beside the channel, with
+a box of their own. Return sends, Shift-Return starts a new line, and `@` and
+`:` suggest as in the main box. Escape, or the cross, closes the thread, and
+what you'd typed waits there for next time; if the message is deleted, it
+moves to the channel's box instead. Replies are text, emoji and
+mentions for now; images and files go in the channel.
+
+In the channel, a message with replies says how many, who wrote them and when
+the last one was, and clicking that opens the thread. A blue dot there means
+replies are new since you opened the channel, in a thread you're in: one you
+started or have replied in. Replies can be reacted to, edited and deleted like
+any message; Up in the reply box with nothing typed edits your latest reply.
+
+Replies stay out of the channel's own list, so a busy thread doesn't bury
+everything else. They count as unread, and notify you, only if you're in
+their thread or they mention you. Search finds them too, and opening one
+opens its thread with it lit up.
 
 ### Profiles
 

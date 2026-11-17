@@ -27,8 +27,8 @@ use yaklet_protocol::api::{Invite, Member, Role, Workspace};
 use yaklet_protocol::{
     Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, LinkPreview, MAX_BIO_CHARS,
     MAX_FILES_PER_MESSAGE, MAX_IMAGES_PER_MESSAGE, MAX_NAME_CHARS, MAX_UNREAD_COUNTED, Message,
-    Person, Reaction, SearchQuery, ServerMsg, Unread, channel_name, find_links, find_mentions,
-    link_url, parse_search, search_matches, tidy_bio, visible,
+    Person, Reaction, Replies, SearchQuery, ServerMsg, Unread, channel_name, find_links,
+    find_mentions, link_url, parse_search, search_matches, tidy_bio, visible,
 };
 
 actions!(
@@ -125,7 +125,39 @@ const NOTICE_CHARS: usize = 300;
 #[derive(Clone, Copy, PartialEq)]
 enum PickerTarget {
     Composer,
-    Reaction(i64),
+    /// The box replies are written in.
+    Reply,
+    /// A reaction to a message, from its row in the channel or the thread.
+    Reaction(i64, Place),
+}
+
+/// Where a message is shown: in the channel's list, or in the thread open
+/// beside it. A message with replies is in both.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Place {
+    Channel,
+    Thread,
+}
+
+/// Which box is being written in, for the suggestions above it.
+#[derive(Clone, Copy, PartialEq)]
+enum Writing {
+    Message,
+    Reply,
+}
+
+/// The thread open beside the channel: a message and its replies.
+struct OpenThread {
+    channel_id: String,
+    parent_id: i64,
+    /// The message it's about: from the channel until the thread loads,
+    /// if it's loaded there.
+    parent: Option<Message>,
+    /// Oldest first.
+    replies: Vec<Message>,
+    loaded: bool,
+    /// A reply to light up once it loads, as when a search found it.
+    light: Option<i64>,
 }
 
 struct OpenPicker {
@@ -153,6 +185,8 @@ struct Unconfirmed {
     channel_id: String,
     body: String,
     attachments: Vec<Attachment>,
+    /// For a reply, the message whose thread it's in.
+    parent_id: Option<i64>,
 }
 
 /// A message put back in the box when its connection dropped. It may have
@@ -160,6 +194,8 @@ struct Unconfirmed {
 struct PutBack {
     client_id: String,
     channel_id: String,
+    /// For a reply, the message whose thread it's in.
+    parent_id: Option<i64>,
     body: String,
     /// The ids of its images and files.
     attached_ids: Vec<String>,
@@ -417,6 +453,8 @@ struct TextSelection {
     head: Spot,
     /// While the mouse button is still down.
     dragging: bool,
+    /// In the open thread's messages, rather than the channel's.
+    in_thread: bool,
 }
 
 impl TextSelection {
@@ -583,8 +621,9 @@ pub struct Chat {
     autoscrolling: bool,
     /// The link the mouse is over: its message and where it starts.
     hovered_link: Option<(i64, usize)>,
-    /// The message the mouse is over, which shows the reaction bar.
-    hovered_message: Option<i64>,
+    /// The message the mouse is over, and where, which shows the reaction
+    /// bar.
+    hovered_message: Option<(i64, Place)>,
     /// The link a press landed on, opened if it's let go without a drag.
     pressed_link: Option<String>,
     /// Emoji named like what's being typed after a `:`, or people after an
@@ -653,6 +692,30 @@ pub struct Chat {
     lit: Option<i64>,
     /// Counts messages lit up, so each goes out after its own moment.
     lits: u64,
+    /// The thread open beside the channel, if one is.
+    thread: Option<OpenThread>,
+    /// Its messages, as `list` is the channel's: the one it's about, then
+    /// its replies.
+    thread_list: ListState,
+    /// Where they were drawn, to find what's under the mouse.
+    thread_painted: Rc<RefCell<Painted>>,
+    /// The box replies are written in.
+    reply_input: Entity<TextInput>,
+    /// Unsent replies, by the message they reply to.
+    reply_drafts: HashMap<i64, String>,
+    /// What went wrong sending a reply, shown under its box.
+    reply_problem: Option<String>,
+    /// Which box the suggestions are for.
+    suggesting_for: Writing,
+    /// The newest message, reply or not, heard of in each channel, so
+    /// reading the channel covers replies that came while it was open.
+    newest_heard: HashMap<String, i64>,
+    /// Why replies were put back in the box of a thread that wasn't open,
+    /// shown when it is.
+    reply_notes: HashMap<i64, String>,
+    /// Messages deleted since connecting, so a reply to one put back goes
+    /// in the channel's box instead.
+    gone: HashSet<i64>,
 }
 
 impl Chat {
@@ -680,7 +743,7 @@ impl Chat {
         cx.subscribe_in(&composer, window, Self::send).detach();
         // `:tada:` becomes 🎉, and `:ta` suggests names.
         cx.observe_in(&composer, window, |chat, _, window, cx| {
-            chat.composer_changed(window, cx)
+            chat.box_changed(Writing::Message, window, cx)
         })
         .detach();
         cx.subscribe_in(
@@ -768,6 +831,36 @@ impl Chat {
         });
         cx.observe_in(&search_input, window, |chat, _, window, cx| {
             chat.search_changed(window, cx)
+        })
+        .detach();
+
+        // Replies: Return sends, Shift-Return starts a line, Escape closes
+        // the thread, and `:name` and `@name` suggest as in the main box.
+        let reply_input = cx.new(|cx| {
+            TextInput::new("Reply…", input_colors(), cx)
+                .multiline(10)
+                .cancellable()
+        });
+        cx.subscribe_in(
+            &reply_input,
+            window,
+            |chat, _, _: &Submitted, window, cx| chat.send_reply(window, cx),
+        )
+        .detach();
+        cx.subscribe_in(
+            &reply_input,
+            window,
+            |chat, _, _: &Cancelled, window, cx| chat.close_thread(window, cx),
+        )
+        .detach();
+        cx.subscribe_in(
+            &reply_input,
+            window,
+            |chat, _, _: &UpWhenEmpty, window, cx| chat.edit_last_reply(window, cx),
+        )
+        .detach();
+        cx.observe_in(&reply_input, window, |chat, _, window, cx| {
+            chat.box_changed(Writing::Reply, window, cx)
         })
         .detach();
 
@@ -889,6 +982,17 @@ impl Chat {
             jump: None,
             lit: None,
             lits: 0,
+            thread: None,
+            // Read from the top, from the message it's about.
+            thread_list: ListState::new(0, ListAlignment::Top, px(500.)),
+            thread_painted: Rc::default(),
+            reply_input,
+            reply_drafts: HashMap::new(),
+            reply_problem: None,
+            suggesting_for: Writing::Message,
+            newest_heard: HashMap::new(),
+            reply_notes: HashMap::new(),
+            gone: HashSet::new(),
         }
     }
 
@@ -1001,6 +1105,13 @@ impl Chat {
                     })
                     .or(self.channels.first())
                     .map(|channel| channel.id.clone());
+                // The open thread loads again, if it's still there.
+                if let Some(thread) = &self.thread {
+                    let _ = self.outgoing.try_send(ClientMsg::LoadThread {
+                        channel_id: thread.channel_id.clone(),
+                        parent_id: thread.parent_id,
+                    });
+                }
                 // A search result being opened opens at the newest instead.
                 self.jump = None;
                 if let Some(target) = keep.or(general) {
@@ -1167,6 +1278,9 @@ impl Chat {
                     }
                 }
             }
+            NetEvent::Server(ServerMsg::Message(message)) if message.parent_id.is_some() => {
+                self.reply_arrived(message, window)
+            }
             NetEvent::Server(ServerMsg::Message(message)) => {
                 let showing = self.selected.as_deref() == Some(message.channel_id.as_str());
                 let mine = self.me.as_deref() == Some(message.author_id.as_str());
@@ -1237,6 +1351,12 @@ impl Chat {
             }
             NetEvent::Server(ServerMsg::Edited(mut message)) => {
                 let showing = self.selected.as_deref() == Some(message.channel_id.as_str());
+                self.change_in_thread(message.id, |shown| {
+                    *shown = Message {
+                        client_id: shown.client_id.take(),
+                        ..message.clone()
+                    };
+                });
                 if let Some(found) = self
                     .search
                     .results
@@ -1266,11 +1386,12 @@ impl Chat {
                 message_id,
                 previews,
             }) => {
+                self.change_in_thread(message_id, |shown| shown.previews = previews.clone());
                 let showing = self.selected.as_deref() == Some(channel_id.as_str());
                 if let Some(stored) = self.messages.get_mut(&channel_id)
                     && let Some(ix) = stored.iter().position(|m| m.id == message_id)
                 {
-                    stored[ix].previews = previews;
+                    stored[ix].previews = previews.clone();
                     if showing {
                         // It's taller now: measure it again.
                         // Measure it again where it is: a splice would move
@@ -1284,15 +1405,68 @@ impl Chat {
                 message_id,
                 reactions,
             }) => {
+                self.change_in_thread(message_id, |shown| shown.reactions = reactions.clone());
                 let showing = self.selected.as_deref() == Some(channel_id.as_str());
                 if let Some(stored) = self.messages.get_mut(&channel_id)
                     && let Some(ix) = stored.iter().position(|m| m.id == message_id)
                 {
-                    stored[ix].reactions = reactions;
+                    stored[ix].reactions = reactions.clone();
                     if showing {
                         // Measure it again where it is: a splice would move
                         // the view to its top.
                         self.list.remeasure_items(ix..ix + 1);
+                    }
+                }
+            }
+            NetEvent::Server(ServerMsg::Thread {
+                channel_id,
+                parent,
+                replies,
+            }) => {
+                if let Some(thread) = &mut self.thread
+                    && thread.parent_id == parent.id
+                    && thread.channel_id == channel_id
+                {
+                    let newest = replies.last().map_or(parent.id, |reply| reply.id);
+                    let parent_id = parent.id;
+                    let arrived: HashSet<String> = replies
+                        .iter()
+                        .filter_map(|reply| reply.client_id.clone())
+                        .collect();
+                    thread.parent = Some(parent);
+                    thread.replies = replies;
+                    thread.loaded = true;
+                    let light = thread.light.take();
+                    self.thread_list.reset(1 + thread.replies.len());
+                    if let Some(light) = light {
+                        self.light_reply(light, cx);
+                    }
+                    self.heard(&channel_id, newest);
+                    self.mark_read();
+                    self.settle_reply_put_back(parent_id, &arrived, window, cx);
+                }
+            }
+            NetEvent::Server(ServerMsg::Replies {
+                channel_id,
+                message_id,
+                replies,
+            }) => {
+                let showing = self.selected.as_deref() == Some(channel_id.as_str());
+                if let Some(stored) = self.messages.get_mut(&channel_id)
+                    && let Some(ix) = stored.iter().position(|m| m.id == message_id)
+                {
+                    stored[ix].replies = replies.clone();
+                    if showing {
+                        self.list.remeasure_items(ix..ix + 1);
+                    }
+                }
+                if let Some(thread) = &mut self.thread
+                    && thread.parent_id == message_id
+                    && let Some(parent) = &mut thread.parent
+                {
+                    parent.replies = replies;
+                    if self.thread_list.item_count() > 0 {
+                        self.thread_list.remeasure_items(0..1);
                     }
                 }
             }
@@ -1378,6 +1552,7 @@ impl Chat {
             }
         }
         if self.selected.as_ref() != Some(&channel_id) {
+            self.close_thread_quietly(window, cx);
             self.close_picker_quietly(cx);
             self.editing = None;
             self.people_open = false;
@@ -1469,7 +1644,9 @@ impl Chat {
             .and_then(|messages| messages.last())
             .map(|message| message.id);
         let unseen = self.unread.remove(&channel_id).map(|unseen| unseen.newest);
-        let Some(newest) = loaded.max(unseen) else {
+        // Replies come into neither, but reading the channel covers them.
+        let heard = self.newest_heard.get(&channel_id).copied();
+        let Some(newest) = loaded.max(unseen).max(heard) else {
             return;
         };
         // Only something unread can have notifications to take away.
@@ -1521,9 +1698,14 @@ impl Chat {
         let Some(channel) = self.channel(&message.channel_id) else {
             return;
         };
-        let title = match channel.kind {
-            ChannelKind::Direct => self.author_of(message),
-            _ if mentions_me => format!("{} in #{}", self.author_of(message), channel.name),
+        let author = self.author_of(message);
+        let title = match (channel.kind, message.parent_id.is_some()) {
+            // Replies reaching here are for you: in your thread, or
+            // mentioning you.
+            (ChannelKind::Direct, true) => format!("{author} replied"),
+            (_, true) => format!("{author} replied in #{}", channel.name),
+            (ChannelKind::Direct, false) => author,
+            _ if mentions_me => format!("{author} in #{}", channel.name),
             _ => return,
         };
         let Some(thread) = self.thread(&message.channel_id) else {
@@ -1627,21 +1809,7 @@ impl Chat {
         // Sending a message put back in the box, unchanged, reuses its id:
         // if it arrived after all, the server sends back the one it has
         // instead of posting it twice.
-        let resent = self
-            .put_back
-            .iter()
-            .position(|put| {
-                put.channel_id == channel_id && !put.body.is_empty() && put.body == body
-            })
-            .map(|ix| self.put_back.remove(ix).client_id);
-        let client_id = resent.unwrap_or_else(|| {
-            self.sends += 1;
-            format!(
-                "{:x}-{:x}",
-                Local::now().timestamp_nanos_opt().unwrap_or_default(),
-                self.sends
-            )
-        });
+        let client_id = self.client_id_for(&channel_id, None, &body);
         // Sent from among the messages around a search result: back to the
         // newest, which it joins. Asked for first, so they come without it
         // and it follows.
@@ -1654,6 +1822,7 @@ impl Chat {
             channel_id: channel_id.clone(),
             body: body.clone(),
             attachments,
+            parent_id: None,
         });
         let _ = self.outgoing.try_send(ClientMsg::Send {
             channel_id,
@@ -1661,7 +1830,355 @@ impl Chat {
             image_ids,
             file_ids,
             client_id: Some(client_id),
+            parent_id: None,
         });
+        cx.notify();
+    }
+
+    /// The id to send a message with: a new one, or, for one put back in
+    /// its box and sent again unchanged, the one it went with before, so
+    /// if it arrived after all the server sends back the one it has
+    /// instead of posting it twice.
+    fn client_id_for(&mut self, channel_id: &str, parent_id: Option<i64>, body: &str) -> String {
+        let resent = self
+            .put_back
+            .iter()
+            .position(|put| {
+                put.channel_id == channel_id
+                    && put.parent_id == parent_id
+                    && !put.body.is_empty()
+                    && put.body == body
+            })
+            .map(|ix| self.put_back.remove(ix).client_id);
+        resent.unwrap_or_else(|| {
+            self.sends += 1;
+            format!(
+                "{:x}-{:x}",
+                Local::now().timestamp_nanos_opt().unwrap_or_default(),
+                self.sends
+            )
+        })
+    }
+
+    // --- Threads ---
+
+    /// Replies put back in their box when the connection dropped, which
+    /// the thread's history shows arrived after all: out of the box, so
+    /// they aren't sent twice.
+    fn settle_reply_put_back(
+        &mut self,
+        parent_id: i64,
+        arrived: &HashSet<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (settled, waiting): (Vec<PutBack>, Vec<PutBack>) = std::mem::take(&mut self.put_back)
+            .into_iter()
+            .partition(|put| put.parent_id == Some(parent_id));
+        self.put_back = waiting;
+        if settled.is_empty() {
+            return;
+        }
+        let open = self
+            .thread
+            .as_ref()
+            .is_some_and(|thread| thread.parent_id == parent_id);
+        let mut left = false;
+        for put in settled {
+            if !arrived.contains(&put.client_id) {
+                left = true;
+                continue;
+            }
+            let typed = if open {
+                self.reply_input.read(cx).text().to_string()
+            } else {
+                self.reply_drafts
+                    .get(&parent_id)
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            // Only where it still stands as it was put back.
+            if let Some(rest) = without_lines(&typed, &put.body) {
+                if open {
+                    self.reply_input
+                        .update(cx, |input, cx| input.set_text(rest, window, cx));
+                } else if rest.is_empty() {
+                    self.reply_drafts.remove(&parent_id);
+                } else {
+                    self.reply_drafts.insert(parent_id, rest);
+                }
+            }
+        }
+        if !left {
+            self.reply_notes.remove(&parent_id);
+            if open {
+                self.reply_problem = None;
+            }
+        }
+        cx.notify();
+    }
+
+    /// Puts `text` in a channel's box, after what's typed there, with a
+    /// note under it saying why.
+    fn put_in_channel_box(
+        &mut self,
+        channel_id: &str,
+        text: &str,
+        note: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if text.trim().is_empty() {
+            return;
+        }
+        let combine = |typed: &str| match typed.is_empty() {
+            true => text.to_string(),
+            false => format!("{typed}\n{text}"),
+        };
+        if self.selected.as_deref() == Some(channel_id) {
+            let typed = self.composer.read(cx).text().to_string();
+            let combined = combine(&typed);
+            self.composer
+                .update(cx, |input, cx| input.set_text(combined, window, cx));
+            self.problem = Some(note.to_string());
+        } else {
+            let typed = self.drafts.remove(channel_id).unwrap_or_default();
+            self.drafts.insert(channel_id.to_string(), combine(&typed));
+            self.composer_notes
+                .insert(channel_id.to_string(), note.to_string());
+        }
+        cx.notify();
+    }
+
+    /// Changes a message shown in the open thread, if it is, and measures
+    /// it again.
+    fn change_in_thread(&mut self, message_id: i64, change: impl FnOnce(&mut Message)) {
+        let Some(ix) = self.thread_position(message_id) else {
+            return;
+        };
+        let Some(thread) = &mut self.thread else {
+            return;
+        };
+        let shown = match ix {
+            0 => thread.parent.as_mut(),
+            ix => thread.replies.get_mut(ix - 1),
+        };
+        if let Some(shown) = shown {
+            change(shown);
+            self.thread_list.remeasure_items(ix..ix + 1);
+        }
+    }
+
+    /// Notes the newest message heard of in a channel, so reading it covers
+    /// that too, replies and all.
+    fn heard(&mut self, channel_id: &str, message_id: i64) {
+        let newest = self.newest_heard.entry(channel_id.to_string()).or_default();
+        *newest = (*newest).max(message_id);
+    }
+
+    /// A reply someone just sent: into its thread if that's open, and
+    /// unread, with a notification, if it's for you and you aren't looking.
+    fn reply_arrived(&mut self, message: Message, window: &mut Window) {
+        let Some(parent_id) = message.parent_id else {
+            return;
+        };
+        let channel_id = message.channel_id.clone();
+        let mine = self.sent_by_me(&message);
+        match &message.client_id {
+            Some(client_id) => self.confirm(client_id, window),
+            None if mine => self.confirm_by_text(&message, window),
+            None => {}
+        }
+        self.heard(&channel_id, message.id);
+        let looking = self.looking_at(&channel_id);
+        // Your own replies are never unread to you, and sending one doesn't
+        // count as reading the channel.
+        if !mine && !looking {
+            // Only for those it mentions, and those in its thread.
+            let for_me = self.me.as_ref().is_some_and(|me| {
+                message.mentions.contains(me) || message.thread_people.contains(me)
+            });
+            if for_me {
+                self.note_unread(&message);
+            }
+        }
+        if let Some(thread) = &mut self.thread
+            && thread.parent_id == parent_id
+            && thread.channel_id == channel_id
+            && thread.loaded
+            && !thread.replies.iter().any(|reply| reply.id == message.id)
+        {
+            thread.replies.push(message);
+            let end = thread.replies.len();
+            // Followed into view if it's yours, or the end was in view.
+            let at_end = self.thread_list.is_scrolled_to_end().unwrap_or(true);
+            self.thread_list.splice(end..end, 1);
+            if mine || at_end {
+                self.thread_list.scroll_to_reveal_item(end);
+            }
+        }
+        if looking && !mine {
+            self.mark_read();
+        }
+    }
+
+    /// Opens the thread of `parent_id`, a message in the open channel,
+    /// beside it, with the cursor in its box, and lights up the reply
+    /// `light` once it loads.
+    fn open_thread_panel(
+        &mut self,
+        parent_id: i64,
+        light: Option<i64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(channel_id) = self.selected.clone() else {
+            return;
+        };
+        let open = self
+            .thread
+            .as_ref()
+            .is_some_and(|thread| thread.parent_id == parent_id && thread.channel_id == channel_id);
+        if open {
+            if let Some(light) = light {
+                self.light_reply(light, cx);
+            }
+            window.focus(&self.reply_input.focus_handle(cx), cx);
+            return;
+        }
+        self.close_thread_quietly(window, cx);
+        let parent = self
+            .messages
+            .get(&channel_id)
+            .and_then(|messages| messages.iter().find(|message| message.id == parent_id))
+            .cloned();
+        self.thread_list.reset(usize::from(parent.is_some()));
+        self.thread = Some(OpenThread {
+            channel_id: channel_id.clone(),
+            parent_id,
+            parent,
+            replies: Vec::new(),
+            loaded: false,
+            light,
+        });
+        let draft = self.reply_drafts.remove(&parent_id).unwrap_or_default();
+        self.reply_input
+            .update(cx, |input, cx| input.set_text(draft, window, cx));
+        self.reply_problem = self.reply_notes.remove(&parent_id);
+        let _ = self.outgoing.try_send(ClientMsg::LoadThread {
+            channel_id,
+            parent_id,
+        });
+        window.focus(&self.reply_input.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    /// Lights up a reply in the open thread, scrolling to it, or once the
+    /// thread loads if it hasn't.
+    fn light_reply(&mut self, reply_id: i64, cx: &mut Context<Self>) {
+        match self.reply_position(reply_id) {
+            Some(ix) => {
+                self.thread_list.scroll_to(ListOffset {
+                    item_ix: ix.saturating_sub(1),
+                    offset_in_item: px(0.),
+                });
+                self.light_up(reply_id, cx);
+            }
+            None => {
+                if let Some(thread) = &mut self.thread {
+                    thread.light = Some(reply_id);
+                }
+            }
+        }
+    }
+
+    /// Closes the open thread, keeping what's typed in its box for when
+    /// it's opened again.
+    fn close_thread_quietly(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
+        let draft = self
+            .reply_input
+            .update(cx, |input, cx| input.take_text(window, cx));
+        if draft.is_empty() {
+            self.reply_drafts.remove(&thread.parent_id);
+        } else {
+            self.reply_drafts.insert(thread.parent_id, draft);
+        }
+        if self
+            .editing
+            .is_some_and(|id| thread.replies.iter().any(|reply| reply.id == id))
+        {
+            self.editing = None;
+        }
+        if self.suggesting_for == Writing::Reply {
+            self.close_suggestions(cx);
+        }
+        if self.picker.as_ref().is_some_and(|open| {
+            matches!(
+                open.target,
+                PickerTarget::Reply | PickerTarget::Reaction(_, Place::Thread)
+            )
+        }) {
+            self.close_picker_quietly(cx);
+        }
+        if self
+            .text_selection
+            .as_ref()
+            .is_some_and(|selection| selection.in_thread)
+        {
+            self.text_selection = None;
+        }
+        if self
+            .hovered_message
+            .is_some_and(|(_, place)| place == Place::Thread)
+        {
+            self.hovered_message = None;
+        }
+        self.thread_list.reset(0);
+        self.reply_problem = None;
+        cx.notify();
+    }
+
+    fn close_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_thread_quietly(window, cx);
+        window.focus(&self.composer.focus_handle(cx), cx);
+    }
+
+    /// Sends what's in the reply box to the open thread.
+    fn send_reply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((channel_id, parent_id)) = self
+            .thread
+            .as_ref()
+            .map(|thread| (thread.channel_id.clone(), thread.parent_id))
+        else {
+            return;
+        };
+        // Kept while offline rather than dropped.
+        if !self.connected || self.reply_input.read(cx).text().trim().is_empty() {
+            return;
+        }
+        let body = self
+            .reply_input
+            .update(cx, |input, cx| input.take_text(window, cx));
+        let client_id = self.client_id_for(&channel_id, Some(parent_id), &body);
+        self.unconfirmed.push(Unconfirmed {
+            client_id: client_id.clone(),
+            channel_id: channel_id.clone(),
+            body: body.clone(),
+            attachments: Vec::new(),
+            parent_id: Some(parent_id),
+        });
+        let _ = self.outgoing.try_send(ClientMsg::Send {
+            channel_id,
+            body,
+            image_ids: Vec::new(),
+            file_ids: Vec::new(),
+            client_id: Some(client_id),
+            parent_id: Some(parent_id),
+        });
+        self.reply_problem = None;
         cx.notify();
     }
 
@@ -1679,11 +2196,47 @@ impl Chat {
             channel_id,
             body,
             mut attachments,
+            parent_id,
         } = sent;
         let combine = |typed: &str| match (body.is_empty(), typed.is_empty()) {
             (_, true) => body.clone(),
             (true, false) => typed.to_string(),
             (false, false) => format!("{body}\n{typed}"),
+        };
+        // A reply goes back in its thread's box, with the note shown there,
+        // now or when it's next opened; or in the channel's box, if what it
+        // replied to has gone.
+        if let Some(parent_id) = parent_id
+            && !self.gone.contains(&parent_id)
+        {
+            let open = self
+                .thread
+                .as_ref()
+                .is_some_and(|thread| thread.parent_id == parent_id);
+            if open {
+                let typed = self.reply_input.read(cx).text().to_string();
+                let text = combine(&typed);
+                self.reply_input
+                    .update(cx, |input, cx| input.set_text(text, window, cx));
+                self.reply_problem = Some(note.to_string());
+            } else {
+                let typed = self.reply_drafts.remove(&parent_id).unwrap_or_default();
+                self.reply_drafts.insert(parent_id, combine(&typed));
+                self.reply_notes.insert(parent_id, note.to_string());
+            }
+            self.put_back.push(PutBack {
+                client_id,
+                channel_id,
+                parent_id: Some(parent_id),
+                body,
+                attached_ids: Vec::new(),
+            });
+            cx.notify();
+            return;
+        }
+        let note = match parent_id {
+            Some(_) => "What you replied to was deleted, so your reply is back here.",
+            None => note,
         };
         let open = self.selected.as_deref() == Some(channel_id.as_str());
         if open {
@@ -1711,6 +2264,7 @@ impl Chat {
         self.put_back.push(PutBack {
             client_id,
             channel_id,
+            parent_id: None,
             body,
             attached_ids,
         });
@@ -1758,7 +2312,7 @@ impl Chat {
             .collect();
         let (settled, waiting): (Vec<PutBack>, Vec<PutBack>) = std::mem::take(&mut self.put_back)
             .into_iter()
-            .partition(|put| put.channel_id == channel_id);
+            .partition(|put| put.channel_id == channel_id && put.parent_id.is_none());
         self.put_back = waiting;
         if settled.is_empty() {
             return;
@@ -2428,8 +2982,16 @@ impl Chat {
             return;
         };
         let (channel_id, message_id) = (found.channel_id.clone(), found.id);
+        let parent_id = found.parent_id;
         self.search.chosen = index;
-        self.jump_to(channel_id, message_id, window, cx);
+        match parent_id {
+            // A reply: its thread, open beside what it replies to.
+            Some(parent_id) => {
+                self.jump_to(channel_id, parent_id, window, cx);
+                self.open_thread_panel(parent_id, Some(message_id), window, cx);
+            }
+            None => self.jump_to(channel_id, message_id, window, cx),
+        }
     }
 
     /// Opens `channel_id` at `message_id`, loading the messages around it
@@ -2469,6 +3031,11 @@ impl Chat {
             item_ix: ix.saturating_sub(2),
             offset_in_item: px(0.),
         });
+        self.light_up(message_id, cx);
+    }
+
+    /// Lights a message up for a moment, wherever it's shown.
+    fn light_up(&mut self, message_id: i64, cx: &mut Context<Self>) {
         self.lit = Some(message_id);
         self.lits += 1;
         let lits = self.lits;
@@ -2488,16 +3055,36 @@ impl Chat {
 
     // --- Emoji by name ---
 
-    fn composer_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// The box being written in, the channel's or the thread's.
+    fn writing_box(&self, writing: Writing) -> &Entity<TextInput> {
+        match writing {
+            Writing::Message => &self.composer,
+            Writing::Reply => &self.reply_input,
+        }
+    }
+
+    /// Something changed in a box messages are written in: `:tada:`
+    /// becomes 🎉, and a `:name` or `@name` being typed is suggested for.
+    fn box_changed(&mut self, writing: Writing, window: &mut Window, cx: &mut Context<Self>) {
+        let input = self.writing_box(writing).clone();
+        // Only the box being typed in, which takes the suggestions over.
+        if writing != self.suggesting_for {
+            if !input.focus_handle(cx).is_focused(window) {
+                return;
+            }
+            self.close_suggestions(cx);
+            self.suggesting_for = writing;
+            self.dismissed_at = None;
+        }
         let (text, cursor) = {
-            let input = self.composer.read(cx);
+            let input = input.read(cx);
             (input.text().to_string(), input.cursor())
         };
         let Some(cursor) = cursor else {
             return self.close_suggestions(cx);
         };
         if let Some((range, emoji)) = emoji::typed_shortcode(&text, cursor) {
-            self.composer.update(cx, |input, cx| {
+            input.update(cx, |input, cx| {
                 input.replace(range, emoji.as_str(), window, cx)
             });
             return self.close_suggestions(cx);
@@ -2526,8 +3113,7 @@ impl Chat {
         }
         self.suggestions = found;
         self.suggestion_range = range;
-        self.composer
-            .update(cx, |input, cx| input.set_suggesting(true, cx));
+        input.update(cx, |input, cx| input.set_suggesting(true, cx));
         cx.notify();
     }
 
@@ -2558,7 +3144,8 @@ impl Chat {
             return;
         }
         self.suggestions.clear();
-        self.composer
+        self.writing_box(self.suggesting_for)
+            .clone()
             .update(cx, |input, cx| input.set_suggesting(false, cx));
         cx.notify();
     }
@@ -2663,10 +3250,11 @@ impl Chat {
             }
         };
         self.close_suggestions(cx);
-        self.composer.update(cx, |input, cx| {
+        let input = self.writing_box(self.suggesting_for).clone();
+        input.update(cx, |input, cx| {
             input.replace(range, &replacement, window, cx)
         });
-        window.focus(&self.composer.focus_handle(cx), cx);
+        window.focus(&input.focus_handle(cx), cx);
     }
 
     // --- The emoji picker ---
@@ -2693,7 +3281,7 @@ impl Chat {
         let opener = Rc::new(Cell::new(bounds));
         self.anchors.borrow_mut().followed = Some((anchor.to_string(), opener.clone()));
         let recent = self.recent_emoji.clone();
-        let for_reaction = matches!(target, PickerTarget::Reaction(_));
+        let for_reaction = matches!(target, PickerTarget::Reaction(..));
         let view = {
             let opener = opener.clone();
             cx.new(|cx| EmojiPicker::new(recent, opener, for_reaction, input_colors(), window, cx))
@@ -2718,20 +3306,34 @@ impl Chat {
         self.recent_emoji.retain(|used| used != &emoji);
         self.recent_emoji.insert(0, emoji.clone());
         self.recent_emoji.truncate(16);
-        match open.target {
-            PickerTarget::Composer => self
-                .composer
-                .update(cx, |input, cx| input.insert(&emoji, window, cx)),
+        let typing = match open.target {
+            PickerTarget::Composer => {
+                self.composer
+                    .update(cx, |input, cx| input.insert(&emoji, window, cx));
+                self.composer.clone()
+            }
+            PickerTarget::Reply => {
+                self.reply_input
+                    .update(cx, |input, cx| input.insert(&emoji, window, cx));
+                self.reply_input.clone()
+            }
             // Picking one you've reacted with takes it back, as its pill does.
-            PickerTarget::Reaction(message_id) => self.toggle_reaction(message_id, &emoji),
-        }
-        window.focus(&self.composer.focus_handle(cx), cx);
+            PickerTarget::Reaction(message_id, place) => {
+                self.toggle_reaction(message_id, &emoji);
+                self.box_in(place == Place::Thread).clone()
+            }
+        };
+        window.focus(&typing.focus_handle(cx), cx);
         cx.notify();
     }
 
     fn close_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.picker.take().is_some() {
-            window.focus(&self.composer.focus_handle(cx), cx);
+        if let Some(open) = self.picker.take() {
+            let in_thread = matches!(
+                open.target,
+                PickerTarget::Reply | PickerTarget::Reaction(_, Place::Thread)
+            ) && self.thread.is_some();
+            window.focus(&self.box_in(in_thread).focus_handle(cx), cx);
             cx.notify();
         }
     }
@@ -2758,25 +3360,19 @@ impl Chat {
         self.me.as_deref() == Some(message.author_id.as_str())
     }
 
-    /// Opens a message of yours in the open channel for changing, in place.
+    /// Opens a message of yours for changing, in place: in the open
+    /// channel, or a reply in the open thread. One with replies is changed
+    /// in the channel.
     fn start_editing(&mut self, message_id: i64, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((ix, body)) = self
-            .selected
-            .as_ref()
-            .and_then(|id| self.messages.get(id))
-            .and_then(|messages| {
-                messages
-                    .iter()
-                    .enumerate()
-                    .find(|(_, message)| message.id == message_id)
-            })
-            .filter(|(_, message)| self.sent_by_me(message))
-            .map(|(ix, message)| (ix, message.body.clone()))
+        let Some(body) = self
+            .find_loaded(message_id)
+            .filter(|message| self.sent_by_me(message))
+            .map(|message| message.body.clone())
         else {
             return;
         };
-        if let Some(other) = self.editing.and_then(|id| self.position_of(id)) {
-            self.list.remeasure_items(other..other + 1);
+        if let Some(other) = self.editing {
+            self.remeasure_message(other);
         }
         self.close_picker_quietly(cx);
         self.text_selection = None;
@@ -2784,9 +3380,64 @@ impl Chat {
         self.edit_input
             .update(cx, |input, cx| input.set_text(body, window, cx));
         window.focus(&self.edit_input.focus_handle(cx), cx);
-        self.list.remeasure_items(ix..ix + 1);
-        self.list.scroll_to_reveal_item(ix);
+        self.remeasure_message(message_id);
+        match self.reply_position(message_id) {
+            Some(ix) => self.thread_list.scroll_to_reveal_item(ix),
+            None => {
+                if let Some(ix) = self.position_of(message_id) {
+                    self.list.scroll_to_reveal_item(ix);
+                }
+            }
+        }
         cx.notify();
+    }
+
+    /// Where a message is in the open thread's list: 0 for the one it's
+    /// about, then its replies.
+    fn thread_position(&self, message_id: i64) -> Option<usize> {
+        let thread = self.thread.as_ref()?;
+        let ix = if thread.parent_id == message_id {
+            0
+        } else {
+            thread
+                .replies
+                .iter()
+                .position(|reply| reply.id == message_id)?
+                + 1
+        };
+        (ix < self.thread_list.item_count()).then_some(ix)
+    }
+
+    /// The same, for a reply only.
+    fn reply_position(&self, message_id: i64) -> Option<usize> {
+        self.thread_position(message_id).filter(|ix| *ix > 0)
+    }
+
+    /// Measures a message again wherever it's shown, as when its size
+    /// changes.
+    fn remeasure_message(&self, message_id: i64) {
+        if let Some(ix) = self.position_of(message_id) {
+            self.list.remeasure_items(ix..ix + 1);
+        }
+        if let Some(ix) = self.thread_position(message_id) {
+            self.thread_list.remeasure_items(ix..ix + 1);
+        }
+    }
+
+    /// Up in the reply box with nothing typed: your latest reply in the
+    /// thread.
+    fn edit_last_reply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let latest = self.thread.as_ref().and_then(|thread| {
+            thread
+                .replies
+                .iter()
+                .rev()
+                .find(|reply| self.sent_by_me(reply))
+                .map(|reply| reply.id)
+        });
+        if let Some(message_id) = latest {
+            self.start_editing(message_id, window, cx);
+        }
     }
 
     /// Up in an empty box: your latest message in the open channel.
@@ -2812,16 +3463,15 @@ impl Chat {
         let Some(message_id) = self.editing.take() else {
             return;
         };
-        if let Some(ix) = self.position_of(message_id) {
-            self.list.remeasure_items(ix..ix + 1);
-        }
-        window.focus(&self.composer.focus_handle(cx), cx);
+        self.remeasure_message(message_id);
+        let in_thread = self.reply_position(message_id).is_some();
+        window.focus(&self.box_in(in_thread).focus_handle(cx), cx);
         cx.notify();
     }
 
     fn remeasure_editing(&mut self, cx: &mut Context<Self>) {
-        if let Some(ix) = self.editing.and_then(|id| self.position_of(id)) {
-            self.list.remeasure_items(ix..ix + 1);
+        if let Some(message_id) = self.editing {
+            self.remeasure_message(message_id);
             cx.notify();
         }
     }
@@ -2832,15 +3482,10 @@ impl Chat {
         let (Some(message_id), Some(channel_id)) = (self.editing, self.selected.clone()) else {
             return;
         };
-        let Some((before, has_attachments)) = self
-            .messages
-            .get(&channel_id)
-            .and_then(|messages| messages.iter().find(|message| message.id == message_id))
-            .map(|message| {
-                let attached = !message.images.is_empty() || !message.files.is_empty();
-                (message.body.clone(), attached)
-            })
-        else {
+        let Some((before, has_attachments)) = self.find_loaded(message_id).map(|message| {
+            let attached = !message.images.is_empty() || !message.files.is_empty();
+            (message.body.clone(), attached)
+        }) else {
             return self.stop_editing(window, cx);
         };
         let body = self.edit_input.read(cx).text().trim().to_string();
@@ -2872,10 +3517,25 @@ impl Chat {
         let Some(channel_id) = self.selected.clone() else {
             return;
         };
+        let replies = self
+            .find_loaded(message_id)
+            .and_then(|message| message.replies.as_ref())
+            .map_or(0, |replies| replies.count);
+        let detail = match replies {
+            0 => "It’s deleted for everyone, with its images and files. This can’t be undone."
+                .to_string(),
+            1 => "It’s deleted for everyone, with its images and files and the reply to it. \
+                  This can’t be undone."
+                .to_string(),
+            count => format!(
+                "It’s deleted for everyone, with its images and files and all {count} replies \
+                 to it. This can’t be undone."
+            ),
+        };
         let answer = window.prompt(
             PromptLevel::Warning,
             "Delete this message?",
-            Some("It’s deleted for everyone, with its images and files. This can’t be undone."),
+            Some(&detail),
             &[PromptButton::ok("Delete"), PromptButton::cancel("Cancel")],
             cx,
         );
@@ -2905,14 +3565,15 @@ impl Chat {
             if self.editing == Some(message_id) {
                 self.stop_editing(window, cx);
             }
-            if self.hovered_message == Some(message_id) {
+            if self
+                .hovered_message
+                .is_some_and(|(hovered, _)| hovered == message_id)
+            {
                 self.hovered_message = None;
             }
-            if self
-                .picker
-                .as_ref()
-                .is_some_and(|open| open.target == PickerTarget::Reaction(message_id))
-            {
+            if self.picker.as_ref().is_some_and(
+                |open| matches!(open.target, PickerTarget::Reaction(id, _) if id == message_id),
+            ) {
                 self.close_picker_quietly(cx);
             }
             if self
@@ -2935,6 +3596,38 @@ impl Chat {
             }) {
                 self.text_selection = None;
             }
+        }
+        if self
+            .thread
+            .as_ref()
+            .is_some_and(|thread| thread.channel_id == channel_id && thread.parent_id == message_id)
+        {
+            self.close_thread_quietly(window, cx);
+            if showing {
+                window.focus(&self.composer.focus_handle(cx), cx);
+            }
+        } else if let Some(ix) = self.reply_position(message_id)
+            && let Some(thread) = &mut self.thread
+        {
+            thread.replies.remove(ix - 1);
+            self.thread_list.splice(ix..ix + 1, 0);
+            // The one after may now start a group.
+            if ix < self.thread_list.item_count() {
+                self.thread_list.remeasure_items(ix..ix + 1);
+            }
+        }
+        // A reply being written to it goes in the channel's box instead,
+        // rather than nowhere.
+        self.gone.insert(message_id);
+        self.reply_notes.remove(&message_id);
+        if let Some(draft) = self.reply_drafts.remove(&message_id) {
+            self.put_in_channel_box(
+                channel_id,
+                &draft,
+                "What you were replying to was deleted, so your reply is here.",
+                window,
+                cx,
+            );
         }
         self.search.results.retain(|found| found.id != message_id);
         self.search.chosen = self
@@ -2975,17 +3668,12 @@ impl Chat {
 
     /// Adds `emoji` unless it's already mine, then takes it back.
     fn toggle_reaction(&mut self, message_id: i64, emoji: &str) {
-        let mine = self
-            .selected
-            .as_ref()
-            .and_then(|id| self.messages.get(id))
-            .and_then(|messages| messages.iter().find(|m| m.id == message_id))
-            .is_some_and(|message| {
-                message
-                    .reactions
-                    .iter()
-                    .any(|reaction| reaction.emoji == emoji && self.is_mine(reaction))
-            });
+        let mine = self.find_loaded(message_id).is_some_and(|message| {
+            message
+                .reactions
+                .iter()
+                .any(|reaction| reaction.emoji == emoji && self.is_mine(reaction))
+        });
         self.react(message_id, emoji, !mine);
     }
 
@@ -3016,7 +3704,12 @@ impl Chat {
 
     /// The emoji under a message: one pill each, with how many reacted,
     /// marked when one is yours. Clicking adds yours or takes it back.
-    fn render_reactions(&self, message: &Message, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_reactions(
+        &self,
+        message: &Message,
+        place: Place,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         if message.reactions.is_empty() {
             return None;
         }
@@ -3050,7 +3743,7 @@ impl Chat {
                         .child(reaction.user_ids.len().to_string()),
                 )
         });
-        let anchor = format!("reaction-{id}-more");
+        let anchor = format!("reaction-{id}-{place:?}-more");
         let more = div()
             .id(ElementId::Name(anchor.clone().into()))
             .relative()
@@ -3067,7 +3760,7 @@ impl Chat {
             .child(icon("smile", 14.).text_color(rgb(INK_SOFT)))
             .child(remember_bounds(&self.anchors, anchor.clone(), self.frame))
             .on_click(cx.listener(move |chat, _, window, cx| {
-                chat.toggle_picker(PickerTarget::Reaction(id), &anchor, window, cx)
+                chat.toggle_picker(PickerTarget::Reaction(id, place), &anchor, window, cx)
             }));
         Some(
             div()
@@ -3083,17 +3776,23 @@ impl Chat {
 
     /// Buttons at the top right of the message pointed at: to react to it,
     /// and on yours to edit or delete it.
+    /// The buttons over the message the mouse is on: change it and delete
+    /// it if it's yours, reply in its thread if it's in the channel, and
+    /// react.
     fn render_reaction_bar(
         &self,
         message_id: i64,
         mine: bool,
+        place: Place,
+        threadable: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let anchor = format!("react-{message_id}");
+        let anchor = format!("react-{message_id}-{place:?}");
+        let target = PickerTarget::Reaction(message_id, place);
         let open = self
             .picker
             .as_ref()
-            .is_some_and(|open| open.target == PickerTarget::Reaction(message_id));
+            .is_some_and(|open| open.target == target);
         let button = |id: &'static str, icon_name: &'static str, tip: &'static str| {
             div()
                 .id(ElementId::NamedInteger(id.into(), message_id as u64))
@@ -3118,6 +3817,15 @@ impl Chat {
             .border_color(rgb(LINE))
             .bg(rgb(PAPER))
             .shadow_sm()
+            .when(threadable, |bar| {
+                bar.child(
+                    button("reply-in-thread", "thread", "Reply in thread").on_click(cx.listener(
+                        move |chat, _, window, cx| {
+                            chat.open_thread_panel(message_id, None, window, cx)
+                        },
+                    )),
+                )
+            })
             .when(mine, |bar| {
                 bar.child(
                     button("edit-message", "pencil", "Edit").on_click(cx.listener(
@@ -3145,15 +3853,21 @@ impl Chat {
                     .child(icon("smile", 16.).text_color(rgb(INK_SOFT)))
                     .child(remember_bounds(&self.anchors, anchor.clone(), self.frame))
                     .on_click(cx.listener(move |chat, _, window, cx| {
-                        chat.toggle_picker(PickerTarget::Reaction(message_id), &anchor, window, cx)
+                        chat.toggle_picker(target, &anchor, window, cx)
                     })),
             )
     }
 
-    fn hover_message(&mut self, message_id: i64, hovered: bool, cx: &mut Context<Self>) {
+    fn hover_message(
+        &mut self,
+        message_id: i64,
+        place: Place,
+        hovered: bool,
+        cx: &mut Context<Self>,
+    ) {
         let now = if hovered {
-            Some(message_id)
-        } else if self.hovered_message == Some(message_id) {
+            Some((message_id, place))
+        } else if self.hovered_message == Some((message_id, place)) {
             None
         } else {
             return;
@@ -3171,7 +3885,53 @@ impl Chat {
     /// double-click takes a word, a triple-click a message's text, and
     /// Shift-click extends what's selected.
     fn press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(spot) = self.painted.borrow().spot_at(event.position) else {
+        self.press_in(false, event, window, cx);
+    }
+
+    /// The same, on a message in the open thread.
+    fn press_thread(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.press_in(true, event, window, cx);
+    }
+
+    fn painted_in(&self, in_thread: bool) -> &Rc<RefCell<Painted>> {
+        if in_thread {
+            &self.thread_painted
+        } else {
+            &self.painted
+        }
+    }
+
+    fn list_in(&self, in_thread: bool) -> &ListState {
+        if in_thread {
+            &self.thread_list
+        } else {
+            &self.list
+        }
+    }
+
+    /// The box that keeps the focus while selecting in the channel's
+    /// messages or the thread's.
+    fn box_in(&self, in_thread: bool) -> &Entity<TextInput> {
+        if in_thread {
+            &self.reply_input
+        } else {
+            &self.composer
+        }
+    }
+
+    fn press_in(
+        &mut self,
+        in_thread: bool,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(spot) = self.painted_in(in_thread).borrow().spot_at(event.position) else {
             return;
         };
         let id = spot.message_id;
@@ -3182,7 +3942,9 @@ impl Chat {
         let whole = (Spot::new(id, At::Top), Spot::new(id, At::End));
         let (anchor, head) = match (event.click_count, spot.at) {
             (1, _) => match &self.text_selection {
-                Some(selection) if event.modifiers.shift => (selection.anchor, spot),
+                Some(selection) if event.modifiers.shift && selection.in_thread == in_thread => {
+                    (selection.anchor, spot)
+                }
                 _ => (spot, spot),
             },
             (2, At::Text(index)) => {
@@ -3203,17 +3965,18 @@ impl Chat {
             anchor,
             head,
             dragging: true,
+            in_thread,
         });
         self.drag_pointer = Some(event.position);
         // Opened on release, if the mouse doesn't drag off to select.
         self.pressed_link = (event.click_count == 1 && !event.modifiers.shift)
-            .then(|| self.painted.borrow().link_at(event.position))
+            .then(|| self.painted_in(in_thread).borrow().link_at(event.position))
             .flatten();
         // The box keeps focus so typing carries on there. With nothing
         // selected in it, Copy reaches this selection.
-        self.composer
-            .update(cx, |input, cx| input.deselect(window, cx));
-        window.focus(&self.composer.focus_handle(cx), cx);
+        let typing = self.box_in(in_thread).clone();
+        typing.update(cx, |input, cx| input.deselect(window, cx));
+        window.focus(&typing.focus_handle(cx), cx);
         // Don't let the window take it as a press elsewhere, which clears.
         cx.stop_propagation();
         cx.notify();
@@ -3225,13 +3988,19 @@ impl Chat {
             return;
         };
         self.drag_pointer = Some(position);
-        if let Some(spot) = self.painted.borrow().spot_at(position)
+        let in_thread = selection.in_thread;
+        let painted = if in_thread {
+            &self.thread_painted
+        } else {
+            &self.painted
+        };
+        if let Some(spot) = painted.borrow().spot_at(position)
             && spot != selection.head
         {
             selection.head = spot;
             cx.notify();
         }
-        let viewport = self.list.viewport_bounds();
+        let viewport = self.list_in(in_thread).viewport_bounds();
         if position.y < viewport.top() || position.y > viewport.bottom() {
             self.autoscroll(window, cx);
         }
@@ -3294,7 +4063,12 @@ impl Chat {
         let Some(pointer) = self.drag_pointer else {
             return false;
         };
-        let viewport = self.list.viewport_bounds();
+        let in_thread = self
+            .text_selection
+            .as_ref()
+            .is_some_and(|selection| selection.in_thread);
+        let list = self.list_in(in_thread).clone();
+        let viewport = list.viewport_bounds();
         let beyond = if pointer.y < viewport.top() {
             pointer.y - viewport.top()
         } else if pointer.y > viewport.bottom() {
@@ -3302,20 +4076,20 @@ impl Chat {
         } else {
             return false;
         };
-        let before = self.list.logical_scroll_top();
-        self.list
-            .scroll_by(px((f32::from(beyond) / 3.).clamp(-40., 40.)));
-        let after = self.list.logical_scroll_top();
+        let before = list.logical_scroll_top();
+        list.scroll_by(px((f32::from(beyond) / 3.).clamp(-40., 40.)));
+        let after = list.logical_scroll_top();
         // Selecting upward past what's loaded: fetch the page before, as
         // scrolling there would.
-        if beyond < px(0.) && after.item_ix < LOAD_OLDER_WITHIN {
+        if !in_thread && beyond < px(0.) && after.item_ix < LOAD_OLDER_WITHIN {
             self.load_older(cx);
         }
         if (before.item_ix, before.offset_in_item) != (after.item_ix, after.offset_in_item) {
             // Messages drawn last frame have moved; the next frame moves
             // the end of the selection onto what's now at the pointer.
+            let spot = self.painted_in(in_thread).borrow().spot_at(pointer);
             if let Some(selection) = &mut self.text_selection
-                && let Some(spot) = self.painted.borrow().spot_at(pointer)
+                && let Some(spot) = spot
             {
                 selection.head = spot;
             }
@@ -3330,14 +4104,15 @@ impl Chat {
         matches!(self.pane, Pane::Messages) && self.picker.is_none()
     }
 
-    /// Select All with nothing typed: every message loaded in the channel.
-    fn select_all_messages(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+    /// Select All with nothing typed: every message loaded in the channel,
+    /// or in the thread from the box replies are written in.
+    fn select_all_messages(&mut self, _: &SelectAll, window: &mut Window, cx: &mut Context<Self>) {
         if !self.messages_in_front() {
             return cx.propagate();
         }
-        let Some(messages) = self.selected.as_ref().and_then(|id| self.messages.get(id)) else {
-            return cx.propagate();
-        };
+        let in_thread =
+            self.thread.is_some() && self.reply_input.focus_handle(cx).is_focused(window);
+        let messages = self.shown_messages(in_thread);
         let (Some(first), Some(last)) = (messages.first(), messages.last()) else {
             return cx.propagate();
         };
@@ -3345,14 +4120,37 @@ impl Chat {
             anchor: Spot::new(first.id, At::Top),
             head: Spot::new(last.id, At::End),
             dragging: false,
+            in_thread,
         });
         cx.notify();
     }
 
+    /// The messages shown in the channel, or in the open thread, in order.
+    fn shown_messages(&self, in_thread: bool) -> Vec<&Message> {
+        if in_thread {
+            self.thread
+                .iter()
+                .flat_map(|thread| thread.parent.iter().chain(&thread.replies))
+                .collect()
+        } else {
+            self.selected
+                .as_ref()
+                .and_then(|id| self.messages.get(id))
+                .map(|messages| messages.iter().collect())
+                .unwrap_or_default()
+        }
+    }
+
+    /// A message loaded in the open channel or its open thread.
+    fn find_loaded(&self, message_id: i64) -> Option<&Message> {
+        self.shown_messages(false)
+            .into_iter()
+            .chain(self.shown_messages(true))
+            .find(|message| message.id == message_id)
+    }
+
     fn body_of(&self, message_id: i64) -> Option<&str> {
-        let messages = self.messages.get(self.selected.as_ref()?)?;
-        let message = messages.iter().find(|message| message.id == message_id)?;
-        Some(&message.body)
+        Some(&self.find_loaded(message_id)?.body)
     }
 
     fn copy_text(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
@@ -3368,8 +4166,12 @@ impl Chat {
     /// The selection as plain text; see [`copied_text`].
     fn selected_text(&self) -> Option<String> {
         let selection = self.text_selection.as_ref()?;
-        let messages = self.messages.get(self.selected.as_ref()?)?;
-        copied_text(selection, messages, |message| self.author_of(message))
+        let messages: Vec<Message> = self
+            .shown_messages(selection.in_thread)
+            .into_iter()
+            .cloned()
+            .collect();
+        copied_text(selection, &messages, |message| self.author_of(message))
     }
 
     /// Their name today, falling back to the one the message was sent under.
@@ -3381,10 +4183,11 @@ impl Chat {
     }
 
     fn open_preview(&mut self, image_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(messages) = self.selected.as_ref().and_then(|id| self.messages.get(id)) else {
-            return;
-        };
-        let Some((message, images, index)) = messages.iter().find_map(|message| {
+        let messages = self
+            .shown_messages(false)
+            .into_iter()
+            .chain(self.shown_messages(true));
+        let Some((message, images, index)) = messages.into_iter().find_map(|message| {
             let images = shown_images(message);
             let index = images.iter().position(|image| image.id == image_id)?;
             Some((message, images, index))
@@ -4594,7 +5397,17 @@ impl Chat {
 
     fn render_main(&self, cx: &mut Context<Self>) -> AnyElement {
         match self.pane {
-            Pane::Messages => self.render_channel(cx),
+            // With its open thread beside it.
+            Pane::Messages => match self.render_thread(cx) {
+                Some(thread) => div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .child(self.render_channel(cx))
+                    .child(thread)
+                    .into_any_element(),
+                None => self.render_channel(cx),
+            },
             Pane::NewChannel => self.render_new_channel(cx),
             Pane::NewDirect => self.render_new_direct(cx),
             Pane::AddPeople => self.render_add_people(cx),
@@ -4751,6 +5564,10 @@ impl Chat {
             }
             Some(channel) => format!("#{}", channel.name),
             None => String::new(),
+        };
+        let place = match found.parent_id {
+            Some(_) => format!("Reply in {place}"),
+            None => place,
         };
         let sent = local(found.sent_at_ms);
         let lit = HighlightStyle {
@@ -5141,7 +5958,11 @@ impl Chat {
                     .px(px(16.))
                     .pt(px(4.))
                     .pb(px(12.))
-                    .children(self.render_suggestions(cx))
+                    .children(
+                        (self.suggesting_for == Writing::Message)
+                            .then(|| self.render_suggestions(cx))
+                            .flatten(),
+                    )
                     .child(composer)
                     .when(waiting, |area| {
                         area.child(
@@ -5161,6 +5982,284 @@ impl Chat {
                     })),
             )
             .children(people)
+            .into_any_element()
+    }
+
+    /// Under a message with replies: who replied, how many, and when the
+    /// last was. A dot says there are new ones in a thread you're in.
+    /// Opens the thread.
+    fn render_replies_link(
+        &self,
+        message: &Message,
+        replies: &Replies,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let me = self.me.as_deref().unwrap_or_default();
+        let parent_id = message.id;
+        let open = self
+            .thread
+            .as_ref()
+            .is_some_and(|thread| thread.parent_id == parent_id);
+        let yours = message.author_id == me || replies.user_ids.iter().any(|id| id == me);
+        let new = yours
+            && replies.user_ids.first().is_some_and(|last| last != me)
+            && self
+                .fresh_after
+                .is_some_and(|after| replies.newest_id > after);
+        let last = local(replies.newest_at_ms);
+        let day = day_label(&last);
+        let day = match day.as_str() {
+            "Today" | "Yesterday" => day.to_lowercase(),
+            _ => day,
+        };
+        div()
+            .id(ElementId::NamedInteger("replies".into(), parent_id as u64))
+            .mt(px(4.))
+            .ml(px(-4.))
+            .px(px(4.))
+            .py(px(3.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .rounded(px(6.))
+            .border_1()
+            .cursor_pointer()
+            .map(|link| {
+                if open {
+                    link.bg(rgb(BLUE_WASH)).border_color(rgb(BLUE_WASH))
+                } else {
+                    link.border_color(rgba(0x00000000))
+                        .hover(|style| style.bg(rgb(PAPER)).border_color(rgb(LINE)))
+                }
+            })
+            .on_click(cx.listener(move |chat, _, window, cx| {
+                chat.open_thread_panel(parent_id, None, window, cx)
+            }))
+            .child(
+                div().flex().gap(px(3.)).children(
+                    replies
+                        .user_ids
+                        .iter()
+                        .take(3)
+                        .map(|id| self.avatar(id, 20.)),
+                ),
+            )
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(BLUE))
+                    .child(if replies.count == 1 {
+                        "1 reply".to_string()
+                    } else {
+                        format!("{} replies", replies.count)
+                    }),
+            )
+            .when(new, |link| {
+                link.child(div().size(px(7.)).flex_none().rounded_full().bg(rgb(BLUE)))
+            })
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.))
+                    .text_color(rgb(INK_SOFT))
+                    .child(format!("Last reply {day} at {}", last.format("%-I:%M %p"))),
+            )
+    }
+
+    /// The open thread, beside the channel: the message it's about, its
+    /// replies, and the box to reply in.
+    fn render_thread(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let thread = self.thread.as_ref()?;
+        let channel = self.channel(&thread.channel_id)?;
+        let place = match channel.kind {
+            ChannelKind::Direct => self.title(channel),
+            _ => format!("#{}", channel.name),
+        };
+        let header = div()
+            .h(px(40.))
+            .flex_none()
+            .pl(px(16.))
+            .pr(px(8.))
+            .flex()
+            .items_center()
+            .gap_2()
+            .border_b_1()
+            .border_color(rgb(LINE))
+            .child(heading_text(15.).child("Thread"))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(13.))
+                    .text_color(rgb(INK_SOFT))
+                    .child(place),
+            )
+            .child(
+                div()
+                    .id("close-thread")
+                    .size(px(28.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(BLUE_TINT)))
+                    .tooltip(|_, cx| Tip::view("Close (Esc)".into(), cx))
+                    .on_click(cx.listener(|chat, _, window, cx| chat.close_thread(window, cx)))
+                    .child(icon("close", 14.).text_color(rgb(INK_SOFT))),
+            );
+        let messages = if thread.parent.is_none() {
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(rgb(INK_SOFT))
+                .child("Loading…")
+                .into_any_element()
+        } else {
+            list(
+                self.thread_list.clone(),
+                cx.processor(|chat, ix, _, cx| chat.render_thread_item(ix, cx)),
+            )
+            .flex_1()
+            .py(px(8.))
+            .into_any_element()
+        };
+        let composer = div()
+            .px(px(6.))
+            .py(px(5.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(FIELD))
+            .flex()
+            .items_end()
+            .gap(px(4.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .py(px(4.))
+                    .pl(px(6.))
+                    .child(self.reply_input.clone()),
+            )
+            .child(
+                composer_button("reply-emoji", "smile")
+                    .relative()
+                    .child(remember_bounds(
+                        &self.anchors,
+                        "reply-emoji".into(),
+                        self.frame,
+                    ))
+                    .on_click(cx.listener(|chat, _, window, cx| {
+                        chat.toggle_picker(PickerTarget::Reply, "reply-emoji", window, cx)
+                    })),
+            );
+        Some(
+            div()
+                // Its messages' ids differ from the same message's in the
+                // channel, as the one it's about is shown in both.
+                .id("thread-panel")
+                .w(relative(0.42))
+                .min_w(px(300.))
+                .max_w(px(460.))
+                .flex_none()
+                .flex()
+                .flex_col()
+                .border_l_1()
+                .border_color(rgb(LINE))
+                .bg(rgb(PAPER))
+                .child(header)
+                .child(messages)
+                .child(
+                    div()
+                        .flex_none()
+                        .relative()
+                        .px(px(16.))
+                        .pt(px(4.))
+                        .pb(px(12.))
+                        .children(
+                            (self.suggesting_for == Writing::Reply)
+                                .then(|| self.render_suggestions(cx))
+                                .flatten(),
+                        )
+                        .child(composer)
+                        .children(self.reply_problem.clone().map(|problem| {
+                            div()
+                                .pt(px(4.))
+                                .text_size(px(12.))
+                                .text_color(rgb(CORAL))
+                                .child(problem)
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// The open thread's message at `ix`: the one it's about, with how
+    /// many replies it has under it, then each reply.
+    fn render_thread_item(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let Some(thread) = &self.thread else {
+            return div().into_any_element();
+        };
+        let (message, previous) = match ix {
+            0 => (thread.parent.clone(), None),
+            ix => (
+                thread.replies.get(ix - 1).cloned(),
+                ix.checked_sub(2)
+                    .and_then(|ix| thread.replies.get(ix))
+                    .cloned(),
+            ),
+        };
+        let Some(message) = message else {
+            return div().into_any_element();
+        };
+        let count = thread.replies.len();
+        let loaded = thread.loaded;
+        let (row, _) = self.message_row(&message, previous.as_ref(), Place::Thread, cx);
+        let painted = self.thread_painted.clone();
+        let id = message.id;
+        let outline = canvas(
+            move |bounds, _, _| painted.borrow_mut().add_row(id, bounds),
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
+        div()
+            .w_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::press_thread))
+            .child(row)
+            .child(outline)
+            .when(ix == 0, |column| {
+                column.child(
+                    div()
+                        .px(px(16.))
+                        .pt(px(10.))
+                        .pb(px(4.))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(12.))
+                                .text_color(rgb(INK_SOFT))
+                                .child(match (loaded, count) {
+                                    (false, _) => "Loading replies…".to_string(),
+                                    (true, 0) => "No replies yet".to_string(),
+                                    (true, 1) => "1 reply".to_string(),
+                                    (true, count) => format!("{count} replies"),
+                                }),
+                        )
+                        .child(div().flex_1().h(px(1.)).bg(rgb(LINE))),
+                )
+            })
             .into_any_element()
     }
 
@@ -5700,12 +6799,7 @@ impl Chat {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(message) = self
-            .selected
-            .as_ref()
-            .and_then(|id| self.messages.get(id))
-            .and_then(|messages| messages.iter().find(|message| message.id == message_id))
-        else {
+        let Some(message) = self.find_loaded(message_id) else {
             return;
         };
         let (author_id, author, sent_at_ms) = (
@@ -6352,7 +7446,68 @@ impl Chat {
             return div().into_any_element();
         };
         let previous = ix.checked_sub(1).and_then(|ix| messages.get(ix)).cloned();
-        let previous = previous.as_ref();
+        let sent = local(message.sent_at_ms);
+        let (new_day, _) = starts(previous.as_ref(), &message);
+        // Above the very first message once there's nothing older to load.
+        let start_note = (ix == 0)
+            .then_some(self.selected.as_ref())
+            .flatten()
+            .filter(|id| self.history.get(*id).is_some_and(|history| !history.more))
+            .and_then(|id| self.channel(id))
+            .map(|channel| match channel.kind {
+                ChannelKind::Direct => format!(
+                    "This is the start of your conversation with {}.",
+                    self.title(channel)
+                ),
+                _ => format!("This is the very start of #{}.", channel.name),
+            });
+        let (row, top_selected) = self.message_row(&message, previous.as_ref(), Place::Channel, cx);
+
+        // Notes where the whole row went, day and all, for selecting.
+        let painted = self.painted.clone();
+        let id = message.id;
+        let outline = canvas(
+            move |bounds, _, _| painted.borrow_mut().add_row(id, bounds),
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
+
+        div()
+            .w_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::press))
+            .when_some(start_note, |column, note| {
+                column.child(
+                    div()
+                        .px(px(16.))
+                        .pt(px(16.))
+                        .pb(px(4.))
+                        .text_size(px(13.))
+                        .text_color(rgb(INK_SOFT))
+                        .child(note),
+                )
+            })
+            .when(new_day, |column| {
+                column.child(day_divider(&sent, top_selected))
+            })
+            .child(row)
+            .child(outline)
+            .into_any_element()
+    }
+
+    /// One message's row, in the channel or the open thread: who sent it
+    /// and when, unless it follows on from `previous`, and all it has. Says
+    /// too whether its name line is selected, for the day above it.
+    fn message_row(
+        &mut self,
+        message: &Message,
+        previous: Option<&Message>,
+        place: Place,
+        cx: &mut Context<Self>,
+    ) -> (Stateful<Div>, bool) {
         for image in message
             .images
             .iter()
@@ -6372,25 +7527,14 @@ impl Chat {
             self.load_image(image, cx);
         }
         let sent = local(message.sent_at_ms);
-        let (new_day, grouped) = starts(previous, &message);
-        // Above the very first message once there's nothing older to load.
-        let start_note = (ix == 0)
-            .then_some(self.selected.as_ref())
-            .flatten()
-            .filter(|id| self.history.get(*id).is_some_and(|history| !history.more))
-            .and_then(|id| self.channel(id))
-            .map(|channel| match channel.kind {
-                ChannelKind::Direct => format!(
-                    "This is the start of your conversation with {}.",
-                    self.title(channel)
-                ),
-                _ => format!("This is the very start of #{}.", channel.name),
-            });
-        let author = self.author_of(&message);
+        let (_, grouped) = starts(previous, message);
+        let author = self.author_of(message);
+        let in_thread = place == Place::Thread;
         let covered = self
             .text_selection
             .as_ref()
-            .and_then(|selection| selection.covers(&message));
+            .filter(|selection| selection.in_thread == in_thread)
+            .and_then(|selection| selection.covers(message));
         let top_selected = covered.as_ref().is_some_and(|covered| covered.top);
         let images_selected = covered.as_ref().is_some_and(|covered| covered.images);
         let text_selected = covered.and_then(|covered| covered.text);
@@ -6437,17 +7581,18 @@ impl Chat {
         };
 
         let id = message.id;
-        let editing = self.editing == Some(id);
-        let mine = self.sent_by_me(&message);
+        // A message with replies is changed in the channel, and a reply in
+        // the thread.
+        let here = in_thread == message.parent_id.is_some();
+        let editing = self.editing == Some(id) && here;
+        let mine = self.sent_by_me(message) && here;
         // A few emoji on their own are shown big.
         let big = emoji::only_emoji(&message.body).is_some_and(|count| count <= 8);
         let row = div()
             .id(ElementId::NamedInteger("message".into(), id as u64))
-            .on_hover(
-                cx.listener(move |chat, hovered: &bool, _, cx| {
-                    chat.hover_message(id, *hovered, cx)
-                }),
-            )
+            .on_hover(cx.listener(move |chat, hovered: &bool, _, cx| {
+                chat.hover_message(id, place, *hovered, cx)
+            }))
             .relative()
             .w_full()
             .px(px(16.))
@@ -6558,7 +7703,7 @@ impl Chat {
                                         soft: rgb(INK_SOFT).into(),
                                     },
                                     id,
-                                    self.painted.clone(),
+                                    self.painted_in(in_thread).clone(),
                                     move |start, _, cx| {
                                         chat.update(cx, |chat, cx| chat.hover_link(id, start, cx))
                                             .ok();
@@ -6582,10 +7727,10 @@ impl Chat {
                         },
                     )
                     .when(!message.images.is_empty(), |column| {
-                        column.child(self.render_images(&message, images_selected, cx))
+                        column.child(self.render_images(message, images_selected, cx))
                     })
                     .when(!message.files.is_empty(), |column| {
-                        column.child(self.render_files(&message, images_selected, cx))
+                        column.child(self.render_files(message, images_selected, cx))
                     })
                     .children(
                         message
@@ -6593,52 +7738,28 @@ impl Chat {
                             .iter()
                             .map(|preview| self.render_link_preview(preview, cx)),
                     )
-                    .children(self.render_reactions(&message, cx)),
+                    .children(self.render_reactions(message, place, cx))
+                    .when_some(
+                        message.replies.clone().filter(|_| !in_thread),
+                        |column, replies| {
+                            column.child(self.render_replies_link(message, &replies, cx))
+                        },
+                    ),
             )
             // Only on the message pointed at: one bar, not one per message.
             .when(
                 !editing
-                    && (self.hovered_message == Some(id)
+                    && (self.hovered_message == Some((id, place))
                         || self
                             .picker
                             .as_ref()
-                            .is_some_and(|open| open.target == PickerTarget::Reaction(id))),
-                |row| row.child(self.render_reaction_bar(id, mine, cx)),
+                            .is_some_and(|open| open.target == PickerTarget::Reaction(id, place))),
+                |row| {
+                    let threadable = !in_thread && message.parent_id.is_none();
+                    row.child(self.render_reaction_bar(id, mine, place, threadable, cx))
+                },
             );
-
-        // Notes where the whole row went, day and all, for selecting.
-        let painted = self.painted.clone();
-        let id = message.id;
-        let outline = canvas(
-            move |bounds, _, _| painted.borrow_mut().add_row(id, bounds),
-            |_, _, _, _| {},
-        )
-        .absolute()
-        .size_full();
-
-        div()
-            .w_full()
-            .relative()
-            .flex()
-            .flex_col()
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::press))
-            .when_some(start_note, |column, note| {
-                column.child(
-                    div()
-                        .px(px(16.))
-                        .pt(px(16.))
-                        .pb(px(4.))
-                        .text_size(px(13.))
-                        .text_color(rgb(INK_SOFT))
-                        .child(note),
-                )
-            })
-            .when(new_day, |column| {
-                column.child(day_divider(&sent, top_selected))
-            })
-            .child(row)
-            .child(outline)
-            .into_any_element()
+        (row, top_selected)
     }
 
     /// The box a message of yours is changed in, in place of its text.
@@ -7441,6 +8562,7 @@ impl Render for Chat {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Messages note where they're drawn as this frame is painted.
         self.painted.borrow_mut().clear();
+        self.thread_painted.borrow_mut().clear();
         self.frame += 1;
         self.let_go_of_images(window);
         {
@@ -7586,8 +8708,10 @@ impl Render for Chat {
             // below a message's, whichever way it fits.
             .children(self.picker.as_ref().map(|open| {
                 let (anchor, corner, gap) = match open.target {
-                    PickerTarget::Composer => (Anchor::BottomRight, Anchor::TopRight, px(-6.)),
-                    PickerTarget::Reaction(_) => (Anchor::TopRight, Anchor::BottomRight, px(6.)),
+                    PickerTarget::Composer | PickerTarget::Reply => {
+                        (Anchor::BottomRight, Anchor::TopRight, px(-6.))
+                    }
+                    PickerTarget::Reaction(..) => (Anchor::TopRight, Anchor::BottomRight, px(6.)),
                 };
                 deferred(
                     anchored()
@@ -8068,6 +9192,9 @@ mod tests {
             client_id: None,
             mentions: vec![],
             edited_at_ms: None,
+            parent_id: None,
+            replies: None,
+            thread_people: vec![],
         }
     }
 
@@ -8084,6 +9211,7 @@ mod tests {
             anchor,
             head,
             dragging: false,
+            in_thread: false,
         };
         copied_text(&selection, messages, |message| message.author.clone())
     }
@@ -8208,6 +9336,7 @@ mod tests {
             anchor: Spot::new(1, At::Text(0)),
             head,
             dragging: true,
+            in_thread: false,
         };
         // Still on the text: the picture below it isn't selected yet.
         let covered = selection(Spot::new(1, At::Text(10))).covers(&messages[0]);
