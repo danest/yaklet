@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use gpui::RenderImage;
+use gpui::{RenderImage, SharedString};
 use yaklet_protocol::{FileInfo, MAX_FILE_BYTES, file_name};
 
 use crate::api::{self, Api};
@@ -46,6 +46,7 @@ pub fn is_image(path: &Path) -> bool {
 }
 
 /// A file found fit to send as it is.
+#[derive(Clone)]
 pub struct Checked {
     pub path: PathBuf,
     pub name: String,
@@ -201,10 +202,11 @@ fn is_text(name: &str) -> bool {
 
 /// What the app shows of a downloaded file when it's opened.
 pub enum Viewable {
-    /// A PDF, drawn a page at a time as it's read.
-    Pdf(Vec<pdf::Page>),
+    /// A PDF, drawn a page at a time as it's read: the size of each page
+    /// shown, up to [`pdf::MAX_PAGES`], and how many it has in all.
+    Pdf(Vec<pdf::Page>, usize),
     /// Text, and whether there's more than is shown.
-    Text(String, bool),
+    Text(SharedString, bool),
     /// Quick Look's picture of it, such as a document's first page.
     Picture(Arc<RenderImage>),
     /// Nothing to show: it has to be opened in another app.
@@ -214,9 +216,9 @@ pub enum Viewable {
 /// Works out what to show of the downloaded file at `path`.
 pub fn viewable(path: &Path, name: &str) -> Viewable {
     if extension(name) == "pdf"
-        && let Some(pages) = pdf::pages(path)
+        && let Some((pages, total)) = pdf::Document::open(path).and_then(|pdf| pdf.pages())
     {
-        return Viewable::Pdf(pages);
+        return Viewable::Pdf(pages, total);
     }
     if is_text(name)
         && let Some(text) = text_of(path)
@@ -255,7 +257,7 @@ fn text_of(path: &Path) -> Option<Viewable> {
         }
         Err(_) => return None,
     };
-    Some(Viewable::Text(text.to_string(), more))
+    Some(Viewable::Text(text.to_string().into(), more))
 }
 
 /// The words of a rich text file, by way of macOS's `textutil`.
@@ -280,7 +282,7 @@ fn rich_text_of(path: &Path) -> Option<Viewable> {
             }
             text.truncate(end);
         }
-        Some(Viewable::Text(text, more))
+        Some(Viewable::Text(text.into(), more))
     }
     #[cfg(not(target_os = "macos"))]
     {

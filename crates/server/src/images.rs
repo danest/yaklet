@@ -44,6 +44,8 @@ impl Kind {
     }
 }
 
+/// The routes under `/images` (`kind` [`Kind::Image`]) and `/files`
+/// ([`Kind::File`]). A file's picture is uploaded as an image.
 pub async fn handle(
     req: Request,
     env: &Env,
@@ -95,7 +97,8 @@ async fn upload(
 ) -> Result<Response> {
     let sent_type = req.headers().get("Content-Type")?.unwrap_or_default();
     let content_type = file_type(&sent_type);
-    if kind == Kind::Image && !IMAGE_TYPES.contains(&content_type.as_str()) {
+    // Anything but a file has to be an image a browser can show.
+    if kind != Kind::File && !IMAGE_TYPES.contains(&content_type.as_str()) {
         return refuse(415, "Only PNG, JPEG, GIF and WebP images can be shared.");
     }
     // R2 needs the length up front to store a stream.

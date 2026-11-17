@@ -71,11 +71,9 @@ const PREVIEW_IMAGE_PIXELS: u32 = 4096;
 const STARTING_EMOJI: [&str; 8] = ["👍", "❤️", "😂", "🎉", "👀", "🙏", "🔥", "✅"];
 /// Text and controls on the dark preview.
 const ON_DARK_SOFT: u32 = 0xaab6c8;
-/// How wide a PDF's pages are drawn, in pixels: twice the most they're
-/// shown, for Retina screens.
-const PAGE_PIXELS: u32 = 1520;
-/// The most a PDF page is shown across, in points.
-const MAX_PAGE_WIDTH: f32 = 760.;
+/// The most a PDF page is shown across, in points: half as many as it's
+/// drawn in pixels, for Retina screens.
+const MAX_PAGE_WIDTH: f32 = pdf::PIXELS_ACROSS as f32 / 2.;
 /// How many drawn pages are kept while a PDF is read, letting go of those
 /// seen longest ago.
 const MAX_DRAWN_PAGES: usize = 8;
@@ -227,6 +225,9 @@ struct Preview {
 
 /// A file opened in the app, over the channel.
 struct FileView {
+    /// Tells this opening apart from any other, even of the same file, so
+    /// what was fetched for one never lands in another.
+    token: u64,
     message_id: i64,
     file: FileInfo,
     author_id: String,
@@ -239,6 +240,8 @@ struct FileView {
     pages: HashMap<usize, (Arc<RenderImage>, u64)>,
     /// Pages being drawn, or that couldn't be.
     drawing: HashSet<usize>,
+    /// A PDF's pages being drawn, one at a time.
+    drawer: Option<PdfDrawer>,
     /// A PDF's pages, as a list that only draws those in view.
     list: ListState,
     /// Confirms Save for a moment.
@@ -249,6 +252,78 @@ enum Showing {
     Downloading,
     Ready(Viewable),
     Failed(String),
+}
+
+/// How many pages asked for are kept waiting to be drawn: those scrolled
+/// past before their turn are let go, as the latest asked for are the ones
+/// on screen.
+const PAGES_WAITING: usize = 6;
+
+/// What came of drawing a PDF page.
+enum Drawn {
+    Page(Arc<RenderImage>),
+    /// Scrolled past before its turn, so not drawn.
+    Skipped,
+    Failed,
+}
+
+/// A thread of its own for drawing a PDF's pages, with the document kept
+/// open: the latest page asked for first. It stops when this is dropped.
+struct PdfDrawer {
+    waiting: Arc<std::sync::Mutex<Vec<usize>>>,
+    wake: std::sync::mpsc::Sender<()>,
+}
+
+impl PdfDrawer {
+    /// Starts drawing the PDF at `path`, sending what comes of each page.
+    fn start(path: PathBuf) -> (Self, async_channel::Receiver<(usize, Drawn)>) {
+        let waiting = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+        let (wake, woken) = std::sync::mpsc::channel::<()>();
+        let (send, drawn) = async_channel::unbounded();
+        let queue = waiting.clone();
+        // If the thread can't start, pages stay blank but the rest works.
+        let _ = std::thread::Builder::new()
+            .name("yaklet-pdf".into())
+            .spawn(move || {
+                let Some(document) = pdf::Document::open(&path) else {
+                    return;
+                };
+                while woken.recv().is_ok() {
+                    loop {
+                        let (next, skipped) = {
+                            let mut queue = queue
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let over = queue.len().saturating_sub(PAGES_WAITING);
+                            let skipped: Vec<usize> = queue.drain(..over).collect();
+                            (queue.pop(), skipped)
+                        };
+                        for index in skipped {
+                            if send.send_blocking((index, Drawn::Skipped)).is_err() {
+                                return;
+                            }
+                        }
+                        let Some(index) = next else {
+                            break;
+                        };
+                        let page = document.draw(index).map_or(Drawn::Failed, Drawn::Page);
+                        if send.send_blocking((index, page)).is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+        (PdfDrawer { waiting, wake }, drawn)
+    }
+
+    /// Asks for page `index` to be drawn.
+    fn ask(&self, index: usize) {
+        self.waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(index);
+        let _ = self.wake.send(());
+    }
 }
 
 /// Text selected in the open channel, to copy. It can run across messages.
@@ -429,6 +504,8 @@ pub struct Chat {
     fetching_files: HashMap<String, &'static str>,
     /// The file open in the app, if one is.
     file_view: Option<FileView>,
+    /// Counts files opened, to tell each opening apart.
+    file_views: u64,
     /// The message of yours being changed in the open channel, in place.
     editing: Option<i64>,
     /// The box it's changed in.
@@ -614,6 +691,7 @@ impl Chat {
             anchors: Rc::default(),
             fetching_files: HashMap::new(),
             file_view: None,
+            file_views: 0,
             editing: None,
             edit_input,
             pane: Pane::Messages,
@@ -1461,6 +1539,38 @@ impl Chat {
                     return;
                 }
             };
+            // A file's picture, such as its first page, is made once it's
+            // in the box with its name and size, as Quick Look can take a
+            // few seconds.
+            let preview = match &prepared {
+                Prepared::File(file) => {
+                    let file = file.clone();
+                    let preview = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let upload = files::preview_of(&file)?;
+                            let small = images::decode(
+                                &upload.bytes,
+                                upload.content_type,
+                                TRAY_IMAGE_PIXELS,
+                            )
+                            .ok();
+                            Some((upload, small))
+                        })
+                        .await;
+                    if let Some((_, small)) = &preview {
+                        this.update(cx, |chat, cx| {
+                            if let Some(attachment) = chat.attachment_mut(key) {
+                                attachment.thumbnail = small.clone();
+                                cx.notify();
+                            }
+                        })
+                        .ok();
+                    }
+                    preview.map(|(upload, _)| upload)
+                }
+                Prepared::Image { .. } => None,
+            };
             let generation = images::cache_generation();
             let result = cx
                 .background_executor()
@@ -1477,21 +1587,26 @@ impl Chat {
                             images::keep(&image.id, &upload.bytes, generation);
                             Ok(Uploaded::Image(image))
                         }
-                        Prepared::File { file, preview } => {
+                        Prepared::File(file) => {
                             // Its picture goes first, as an image, so the
-                            // file can name it. Without one, it still goes.
-                            let preview_id = preview.and_then(|(upload, _)| {
+                            // file can name it, and stops if the file is
+                            // taken out of the box. Without one, it still
+                            // goes.
+                            let preview_id = preview.and_then(|upload| {
                                 let image = api
                                     .upload_image(
                                         &workspace,
                                         &channel_id,
                                         &upload,
-                                        api::Progress::default(),
+                                        progress.alongside(),
                                     )
                                     .ok()?;
                                 images::keep(&image.id, &upload.bytes, generation);
                                 Some(image.id)
                             });
+                            if progress.is_cancelled() {
+                                return Err("cancelled".to_string());
+                            }
                             let upload = api::FileUpload {
                                 path: &file.path,
                                 name: &file.name,
@@ -1532,11 +1647,10 @@ impl Chat {
                 attachment.size = upload.bytes.len() as u64;
                 attachment.thumbnail = thumbnail.clone();
             }
-            Prepared::File { file, preview } => {
+            Prepared::File(file) => {
                 attachment.file = true;
                 attachment.name = file.name.clone();
                 attachment.size = file.size;
-                attachment.thumbnail = preview.as_ref().and_then(|(_, small)| small.clone());
             }
         }
         attachment.sorted = true;
@@ -4098,7 +4212,10 @@ impl Chat {
             message.sent_at_ms,
         );
         self.close_file_view(window, cx);
+        self.file_views += 1;
+        let token = self.file_views;
         self.file_view = Some(FileView {
+            token,
             message_id,
             file: file.clone(),
             author_id,
@@ -4108,13 +4225,13 @@ impl Chat {
             showing: Showing::Downloading,
             pages: HashMap::new(),
             drawing: HashSet::new(),
+            drawer: None,
             list: ListState::new(0, ListAlignment::Top, px(1200.)),
             note: None,
         });
         window.focus(&self.preview_focus, cx);
         let (api, workspace, file) = (self.api.clone(), self.workspace_id.clone(), file.clone());
-        cx.spawn(async move |this, cx| {
-            let id = file.id.clone();
+        cx.spawn_in(window, async move |this, cx| {
             let fetched = cx
                 .background_executor()
                 .spawn(async move {
@@ -4123,21 +4240,8 @@ impl Chat {
                     Ok::<_, String>((path, viewable))
                 })
                 .await;
-            this.update(cx, |chat, cx| {
-                let Some(view) = chat.file_view.as_mut().filter(|view| view.file.id == id) else {
-                    return;
-                };
-                match fetched {
-                    Ok((path, viewable)) => {
-                        if let Viewable::Pdf(pages) = &viewable {
-                            view.list.reset(pages.len());
-                        }
-                        view.path = Some(path);
-                        view.showing = Showing::Ready(viewable);
-                    }
-                    Err(problem) => view.showing = Showing::Failed(problem),
-                }
-                cx.notify();
+            this.update_in(cx, |chat, window, cx| {
+                chat.file_fetched(token, fetched, window, cx)
             })
             .ok();
         })
@@ -4145,7 +4249,49 @@ impl Chat {
         cx.notify();
     }
 
+    /// Shows a file once it's downloaded, if it's still the one open. A
+    /// PDF gets a thread of its own to draw its pages.
+    fn file_fetched(
+        &mut self,
+        token: u64,
+        fetched: Result<(PathBuf, Viewable), String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = self.file_view.as_mut().filter(|view| view.token == token) else {
+            // Closed meanwhile: its picture was never shown.
+            return;
+        };
+        match fetched {
+            Ok((path, viewable)) => {
+                if let Viewable::Pdf(pages, total) = &viewable {
+                    // A note after the last page shown, if there are more.
+                    let note = usize::from(*total > pages.len());
+                    view.list.reset(pages.len() + note);
+                    let (drawer, drawn) = PdfDrawer::start(path.clone());
+                    view.drawer = Some(drawer);
+                    cx.spawn_in(window, async move |this, cx| {
+                        while let Ok((index, page)) = drawn.recv().await {
+                            let shown = this.update_in(cx, |chat, window, cx| {
+                                chat.page_drawn(token, index, page, window, cx)
+                            });
+                            if shown.is_err() {
+                                break;
+                            }
+                        }
+                    })
+                    .detach();
+                }
+                view.path = Some(path);
+                view.showing = Showing::Ready(viewable);
+            }
+            Err(problem) => view.showing = Showing::Failed(problem),
+        }
+        cx.notify();
+    }
+
     fn close_file_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Dropping it stops its PDF's thread.
         let Some(view) = self.file_view.take() else {
             return;
         };
@@ -4177,7 +4323,8 @@ impl Chat {
         }
     }
 
-    /// Copies the file being viewed into Downloads.
+    /// Copies the file being viewed into Downloads, off the UI thread: it
+    /// can be 100 MB.
     fn save_viewed_file(&mut self, cx: &mut Context<Self>) {
         let Some(view) = self.file_view.as_mut() else {
             return;
@@ -4185,17 +4332,35 @@ impl Chat {
         let Some(path) = view.path.clone() else {
             return;
         };
-        let note = if files::save_copy(&path, &view.file.name).is_some() {
-            "Saved to Downloads"
-        } else {
-            "Couldn’t save it"
-        };
-        view.note = Some(note);
+        if view.note == Some("Saving…") {
+            return;
+        }
+        view.note = Some("Saving…");
+        let (token, name) = (view.token, view.file.name.clone());
         cx.notify();
         cx.spawn(async move |this, cx| {
+            let saved = cx
+                .background_executor()
+                .spawn(async move { files::save_copy(&path, &name) })
+                .await;
+            let note = if saved.is_some() {
+                "Saved to Downloads"
+            } else {
+                "Couldn’t save it"
+            };
+            let shown = this.update(cx, |chat, cx| {
+                let view = chat.file_view.as_mut().filter(|view| view.token == token)?;
+                view.note = Some(note);
+                cx.notify();
+                Some(())
+            });
+            if !matches!(shown, Ok(Some(()))) {
+                return;
+            }
             cx.background_executor().timer(Duration::from_secs(2)).await;
             this.update(cx, |chat, cx| {
                 if let Some(view) = chat.file_view.as_mut()
+                    && view.token == token
                     && view.note == Some(note)
                 {
                     view.note = None;
@@ -4207,48 +4372,49 @@ impl Chat {
         .detach();
     }
 
-    /// One page of the PDF being viewed, drawn when it first comes into
-    /// view. Until then, a blank page its size.
+    /// One page of the PDF being viewed, asked for when it first comes into
+    /// view and blank until drawn. After the last page shown, a note if
+    /// there are more.
     fn render_pdf_page(
         &mut self,
         index: usize,
         window: &mut Window,
-        cx: &mut Context<Self>,
+        _: &mut Context<Self>,
     ) -> AnyElement {
         let frame = self.frame;
         let Some(view) = self.file_view.as_mut() else {
             return div().into_any_element();
         };
-        let Showing::Ready(Viewable::Pdf(pages)) = &view.showing else {
+        let Showing::Ready(Viewable::Pdf(pages, total)) = &view.showing else {
             return div().into_any_element();
         };
         let Some(page) = pages.get(index).copied() else {
-            return div().into_any_element();
+            return div()
+                .w_full()
+                .py(px(16.))
+                .flex()
+                .justify_center()
+                .text_size(px(12.))
+                .text_color(rgb(ON_DARK_SOFT))
+                .child(format!(
+                    "That’s the first {} of its {total} pages. Open it to see the rest.",
+                    pages.len()
+                ))
+                .into_any_element();
         };
         let available = f32::from(window.viewport_size().width) - 96.;
         let width = available.clamp(200., MAX_PAGE_WIDTH);
-        let height = width * page.height / page.width;
+        let height = page.shown_height(width);
         let drawn = view.pages.get_mut(&index).map(|(image, seen)| {
             *seen = frame;
             image.clone()
         });
         if drawn.is_none()
             && !view.drawing.contains(&index)
-            && let Some(path) = view.path.clone()
+            && let Some(drawer) = &view.drawer
         {
             view.drawing.insert(index);
-            let id = view.file.id.clone();
-            cx.spawn_in(window, async move |this, cx| {
-                let image = cx
-                    .background_executor()
-                    .spawn(async move { pdf::draw(&path, index, PAGE_PIXELS) })
-                    .await;
-                this.update_in(cx, |chat, window, cx| {
-                    chat.page_drawn(&id, index, image, window, cx)
-                })
-                .ok();
-            })
-            .detach();
+            drawer.ask(index);
         }
         div()
             .w_full()
@@ -4271,25 +4437,28 @@ impl Chat {
     }
 
     /// Keeps a page just drawn, letting go of those seen longest ago past
-    /// [`MAX_DRAWN_PAGES`]. One that couldn't be drawn stays blank.
+    /// [`MAX_DRAWN_PAGES`]. One scrolled past before it was drawn can be
+    /// asked for again; one that couldn't be drawn stays blank.
     fn page_drawn(
         &mut self,
-        file_id: &str,
+        token: u64,
         index: usize,
-        image: Option<Arc<RenderImage>>,
+        page: Drawn,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let frame = self.frame;
-        let Some(view) = self
-            .file_view
-            .as_mut()
-            .filter(|view| view.file.id == file_id)
-        else {
+        let Some(view) = self.file_view.as_mut().filter(|view| view.token == token) else {
             return;
         };
-        let Some(image) = image else {
-            return;
+        let image = match page {
+            Drawn::Page(image) => image,
+            Drawn::Skipped => {
+                view.drawing.remove(&index);
+                cx.notify();
+                return;
+            }
+            Drawn::Failed => return,
         };
         view.drawing.remove(&index);
         view.pages.insert(index, (image, frame));
@@ -4322,7 +4491,7 @@ impl Chat {
             .cloned()
             .unwrap_or_else(|| view.author.clone());
         let pages = match &view.showing {
-            Showing::Ready(Viewable::Pdf(pages)) => Some(pages.len()),
+            Showing::Ready(Viewable::Pdf(pages, total)) => Some((pages.len(), *total)),
             _ => None,
         };
         let ready = view.path.is_some();
@@ -4383,10 +4552,12 @@ impl Chat {
                         .px(px(6.))
                         .text_size(px(12.))
                         .text_color(rgb(ON_DARK_SOFT))
-                        .child(if pages == 1 {
-                            "1 page".to_string()
-                        } else {
-                            format!("{pages} pages")
+                        .child(match pages {
+                            (_, 1) => "1 page".to_string(),
+                            (shown, total) if shown < total => {
+                                format!("{shown} of {total} pages")
+                            }
+                            (_, total) => format!("{total} pages"),
                         }),
                 )
             })
@@ -4432,7 +4603,7 @@ impl Chat {
         let body = match &view.showing {
             Showing::Downloading => message(format!("Downloading {}…", human_size(view.file.size))),
             Showing::Failed(problem) => message(problem.clone()),
-            Showing::Ready(Viewable::Pdf(_)) => list(
+            Showing::Ready(Viewable::Pdf(..)) => list(
                 view.list.clone(),
                 cx.processor(|chat, index, window, cx| chat.render_pdf_page(index, window, cx)),
             )
@@ -5709,12 +5880,7 @@ enum Prepared {
         upload: images::Upload,
         thumbnail: Option<Arc<RenderImage>>,
     },
-    File {
-        file: files::Checked,
-        /// A picture of it, such as its first page, and that picture small
-        /// for the box.
-        preview: Option<(images::Upload, Option<Arc<RenderImage>>)>,
-    },
+    File(files::Checked),
 }
 
 /// Reads what was added: a picture is converted and shrunk as needed, and
@@ -5728,15 +5894,7 @@ fn prepare(source: Source) -> Result<Prepared, String> {
         Source::Pasted(pasted) => images::from_clipboard(&pasted).map(image),
         Source::Path(path) => match files::is_image(&path).then(|| images::from_path(&path)) {
             Some(Ok(upload)) => Ok(image(upload)),
-            _ => {
-                let file = files::check(&path)?;
-                let preview = files::preview_of(&file).map(|upload| {
-                    let small =
-                        images::decode(&upload.bytes, upload.content_type, TRAY_IMAGE_PIXELS).ok();
-                    (upload, small)
-                });
-                Ok(Prepared::File { file, preview })
-            }
+            _ => files::check(&path).map(Prepared::File),
         },
     }
 }

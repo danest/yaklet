@@ -1910,9 +1910,10 @@ impl Workspace {
         file.name = file_name(&file.name);
         file.content_type = file_type(&file.content_type);
         // Its picture: an image this person just uploaded here and hasn't
-        // sent, which from now on goes with the file instead.
-        if let Some(preview_id) = &new.preview_id {
-            let preview = self
+        // sent, which from now on goes with the file instead. Any other is
+        // left out, and the file goes without one.
+        let preview = match &new.preview_id {
+            Some(preview_id) => self
                 .sql
                 .exec(
                     &format!(
@@ -1928,16 +1929,10 @@ impl Workspace {
                     ],
                 )?
                 .to_array::<ImageRow>()?
-                .pop();
-            let Some(preview) = preview else {
-                return fail(400, "That picture of the file can’t be used.");
-            };
-            self.sql.exec(
-                "UPDATE images SET kind = ? WHERE id = ?",
-                vec![Kind::Preview.as_str().into(), preview_id.as_str().into()],
-            )?;
-            file.preview = Some(preview.into());
-        }
+                .pop(),
+            None => None,
+        };
+        let preview_id = preview.as_ref().map(|preview| preview.id.clone());
         self.sql.exec(
             "INSERT INTO images (id, kind, channel_id, uploader_id, name, content_type, size,
                                  width, height, uploaded_at_ms, preview_id)
@@ -1951,9 +1946,17 @@ impl Workspace {
                 file.content_type.clone().into(),
                 (file.size as i64).into(),
                 now_ms().into(),
-                new.preview_id.clone().into(),
+                preview_id.into(),
             ],
         )?;
+        // Recorded after the file, so a picture never belongs to nothing.
+        if let Some(preview) = preview {
+            self.sql.exec(
+                "UPDATE images SET kind = ? WHERE id = ?",
+                vec![Kind::Preview.as_str().into(), preview.id.clone().into()],
+            )?;
+            file.preview = Some(preview.into());
+        }
         Ok(file)
     }
 
@@ -1971,8 +1974,10 @@ impl Workspace {
         let unsent: UnsentRow = self
             .sql
             .exec(
+                // A file's picture doesn't count apart from its file.
                 "SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS bytes FROM images
-                 WHERE uploader_id = ? AND message_id IS NULL AND uploaded_at_ms > ?",
+                 WHERE uploader_id = ? AND message_id IS NULL AND uploaded_at_ms > ?
+                   AND kind != 'preview'",
                 vec![
                     caller.user_id.clone().into(),
                     (now_ms() - UNSENT_KEPT_MS).into(),

@@ -60,6 +60,19 @@ impl Progress {
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Relaxed);
     }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+
+    /// Another upload's progress, stopped along with this one: a file's
+    /// picture, which goes just before it.
+    pub fn alongside(&self) -> Progress {
+        Progress {
+            sent: Arc::default(),
+            cancelled: self.cancelled.clone(),
+        }
+    }
 }
 
 #[derive(Clone)]
