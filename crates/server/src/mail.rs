@@ -97,6 +97,84 @@ pub fn invitation(
     }
 }
 
+/// A message someone missed, for [`missed`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Missed {
+    /// Who said it.
+    pub from: String,
+    /// Where: "in a direct message", "in #sales", or "in a thread in #sales".
+    pub place: String,
+    /// What they said, or the start of it.
+    pub text: String,
+    /// Whether it was a mention of them, rather than a direct message.
+    pub mention: bool,
+}
+
+/// Tells someone about direct messages and mentions they haven't read in
+/// `workspace`: those in `missed`, and `more` besides.
+pub fn missed(
+    to: &str,
+    workspace: &str,
+    missed: &[Missed],
+    more: usize,
+    site: Option<&str>,
+) -> Email {
+    let total = missed.len() + more;
+    let subject = match missed {
+        [one] if more == 0 && one.mention => {
+            format!("{} mentioned you in {workspace}", one.from)
+        }
+        [one] if more == 0 => format!("{} sent you a message in {workspace}", one.from),
+        _ => format!("{total} messages for you in {workspace}"),
+    };
+    let on = site.map(|site| format!(" on {site}")).unwrap_or_default();
+    let mut text = format!("While you were away from yaklet{on}:\n\n");
+    for each in missed {
+        text.push_str(&format!("{} {}:\n{}\n\n", each.from, each.place, each.text));
+    }
+    if more > 0 {
+        text.push_str(&format!("…and {more} more.\n\n"));
+    }
+    text.push_str(
+        "Open yaklet to reply. You get these when something for you is still unread \
+         a while later and yaklet is closed; turn them off in your profile in yaklet.",
+    );
+    let items: String = missed
+        .iter()
+        .map(|each| {
+            format!(
+                "<div style=\"margin:0 0 14px;padding:12px 14px;border-radius:10px;\
+                    background:#f3f7fd\">\
+                 <div style=\"font-size:14px;color:#51607a;margin:0 0 4px\">\
+                    <strong style=\"color:#172b4d\">{from}</strong> {place}</div>\
+                 <div style=\"white-space:pre-wrap\">{text}</div></div>",
+                from = escape(&each.from),
+                place = escape(&each.place),
+                text = escape(&each.text),
+            )
+        })
+        .collect();
+    let more_line = if more > 0 {
+        format!("<p style=\"margin:0 0 16px;color:#51607a\">…and {more} more.</p>")
+    } else {
+        String::new()
+    };
+    let body = format!(
+        "<p style=\"margin:0 0 16px\">While you were away from yaklet{on}:</p>\
+         {items}{more_line}\
+         <p style=\"margin:0;color:#51607a;font-size:14px\">Open yaklet to reply. You get \
+            these when something for you is still unread a while later and yaklet is \
+            closed; turn them off in your profile in yaklet.</p>",
+        on = escape(&on),
+    );
+    Email {
+        to: to.to_string(),
+        subject,
+        text,
+        html: layout(&format!("{total} unread in {workspace}"), &body),
+    }
+}
+
 /// The frame every email shares: the yaklet name, a white card, and a line
 /// saying who sent it. Styles are inline, as most mail apps ignore the rest.
 fn layout(preheader: &str, body: &str) -> String {
@@ -167,6 +245,44 @@ pub fn previews() -> Vec<(&'static str, Email)> {
                 "Ana",
                 "Dev Team",
                 None,
+                Some("localhost"),
+            ),
+        ),
+        (
+            "missed-messages",
+            missed(
+                "dana@example.com",
+                "Dev Team",
+                &[
+                    Missed {
+                        from: "Bob".to_string(),
+                        place: "in a direct message".to_string(),
+                        text: "Can you cover the front desk on Saturday?".to_string(),
+                        mention: false,
+                    },
+                    Missed {
+                        from: "Ana".to_string(),
+                        place: "in #sales".to_string(),
+                        text: "@Dana the new price list is up.".to_string(),
+                        mention: true,
+                    },
+                ],
+                1,
+                Some("localhost"),
+            ),
+        ),
+        (
+            "missed-mention",
+            missed(
+                "dana@example.com",
+                "Dev Team",
+                &[Missed {
+                    from: "Ana".to_string(),
+                    place: "in a thread in #sales".to_string(),
+                    text: "@Dana can you check these numbers?".to_string(),
+                    mention: true,
+                }],
+                0,
                 Some("localhost"),
             ),
         ),

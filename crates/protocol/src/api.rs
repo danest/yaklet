@@ -150,7 +150,12 @@ pub struct User {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateMe {
-    pub name: String,
+    /// Your name in every workspace you're in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Whether to email you about direct messages and mentions you miss.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email_missed: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,6 +164,14 @@ pub struct Me {
     pub workspaces: Vec<Workspace>,
     /// Invitations waiting for this user to accept.
     pub invites: Vec<Invite>,
+    /// Whether they're emailed about direct messages and mentions they
+    /// miss: when they're still unread a while later, and yaklet is closed.
+    #[serde(default = "yes")]
+    pub email_missed: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// What someone may do in a workspace, besides chat.

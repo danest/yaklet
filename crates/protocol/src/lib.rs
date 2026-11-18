@@ -1803,6 +1803,28 @@ mod tests {
     }
 
     #[test]
+    fn emails_about_what_you_miss_are_on_unless_turned_off() {
+        // A server from before the setting emails nobody, but says nothing.
+        let me: api::Me = serde_json::from_str(
+            r#"{"user":{"id":"u1","email":"a@b.co","name":"Ana"},"workspaces":[],"invites":[]}"#,
+        )
+        .unwrap();
+        assert!(me.email_missed);
+        assert_eq!(
+            serde_json::to_string(&api::UpdateMe {
+                name: None,
+                email_missed: Some(false)
+            })
+            .unwrap(),
+            r#"{"email_missed":false}"#
+        );
+        // Renaming, as before.
+        let rename: api::UpdateMe = serde_json::from_str(r#"{"name":"Ana"}"#).unwrap();
+        assert_eq!(rename.name.as_deref(), Some("Ana"));
+        assert_eq!(rename.email_missed, None);
+    }
+
+    #[test]
     fn who_may_do_what() {
         use api::Role::*;
         assert!(Owner.may_remove(Owner) && Owner.may_remove(Admin) && Owner.may_remove(Member));

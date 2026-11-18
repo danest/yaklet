@@ -711,6 +711,9 @@ pub struct Chat {
     paused_until: Option<i64>,
     /// Whether the menu for pausing notifications is open.
     pause_menu: bool,
+    /// Whether you're emailed about direct messages and mentions you miss:
+    /// asked for when your profile opens.
+    email_missed: Option<bool>,
     busy: bool,
     problem: Option<String>,
     /// What went wrong sending or uploading in channels that aren't open,
@@ -1050,6 +1053,7 @@ impl Chat {
             muted: HashSet::new(),
             paused_until: None,
             pause_menu: false,
+            email_missed: None,
             new_channel_private: false,
             busy: false,
             problem: None,
@@ -5267,6 +5271,7 @@ impl Chat {
         }
         if pane == Pane::Profile && self.pane != Pane::Profile {
             self.fill_profile_form(window, cx);
+            self.load_email_setting(cx);
             if let Some(me) = self.me.clone() {
                 self.want_large(&me, window, cx);
             }
@@ -5511,6 +5516,35 @@ impl Chat {
         self.bio_input
             .update(cx, |input, cx| input.set_text(bio, window, cx));
         window.focus(&self.bio_input.focus_handle(cx), cx);
+    }
+
+    /// Asks whether you're emailed about what you miss, for your profile.
+    fn load_email_setting(&mut self, cx: &mut Context<Self>) {
+        let api = self.api.clone();
+        cx.spawn(async move |this, cx| {
+            let me = cx
+                .background_executor()
+                .spawn(async move { api.me() })
+                .await;
+            this.update(cx, |chat, cx| {
+                if let Ok(me) = me {
+                    chat.email_missed = Some(me.email_missed);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Turns the emails about what you miss on or off, once the server has.
+    fn set_email_missed(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.run(
+            window,
+            cx,
+            move |api, _| api.set_email_missed(on),
+            move |chat, _, _, _| chat.email_missed = Some(on),
+        );
     }
 
     /// Saves your name and bio, if they've changed, and goes back to the
@@ -9802,6 +9836,54 @@ impl Chat {
                                 "Shown to everyone in {workspace}. {typed} of {MAX_BIO_CHARS} characters."
                             )),
                     )
+                    .child(div().h(px(4.)))
+                    .when_some(self.email_missed, |form, on| {
+                        form.child(
+                            div()
+                                .id("email-missed")
+                                .flex()
+                                .gap(px(10.))
+                                .py(px(4.))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |chat, _, window, cx| {
+                                    chat.set_email_missed(!on, window, cx)
+                                }))
+                                .child(
+                                    div()
+                                        .mt(px(2.))
+                                        .size(px(16.))
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(4.))
+                                        .border_1()
+                                        .border_color(rgb(if on { BLUE } else { FIELD }))
+                                        .when(on, |box_| {
+                                            box_.bg(rgb(BLUE))
+                                                .child(icon("check", 12.).text_color(rgb(PAPER)))
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .child("Email me about what I miss")
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .text_color(rgb(INK_SOFT))
+                                                .child(
+                                                    "Direct messages and mentions still unread \
+                                                     10 minutes later, while yaklet is closed. \
+                                                     At most one email an hour.",
+                                                ),
+                                        ),
+                                ),
+                        )
+                    })
                     .child(div().h(px(4.)))
                     .child(
                         div()

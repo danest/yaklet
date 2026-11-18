@@ -355,7 +355,18 @@ A direct message or a mention you aren't looking at also comes as a Mac
 notification, with a sound; clicking it opens the conversation. Reading the
 conversation takes its notifications out of the Notification Center. The first
 time, macOS asks whether yaklet may send notifications. They come only while
-yaklet is open: nothing is sent to a closed app yet.
+yaklet is open.
+
+When yaklet is closed, a direct message or a mention that's still unread 10
+minutes later comes by email instead: who said it, where, and what, for
+everything you haven't read, with a count of any more. At most one such
+email goes out an hour; what comes in between waits for the next. Nothing
+is emailed for a conversation you've muted or a channel you've left or that's
+archived, or while your notifications are paused (it waits until the pause
+is over), and a message you read in the meantime, on any device, isn't
+included. Turn these emails off with **Email me about what I miss** in your
+profile. The workspace's object keeps what's due and sets its alarm for it;
+the directory, which knows your address, sends the email.
 
 ### Fewer notifications, or everyone at once
 
@@ -470,6 +481,10 @@ the side, the chosen one as a mail app would show it, or as plain text. It
 updates by itself as emails arrive. Open it from **Mail** in the desktop app's
 title bar or from the sign-in screen; the `script/dev` log also prints a link
 for each one (`✉ “Your yaklet sign-in code is 482913” to dana@example.com`).
+Emails about missed messages are due after 30 seconds on a development
+server, not 10 minutes, and at most one a minute rather than an hour, so
+they're quick to try: DM Bob from Ana, close Bob's window (or never open
+one), and watch the inbox.
 <http://localhost:8787/dev/mail/previews> shows each kind of email with
 made-up details, to check a change to one without making it happen. The
 emails themselves are in `crates/server/src/mail.rs`.

@@ -66,6 +66,18 @@ struct Removal {
     removed_at_ms: i64,
 }
 
+/// Direct messages and mentions someone hasn't read, which a workspace asks
+/// the directory to email them about.
+#[derive(Serialize, Deserialize)]
+struct MissedNews {
+    /// The workspace's id.
+    workspace: String,
+    user_id: String,
+    missed: Vec<mail::Missed>,
+    /// How many more there are, besides.
+    more: usize,
+}
+
 /// Channels the directory asks a development workspace to start with.
 #[derive(Serialize, Deserialize)]
 struct DevSeed {

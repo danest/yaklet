@@ -29,8 +29,11 @@ use yaklet_protocol::{
 
 use crate::http::*;
 use crate::images::Kind;
+use crate::mail::Missed;
 use crate::previews::previews_for;
-use crate::{DevSeed, Identity, NewFile, NewImage, PersonNews, Removal, UploadCheck, dev_tools};
+use crate::{
+    DevSeed, Identity, MissedNews, NewFile, NewImage, PersonNews, Removal, UploadCheck, dev_tools,
+};
 
 /// Past any message id, for asking for the most recent page: JavaScript's
 /// largest exact integer, as SQL values cross into JavaScript.
@@ -78,6 +81,15 @@ const SCHEMA: &str = "
         user_id TEXT NOT NULL,
         PRIMARY KEY (channel_id, user_id)
     );
+    -- Direct messages and mentions to email someone about, if they're
+    -- still unread then, and yaklet is closed.
+    CREATE TABLE IF NOT EXISTS email_due (
+        user_id TEXT NOT NULL,
+        message_id INTEGER NOT NULL,
+        due_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (user_id, message_id)
+    );
+    CREATE INDEX IF NOT EXISTS email_due_by_time ON email_due (due_at_ms);
     -- Channels and direct messages someone has muted: they don't notify.
     CREATE TABLE IF NOT EXISTS muted_channels (
         user_id TEXT NOT NULL,
@@ -190,6 +202,20 @@ const MAX_SEARCH_CHARS: usize = 200;
 /// Most words and phrases one search looks for.
 const MAX_SEARCH_TERMS: usize = 12;
 
+/// How long a direct message or mention waits, unread, before its person
+/// is emailed about it, if yaklet is closed; on a development server, a few
+/// seconds, to try it.
+const EMAIL_AFTER_MS: i64 = 10 * 60 * 1000;
+const DEV_EMAIL_AFTER_MS: i64 = 30 * 1000;
+/// The least time between two such emails to one person: what comes
+/// meanwhile waits for the next.
+const EMAIL_GAP_MS: i64 = 60 * 60 * 1000;
+const DEV_EMAIL_GAP_MS: i64 = 60 * 1000;
+/// Most messages one email lists; it says how many more there are.
+const MAX_EMAILED: usize = 10;
+/// Most of a message an email quotes, in characters.
+const MAX_EMAILED_CHARS: usize = 300;
+
 /// Most times one person is said to be typing in a second, wherever:
 /// enough for a channel's box and a thread's at once.
 const TYPING_PER_SECOND: u32 = 2;
@@ -215,7 +241,7 @@ enum Page {
 
 /// Changes to tables made by earlier versions, run after [`SCHEMA`]. Each
 /// runs once: it's skipped when what it adds is already there.
-const MIGRATIONS: [(&str, &str, &str); 14] = [
+const MIGRATIONS: [(&str, &str, &str); 15] = [
     (
         "messages",
         "client_id",
@@ -303,6 +329,12 @@ const MIGRATIONS: [(&str, &str, &str); 14] = [
         "people",
         "paused_until_ms",
         "ALTER TABLE people ADD COLUMN paused_until_ms INTEGER",
+    ),
+    // When they were last emailed about messages they'd missed.
+    (
+        "people",
+        "emailed_at_ms",
+        "ALTER TABLE people ADD COLUMN emailed_at_ms INTEGER",
     ),
 ];
 
@@ -688,6 +720,12 @@ impl DurableObject for Workspace {
         if let Err(Failure(_, error)) = self.forget_unsent().await {
             console_error!("deleting unsent images: {error}");
         }
+        if let Err(Failure(_, error)) = self.email_missed().await {
+            console_error!("emailing about missed messages: {error}");
+        }
+        if let Err(Failure(_, error)) = self.wake_for_emails().await {
+            console_error!("setting the alarm for emails: {error}");
+        }
         Response::empty()
     }
 
@@ -730,7 +768,12 @@ impl DurableObject for Workspace {
                     parent_id,
                 };
                 match self.post(&ws, &sender.user_id, posting) {
-                    Ok(Some((channel, message))) => self.add_previews(&channel, &message).await,
+                    Ok(Some((channel, message))) => {
+                        if let Err(Failure(_, error)) = self.plan_emails(&channel, &message).await {
+                            console_error!("planning emails about a message: {error}");
+                        }
+                        self.add_previews(&channel, &message).await
+                    }
                     Ok(None) => Ok(()),
                     Err(failure) => Err(failure),
                 }
@@ -2884,6 +2927,236 @@ impl Workspace {
         self.remember_name()?;
         self.state.storage().set_alarm(CLEAN_UP_SOON_MS).await?;
         Ok(())
+    }
+
+    // --- Emails about missed messages ---
+
+    /// Who a new message should email about it if they haven't read it in a
+    /// while: the other person in a direct message, and whoever it
+    /// mentions elsewhere. Not those who've muted it.
+    async fn plan_emails(&self, channel: &Channel, message: &Message) -> Api<()> {
+        let recipients: Vec<String> = match channel.kind {
+            ChannelKind::Direct => channel
+                .member_ids
+                .iter()
+                .filter(|id| **id != message.author_id)
+                .cloned()
+                .collect(),
+            _ => message.mentions.clone(),
+        };
+        if recipients.is_empty() {
+            return Ok(());
+        }
+        let muted: HashSet<String> = self.muted_by(&channel.id)?.into_iter().collect();
+        let after = if self.trace {
+            DEV_EMAIL_AFTER_MS
+        } else {
+            EMAIL_AFTER_MS
+        };
+        let due = now_ms() + after;
+        let mut planned = false;
+        for user_id in recipients.iter().filter(|id| !muted.contains(*id)) {
+            self.sql.exec(
+                "INSERT OR IGNORE INTO email_due (user_id, message_id, due_at_ms) VALUES (?, ?, ?)",
+                vec![user_id.as_str().into(), message.id.into(), due.into()],
+            )?;
+            planned = true;
+        }
+        if planned {
+            self.remember_name()?;
+            self.wake_for_emails().await?;
+        }
+        Ok(())
+    }
+
+    /// Makes sure the alarm goes off by the time the next email is due,
+    /// leaving it alone if it's set for sooner.
+    async fn wake_for_emails(&self) -> Api<()> {
+        let next = self
+            .sql
+            .exec("SELECT MIN(due_at_ms) AS n FROM email_due", None)?
+            .to_array::<MaybeCount>()?
+            .pop()
+            .and_then(|row| row.n);
+        let Some(next) = next else {
+            return Ok(());
+        };
+        let storage = self.state.storage();
+        let sooner = storage.get_alarm().await?.is_some_and(|at| at <= next);
+        if !sooner {
+            storage.set_alarm((next - now_ms()).max(1000)).await?;
+        }
+        Ok(())
+    }
+
+    /// Emails everyone with a direct message or mention due about it, if
+    /// they still haven't read it and don't have yaklet open, listing all
+    /// they haven't read, due or not. Someone with notifications paused is
+    /// emailed once the pause is over; someone emailed lately, once
+    /// [`EMAIL_GAP_MS`] has passed.
+    async fn email_missed(&self) -> Api<()> {
+        let now = now_ms();
+        let due: Vec<UserIdRow> = self
+            .sql
+            .exec(
+                "SELECT DISTINCT user_id FROM email_due WHERE due_at_ms <= ?",
+                vec![now.into()],
+            )?
+            .to_array()?;
+        let gap = if self.trace {
+            DEV_EMAIL_GAP_MS
+        } else {
+            EMAIL_GAP_MS
+        };
+        for UserIdRow { user_id } in due {
+            let later = |at: i64| {
+                self.sql.exec(
+                    "UPDATE email_due SET due_at_ms = ? WHERE user_id = ? AND due_at_ms < ?",
+                    vec![at.into(), user_id.as_str().into(), at.into()],
+                )
+            };
+            let forget = || {
+                self.sql.exec(
+                    "DELETE FROM email_due WHERE user_id = ?",
+                    vec![user_id.as_str().into()],
+                )
+            };
+            let present = self
+                .person_row(&user_id)?
+                .is_some_and(|person| !person.removed());
+            // With yaklet open, they had a notification instead.
+            if !present || self.connected(&user_id, None) {
+                forget()?;
+                continue;
+            }
+            if let Some(until) = self.paused_until(&user_id)? {
+                later(until)?;
+                continue;
+            }
+            let emailed = self
+                .sql
+                .exec(
+                    "SELECT emailed_at_ms AS n FROM people WHERE user_id = ?",
+                    vec![user_id.as_str().into()],
+                )?
+                .to_array::<MaybeCount>()?
+                .pop()
+                .and_then(|row| row.n);
+            if let Some(emailed) = emailed.filter(|emailed| now - emailed < gap) {
+                later(emailed + gap)?;
+                continue;
+            }
+            let missed = self.missed_by(&user_id)?;
+            if missed.is_empty() {
+                forget()?;
+                continue;
+            }
+            let more = missed.len().saturating_sub(MAX_EMAILED);
+            let news = MissedNews {
+                workspace: self.workspace_name()?.unwrap_or_default(),
+                user_id: user_id.clone(),
+                missed: missed.into_iter().take(MAX_EMAILED).collect(),
+                more,
+            };
+            if self.ask_directory_to_email(&news).await {
+                forget()?;
+                self.sql.exec(
+                    "UPDATE people SET emailed_at_ms = ? WHERE user_id = ?",
+                    vec![now.into(), user_id.as_str().into()],
+                )?;
+            } else {
+                later(now + RETRY_MS)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// What's waiting to be emailed to `user_id` that they still haven't
+    /// read, oldest first: not what's gone, nor where they can no longer
+    /// look, have muted, have left or is archived.
+    fn missed_by(&self, user_id: &str) -> Api<Vec<Missed>> {
+        #[derive(Deserialize)]
+        struct DueRow {
+            id: i64,
+            channel_id: String,
+            author_id: String,
+            author: String,
+            body: String,
+            parent_id: Option<i64>,
+        }
+        let rows: Vec<DueRow> = self
+            .sql
+            .exec(
+                "SELECT m.id, m.channel_id, m.author_id, m.author, m.body, m.parent_id
+                 FROM email_due d JOIN messages m ON m.id = d.message_id
+                 WHERE d.user_id = ? ORDER BY m.id",
+                vec![user_id.into()],
+            )?
+            .to_array()?;
+        let muted: HashSet<String> = self.muted_channels(user_id)?.into_iter().collect();
+        let left: HashSet<String> = self.left_channels(user_id)?.into_iter().collect();
+        let mut missed = Vec::new();
+        for row in rows {
+            let Ok(channel) = self.visible_channel(&row.channel_id, user_id) else {
+                continue;
+            };
+            if channel.archived
+                || muted.contains(&channel.id)
+                || left.contains(&channel.id)
+                || self.read_position(user_id, &channel.id)? >= row.id
+            {
+                continue;
+            }
+            let place = match (channel.kind, row.parent_id) {
+                (ChannelKind::Direct, _) => "in a direct message".to_string(),
+                (_, Some(_)) => format!("in a thread in #{}", channel.name),
+                _ => format!("in #{}", channel.name),
+            };
+            let mut text: String = row.body.chars().take(MAX_EMAILED_CHARS).collect();
+            if row.body.chars().count() > MAX_EMAILED_CHARS {
+                text.push('…');
+            }
+            if text.is_empty() {
+                text = "(a picture or file)".to_string();
+            }
+            missed.push(Missed {
+                from: self.name_of(&row.author_id)?.unwrap_or(row.author),
+                place,
+                text,
+                mention: channel.kind != ChannelKind::Direct,
+            });
+        }
+        Ok(missed)
+    }
+
+    /// Hands `news` to the directory, which knows the person's address and
+    /// sends the email. Whether it took it.
+    async fn ask_directory_to_email(&self, news: &MissedNews) -> bool {
+        let sent = async {
+            let headers = Headers::new();
+            headers.set("Content-Type", "application/json")?;
+            let request = Request::new_with_init(
+                "https://directory/internal/email-missed",
+                RequestInit::new()
+                    .with_method(Method::Post)
+                    .with_headers(headers)
+                    .with_body(Some(serde_json::to_string(news)?.into())),
+            )?;
+            let response = self
+                .env
+                .durable_object("DIRECTORY")?
+                .get_by_name("directory")?
+                .fetch_with_request(request)
+                .await?;
+            Ok::<bool, Error>((200..300).contains(&response.status_code()))
+        };
+        match sent.await {
+            Ok(sent) => sent,
+            Err(error) => {
+                console_error!("asking the directory to email: {error}");
+                false
+            }
+        }
     }
 
     /// Keeps the workspace's name, which an alarm isn't told, for finding

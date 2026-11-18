@@ -143,7 +143,17 @@ impl Api {
     /// Changes your name, in every workspace you're in.
     pub fn rename(&self, name: &str) -> Result<User> {
         let body = UpdateMe {
-            name: name.to_string(),
+            name: Some(name.to_string()),
+            email_missed: None,
+        };
+        json(self.send("PATCH", "/me", Some(&body))?)
+    }
+
+    /// Whether to be emailed about direct messages and mentions you miss.
+    pub fn set_email_missed(&self, on: bool) -> Result<User> {
+        let body = UpdateMe {
+            name: None,
+            email_missed: Some(on),
         };
         json(self.send("PATCH", "/me", Some(&body))?)
     }
