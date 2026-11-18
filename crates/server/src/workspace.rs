@@ -484,8 +484,9 @@ struct ChannelRow {
     archived_at_ms: Option<i64>,
     created_by: Option<String>,
     /// A direct message's people, sorted and joined with `:`: two for one
-    /// between two people, more for a group, and none for a group whose
-    /// people left have a conversation of their own.
+    /// between two people, more for a group, and none for a group that
+    /// removing someone has left with two, or with people who already have
+    /// a group of their own.
     direct_key: Option<String>,
     member_ids: Option<String>,
 }
@@ -3920,13 +3921,15 @@ impl Workspace {
         }
         // Out of their groups too, so that if they're invited back they
         // don't find what was said there while they were gone. A one-to-one
-        // direct message keeps them, so it still says who it was with.
+        // direct message keeps them, so it still says who it was with, and
+        // so does a group down to them and one other: nobody can write in
+        // it then anyway.
         let groups: Vec<IdRow> = self
             .sql
             .exec(
                 "SELECT c.id FROM channels c JOIN channel_members m ON m.channel_id = c.id
                  WHERE m.user_id = ? AND c.kind = 'direct'
-                   AND (c.direct_key IS NULL OR c.direct_key LIKE '%:%:%')",
+                   AND (SELECT COUNT(*) FROM channel_members n WHERE n.channel_id = c.id) > 2",
                 vec![user_id.into()],
             )?
             .to_array()?;
@@ -3955,7 +3958,17 @@ impl Workspace {
                 "UPDATE channels SET direct_key = ? WHERE id = ?",
                 vec![key, group.id.clone().into()],
             )?;
-            self.send_to_channel(&channel, &ServerMsg::Channel(channel.clone()).to_json());
+            // An empty group is only its starter's to see.
+            let frame = ServerMsg::Channel(channel.clone()).to_json();
+            let said = self.count(
+                "SELECT COUNT(*) AS n FROM messages WHERE channel_id = ?",
+                vec![group.id.clone().into()],
+            )? > 0;
+            if said {
+                self.send_to_channel(&channel, &frame);
+            } else {
+                self.send_to_person(&channel.created_by, &frame);
+            }
         }
         let sockets = self.state.get_websockets_with_tag(user_id);
         if self.trace {
