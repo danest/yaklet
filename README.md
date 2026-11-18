@@ -139,6 +139,31 @@ later is deleted. The app keeps fetched images in `~/Library/Caches/yaklet/image
 deleting those not shown for a month, and those shown longest ago past 1 GB,
 as it starts. Signing out deletes them all.
 
+### Formatting
+
+Type the marks people use in Slack, and they're hidden when the message is
+shown:
+
+| Type                     | Shows                                         |
+| ------------------------ | --------------------------------------------- |
+| `*bold*` or `**bold**`       | **bold**                                  |
+| `_italic_`                   | *italic*                                  |
+| `~struck~` or `~~struck~~`   | ~~struck through~~                        |
+| `` `code` ``                 | code, in a monospace font, tinted         |
+| ```` ```…``` ````            | a block of code, monospace and tinted     |
+| `> ` starting a line         | a quoted line, with a bar before it       |
+| `- ` or `* ` starting a line | a bulleted list                           |
+
+⌘B, ⌘I and ⌘⇧X put `*`, `_` or `~` round what's selected in the box, or
+take them off again; with nothing selected, they put a pair to type between.
+A mark needs a space, punctuation or the edge of the line outside it and
+something other than a space inside, so `2*3*4`, `2**3**4` and
+`snake_case` stay as they are, and nothing is formatted inside code or a
+link. Mentions and links are found in the message as it was typed, as the
+server finds them, and drawn where they end up. Formatting is only
+how a message is shown: it's sent and kept as typed, so search finds the
+words either way, and copying a message copies what's shown.
+
 ### Links, emoji and reactions
 
 Web addresses in messages (`https://…`, `http://…` or `www.…`) are links:

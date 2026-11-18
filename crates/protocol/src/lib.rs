@@ -787,7 +787,9 @@ pub fn find_links(text: &str) -> Vec<std::ops::Range<usize>> {
             .next_back()
             .is_some_and(|c| c.is_alphanumeric() || matches!(c, '@' | '/' | '.' | '-' | '_'));
         let mut end = text[start..]
-            .find(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"'))
+            .find(|c: char| {
+                c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '`')
+            })
             .map_or(text.len(), |len| start + len);
         // Sentence punctuation after a link isn't part of it; a closing
         // bracket is only when the link opened one.
@@ -1905,6 +1907,8 @@ mod tests {
             ["https://example.com/menu"]
         );
         assert_eq!(found("see www.yaklet.app."), ["www.yaklet.app"]);
+        // Code marks around a link aren't part of it.
+        assert_eq!(found("```https://x.com```"), ["https://x.com"]);
         assert_eq!(
             found("(https://en.wikipedia.org/wiki/Rust_(programming_language))"),
             ["https://en.wikipedia.org/wiki/Rust_(programming_language)"]

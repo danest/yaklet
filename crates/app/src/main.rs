@@ -5,6 +5,7 @@ mod devtools;
 mod emoji;
 mod emoji_picker;
 mod files;
+mod format;
 mod images;
 mod mention;
 mod net;
