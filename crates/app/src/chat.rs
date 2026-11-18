@@ -46,6 +46,7 @@ use crate::devtools;
 use crate::emoji;
 use crate::emoji_picker::{EmojiPicker, PickerEvent};
 use crate::files::{self, Tint, Viewable};
+use crate::format::format;
 use crate::images::{self, human_size};
 use crate::mention;
 use crate::net::{self, NetEvent};
@@ -474,7 +475,7 @@ impl TextSelection {
         if id < start.message_id || id > end.message_id {
             return None;
         }
-        let len = message.body.len();
+        let len = format(&message.body).text.len();
         let offset = |at: At| match at {
             At::Top => 0,
             At::Text(index) => index.min(len),
@@ -4471,14 +4472,14 @@ impl Chat {
                 _ => (spot, spot),
             },
             (2, At::Text(index)) => {
-                let word = word_at(self.body_of(id).unwrap_or_default(), index);
+                let word = word_at(&self.body_of(id).unwrap_or_default(), index);
                 (
                     Spot::new(id, At::Text(word.start)),
                     Spot::new(id, At::Text(word.end)),
                 )
             }
             (_, At::Text(_)) => {
-                let len = self.body_of(id).map_or(0, str::len);
+                let len = self.body_of(id).map_or(0, |text| text.len());
                 (Spot::new(id, At::Text(0)), Spot::new(id, At::Text(len)))
             }
             (_, At::Top) => whole,
@@ -4672,8 +4673,9 @@ impl Chat {
             .find(|message| message.id == message_id)
     }
 
-    fn body_of(&self, message_id: i64) -> Option<&str> {
-        Some(&self.find_loaded(message_id)?.body)
+    /// A loaded message's text as shown, formatted, which selections go by.
+    fn body_of(&self, message_id: i64) -> Option<String> {
+        Some(format(&self.find_loaded(message_id)?.body).text)
     }
 
     fn copy_text(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
@@ -9007,6 +9009,8 @@ impl Chat {
         };
         let author_id = message.author_id.clone();
 
+        // As shown: formatted, its marks hidden.
+        let shown = format(&message.body);
         // Names mentioned, as the server found them when it was sent.
         let me = self.me.as_deref().unwrap_or_default();
         let mentions_me = message.mentions.iter().any(|id| id == me);
@@ -9014,7 +9018,7 @@ impl Chat {
         let fresh_mention = mentions_me
             && message.author_id != me
             && self.fresh_after.is_some_and(|after| message.id > after);
-        let mentions: Vec<(Range<usize>, bool)> = if !message.body.contains('@') {
+        let mentions: Vec<(Range<usize>, bool)> = if !shown.text.contains('@') {
             Vec::new()
         } else {
             let mut named: Vec<(&str, &str)> = self
@@ -9023,7 +9027,7 @@ impl Chat {
                 .map(|(id, name)| (id.as_str(), name.as_str()))
                 .collect();
             named.extend(BROADCASTS);
-            find_mentions(&message.body, &named)
+            find_mentions(&shown.text, &named)
                 .into_iter()
                 .filter(|(_, ids)| {
                     ids.iter()
@@ -9130,10 +9134,10 @@ impl Chat {
                     })
                     .when(editing, |column| column.child(self.render_editor(cx)))
                     .when(!editing && !message.body.is_empty(), |column| {
-                        let links = find_links(&message.body)
+                        let links = find_links(&shown.text)
                             .into_iter()
                             .map(|range| {
-                                let url = link_url(&message.body[range.clone()]);
+                                let url = link_url(&shown.text[range.clone()]);
                                 (range, url)
                             })
                             .collect();
@@ -9143,7 +9147,8 @@ impl Chat {
                             div()
                                 .when(big, |text| text.text_size(px(32.)).line_height(px(42.)))
                                 .child(SelectableText::new(
-                                    message.body.clone(),
+                                    shown.text.clone(),
+                                    &shown.marks,
                                     message.edited_at_ms.filter(|_| !big).map(|_| " (edited)"),
                                     text_selected,
                                     links,
@@ -9159,6 +9164,9 @@ impl Chat {
                                         you: rgb(MENTION_YOU).into(),
                                         you_wash: rgb(MENTION_YOU_WASH).into(),
                                         soft: rgb(INK_SOFT).into(),
+                                        code: rgb(CODE_INK).into(),
+                                        code_wash: rgb(CODE_WASH).into(),
+                                        bar: rgb(FIELD).into(),
                                     },
                                     id,
                                     self.painted_in(in_thread).clone(),
@@ -10738,7 +10746,8 @@ fn prepare(source: Source) -> Result<Prepared, String> {
 /// What a notification says of a message: its text, shortened, or what it
 /// shared.
 fn notice_text(message: &Message) -> String {
-    let body = message.body.trim();
+    let shown = format(&message.body).text;
+    let body = shown.trim();
     if body.is_empty() {
         let images = match message.images.len() {
             1 => "an image".to_string(),
@@ -11076,7 +11085,8 @@ fn copied_text(
                 local(message.sent_at_ms).format("%-I:%M %p")
             ));
         }
-        if let Some(text) = covered.text.and_then(|range| message.body.get(range)) {
+        let shown = format(&message.body).text;
+        if let Some(text) = covered.text.and_then(|range| shown.get(range)) {
             lines.push(text.to_string());
         }
         if covered.images {
