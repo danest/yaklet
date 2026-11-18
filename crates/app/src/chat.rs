@@ -1557,8 +1557,10 @@ impl Chat {
     }
 
     fn select(&mut self, channel_id: String, window: &mut Window, cx: &mut Context<Self>) {
-        // At its newest, even if a search result was on its way.
+        // At its newest, even if a search result was on its way, and away
+        // from the search.
         self.jump = None;
+        self.clear_search(window, cx);
         self.show_channel(channel_id, window, cx);
     }
 
@@ -3154,6 +3156,28 @@ impl Chat {
         self.run_search(None, cx);
     }
 
+    /// Empties the search box, as going to a channel, direct message or
+    /// thread does: it holds a search only while that's showing, or one of
+    /// its results is. What was found goes, as does a search still waiting
+    /// for typing to pause.
+    fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search_typed.is_empty() && self.search_input.read(cx).text().is_empty() {
+            return;
+        }
+        // Known to be empty first, so emptying the box isn't taken for
+        // typing.
+        self.search_typed.clear();
+        self.search_edits += 1;
+        self.search = Search::default();
+        if self.pane == Pane::Search {
+            self.pane = Pane::Messages;
+        }
+        self.search_input.update(cx, |input, cx| {
+            input.take_text(window, cx);
+        });
+        cx.notify();
+    }
+
     /// Asks the server for what the search box finds: the newest, or those
     /// older than `before` for more of what's showing, whatever's typed
     /// since.
@@ -3409,12 +3433,13 @@ impl Chat {
         cx: &mut Context<Self>,
     ) {
         if self.search_focused_now(window, cx) {
-            // Back to the channel as it was left, even at a result, keeping
-            // what's typed for later.
+            // Back to the channel as it was left, even at a result, with
+            // the search box emptied.
             if self.pane == Pane::Search {
                 self.show(Pane::Messages, window, cx);
                 self.mark_read();
             }
+            self.clear_search(window, cx);
             window.focus(&self.composer.focus_handle(cx), cx);
             return;
         }
@@ -4026,6 +4051,7 @@ impl Chat {
                 bar.child(
                     button("reply-in-thread", "thread", "Reply in thread").on_click(cx.listener(
                         move |chat, _, window, cx| {
+                            chat.clear_search(window, cx);
                             chat.open_thread_panel(message_id, None, window, cx)
                         },
                     )),
@@ -6239,6 +6265,7 @@ impl Chat {
                 }
             })
             .on_click(cx.listener(move |chat, _, window, cx| {
+                chat.clear_search(window, cx);
                 chat.open_thread_panel(parent_id, None, window, cx)
             }))
             .child(
