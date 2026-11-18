@@ -721,6 +721,10 @@ pub struct Chat {
     email_missed_changes: u64,
     /// Who's picked so far for a new direct message.
     direct_picks: Vec<String>,
+    /// Whether the workspace's export is downloading.
+    exporting: bool,
+    /// Why the last export didn't save, shown under its button.
+    export_problem: Option<String>,
     /// The pinned messages of the channel they're for, once they've come,
     /// the most recently pinned first.
     pins: Option<(String, Vec<Message>)>,
@@ -1069,6 +1073,8 @@ impl Chat {
             email_missed: None,
             email_missed_changes: 0,
             direct_picks: Vec::new(),
+            exporting: false,
+            export_problem: None,
             pins: None,
             new_channel_private: false,
             busy: false,
@@ -5192,6 +5198,52 @@ impl Chat {
         );
     }
 
+    /// Downloads the workspace's export into Downloads, and shows it there.
+    fn export(&mut self, cx: &mut Context<Self>) {
+        if self.exporting {
+            return;
+        }
+        self.exporting = true;
+        self.export_problem = None;
+        cx.notify();
+        let (api, workspace) = (self.api.clone(), self.workspace_id.clone());
+        let workspace_name = self.workspace_name.clone();
+        // A slash in the workspace's name would otherwise cut the file's.
+        let name = format!(
+            "{}-export-{}.json",
+            workspace_name.replace(['/', '\\'], "-"),
+            chrono::Local::now().format("%Y-%m-%d")
+        );
+        cx.spawn(async move |this, cx| {
+            let saved = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut problem = None;
+                    let path = images::save_new(&yaklet_protocol::file_name(&name), |out| {
+                        api.export(&workspace, &workspace_name, out)
+                            .map_err(|error| {
+                                problem = Some(error);
+                                std::io::Error::other("export failed")
+                            })
+                    });
+                    path.ok_or_else(|| {
+                        problem.unwrap_or_else(|| "Couldn’t save it to Downloads.".to_string())
+                    })
+                })
+                .await;
+            this.update(cx, |chat, cx| {
+                chat.exporting = false;
+                match saved {
+                    Ok(path) => cx.reveal_path(&path),
+                    Err(problem) => chat.export_problem = Some(problem),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Gives someone another role. Owners only.
     fn change_role(
         &mut self,
@@ -6566,6 +6618,37 @@ impl Chat {
                         .on_click(cx.listener(|chat, _, window, cx| {
                             chat.set_members_can_invite(true, window, cx)
                         })),
+                    ),
+            );
+        }
+        if self.role == Role::Owner {
+            pane = pane.child(section_title("Export")).child(
+                div()
+                    .w_full()
+                    .max_w(px(460.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(div().text_color(rgb(INK_SOFT)).child(format!(
+                        "Everything said in {workspace}’s public channels, archived ones \
+                         too, and who’s in it, as a JSON file in your Downloads. Private \
+                         channels and direct messages aren’t included."
+                    )))
+                    .child(
+                        link_button(
+                            "export-workspace",
+                            if self.exporting {
+                                "Exporting…"
+                            } else {
+                                "Export public channels"
+                            },
+                        )
+                        .on_click(cx.listener(|chat, _, _, cx| chat.export(cx))),
+                    )
+                    .children(
+                        self.export_problem
+                            .clone()
+                            .map(|problem| div().text_color(rgb(CORAL)).child(problem)),
                     ),
             );
         }

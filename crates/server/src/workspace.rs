@@ -16,7 +16,8 @@ use std::collections::{HashMap, HashSet};
 use serde::Deserialize;
 use worker::*;
 use yaklet_protocol::api::{
-    AddToChannel, CreateChannel, OpenDirect, Role, UpdateChannel, UpdateProfile,
+    AddToChannel, CreateChannel, EXPORT_PAGE, ExportPage, ExportStart, OpenDirect, Role,
+    UpdateChannel, UpdateProfile,
 };
 use yaklet_protocol::{
     BROADCASTS, Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, LinkPreview, MAX_BIO_CHARS,
@@ -999,6 +1000,13 @@ impl Workspace {
 
         match (req.method(), segments.as_slice()) {
             (Method::Get, ["ws"]) => self.open_socket(&req, caller),
+            (Method::Get, ["export"]) => self.export_start(&caller),
+            (Method::Get, ["export", "channels", channel, after]) => {
+                let Ok(after) = after.parse() else {
+                    return fail(400, "That’s not a message id.");
+                };
+                self.export_page(&caller, channel, after)
+            }
             (Method::Post, ["channels"]) => {
                 let body: CreateChannel = body(&mut req).await?;
                 self.create_channel(&caller, body)
@@ -1342,6 +1350,65 @@ impl Workspace {
         for (socket, _) in sockets {
             let _ = socket.send_with_str(frame);
         }
+    }
+
+    // --- Exporting ---
+
+    /// The start of the workspace's export, for its owners: its people and
+    /// its public channels, archived ones too. Private channels and direct
+    /// messages stay out.
+    fn export_start(&self, caller: &Identity) -> Api<Response> {
+        if caller.role != Some(Role::Owner) {
+            return fail(403, "Only the workspace’s owners can export it.");
+        }
+        let rows: Vec<ChannelRow> = self
+            .sql
+            .exec(
+                &format!("{CHANNEL_COLUMNS} WHERE c.kind = 'public' ORDER BY c.created_at_ms"),
+                None,
+            )?
+            .to_array()?;
+        json(&ExportStart {
+            workspace: self.workspace_name()?.unwrap_or_default(),
+            exported_at_ms: now_ms(),
+            people: self.people()?,
+            channels: rows.into_iter().map(Channel::from).collect(),
+        })
+    }
+
+    /// A page of a public channel's messages after `after`, oldest first,
+    /// for its export: a page at a time, so a big workspace is never all
+    /// in memory at once.
+    fn export_page(&self, caller: &Identity, channel_id: &str, after: i64) -> Api<Response> {
+        if caller.role != Some(Role::Owner) {
+            return fail(403, "Only the workspace’s owners can export it.");
+        }
+        let channel = self.channel(channel_id)?;
+        if channel.kind != ChannelKind::Public {
+            return fail(404, "No such channel.");
+        }
+        let mut messages: Vec<Message> = self
+            .sql
+            .exec(
+                &format!(
+                    "SELECT {MESSAGE_COLUMNS} FROM messages
+                     WHERE channel_id = ? AND id > ? ORDER BY id LIMIT ?"
+                ),
+                vec![
+                    channel.id.clone().into(),
+                    after.into(),
+                    (EXPORT_PAGE as i64 + 1).into(),
+                ],
+            )?
+            .to_array()?;
+        let more = messages.len() > EXPORT_PAGE;
+        messages.truncate(EXPORT_PAGE);
+        self.attach_extras(&channel.id, &mut messages)?;
+        for message in &mut messages {
+            // Who sent what from where is nobody else's business.
+            message.client_id = None;
+        }
+        json(&ExportPage { messages, more })
     }
 
     // --- Pins ---

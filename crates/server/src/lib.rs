@@ -158,7 +158,7 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         ["workspaces", workspace, rest @ ..]
             if matches!(
                 rest.first(),
-                Some(&"ws" | &"channels" | &"dms" | &"profile")
+                Some(&"ws" | &"channels" | &"dms" | &"profile" | &"export")
             ) =>
         {
             to_workspace(req, &env, &directory, workspace, rest).await
