@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use gpui::{AssetSource, Result, SharedString};
 
-const ICONS: [(&str, &str); 17] = [
+const ICONS: [(&str, &str); 19] = [
     // The figure on a default profile picture. Clipped to the picture's
     // rounded corners (see `theme::avatar`), so the shoulders follow them.
     // web/src/components/Avatar.tsx draws the same shapes.
@@ -78,6 +78,16 @@ const ICONS: [(&str, &str); 17] = [
     (
         "icons/search.svg",
         r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="2.4" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6"/><path d="m15 15 5 5"/></svg>"##,
+    ),
+    // A channel's details: its topic, name, people and archiving.
+    (
+        "icons/info.svg",
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v6"/><circle cx="12" cy="7.6" r="0.6" fill="#000"/></svg>"##,
+    ),
+    // Browsing channels: a list.
+    (
+        "icons/list.svg",
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="2.2" stroke-linecap="round"><path d="M9 6h11M9 12h11M9 18h11"/><circle cx="4.5" cy="6" r="0.6" fill="#000"/><circle cx="4.5" cy="12" r="0.6" fill="#000"/><circle cx="4.5" cy="18" r="0.6" fill="#000"/></svg>"##,
     ),
     (
         "icons/chevron-right.svg",

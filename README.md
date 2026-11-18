@@ -246,6 +246,29 @@ them with each person, and the picture's bytes in R2 like an image's.
 Replacing a picture deletes the old one's bytes, and anyone in the workspace
 can fetch the current one.
 
+### Channels: topics, leaving and archiving
+
+The ⓘ at the right of a channel's header opens its details:
+- **Topic:** what the channel is for, shown beside its name. Anyone who can
+  see the channel can change it, up to 250 characters on one line.
+- **Name:** whoever made the channel, and the workspace's owners and admins,
+  can rename it. Names stay unique, and #general keeps its name.
+- **People:** a private channel's details list who's in it. Whoever may
+  rename it can also take people out, and they lose it from their sidebar
+  at once.
+- **Leave:** a private channel stops listing you, and someone in it would
+  have to add you back. A public channel leaves your sidebar, and what's
+  said there no longer counts as unread or notifies you, mentions included,
+  until you join it again. Nobody leaves #general.
+- **Archive:** whoever may rename a channel can archive it. It leaves
+  everyone's sidebar and becomes read-only: nobody can post, reply, react,
+  edit, delete or change its topic. Everything in it stays, to read and to
+  search, and it can be unarchived.
+
+**Browse channels**, under the channels in the sidebar, lists every public
+channel, with its topic, to open or join, and the archived channels you
+can see, to read.
+
 ### People, roles and removing someone
 
 Everyone in a workspace is an owner, an admin or a member:
@@ -483,7 +506,9 @@ see.
   `↓ Bob is typing`. A new role comes in as `↓ person Bob · admin`, someone
   removed as `↓ person Dana · removed`, and a change to who can invite as
   `↓ settings · everyone can invite`. The removed person's window logs
-  `• socket refused: not in the workspace`.
+  `• socket refused: not in the workspace`. Leaving or joining a public
+  channel comes back as `↓ left channel …` or `↓ joined channel …`, and a
+  channel archived as `↓ channel #sales · archived`.
 - **In the app.** The network panel lists the same events along the bottom of
   its window, filtered to All, HTTP or Socket. Click one to see the full
   request and response, or the full message.

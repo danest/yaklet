@@ -287,7 +287,15 @@ impl Logger {
             Ok(ServerMsg::Channel(channel)) if channel.name.is_empty() => {
                 "channel · direct message".to_string()
             }
-            Ok(ServerMsg::Channel(channel)) => format!("channel #{}", channel.name),
+            Ok(ServerMsg::Channel(channel)) => format!(
+                "channel #{}{}",
+                channel.name,
+                if channel.archived { " · archived" } else { "" }
+            ),
+            Ok(ServerMsg::Joined { channel_id, joined }) => format!(
+                "{} channel {channel_id}",
+                if joined { "joined" } else { "left" }
+            ),
             Ok(ServerMsg::Person(person)) => {
                 self.learn_names(std::slice::from_ref(&person));
                 let mut about = Vec::new();
