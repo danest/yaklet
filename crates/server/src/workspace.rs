@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use serde::Deserialize;
 use worker::*;
 use yaklet_protocol::api::{
-    AddToChannel, CreateChannel, EXPORT_PAGE, ExportPage, ExportStart, OpenDirect, Role,
+    AddToChannel, CreateChannel, EXPORT_PAGE, ExportPage, ExportStart, OpenDirect, Role, SetStatus,
     UpdateChannel, UpdateProfile,
 };
 use yaklet_protocol::{
@@ -24,9 +24,9 @@ use yaklet_protocol::{
     MAX_BODY_CHARS, MAX_DIRECT_PEOPLE, MAX_FILES_PER_MESSAGE, MAX_IMAGES_PER_MESSAGE, MAX_PAUSE_MS,
     MAX_PICTURE_BYTES, MAX_PICTURE_SIDE, MAX_PINS, MAX_REACTIONS, MAX_REPLIERS, MAX_SAVED,
     MAX_THREAD_REPLIES, MAX_TOPIC_CHARS, MAX_UNREAD_COUNTED, Message, PICTURE_TYPES, Person,
-    Reaction, Replies, SEARCH_PAGE, SearchQuery, ServerMsg, Unread, channel_name, file_name,
-    file_type, find_links, find_mentions, image_name, is_broadcast, is_reaction, link_url,
-    parse_search, tidy_bio, tidy_topic,
+    Reaction, Replies, SEARCH_PAGE, SearchQuery, ServerMsg, Status, Unread, channel_name,
+    file_name, file_type, find_links, find_mentions, image_name, is_broadcast, is_reaction,
+    link_url, parse_search, tidy_bio, tidy_status, tidy_topic,
 };
 
 use crate::http::*;
@@ -259,7 +259,7 @@ enum Page {
 
 /// Changes to tables made by earlier versions, run after [`SCHEMA`]. Each
 /// runs once: it's skipped when what it adds is already there.
-const MIGRATIONS: [(&str, &str, &str); 15] = [
+const MIGRATIONS: [(&str, &str, &str); 18] = [
     (
         "messages",
         "client_id",
@@ -353,6 +353,23 @@ const MIGRATIONS: [(&str, &str, &str); 15] = [
         "people",
         "emailed_at_ms",
         "ALTER TABLE people ADD COLUMN emailed_at_ms INTEGER",
+    ),
+    // What they say they're up to: an emoji, a few words, and when it
+    // clears itself. No emoji is no status.
+    (
+        "people",
+        "status_emoji",
+        "ALTER TABLE people ADD COLUMN status_emoji TEXT",
+    ),
+    (
+        "people",
+        "status_text",
+        "ALTER TABLE people ADD COLUMN status_text TEXT",
+    ),
+    (
+        "people",
+        "status_until_ms",
+        "ALTER TABLE people ADD COLUMN status_until_ms INTEGER",
     ),
 ];
 
@@ -545,6 +562,9 @@ struct PersonRow {
     role: Option<Role>,
     removed_at_ms: Option<i64>,
     joined_at_ms: Option<i64>,
+    status_emoji: Option<String>,
+    status_text: Option<String>,
+    status_until_ms: Option<i64>,
 }
 
 impl PersonRow {
@@ -567,11 +587,22 @@ impl From<PersonRow> for Person {
                 .and_then(|picture| serde_json::from_str(&picture).ok()),
             role: row.role.unwrap_or_default(),
             removed,
+            // Not once it's over, nor for someone who's gone.
+            status: row
+                .status_emoji
+                .filter(|emoji| !emoji.is_empty() && !removed)
+                .map(|emoji| Status {
+                    emoji,
+                    text: row.status_text.unwrap_or_default(),
+                    until_ms: row.status_until_ms,
+                })
+                .filter(|status| status.current(now_ms())),
         }
     }
 }
 
-const PERSON_COLUMNS: &str = "user_id, name, bio, picture, role, removed_at_ms, joined_at_ms";
+const PERSON_COLUMNS: &str = "user_id, name, bio, picture, role, removed_at_ms, joined_at_ms,
+    status_emoji, status_text, status_until_ms";
 
 #[derive(Deserialize)]
 struct PictureRow {
@@ -1051,6 +1082,10 @@ impl Workspace {
             (Method::Post, ["profile"]) => {
                 let update: UpdateProfile = body(&mut req).await?;
                 json(&self.set_bio(&caller, update)?)
+            }
+            (Method::Post, ["status"]) => {
+                let update: SetStatus = body(&mut req).await?;
+                json(&self.set_status(&caller, update)?)
             }
             // The Worker, once it has stored a picture's bytes, or to go back
             // to the default figure.
@@ -4236,7 +4271,8 @@ impl Workspace {
             vec![user_id.into(), removal.name.clone().into()],
         )?;
         self.sql.exec(
-            "UPDATE people SET removed_at_ms = MAX(COALESCE(removed_at_ms, 0), ?)
+            "UPDATE people SET removed_at_ms = MAX(COALESCE(removed_at_ms, 0), ?),
+                 status_emoji = NULL, status_text = NULL, status_until_ms = NULL
              WHERE user_id = ?",
             vec![removal.removed_at_ms.into(), user_id.into()],
         )?;
@@ -4429,6 +4465,38 @@ impl Workspace {
         self.sql.exec(
             "UPDATE people SET bio = ? WHERE user_id = ?",
             vec![bio.into(), caller.user_id.clone().into()],
+        )?;
+        self.tell_about(&caller.user_id)?;
+        self.person(&caller.user_id)?
+            .map_or_else(|| fail(404, "You aren't in this workspace."), Ok)
+    }
+
+    /// Sets or clears `caller`'s status, and tells everyone connected.
+    fn set_status(&self, caller: &Identity, update: SetStatus) -> Api<Person> {
+        let status = match update.status.as_ref().map(tidy_status) {
+            Some(Err(problem)) => return fail(400, &problem),
+            Some(Ok(status)) => status,
+            None => None,
+        };
+        if status
+            .as_ref()
+            .is_some_and(|status| !status.current(now_ms()))
+        {
+            return fail(400, "That time has already passed.");
+        }
+        let (emoji, text, until_ms) = match status {
+            Some(status) => (Some(status.emoji), Some(status.text), status.until_ms),
+            None => (None, None, None),
+        };
+        self.sql.exec(
+            "UPDATE people SET status_emoji = ?, status_text = ?, status_until_ms = ?
+             WHERE user_id = ?",
+            vec![
+                emoji.into(),
+                text.into(),
+                until_ms.into(),
+                caller.user_id.clone().into(),
+            ],
         )?;
         self.tell_about(&caller.user_id)?;
         self.person(&caller.user_id)?

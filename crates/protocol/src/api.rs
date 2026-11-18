@@ -38,6 +38,7 @@
 //! | `POST /workspaces/{id}/files?…`           | file bytes          | [`FileInfo`]     |
 //! | `GET /workspaces/{id}/files/{id}`         |                     | file bytes, as a download |
 //! | `POST /workspaces/{id}/profile`           | [`UpdateProfile`]   | [`Person`]       |
+//! | `POST /workspaces/{id}/status`            | [`SetStatus`]       | [`Person`]       |
 //! | `POST /workspaces/{id}/pictures?…`        | image bytes         | [`Person`]       |
 //! | `DELETE /workspaces/{id}/pictures`        |                     | [`Person`]       |
 //! | `GET /workspaces/{id}/pictures/{id}`      |                     | image bytes      |
@@ -373,6 +374,16 @@ pub struct ExportedChannel {
     #[serde(flatten)]
     pub channel: crate::Channel,
     pub messages: Vec<crate::Message>,
+}
+
+/// Sets your status in a workspace, or with `None` clears it: shown beside
+/// your name to everyone in it, and tidied by
+/// [`tidy_status`](crate::tidy_status). Answered with your
+/// [`Person`](crate::Person), and everyone connected hears of it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetStatus {
+    #[serde(default)]
+    pub status: Option<crate::Status>,
 }
 
 /// Changes what you've written about yourself in a workspace. Everyone

@@ -11,7 +11,7 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 use yaklet_protocol::api::{
     AddToChannel, ApiError, CreateChannel, CreateInvite, CreateWorkspace, DevSignIn, ExportPage,
-    ExportStart, Invite, Me, Member, OpenDirect, RequestCode, Role, ServerInfo, Session,
+    ExportStart, Invite, Me, Member, OpenDirect, RequestCode, Role, ServerInfo, Session, SetStatus,
     UpdateChannel, UpdateMe, UpdateMember, UpdateProfile, UpdateWorkspace, User, VerifyCode,
     Workspace,
 };
@@ -160,6 +160,16 @@ impl Api {
     }
 
     /// Changes what you've written about yourself in `workspace`.
+    /// Sets your status in a workspace, or with `None` clears it.
+    pub fn set_status(
+        &self,
+        workspace: &str,
+        status: Option<yaklet_protocol::Status>,
+    ) -> Result<Person> {
+        let path = format!("/workspaces/{workspace}/status");
+        json(self.send("POST", &path, Some(&SetStatus { status }))?)
+    }
+
     pub fn update_profile(&self, workspace: &str, bio: &str) -> Result<Person> {
         let body = UpdateProfile {
             bio: bio.to_string(),
