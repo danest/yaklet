@@ -212,8 +212,8 @@ it says "Saved for later", on all your devices, and nobody else knows. **Saved**
 at the top of the sidebar, lists what you've saved from every channel and
 direct message, the most recently saved first. Click one to go to it, or
 **Remove** it. You can save up to 500 messages, in archived channels too;
-deleting a message takes it off everyone's list, and what you saved in a
-private channel you're taken out of no longer shows.
+deleting a message takes it off everyone's list, and being taken out of a
+private channel, or the workspace, forgets what you saved there.
 
 ### Editing and deleting messages
 

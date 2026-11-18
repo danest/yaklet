@@ -563,8 +563,9 @@ pub enum ClientMsg {
     /// [`ServerMsg::Pins`].
     LoadPins { channel_id: String },
     /// Saves a message for later, for you alone, or stops saving it.
-    /// Answered with [`ServerMsg::Saved`], to all your devices. At most
-    /// [`MAX_SAVED`].
+    /// Answered with [`ServerMsg::Saved`], to all your devices, even when
+    /// it was already as asked. At most [`MAX_SAVED`]. Saving needs only to
+    /// see the channel, archived or not; unsaving, not even that.
     Save {
         channel_id: String,
         message_id: i64,
@@ -622,7 +623,8 @@ pub enum ServerMsg {
         /// Until when your notifications are paused, if they are.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         paused_until: Option<i64>,
-        /// The ids of the messages you've saved for later.
+        /// The ids of the messages you've saved for later, in the channels
+        /// you can still see.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         saved: Vec<i64>,
     },
@@ -640,14 +642,17 @@ pub enum ServerMsg {
         messages: Vec<Message>,
     },
     /// You saved a message for later, or stopped saving it, maybe on
-    /// another device.
+    /// another device, or it was forgotten as you were taken out of its
+    /// channel.
     Saved {
         channel_id: String,
         message_id: i64,
         saved: bool,
     },
     /// The messages you've saved, the most recently saved first, in the
-    /// channels you can still see, answering [`ClientMsg::LoadSaved`].
+    /// channels you can still see, answering [`ClientMsg::LoadSaved`]. Each
+    /// comes with its images and files, but not its reactions, previews or
+    /// replies, which the list doesn't show.
     SavedMessages { messages: Vec<Message> },
     /// You muted or unmuted a channel, maybe on another device.
     Muted { channel_id: String, muted: bool },
