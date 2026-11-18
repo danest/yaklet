@@ -295,9 +295,18 @@ impl Api {
         self.send("DELETE", &path, None::<&()>).map(drop)
     }
 
-    pub fn open_direct(&self, workspace: &str, user_id: &str) -> Result<Channel> {
-        let body = OpenDirect {
-            user_id: user_id.to_string(),
+    /// Opens the direct message with these people, starting it if needed.
+    pub fn open_direct(&self, workspace: &str, user_ids: &[String]) -> Result<Channel> {
+        let body = match user_ids {
+            // As one person, which servers from before groups understand.
+            [one] => OpenDirect {
+                user_id: one.clone(),
+                ..OpenDirect::default()
+            },
+            _ => OpenDirect {
+                user_ids: user_ids.to_vec(),
+                ..OpenDirect::default()
+            },
         };
         json(self.send("POST", &format!("/workspaces/{workspace}/dms"), Some(&body))?)
     }

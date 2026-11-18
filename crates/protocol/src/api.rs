@@ -311,10 +311,16 @@ pub struct UpdateChannel {
     pub archived: Option<bool>,
 }
 
-/// Opens the direct message with someone, starting it if needed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Opens the direct message with someone, or with several people at once,
+/// starting it if needed. The same people always make the same one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenDirect {
+    /// One person; empty when `user_ids` says who.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub user_id: String,
+    /// Several, for a group: at most `MAX_DIRECT_PEOPLE` with you.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub user_ids: Vec<String>,
 }
 
 /// Changes what you've written about yourself in a workspace. Everyone

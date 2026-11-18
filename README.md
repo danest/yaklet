@@ -246,6 +246,18 @@ them with each person, and the picture's bytes in R2 like an image's.
 Replacing a picture deletes the old one's bytes, and anyone in the workspace
 can fetch the current one.
 
+### Direct messages and groups
+
+The + beside **Direct messages** in the sidebar picks whom to message: one
+person, or up to eight for a group, nine with you. The same people always
+make the same conversation, whoever starts it. A group is named after
+everyone else in it, shows how many people are in it where a picture would
+be, and its name in the header lists them. Like a direct message, it's
+private to those in it, counts every message as unread, and stays the same
+people: for someone else, start another group. Removing someone from the
+workspace leaves a group they were in to the rest; a direct message, or a
+group whose others have all been removed, can't be written in any more.
+
 ### Channels: topics, leaving and archiving
 
 The ⓘ at the right of a channel's header opens its details:

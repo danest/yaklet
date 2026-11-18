@@ -20,11 +20,12 @@ use yaklet_protocol::api::{
 };
 use yaklet_protocol::{
     BROADCASTS, Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, LinkPreview, MAX_BIO_CHARS,
-    MAX_BODY_CHARS, MAX_FILES_PER_MESSAGE, MAX_IMAGES_PER_MESSAGE, MAX_PAUSE_MS, MAX_PICTURE_BYTES,
-    MAX_PICTURE_SIDE, MAX_REACTIONS, MAX_REPLIERS, MAX_THREAD_REPLIES, MAX_TOPIC_CHARS,
-    MAX_UNREAD_COUNTED, Message, PICTURE_TYPES, Person, Reaction, Replies, SEARCH_PAGE,
-    SearchQuery, ServerMsg, Unread, channel_name, file_name, file_type, find_links, find_mentions,
-    image_name, is_broadcast, is_reaction, link_url, parse_search, tidy_bio, tidy_topic,
+    MAX_BODY_CHARS, MAX_DIRECT_PEOPLE, MAX_FILES_PER_MESSAGE, MAX_IMAGES_PER_MESSAGE, MAX_PAUSE_MS,
+    MAX_PICTURE_BYTES, MAX_PICTURE_SIDE, MAX_REACTIONS, MAX_REPLIERS, MAX_THREAD_REPLIES,
+    MAX_TOPIC_CHARS, MAX_UNREAD_COUNTED, Message, PICTURE_TYPES, Person, Reaction, Replies,
+    SEARCH_PAGE, SearchQuery, ServerMsg, Unread, channel_name, file_name, file_type, find_links,
+    find_mentions, image_name, is_broadcast, is_reaction, link_url, parse_search, tidy_bio,
+    tidy_topic,
 };
 
 use crate::http::*;
@@ -1421,16 +1422,36 @@ impl Workspace {
         Ok(rows.into_iter().map(|row| row.id).collect())
     }
 
+    /// Opens the direct message between the caller and whoever `body`
+    /// names, one or several, starting it if there isn't one: the same
+    /// people always make the same one.
     fn open_direct(&self, caller: &Identity, body: OpenDirect) -> Api<Response> {
-        if body.user_id == caller.user_id {
+        let mut people: Vec<&str> = std::iter::once(body.user_id.as_str())
+            .chain(body.user_ids.iter().map(String::as_str))
+            .filter(|id| !id.is_empty() && *id != caller.user_id)
+            .collect();
+        people.sort();
+        people.dedup();
+        if people.is_empty() {
             return fail(400, "Pick someone other than yourself.");
         }
-        if !self.is_person(&body.user_id)? {
-            return fail(404, "That person isn’t in this workspace.");
+        if people.len() + 1 > MAX_DIRECT_PEOPLE {
+            return fail(
+                400,
+                &format!(
+                    "A direct message can have up to {MAX_DIRECT_PEOPLE} people, you included."
+                ),
+            );
         }
-        let mut pair = [caller.user_id.as_str(), body.user_id.as_str()];
-        pair.sort();
-        let key = pair.join(":");
+        for id in &people {
+            if !self.is_person(id)? {
+                return fail(404, "That person isn’t in this workspace.");
+            }
+        }
+        let mut everyone = people.clone();
+        everyone.push(&caller.user_id);
+        everyone.sort();
+        let key = everyone.join(":");
 
         let existing = self
             .sql
@@ -1446,8 +1467,9 @@ impl Workspace {
 
         let id = random_hex(8)?;
         self.insert_channel(&id, ChannelKind::Direct, "", Some(&key), &caller.user_id)?;
-        self.add_member(&id, &caller.user_id)?;
-        self.add_member(&id, &body.user_id)?;
+        for member in &everyone {
+            self.add_member(&id, member)?;
+        }
 
         let channel = self.channel(&id)?;
         self.send_to_channel(&channel, &ServerMsg::Channel(channel.clone()).to_json());
@@ -3879,20 +3901,25 @@ impl Workspace {
         self.tell_about(user_id)
     }
 
-    /// For a direct message, the other person's name if they've been
-    /// removed from the workspace, as nobody can message them then.
+    /// For a direct message, the name of the other person if they've been
+    /// removed from the workspace, as nobody can message them then; in a
+    /// group, only once everyone else has been.
     fn removed_from_direct(&self, channel: &Channel, user_id: &str) -> Api<Option<String>> {
         if channel.kind != ChannelKind::Direct {
             return Ok(None);
         }
+        let mut gone = Vec::new();
         for other in channel.member_ids.iter().filter(|id| *id != user_id) {
-            if let Some(person) = self.person(other)?
-                && person.removed
-            {
-                return Ok(Some(person.name));
+            match self.person(other)? {
+                Some(person) if person.removed => gone.push(person.name),
+                _ => return Ok(None),
             }
         }
-        Ok(None)
+        Ok(match gone.as_slice() {
+            [] => None,
+            [one] => Some(one.clone()),
+            _ => Some("Everyone else".to_string()),
+        })
     }
 
     fn members_can_invite(&self) -> Api<bool> {

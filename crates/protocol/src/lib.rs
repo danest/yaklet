@@ -18,6 +18,8 @@ pub const MAX_NAME_CHARS: usize = 32;
 pub const MAX_CHANNEL_NAME_CHARS: usize = 40;
 /// Longest a channel's topic can be, in characters.
 pub const MAX_TOPIC_CHARS: usize = 250;
+/// Most people in one direct message, you included.
+pub const MAX_DIRECT_PEOPLE: usize = 9;
 /// Longest notifications can be paused for at once.
 pub const MAX_PAUSE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
@@ -80,7 +82,7 @@ pub enum ChannelKind {
     Public,
     /// Only the people added to it can see it.
     Private,
-    /// A conversation between two people.
+    /// A conversation between two people, or a few: a group direct message.
     Direct,
 }
 
