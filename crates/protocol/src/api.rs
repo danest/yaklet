@@ -23,7 +23,9 @@
 //! | `POST /invites/{id}/accept`               |                     | [`Workspace`]    |
 //! | `GET /workspaces/{id}/ws`                 | WebSocket upgrade   | chat protocol    |
 //! | `POST /workspaces/{id}/channels`          | [`CreateChannel`]   | [`Channel`]      |
+//! | `PATCH /workspaces/{id}/channels/{id}`    | [`UpdateChannel`]   | [`Channel`]      |
 //! | `POST /workspaces/{id}/channels/{id}/members` | [`AddToChannel`] | [`Channel`]     |
+//! | `DELETE /workspaces/{id}/channels/{id}/members/{id}` |          | 204              |
 //! | `POST /workspaces/{id}/dms`               | [`OpenDirect`]      | [`Channel`]      |
 //! | `POST /workspaces/{id}/images?…`          | image bytes         | [`ImageInfo`]    |
 //! | `GET /workspaces/{id}/images/{id}`        |                     | image bytes      |
@@ -50,6 +52,12 @@
 //! `file_ids`. To show a picture of it, such as its first page, upload that
 //! as an image first and add its id to the query as `preview_id`; it then
 //! goes with the file, and isn't a message's image of its own.
+//!
+//! Taking someone out of a channel (`DELETE …/members/{id}`) with your own
+//! id leaves it: a private channel stops listing you, and a public one
+//! goes from your sidebar until you join it again. Whoever may manage a
+//! private channel can take others out of it. Nobody leaves #general or a
+//! direct message.
 //!
 //! Removing someone from a workspace (see [`Role::may_remove`]) signs them
 //! out of it at once: their sockets close, and they're taken out of its
@@ -270,10 +278,24 @@ pub struct CreateChannel {
     pub private: bool,
 }
 
-/// Adds someone to a private channel. Anyone already in it can do this.
+/// Adds someone to a private channel; anyone already in it can. With your
+/// own id, joins a public channel you'd left.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AddToChannel {
     pub user_id: String,
+}
+
+/// Changes a channel. Anyone who can see it changes its topic; renaming
+/// and archiving are for whoever made it and the workspace's owners and
+/// admins (see `Channel::may_manage`). What's left out stays as it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateChannel {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived: Option<bool>,
 }
 
 /// Opens the direct message with someone, starting it if needed.

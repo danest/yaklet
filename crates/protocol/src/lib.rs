@@ -16,6 +16,8 @@ pub const MAX_BODY_CHARS: usize = 4000;
 pub const MAX_NAME_CHARS: usize = 32;
 /// Longest channel name the server accepts, in characters.
 pub const MAX_CHANNEL_NAME_CHARS: usize = 40;
+/// Longest a channel's topic can be, in characters.
+pub const MAX_TOPIC_CHARS: usize = 250;
 /// Longest bio the server accepts, in characters.
 pub const MAX_BIO_CHARS: usize = 500;
 /// Largest picture of someone the server accepts, in bytes. The app sends
@@ -45,10 +47,11 @@ pub const MAX_FILE_NAME_CHARS: usize = 120;
 /// AVIF photos to JPEG, TIFF and BMP to PNG.
 pub const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChannelKind {
     /// Everyone in the workspace can see it.
+    #[default]
     Public,
     /// Only the people added to it can see it.
     Private,
@@ -56,7 +59,7 @@ pub enum ChannelKind {
     Direct,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Channel {
     pub id: String,
     pub kind: ChannelKind,
@@ -65,6 +68,15 @@ pub struct Channel {
     /// Who belongs to a private channel or direct message. Empty for a public
     /// channel, which everyone in the workspace can see.
     pub member_ids: Vec<String>,
+    /// What it's for, shown beside its name. Empty if nothing.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub topic: String,
+    /// Archived: read-only, and out of everyone's sidebar.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
+    /// Who made it; empty for #general, which nobody did.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub created_by: String,
 }
 
 impl Channel {
@@ -73,6 +85,37 @@ impl Channel {
     pub fn visible_to(&self, user_id: &str) -> bool {
         self.kind == ChannelKind::Public || self.member_ids.iter().any(|id| id == user_id)
     }
+
+    /// The workspace's #general, which everyone stays in and which keeps
+    /// its name.
+    pub fn is_general(&self) -> bool {
+        self.kind == ChannelKind::Public && self.name == "general"
+    }
+
+    /// Whether `user_id`, whose role in the workspace is `role`, may rename
+    /// it, archive it and take people out of it: whoever made it, and the
+    /// workspace's owners and admins. Not #general, nor a direct message.
+    pub fn may_manage(&self, user_id: &str, role: api::Role) -> bool {
+        self.kind != ChannelKind::Direct
+            && !self.is_general()
+            && (self.created_by == user_id || role.manages_people())
+    }
+}
+
+/// Tidies a topic as typed: one line, without control or invisible
+/// characters, trimmed. `None` if it's then longer than
+/// [`MAX_TOPIC_CHARS`].
+pub fn tidy_topic(typed: &str) -> Option<String> {
+    let one_line: String = visible(typed)
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .collect();
+    let topic = one_line
+        .split(' ')
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    (topic.chars().count() <= MAX_TOPIC_CHARS).then_some(topic)
 }
 
 /// Someone in the workspace, and what they've said about themselves here.
@@ -496,7 +539,13 @@ pub enum ServerMsg {
         /// admins.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         members_can_invite: bool,
+        /// The public channels among `channels` that you've left: out of
+        /// your sidebar until you join them again.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        left: Vec<String>,
     },
+    /// You joined or left a public channel, maybe on another device.
+    Joined { channel_id: String, joined: bool },
     /// An owner or admin changed the workspace's settings.
     Settings { members_can_invite: bool },
     /// Someone opened the app in this workspace, having had it closed
@@ -562,7 +611,9 @@ pub enum ServerMsg {
     },
     /// A message someone just posted, including the sender's own.
     Message(Message),
-    /// A channel you can now see, or one whose members changed.
+    /// A channel you can now see, or one whose name, topic, members or
+    /// archiving changed. A private channel that no longer lists you is one
+    /// you've left or been taken out of.
     Channel(Channel),
     /// Someone joined the workspace, changed their name, profile or role,
     /// or was removed.
@@ -1027,6 +1078,7 @@ mod tests {
             kind: ChannelKind::Private,
             name: "managers".into(),
             member_ids: vec!["u1".into()],
+            ..Channel::default()
         };
         assert_eq!(
             ServerMsg::Channel(channel).to_json(),
@@ -1373,6 +1425,7 @@ mod tests {
             search: true,
             online: vec!["u1".into()],
             members_can_invite: false,
+            left: vec![],
         };
         assert_eq!(
             hello.to_json(),
@@ -1418,12 +1471,83 @@ mod tests {
             kind: ChannelKind::Public,
             name: "general".into(),
             member_ids: vec![],
+            ..Channel::default()
         };
         assert!(channel.visible_to("anyone"));
         channel.kind = ChannelKind::Private;
         channel.member_ids = vec!["u1".into()];
         assert!(channel.visible_to("u1"));
         assert!(!channel.visible_to("u2"));
+    }
+
+    #[test]
+    fn who_may_manage_a_channel() {
+        use api::Role::*;
+        let sales = Channel {
+            name: "sales".into(),
+            created_by: "u1".into(),
+            ..Channel::default()
+        };
+        assert!(sales.may_manage("u1", Member), "whoever made it");
+        assert!(!sales.may_manage("u2", Member), "not anyone else");
+        assert!(sales.may_manage("u2", Admin) && sales.may_manage("u2", Owner));
+        let general = Channel {
+            name: "general".into(),
+            ..Channel::default()
+        };
+        assert!(general.is_general() && !general.may_manage("u2", Owner));
+        let direct = Channel {
+            kind: ChannelKind::Direct,
+            created_by: "u1".into(),
+            ..Channel::default()
+        };
+        assert!(!direct.may_manage("u1", Owner));
+    }
+
+    #[test]
+    fn topics_are_one_tidy_line() {
+        assert_eq!(
+            tidy_topic("  Weekly numbers,\n  and\twhat's next  ").as_deref(),
+            Some("Weekly numbers, and what's next")
+        );
+        assert_eq!(tidy_topic("").as_deref(), Some(""));
+        assert_eq!(tidy_topic("a\u{202e}b").as_deref(), Some("ab"));
+        assert!(tidy_topic(&"x".repeat(MAX_TOPIC_CHARS)).is_some());
+        assert!(tidy_topic(&"x".repeat(MAX_TOPIC_CHARS + 1)).is_none());
+    }
+
+    #[test]
+    fn channels_managed_on_the_wire() {
+        // A channel says nothing new until it has a topic or is archived.
+        let channel: Channel =
+            serde_json::from_str(r#"{"id":"c1","kind":"public","name":"sales","member_ids":[]}"#)
+                .unwrap();
+        assert!(channel.topic.is_empty() && !channel.archived && channel.created_by.is_empty());
+        let archived = Channel {
+            topic: "Deals".into(),
+            archived: true,
+            ..channel
+        };
+        assert_eq!(
+            serde_json::to_string(&archived).unwrap(),
+            r#"{"id":"c1","kind":"public","name":"sales","member_ids":[],"topic":"Deals","archived":true}"#
+        );
+        assert_eq!(
+            ServerMsg::Joined {
+                channel_id: "c1".into(),
+                joined: false
+            }
+            .to_json(),
+            r#"{"type":"joined","channel_id":"c1","joined":false}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&api::UpdateChannel {
+                topic: Some("Deals".into()),
+                ..api::UpdateChannel::default()
+            })
+            .unwrap(),
+            r#"{"topic":"Deals"}"#
+        );
     }
 
     #[test]

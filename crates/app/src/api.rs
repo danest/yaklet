@@ -11,8 +11,8 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 use yaklet_protocol::api::{
     AddToChannel, ApiError, CreateChannel, CreateInvite, CreateWorkspace, DevSignIn, Invite, Me,
-    Member, OpenDirect, RequestCode, Role, ServerInfo, Session, UpdateMe, UpdateMember,
-    UpdateProfile, UpdateWorkspace, User, VerifyCode, Workspace,
+    Member, OpenDirect, RequestCode, Role, ServerInfo, Session, UpdateChannel, UpdateMe,
+    UpdateMember, UpdateProfile, UpdateWorkspace, User, VerifyCode, Workspace,
 };
 use yaklet_protocol::{Channel, FileInfo, ImageInfo, MAX_FILE_BYTES, MAX_IMAGE_BYTES, Person};
 
@@ -266,6 +266,23 @@ impl Api {
         };
         let path = format!("/workspaces/{workspace}/channels/{channel}/members");
         json(self.send("POST", &path, Some(&body))?)
+    }
+
+    /// Changes a channel's name, topic or archiving.
+    pub fn update_channel(
+        &self,
+        workspace: &str,
+        channel: &str,
+        update: &UpdateChannel,
+    ) -> Result<Channel> {
+        let path = format!("/workspaces/{workspace}/channels/{channel}");
+        json(self.send("PATCH", &path, Some(update))?)
+    }
+
+    /// Takes someone out of a channel: with your own id, leaves it.
+    pub fn take_out_of_channel(&self, workspace: &str, channel: &str, user_id: &str) -> Result<()> {
+        let path = format!("/workspaces/{workspace}/channels/{channel}/members/{user_id}");
+        self.send("DELETE", &path, None::<&()>).map(drop)
     }
 
     pub fn open_direct(&self, workspace: &str, user_id: &str) -> Result<Channel> {

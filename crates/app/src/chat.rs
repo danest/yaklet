@@ -23,13 +23,13 @@ use gpui::{
     StyledText, Subscription, WeakEntity, Window, actions, anchored, canvas, deferred, div,
     ease_out_quint, img, list, point, prelude::*, px, relative, rgb, rgba,
 };
-use yaklet_protocol::api::{Invite, Member, Role, Workspace};
+use yaklet_protocol::api::{Invite, Member, Role, UpdateChannel, Workspace};
 use yaklet_protocol::{
     Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, LinkPreview, MAX_BIO_CHARS,
-    MAX_FILES_PER_MESSAGE, MAX_IMAGES_PER_MESSAGE, MAX_NAME_CHARS, MAX_UNREAD_COUNTED, Message,
-    Person, Reaction, Replies, SearchQuery, ServerMsg, TYPING_EVERY_MS, TYPING_FOR_MS, Unread,
-    channel_name, find_links, find_mentions, link_url, parse_search, search_matches, tidy_bio,
-    visible,
+    MAX_FILES_PER_MESSAGE, MAX_IMAGES_PER_MESSAGE, MAX_NAME_CHARS, MAX_TOPIC_CHARS,
+    MAX_UNREAD_COUNTED, Message, Person, Reaction, Replies, SearchQuery, ServerMsg,
+    TYPING_EVERY_MS, TYPING_FOR_MS, Unread, channel_name, find_links, find_mentions, link_url,
+    parse_search, search_matches, tidy_bio, tidy_topic, visible,
 };
 
 actions!(
@@ -543,6 +543,10 @@ enum Pane {
     Profile,
     /// What the search box found.
     Search,
+    /// The open channel's topic, name, people, leaving and archiving.
+    ChannelDetails,
+    /// Every public channel, to join, and archived ones, to read.
+    Browse,
 }
 
 /// Who's in the workspace and who's been invited, for the invite pane.
@@ -690,6 +694,16 @@ pub struct Chat {
     composer: Entity<TextInput>,
     channel_name_input: Entity<TextInput>,
     new_channel_private: bool,
+    /// Public channels you've left: out of the sidebar, and quiet.
+    left: HashSet<String>,
+    /// The open channel's topic and name, in its details, while changed.
+    topic_input: Entity<TextInput>,
+    rename_input: Entity<TextInput>,
+    /// The topic and name the details were opened with, so saving sends
+    /// only what you changed, not over what someone else changed meanwhile.
+    details_from: (String, String),
+    /// Whether archiving the open channel is waiting to be confirmed.
+    archiving: bool,
     busy: bool,
     problem: Option<String>,
     /// What went wrong sending or uploading in channels that aren't open,
@@ -808,6 +822,15 @@ impl Chat {
         // Re-render as the name is typed, to show what it will be saved as.
         cx.observe(&channel_name_input, |_, _, cx| cx.notify())
             .detach();
+        let topic_input = cx.new(|cx| TextInput::new("What it’s for", input_colors(), cx));
+        let rename_input = cx.new(|cx| TextInput::new("sales", input_colors(), cx));
+        for input in [&topic_input, &rename_input] {
+            cx.subscribe_in(input, window, |chat, _, _: &Submitted, window, cx| {
+                chat.save_details(window, cx)
+            })
+            .detach();
+            cx.observe(input, |_, _, cx| cx.notify()).detach();
+        }
         let invite_input = cx.new(|cx| TextInput::new("name@company.com", input_colors(), cx));
         // The button says "Send invites" once there are several addresses.
         cx.observe(&invite_input, |_, _, cx| cx.notify()).detach();
@@ -1012,6 +1035,11 @@ impl Chat {
             list,
             composer,
             channel_name_input,
+            left: HashSet::new(),
+            topic_input,
+            rename_input,
+            details_from: (String::new(), String::new()),
+            archiving: false,
             new_channel_private: false,
             busy: false,
             problem: None,
@@ -1100,9 +1128,11 @@ impl Chat {
                 search,
                 online,
                 members_can_invite,
+                left,
             }) => {
                 self.me = Some(user_id);
                 self.members_can_invite = members_can_invite;
+                self.left = left.into_iter().collect();
                 self.channels = channels;
                 self.server_searches = search;
                 self.online = online.into_iter().collect();
@@ -1410,8 +1440,10 @@ impl Chat {
                 }
                 *sent = message_id;
                 let had = match unread {
-                    Some(unread) => self.unread.insert(channel_id.clone(), Unseen::from(unread)),
-                    None => self.unread.remove(&channel_id),
+                    Some(unread) if !self.hushed(&channel_id) => {
+                        self.unread.insert(channel_id.clone(), Unseen::from(unread))
+                    }
+                    _ => self.unread.remove(&channel_id),
                 };
                 self.update_badge();
                 if had.is_some()
@@ -1578,7 +1610,31 @@ impl Chat {
                     self.search.loading = false;
                 }
             }
-            NetEvent::Server(ServerMsg::Channel(channel)) => self.upsert(channel),
+            NetEvent::Server(ServerMsg::Channel(channel)) => {
+                let open = self.selected.as_ref() == Some(&channel.id);
+                self.upsert(channel);
+                self.let_go_of_channels(window, cx);
+                // Renamed while open: its box says so.
+                if open && let Some(channel) = self.selected_channel() {
+                    let placeholder = self.box_placeholder(channel);
+                    self.composer
+                        .update(cx, |input, cx| input.set_placeholder(placeholder, cx));
+                }
+            }
+            NetEvent::Server(ServerMsg::Joined { channel_id, joined }) => {
+                if joined {
+                    self.left.remove(&channel_id);
+                } else {
+                    // Left elsewhere while open here: off to #general, as
+                    // leaving here does.
+                    let open = self.selected.as_ref() == Some(&channel_id);
+                    self.left.insert(channel_id);
+                    self.let_go_of_channels(window, cx);
+                    if open {
+                        self.open_general(window, cx);
+                    }
+                }
+            }
             NetEvent::Server(ServerMsg::Person(person)) => self.know(person, window, cx),
         }
         cx.notify();
@@ -1593,6 +1649,66 @@ impl Chat {
             Some(known) => *known = channel,
             None => self.channels.push(channel),
         }
+    }
+
+    /// Forgets private channels you're no longer in, and what's unread
+    /// where you've left or nobody can say anything. If the open channel is
+    /// one you're out of, #general opens instead.
+    fn let_go_of_channels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(me) = self.me.clone() else {
+            return;
+        };
+        self.channels.retain(|channel| channel.visible_to(&me));
+        let quiet: Vec<String> = self
+            .unread
+            .keys()
+            .filter(|id| self.hushed(id) || self.channel(id).is_none())
+            .cloned()
+            .collect();
+        for id in quiet {
+            self.unread.remove(&id);
+        }
+        self.update_badge();
+        // Their notifications go too.
+        notify::tidy(
+            &me,
+            &self.workspace_id,
+            self.unread.keys().cloned().collect(),
+        );
+        let gone = self
+            .selected
+            .as_ref()
+            .is_some_and(|id| self.channel(id).is_none());
+        if gone {
+            self.open_general(window, cx);
+        }
+    }
+
+    fn open_general(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(general) = self.general_id() {
+            self.select(general, window, cx);
+        }
+    }
+
+    /// What a channel's message box says while empty.
+    fn box_placeholder(&self, channel: &Channel) -> String {
+        match channel.kind {
+            ChannelKind::Direct => format!("Message {}", self.title(channel)),
+            _ => format!("Message #{}", channel.name),
+        }
+    }
+
+    /// Whether a channel stays quiet: you've left it, or it's archived.
+    fn hushed(&self, channel_id: &str) -> bool {
+        self.left.contains(channel_id) || self.channel(channel_id).is_some_and(|c| c.archived)
+    }
+
+    fn general_id(&self) -> Option<String> {
+        self.channels
+            .iter()
+            .find(|channel| channel.is_general())
+            .or(self.channels.first())
+            .map(|channel| channel.id.clone())
     }
 
     fn select(&mut self, channel_id: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -1663,10 +1779,7 @@ impl Chat {
         let draft = self.drafts.remove(&channel_id).unwrap_or_default();
         let placeholder = self
             .channel(&channel_id)
-            .map(|channel| match channel.kind {
-                ChannelKind::Direct => format!("Message {}", self.title(channel)),
-                _ => format!("Message #{}", channel.name),
-            })
+            .map(|channel| self.box_placeholder(channel))
             .unwrap_or_default();
         self.composer.update(cx, |input, cx| {
             input.set_text(draft, window, cx);
@@ -1758,6 +1871,9 @@ impl Chat {
     /// Counts a message you haven't seen, and tells you about it if it's a
     /// direct message or mentions you.
     fn note_unread(&mut self, message: &Message) {
+        if self.hushed(&message.channel_id) {
+            return;
+        }
         let mentions_me = self
             .me
             .as_ref()
@@ -4903,9 +5019,152 @@ impl Chat {
         );
     }
 
+    // --- Managing channels ---
+
+    /// Whether you may rename and archive `channel`, and take people out.
+    fn may_manage(&self, channel: &Channel) -> bool {
+        self.me
+            .as_ref()
+            .is_some_and(|me| channel.may_manage(me, self.role))
+    }
+
+    /// Fills the details pane's boxes from the open channel.
+    fn fill_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(channel) = self.selected_channel().cloned() else {
+            return;
+        };
+        self.details_from = (channel.topic.clone(), channel.name.clone());
+        self.topic_input
+            .update(cx, |input, cx| input.set_text(channel.topic, window, cx));
+        self.rename_input
+            .update(cx, |input, cx| input.set_text(channel.name, window, cx));
+        window.focus(&self.topic_input.focus_handle(cx), cx);
+    }
+
+    /// Saves the open channel's topic, and its name if you may change it,
+    /// whichever were changed.
+    fn save_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(channel) = self.selected_channel().cloned() else {
+            return;
+        };
+        // Only what was changed here: tidied as the server would, so
+        // spaces or capitals alone change nothing.
+        let (topic_from, name_from) = self.details_from.clone();
+        let topic = self.topic_input.read(cx).text().to_string();
+        let name = self.rename_input.read(cx).text().to_string();
+        let topic_changed = tidy_topic(&topic).is_none_or(|tidied| tidied != topic_from);
+        let name_changed = channel_name(&name).map_or(true, |tidied| tidied != name_from);
+        let update = UpdateChannel {
+            topic: topic_changed.then_some(topic),
+            name: (self.may_manage(&channel) && name_changed).then_some(name),
+            archived: None,
+        };
+        if update.topic.is_none() && update.name.is_none() {
+            return self.back_to_messages(window, cx);
+        }
+        self.run(
+            window,
+            cx,
+            move |api, workspace| api.update_channel(&workspace, &channel.id, &update),
+            |chat, channel, window, cx| {
+                chat.upsert(channel);
+                chat.back_to_messages(window, cx);
+            },
+        );
+    }
+
+    /// Archives the open channel, or brings it back.
+    fn set_archived(&mut self, archived: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(channel_id) = self.selected.clone() else {
+            return;
+        };
+        let update = UpdateChannel {
+            archived: Some(archived),
+            ..UpdateChannel::default()
+        };
+        self.run(
+            window,
+            cx,
+            move |api, workspace| api.update_channel(&workspace, &channel_id, &update),
+            |chat, channel, window, cx| {
+                chat.archiving = false;
+                chat.upsert(channel);
+                chat.let_go_of_channels(window, cx);
+                chat.back_to_messages(window, cx);
+            },
+        );
+    }
+
+    /// Leaves the open channel, and goes to #general.
+    fn leave_channel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(channel), Some(me)) = (self.selected_channel().cloned(), self.me.clone()) else {
+            return;
+        };
+        let channel_id = channel.id.clone();
+        self.run(
+            window,
+            cx,
+            move |api, workspace| api.take_out_of_channel(&workspace, &channel_id, &me),
+            move |chat, (), window, cx| {
+                // The server says so too; this is in case it's slow to.
+                if channel.kind == ChannelKind::Public {
+                    chat.left.insert(channel.id.clone());
+                } else {
+                    chat.channels.retain(|known| known.id != channel.id);
+                }
+                chat.let_go_of_channels(window, cx);
+                chat.open_general(window, cx);
+            },
+        );
+    }
+
+    /// Takes someone out of the open private channel.
+    fn take_out(&mut self, user_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(channel_id) = self.selected.clone() else {
+            return;
+        };
+        self.run(
+            window,
+            cx,
+            move |api, workspace| api.take_out_of_channel(&workspace, &channel_id, &user_id),
+            |_, (), _, _| {},
+        );
+    }
+
+    /// Joins a public channel you'd left, and opens it.
+    fn join_channel(&mut self, channel_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let me = self.me.clone().unwrap_or_default();
+        self.run(
+            window,
+            cx,
+            move |api, workspace| api.add_to_channel(&workspace, &channel_id, &me),
+            |chat, channel, window, cx| {
+                chat.left.remove(&channel.id);
+                let id = channel.id.clone();
+                chat.upsert(channel);
+                chat.select(id, window, cx);
+            },
+        );
+    }
+
+    /// Opens a channel from Browse channels, as it is: one you've left
+    /// shows a button to join it, and an archived one can only be read.
+    fn open_from_browse(
+        &mut self,
+        channel_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select(channel_id, window, cx);
+    }
+
     fn show(&mut self, pane: Pane, window: &mut Window, cx: &mut Context<Self>) {
         if pane != Pane::Invite {
             self.removing = None;
+        }
+        if pane == Pane::ChannelDetails && self.pane != Pane::ChannelDetails {
+            self.archiving = false;
+            self.fill_details(window, cx);
         }
         if pane == Pane::Profile && self.pane != Pane::Profile {
             self.fill_profile_form(window, cx);
@@ -5376,10 +5635,12 @@ impl Chat {
     // --- Drawing ---
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        // Not those you've left, nor archived ones: Browse channels has them.
         let mut rooms: Vec<&Channel> = self
             .channels
             .iter()
             .filter(|channel| channel.kind != ChannelKind::Direct)
+            .filter(|channel| !channel.archived && !self.left.contains(&channel.id))
             .collect();
         rooms.sort_by(|a, b| a.name.cmp(&b.name));
         let mut directs: Vec<&Channel> = self
@@ -5410,6 +5671,7 @@ impl Chat {
                             .into_iter()
                             .map(|channel| self.sidebar_row(channel, cx)),
                     )
+                    .child(self.browse_row(cx))
                     .child(self.section_heading(
                         "Direct messages",
                         "new-direct",
@@ -5596,6 +5858,37 @@ impl Chat {
                         }),
                 )
             })
+    }
+
+    /// "Browse channels", under the channels.
+    fn browse_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let chosen = self.pane == Pane::Browse;
+        div()
+            .id("browse-channels")
+            .mx(px(8.))
+            .h(px(26.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .map(|row| {
+                if chosen {
+                    row.bg(rgb(BLUE_WASH))
+                        .text_color(rgb(BLUE_DEEP))
+                        .font_weight(FontWeight::SEMIBOLD)
+                } else {
+                    row.text_color(rgb(INK_SOFT))
+                        .hover(|style| style.bg(rgb(SIDEBAR_HOVER)))
+                        .active(|style| style.bg(rgb(SIDEBAR_PRESSED)))
+                }
+            })
+            .on_click(cx.listener(|chat, _, window, cx| chat.show(Pane::Browse, window, cx)))
+            .child(div().w(px(20.)).flex_none().flex().justify_center().child(
+                icon("list", 14.).text_color(rgb(if chosen { BLUE_DEEP } else { INK_SOFT })),
+            ))
+            .child("Browse channels")
     }
 
     /// "Invite people", or "People" for owners and admins, who manage them
@@ -6000,6 +6293,8 @@ impl Chat {
             Pane::Invite => self.render_invite(cx),
             Pane::Profile => self.render_profile(cx),
             Pane::Search => self.render_search(cx),
+            Pane::ChannelDetails => self.render_channel_details(cx),
+            Pane::Browse => self.render_browse(cx),
         }
     }
 
@@ -6346,11 +6641,51 @@ impl Chat {
             .border_b_1()
             .border_color(rgb(LINE))
             .child(title)
-            .when(private, |header| {
-                header.child(div().flex_1()).child(
-                    link_button("add-people", "Add people").on_click(
-                        cx.listener(|chat, _, window, cx| chat.show(Pane::AddPeople, window, cx)),
-                    ),
+            .when(channel.archived, |header| {
+                header.child(
+                    div()
+                        .flex_none()
+                        .px(px(8.))
+                        .py(px(1.))
+                        .rounded_full()
+                        .bg(rgb(SIDEBAR))
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(INK_SOFT))
+                        .child("Archived"),
+                )
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(13.))
+                    .text_color(rgb(INK_SOFT))
+                    .child(channel.topic.clone()),
+            )
+            .when(private && !channel.archived, |header| {
+                header.child(link_button("add-people", "Add people").on_click(
+                    cx.listener(|chat, _, window, cx| chat.show(Pane::AddPeople, window, cx)),
+                ))
+            })
+            .when(channel.kind != ChannelKind::Direct, |header| {
+                header.child(
+                    div()
+                        .id("channel-details")
+                        .size(px(28.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(BLUE_TINT)))
+                        .tooltip(|_, cx| Tip::view("Topic, name and more".into(), cx))
+                        .on_click(cx.listener(|chat, _, window, cx| {
+                            chat.show(Pane::ChannelDetails, window, cx)
+                        }))
+                        .child(icon("info", 16.).text_color(rgb(INK_SOFT))),
                 )
             });
         let people = (private && self.people_open).then(|| self.render_people(channel, cx));
@@ -6549,19 +6884,41 @@ impl Chat {
                             .then(|| self.render_suggestions(cx))
                             .flatten(),
                     )
-                    // Nobody can message someone removed from the workspace.
+                    // Nobody can message someone removed from the workspace,
+                    // nor say anything in an archived channel, and a channel
+                    // you've left is joined first.
                     .child(match self.removed_from(channel) {
-                        Some(gone) => div()
-                            .px(px(12.))
-                            .py(px(10.))
-                            .rounded(px(8.))
-                            .bg(rgb(SIDEBAR))
-                            .text_color(rgb(INK_SOFT))
-                            .child(format!(
-                                "{gone} is no longer in {}, so you can’t message them.",
-                                self.workspace_name
+                        Some(gone) => instead_of_box(format!(
+                            "{gone} is no longer in {}, so you can’t message them.",
+                            self.workspace_name
+                        ))
+                        .into_any_element(),
+                        None if channel.archived => {
+                            let manage = self.may_manage(channel);
+                            instead_of_box(format!(
+                                "#{} is archived: you can read it, but nobody can say anything in it.",
+                                channel.name
                             ))
-                            .into_any_element(),
+                            .when(manage, |note| {
+                                note.child(link_button("unarchive", "Unarchive it").on_click(
+                                    cx.listener(|chat, _, window, cx| {
+                                        chat.set_archived(false, window, cx)
+                                    }),
+                                ))
+                            })
+                            .into_any_element()
+                        }
+                        None if self.left.contains(&channel.id) => {
+                            let id = channel.id.clone();
+                            instead_of_box(format!("You left #{}.", channel.name))
+                                .child(
+                                    link_button("join-channel", format!("Join #{}", channel.name))
+                                        .on_click(cx.listener(move |chat, _, window, cx| {
+                                            chat.join_channel(id.clone(), window, cx)
+                                        })),
+                                )
+                                .into_any_element()
+                        }
                         None => composer.into_any_element(),
                     })
                     .children(self.typing_line(&channel.id, None))
@@ -6787,25 +7144,22 @@ impl Chat {
                                 .then(|| self.render_suggestions(cx))
                                 .flatten(),
                         )
-                        .child(
-                            match self
-                                .channel(&thread.channel_id)
-                                .and_then(|channel| self.removed_from(channel))
-                            {
-                                Some(gone) => div()
-                                    .px(px(12.))
-                                    .py(px(10.))
-                                    .rounded(px(8.))
-                                    .bg(rgb(SIDEBAR))
-                                    .text_color(rgb(INK_SOFT))
-                                    .child(format!(
-                                        "{gone} is no longer in {}, so you can’t reply.",
-                                        self.workspace_name
-                                    ))
-                                    .into_any_element(),
+                        .child(match self.channel(&thread.channel_id) {
+                            Some(channel) if channel.archived => instead_of_box(format!(
+                                "#{} is archived, so nobody can reply.",
+                                channel.name
+                            ))
+                            .into_any_element(),
+                            Some(channel) => match self.removed_from(channel) {
+                                Some(gone) => instead_of_box(format!(
+                                    "{gone} is no longer in {}, so you can’t reply.",
+                                    self.workspace_name
+                                ))
+                                .into_any_element(),
                                 None => composer.into_any_element(),
                             },
-                        )
+                            None => composer.into_any_element(),
+                        })
                         .children(self.typing_line(&thread.channel_id, Some(thread.parent_id)))
                         .children(self.reply_problem.clone().map(|problem| {
                             div()
@@ -8367,8 +8721,12 @@ impl Chat {
                     ),
             )
             // Only on the message pointed at: one bar, not one per message.
+            // Nothing can be done to a message in an archived channel.
             .when(
                 !editing
+                    && !self
+                        .channel(&message.channel_id)
+                        .is_some_and(|c| c.archived)
                     && (self.hovered_message == Some((id, place))
                         || self
                             .picker
@@ -8452,6 +8810,367 @@ impl Chat {
                 .text_color(rgb(CORAL))
                 .child(problem)
         })
+    }
+
+    /// The open channel's details: its topic and name to change, who's in
+    /// it, if it's private, and leaving and archiving it.
+    fn render_channel_details(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(channel) = self.selected_channel() else {
+            return div().into_any_element();
+        };
+        let manage = self.may_manage(channel);
+        let me = self.me.clone().unwrap_or_default();
+        let name = channel.name.clone();
+        let typed = self.rename_input.read(cx).text().to_string();
+        let renamed = match channel_name(&typed) {
+            _ if typed.trim().is_empty() => None,
+            Ok(name) if name == channel.name => None,
+            Ok(name) => Some(format!("It will be called #{name}.")),
+            Err(problem) => Some(problem.to_string()),
+        };
+        let typed_topic = self.topic_input.read(cx).text().to_string();
+        let topic_count =
+            tidy_topic(&typed_topic).map_or(MAX_TOPIC_CHARS + 1, |topic| topic.chars().count());
+
+        let mut form = div().w_full().max_w(px(460.)).flex().flex_col().gap(px(6.));
+        if channel.archived {
+            form = form.child(div().text_color(rgb(INK_SOFT)).child(format!(
+                "#{name} is archived: nothing in it can change until it’s unarchived."
+            )));
+        } else {
+            form = form
+                .child(label("Topic"))
+                .child(field(&self.topic_input))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(if topic_count > MAX_TOPIC_CHARS {
+                            CORAL
+                        } else {
+                            INK_SOFT
+                        }))
+                        .child(format!(
+                            "Shown beside its name, to everyone. {topic_count} of {MAX_TOPIC_CHARS} characters."
+                        )),
+                )
+                .when(manage, |form| {
+                    form.child(div().h(px(4.)))
+                        .child(label("Name"))
+                        .child(field(&self.rename_input))
+                        .children(renamed.map(|note| {
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(INK_SOFT))
+                                .child(note)
+                        }))
+                })
+                .child(div().h(px(4.)))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(16.))
+                        .child(
+                            primary_button("details-save", if self.busy { "One sec…" } else { "Save" })
+                                .on_click(cx.listener(|chat, _, window, cx| {
+                                    chat.save_details(window, cx)
+                                })),
+                        )
+                        .child(self.cancel_button(cx)),
+                );
+        }
+        let mut pane = self
+            .pane(format!("#{name}"))
+            .child(form)
+            .children(self.problem_note());
+
+        // Who's in a private channel, and taking them out.
+        if channel.kind == ChannelKind::Private {
+            let mut people: Vec<String> = channel.member_ids.clone();
+            people.sort_by_key(|id| self.name(id).to_lowercase());
+            pane = pane
+                .child(section_title(format!("In #{name} · {}", people.len())))
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(460.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .children(people.into_iter().map(|user_id| {
+                            let you = user_id == me;
+                            let out = user_id.clone();
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(self.avatar_online(&user_id, 24., PAPER))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(if you {
+                                            format!("{} (you)", self.name(&user_id))
+                                        } else {
+                                            self.name(&user_id)
+                                        }),
+                                )
+                                .when(manage && !you && !channel.archived, |row| {
+                                    row.child(
+                                        div()
+                                            .id(ElementId::Name(
+                                                format!("take-out-{user_id}").into(),
+                                            ))
+                                            .text_color(rgb(CORAL))
+                                            .cursor_pointer()
+                                            .hover(|style| style.underline())
+                                            .on_click(cx.listener(move |chat, _, window, cx| {
+                                                chat.take_out(out.clone(), window, cx)
+                                            }))
+                                            .child("Take out"),
+                                    )
+                                })
+                        })),
+                )
+                .when(!channel.archived, |pane| {
+                    pane.child(link_button("details-add-people", "Add people").on_click(
+                        cx.listener(|chat, _, window, cx| chat.show(Pane::AddPeople, window, cx)),
+                    ))
+                });
+        }
+
+        // Leaving, and archiving.
+        let leavable = !channel.is_general() && !self.left.contains(&channel.id);
+        let mut actions = div().flex().flex_col().gap(px(10.)).max_w(px(460.));
+        if leavable {
+            actions = actions.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        link_button("leave-channel", format!("Leave #{name}")).on_click(
+                            cx.listener(|chat, _, window, cx| chat.leave_channel(window, cx)),
+                        ),
+                    )
+                    .child(div().text_size(px(12.)).text_color(rgb(INK_SOFT)).child(
+                        if channel.kind == ChannelKind::Private {
+                            "Someone in it would have to add you back."
+                        } else {
+                            "It leaves your sidebar. Browse channels to join it again."
+                        },
+                    )),
+            );
+        }
+        if manage {
+            actions =
+                actions.child(if channel.archived {
+                    link_button("unarchive-channel", format!("Unarchive #{name}"))
+                        .on_click(
+                            cx.listener(|chat, _, window, cx| chat.set_archived(false, window, cx)),
+                        )
+                        .into_any_element()
+                } else if self.archiving {
+                    div()
+                        .px(px(12.))
+                        .py(px(10.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .rounded(px(8.))
+                        .bg(rgb(CORAL_WASH))
+                        .child(format!(
+                            "Archive #{name}? It leaves everyone’s sidebar, and nobody can say \
+                         anything in it. Everything in it stays, to read and search, and it \
+                         can be unarchived."
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(16.))
+                                .child(
+                                    div()
+                                        .id("confirm-archive")
+                                        .h(px(30.))
+                                        .px(px(12.))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(px(8.))
+                                        .bg(rgb(CORAL))
+                                        .text_color(rgb(PAPER))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|chat, _, window, cx| {
+                                            chat.set_archived(true, window, cx)
+                                        }))
+                                        .child(if self.busy {
+                                            "One sec…".to_string()
+                                        } else {
+                                            format!("Archive #{name}")
+                                        }),
+                                )
+                                .child(link_button("cancel-archive", "Cancel").on_click(
+                                    cx.listener(|chat, _, _, cx| {
+                                        chat.archiving = false;
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                        .into_any_element()
+                } else {
+                    div()
+                        .id("archive-channel")
+                        .text_color(rgb(CORAL))
+                        .cursor_pointer()
+                        .hover(|style| style.underline())
+                        .on_click(cx.listener(|chat, _, _, cx| {
+                            chat.archiving = true;
+                            chat.problem = None;
+                            cx.notify();
+                        }))
+                        .child(format!("Archive #{name}"))
+                        .into_any_element()
+                });
+        }
+        if leavable || manage {
+            pane = pane
+                .child(section_title("Leaving and archiving"))
+                .child(actions);
+        }
+        pane.into_any_element()
+    }
+
+    /// Every public channel, joined or not, and the archived channels you
+    /// can see, to open.
+    fn render_browse(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut open: Vec<&Channel> = self
+            .channels
+            .iter()
+            .filter(|channel| channel.kind == ChannelKind::Public && !channel.archived)
+            .collect();
+        open.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut archived: Vec<&Channel> = self
+            .channels
+            .iter()
+            .filter(|channel| channel.kind != ChannelKind::Direct && channel.archived)
+            .collect();
+        archived.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let row = |channel: &Channel, cx: &mut Context<Self>| {
+            let joined = !self.left.contains(&channel.id) && !channel.archived;
+            let id = channel.id.clone();
+            let open_id = channel.id.clone();
+            div()
+                .id(ElementId::Name(format!("browse-{}", channel.id).into()))
+                .px(px(8.))
+                .py(px(6.))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .rounded(px(8.))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(BLUE_TINT)))
+                .on_click(cx.listener(move |chat, _, window, cx| {
+                    chat.open_from_browse(open_id.clone(), window, cx)
+                }))
+                .child(
+                    icon(
+                        if channel.kind == ChannelKind::Private {
+                            "lock"
+                        } else {
+                            "hash"
+                        },
+                        14.,
+                    )
+                    .text_color(rgb(INK_SOFT)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .truncate()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(channel.name.clone()),
+                        )
+                        .when(!channel.topic.is_empty(), |text| {
+                            text.child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(INK_SOFT))
+                                    .child(channel.topic.clone()),
+                            )
+                        }),
+                )
+                .map(|row| {
+                    if joined {
+                        row.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(INK_SOFT))
+                                .child("Joined"),
+                        )
+                    } else if channel.archived {
+                        row
+                    } else {
+                        row.child(
+                            link_button(
+                                ElementId::Name(format!("join-{}", channel.id).into()),
+                                "Join",
+                            )
+                            .on_click(cx.listener(
+                                move |chat, _, window, cx| {
+                                    cx.stop_propagation();
+                                    chat.join_channel(id.clone(), window, cx)
+                                },
+                            )),
+                        )
+                    }
+                })
+        };
+
+        let mut pane = self
+            .pane("Browse channels")
+            .child(div().text_color(rgb(INK_SOFT)).child(
+                "Every public channel. Open one to read it, or join it to keep it in your sidebar.",
+            ))
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(520.))
+                    .flex()
+                    .flex_col()
+                    .children(open.into_iter().map(|channel| row(channel, cx))),
+            );
+        if !archived.is_empty() {
+            pane = pane.child(section_title("Archived")).child(
+                div()
+                    .w_full()
+                    .max_w(px(520.))
+                    .flex()
+                    .flex_col()
+                    .children(archived.into_iter().map(|channel| row(channel, cx))),
+            );
+        }
+        pane.child(
+            div()
+                .pt(px(6.))
+                .flex()
+                .gap(px(16.))
+                .child(
+                    link_button("browse-new-channel", "Create a channel").on_click(
+                        cx.listener(|chat, _, window, cx| chat.show(Pane::NewChannel, window, cx)),
+                    ),
+                )
+                .child(self.cancel_button(cx)),
+        )
+        .children(self.problem_note())
+        .into_any_element()
     }
 
     fn render_new_channel(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -9472,6 +10191,21 @@ fn and_list(items: &[String]) -> String {
         [one] => one.clone(),
         [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     }
+}
+
+/// What shows in place of a message box where nothing can be said, with
+/// room after it for a button to do something about it.
+fn instead_of_box(text: String) -> Div {
+    div()
+        .px(px(12.))
+        .py(px(10.))
+        .flex()
+        .items_center()
+        .gap(px(12.))
+        .rounded(px(8.))
+        .bg(rgb(SIDEBAR))
+        .text_color(rgb(INK_SOFT))
+        .child(div().flex_1().min_w_0().child(text))
 }
 
 /// One of several choices, with a round button that's filled when it's the

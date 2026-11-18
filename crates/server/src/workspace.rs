@@ -15,14 +15,16 @@ use std::collections::HashMap;
 
 use serde::Deserialize;
 use worker::*;
-use yaklet_protocol::api::{AddToChannel, CreateChannel, OpenDirect, Role, UpdateProfile};
+use yaklet_protocol::api::{
+    AddToChannel, CreateChannel, OpenDirect, Role, UpdateChannel, UpdateProfile,
+};
 use yaklet_protocol::{
     Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, LinkPreview, MAX_BIO_CHARS,
     MAX_BODY_CHARS, MAX_FILES_PER_MESSAGE, MAX_IMAGES_PER_MESSAGE, MAX_PICTURE_BYTES,
-    MAX_PICTURE_SIDE, MAX_REACTIONS, MAX_REPLIERS, MAX_THREAD_REPLIES, MAX_UNREAD_COUNTED, Message,
-    PICTURE_TYPES, Person, Reaction, Replies, SEARCH_PAGE, SearchQuery, ServerMsg, Unread,
-    channel_name, file_name, file_type, find_links, find_mentions, image_name, is_reaction,
-    link_url, parse_search, tidy_bio,
+    MAX_PICTURE_SIDE, MAX_REACTIONS, MAX_REPLIERS, MAX_THREAD_REPLIES, MAX_TOPIC_CHARS,
+    MAX_UNREAD_COUNTED, Message, PICTURE_TYPES, Person, Reaction, Replies, SEARCH_PAGE,
+    SearchQuery, ServerMsg, Unread, channel_name, file_name, file_type, find_links, find_mentions,
+    image_name, is_reaction, link_url, parse_search, tidy_bio, tidy_topic,
 };
 
 use crate::http::*;
@@ -75,6 +77,14 @@ const SCHEMA: &str = "
         channel_id TEXT NOT NULL REFERENCES channels (id),
         user_id TEXT NOT NULL,
         PRIMARY KEY (channel_id, user_id)
+    );
+    -- Public channels someone has left: out of their sidebar, unread and
+    -- notifications, until they join again. Everyone else is in every
+    -- public channel.
+    CREATE TABLE IF NOT EXISTS left_channels (
+        user_id TEXT NOT NULL,
+        channel_id TEXT NOT NULL REFERENCES channels (id),
+        PRIMARY KEY (user_id, channel_id)
     );
     CREATE TABLE IF NOT EXISTS messages (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -156,7 +166,7 @@ const SCHEMA: &str = "
 /// A channel with its members as one comma-separated column. Public channels
 /// have no member rows: everyone in the workspace can see them.
 const CHANNEL_COLUMNS: &str = "
-    SELECT c.id, c.kind, c.name,
+    SELECT c.id, c.kind, c.name, c.topic, c.archived_at_ms, c.created_by,
         (SELECT group_concat(m.user_id) FROM channel_members m WHERE m.channel_id = c.id)
             AS member_ids
     FROM channels c";
@@ -199,7 +209,7 @@ enum Page {
 
 /// Changes to tables made by earlier versions, run after [`SCHEMA`]. Each
 /// runs once: it's skipped when what it adds is already there.
-const MIGRATIONS: [(&str, &str, &str); 11] = [
+const MIGRATIONS: [(&str, &str, &str); 13] = [
     (
         "messages",
         "client_id",
@@ -269,6 +279,18 @@ const MIGRATIONS: [(&str, &str, &str); 11] = [
         "people",
         "joined_at_ms",
         "ALTER TABLE people ADD COLUMN joined_at_ms INTEGER",
+    ),
+    // What a channel's for, shown beside its name.
+    (
+        "channels",
+        "topic",
+        "ALTER TABLE channels ADD COLUMN topic TEXT NOT NULL DEFAULT ''",
+    ),
+    // When it was archived: read-only from then. Null while it's in use.
+    (
+        "channels",
+        "archived_at_ms",
+        "ALTER TABLE channels ADD COLUMN archived_at_ms INTEGER",
     ),
 ];
 
@@ -413,6 +435,9 @@ struct ChannelRow {
     id: String,
     kind: ChannelKind,
     name: String,
+    topic: Option<String>,
+    archived_at_ms: Option<i64>,
+    created_by: Option<String>,
     member_ids: Option<String>,
 }
 
@@ -426,6 +451,9 @@ impl From<ChannelRow> for Channel {
                 .member_ids
                 .map(|ids| ids.split(',').map(str::to_string).collect())
                 .unwrap_or_default(),
+            topic: row.topic.unwrap_or_default(),
+            archived: row.archived_at_ms.is_some(),
+            created_by: row.created_by.unwrap_or_default(),
         }
     }
 }
@@ -889,9 +917,17 @@ impl Workspace {
                 let body: CreateChannel = body(&mut req).await?;
                 self.create_channel(&caller, body)
             }
+            (Method::Patch, ["channels", channel]) => {
+                let body: UpdateChannel = body(&mut req).await?;
+                self.update_channel(&caller, channel, body)
+            }
             (Method::Post, ["channels", channel, "members"]) => {
                 let body: AddToChannel = body(&mut req).await?;
                 self.add_to_channel(&caller, channel, body)
+            }
+            (Method::Delete, ["channels", channel, "members", member]) => {
+                self.take_out_of_channel(&caller, channel, member)?;
+                no_content()
             }
             (Method::Post, ["dms"]) => {
                 let body: OpenDirect = body(&mut req).await?;
@@ -964,9 +1000,18 @@ impl Workspace {
         pair.server.serialize_attachment(&caller)?;
 
         let channels = self.visible_channels(&caller.user_id)?;
+        let left = self.left_channels(&caller.user_id)?;
+        // Nothing counts as unread where nobody can say anything, nor where
+        // you've left.
+        let followed: Vec<Channel> = channels
+            .iter()
+            .filter(|channel| !channel.archived && !left.contains(&channel.id))
+            .cloned()
+            .collect();
         let hello = ServerMsg::Hello {
-            unread: self.unread(&caller.user_id, &channels)?,
+            unread: self.unread(&caller.user_id, &followed)?,
             channels,
+            left,
             people: self.people()?,
             search: true,
             online: self.online(),
@@ -1017,7 +1062,16 @@ impl Workspace {
         channel_id: &str,
         body: AddToChannel,
     ) -> Api<Response> {
-        let channel = self.visible_channel(channel_id, &caller.user_id)?;
+        let channel = self.writable_channel(channel_id, &caller.user_id)?;
+        // Your own id joins a public channel you'd left.
+        if channel.kind == ChannelKind::Public && body.user_id == caller.user_id {
+            self.sql.exec(
+                "DELETE FROM left_channels WHERE user_id = ? AND channel_id = ?",
+                vec![caller.user_id.clone().into(), channel.id.clone().into()],
+            )?;
+            self.tell_joined(&caller.user_id, &channel.id, true);
+            return json(&channel);
+        }
         if channel.kind != ChannelKind::Private {
             return fail(400, "Only private channels have people to add.");
         }
@@ -1038,6 +1092,180 @@ impl Workspace {
         let channel = self.channel(&channel.id)?;
         self.send_to_channel(&channel, &ServerMsg::Channel(channel.clone()).to_json());
         json(&channel)
+    }
+
+    /// Renames a channel, changes its topic, or archives it or brings it
+    /// back. Anyone who can see it changes the topic; the rest is for those
+    /// who may manage it.
+    fn update_channel(
+        &self,
+        caller: &Identity,
+        channel_id: &str,
+        body: UpdateChannel,
+    ) -> Api<Response> {
+        let channel = self.visible_channel(channel_id, &caller.user_id)?;
+        if channel.kind == ChannelKind::Direct {
+            return fail(400, "A direct message has no name or topic.");
+        }
+        let role = caller.role.unwrap_or_default();
+        let managing = body.name.is_some() || body.archived.is_some();
+        if managing && channel.is_general() {
+            return fail(400, "#general keeps its name and can’t be archived.");
+        }
+        if managing && !channel.may_manage(&caller.user_id, role) {
+            return fail(
+                403,
+                &format!(
+                    "Only whoever made #{}, or an owner or admin, can do that.",
+                    channel.name
+                ),
+            );
+        }
+        // Archived, only bringing it back changes anything.
+        let unarchiving = body.archived == Some(false);
+        if channel.archived && !unarchiving {
+            return fail(403, &format!("#{} is archived.", channel.name));
+        }
+        // Everything is checked before anything is saved, so a change is
+        // made whole or not at all.
+        let name = match &body.name {
+            Some(typed) => {
+                let name = match channel_name(typed) {
+                    Ok(name) => name,
+                    Err(problem) => return fail(400, problem),
+                };
+                let taken = self.count(
+                    "SELECT COUNT(*) AS n FROM channels
+                     WHERE kind != 'direct' AND name = ? AND id != ?",
+                    vec![name.clone().into(), channel.id.clone().into()],
+                )?;
+                if taken > 0 {
+                    return fail(409, &format!("There’s already a channel called #{name}."));
+                }
+                Some(name)
+            }
+            None => None,
+        };
+        let topic = match &body.topic {
+            Some(typed) => match tidy_topic(typed) {
+                Some(topic) => Some(topic),
+                None => {
+                    return fail(
+                        400,
+                        &format!("A topic can be up to {MAX_TOPIC_CHARS} characters."),
+                    );
+                }
+            },
+            None => None,
+        };
+        if let Some(archived) = body.archived {
+            let at: Option<i64> = archived.then(now_ms);
+            self.sql.exec(
+                "UPDATE channels SET archived_at_ms = ? WHERE id = ?",
+                vec![at.into(), channel.id.clone().into()],
+            )?;
+        }
+        if let Some(name) = name {
+            self.sql.exec(
+                "UPDATE channels SET name = ? WHERE id = ?",
+                vec![name.into(), channel.id.clone().into()],
+            )?;
+        }
+        if let Some(topic) = topic {
+            self.sql.exec(
+                "UPDATE channels SET topic = ? WHERE id = ?",
+                vec![topic.into(), channel.id.clone().into()],
+            )?;
+        }
+        let channel = self.channel(&channel.id)?;
+        self.send_to_channel(&channel, &ServerMsg::Channel(channel.clone()).to_json());
+        json(&channel)
+    }
+
+    /// Takes `user_id` out of a channel. Your own id leaves it: a private
+    /// channel stops listing you, and a public one leaves your sidebar
+    /// until you join again. Whoever may manage a private channel can take
+    /// others out of it. Nobody leaves #general or a direct message.
+    fn take_out_of_channel(&self, caller: &Identity, channel_id: &str, user_id: &str) -> Api<()> {
+        let channel = self.visible_channel(channel_id, &caller.user_id)?;
+        if channel.kind == ChannelKind::Direct {
+            return fail(400, "You can’t leave a direct message.");
+        }
+        if channel.is_general() {
+            return fail(400, "Everyone stays in #general.");
+        }
+        let you = user_id == caller.user_id;
+        match channel.kind {
+            ChannelKind::Public if you => {
+                self.sql.exec(
+                    "INSERT OR IGNORE INTO left_channels (user_id, channel_id) VALUES (?, ?)",
+                    vec![user_id.into(), channel.id.clone().into()],
+                )?;
+                self.tell_joined(user_id, &channel.id, false);
+                return Ok(());
+            }
+            ChannelKind::Public => {
+                return fail(400, "Everyone can see a public channel.");
+            }
+            _ => {}
+        }
+        // Archived, only leaving changes anything.
+        if !you && channel.archived {
+            return fail(403, &format!("#{} is archived.", channel.name));
+        }
+        if !you && !channel.may_manage(&caller.user_id, caller.role.unwrap_or_default()) {
+            return fail(
+                403,
+                &format!(
+                    "Only whoever made #{}, or an owner or admin, can take people out of it.",
+                    channel.name
+                ),
+            );
+        }
+        if !channel.visible_to(user_id) {
+            return fail(404, "They aren’t in this channel.");
+        }
+        self.sql.exec(
+            "DELETE FROM channel_members WHERE channel_id = ? AND user_id = ?",
+            vec![channel.id.clone().into(), user_id.into()],
+        )?;
+        // The others see who's left, and so do they: their apps let it go.
+        let channel = self.channel(&channel.id)?;
+        let frame = ServerMsg::Channel(channel.clone()).to_json();
+        self.send_to_channel(&channel, &frame);
+        self.send_to_person(user_id, &frame);
+        Ok(())
+    }
+
+    /// Tells `user_id`'s sockets that they joined or left a public channel.
+    fn tell_joined(&self, user_id: &str, channel_id: &str, joined: bool) {
+        let frame = ServerMsg::Joined {
+            channel_id: channel_id.to_string(),
+            joined,
+        }
+        .to_json();
+        self.send_to_person(user_id, &frame);
+    }
+
+    /// Sends `frame` to every open socket of `user_id`'s.
+    fn send_to_person(&self, user_id: &str, frame: &str) {
+        let sockets = self.live(self.state.get_websockets_with_tag(user_id));
+        self.trace_sending(&sockets, frame);
+        for (socket, _) in sockets {
+            let _ = socket.send_with_str(frame);
+        }
+    }
+
+    /// The public channels `user_id` has left.
+    fn left_channels(&self, user_id: &str) -> Api<Vec<String>> {
+        let rows: Vec<IdRow> = self
+            .sql
+            .exec(
+                "SELECT channel_id AS id FROM left_channels WHERE user_id = ?",
+                vec![user_id.into()],
+            )?
+            .to_array()?;
+        Ok(rows.into_iter().map(|row| row.id).collect())
     }
 
     fn open_direct(&self, caller: &Identity, body: OpenDirect) -> Api<Response> {
@@ -1174,6 +1402,16 @@ impl Workspace {
         }
     }
 
+    /// The channel, if `user_id` can see it and it isn't archived, as
+    /// nothing can be said or changed in an archived channel.
+    fn writable_channel(&self, id: &str, user_id: &str) -> Api<Channel> {
+        let channel = self.visible_channel(id, user_id)?;
+        if channel.archived {
+            return fail(403, &format!("#{} is archived.", channel.name));
+        }
+        Ok(channel)
+    }
+
     fn visible_channels(&self, user_id: &str) -> Api<Vec<Channel>> {
         let rows: Vec<ChannelRow> = self
             .sql
@@ -1209,7 +1447,7 @@ impl Workspace {
             client_id,
             parent_id,
         } = posting;
-        let channel = self.visible_channel(channel_id, user_id)?;
+        let channel = self.writable_channel(channel_id, user_id)?;
         if let Some(gone) = self.removed_from_direct(&channel, user_id)? {
             return fail(403, &format!("{gone} is no longer in this workspace."));
         }
@@ -2182,7 +2420,7 @@ impl Workspace {
         message_id: i64,
         body: &str,
     ) -> Api<Option<(Channel, Message)>> {
-        let channel = self.visible_channel(channel_id, user_id)?;
+        let channel = self.writable_channel(channel_id, user_id)?;
         let mut message = self.own_message(&channel, message_id, user_id, "edit")?;
         let body: String = body.trim().chars().take(MAX_BODY_CHARS).collect();
         if body == message.body {
@@ -2268,7 +2506,7 @@ impl Workspace {
     /// reactions and mentions, and its replies if it has any, and tells the
     /// channel.
     async fn delete(&self, user_id: &str, channel_id: &str, message_id: i64) -> Api<()> {
-        let channel = self.visible_channel(channel_id, user_id)?;
+        let channel = self.writable_channel(channel_id, user_id)?;
         let message = self.own_message(&channel, message_id, user_id, "delete")?;
         // Its replies go with it, first.
         let replies: Vec<i64> = match message.parent_id {
@@ -2367,7 +2605,7 @@ impl Workspace {
         emoji: &str,
         on: bool,
     ) -> Api<()> {
-        let channel = self.visible_channel(channel_id, user_id)?;
+        let channel = self.writable_channel(channel_id, user_id)?;
         if on && !is_reaction(emoji) {
             return fail(400, "A reaction is one emoji.");
         }
@@ -2544,7 +2782,7 @@ impl Workspace {
     /// Records an image the Worker stored for `caller`, if they can post in
     /// its channel.
     fn add_image(&self, caller: &Identity, new: NewImage) -> Api<ImageInfo> {
-        let channel = self.visible_channel(&new.channel_id, &caller.user_id)?;
+        let channel = self.writable_channel(&new.channel_id, &caller.user_id)?;
         self.check_unsent(caller, new.image.size)?;
         let mut image = new.image;
         image.name = image_name(&image.name);
@@ -2574,7 +2812,7 @@ impl Workspace {
 
     /// Records any other file the Worker stored for `caller`, likewise.
     fn add_file(&self, caller: &Identity, new: NewFile) -> Api<FileInfo> {
-        let channel = self.visible_channel(&new.channel_id, &caller.user_id)?;
+        let channel = self.writable_channel(&new.channel_id, &caller.user_id)?;
         self.check_unsent(caller, new.file.size)?;
         let mut file = new.file;
         file.name = file_name(&file.name);
@@ -2633,7 +2871,7 @@ impl Workspace {
     /// Whether `caller` may upload `size` bytes to a channel: asked by the
     /// Worker before it stores anything.
     fn check_upload(&self, caller: &Identity, check: UploadCheck) -> Api<()> {
-        self.visible_channel(&check.channel_id, &caller.user_id)?;
+        self.writable_channel(&check.channel_id, &caller.user_id)?;
         self.check_unsent(caller, check.size)
     }
 
@@ -2972,7 +3210,7 @@ impl Workspace {
     /// typing there, or in the thread of `parent_id`, a message in it: at
     /// most [`TYPING_PER_SECOND`] times a second for one person, wherever.
     fn pass_on_typing(&self, user_id: &str, channel_id: &str, parent_id: Option<i64>) {
-        let Ok(channel) = self.visible_channel(channel_id, user_id) else {
+        let Ok(channel) = self.writable_channel(channel_id, user_id) else {
             return;
         };
         if let Some(parent_id) = parent_id {
