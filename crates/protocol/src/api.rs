@@ -22,6 +22,7 @@
 //! | `DELETE /workspaces/{id}/invites/{id}`    |                     | 204              |
 //! | `POST /invites/{id}/accept`               |                     | [`Workspace`]    |
 //! | `GET /workspaces/{id}/ws`                 | WebSocket upgrade   | chat protocol    |
+//! | `GET /workspaces/{id}/export`             |                     | [`Export`], as a download |
 //! | `POST /workspaces/{id}/channels`          | [`CreateChannel`]   | [`Channel`]      |
 //! | `PATCH /workspaces/{id}/channels/{id}`    | [`UpdateChannel`]   | [`Channel`]      |
 //! | `POST /workspaces/{id}/channels/{id}/members` | [`AddToChannel`] | [`Channel`]     |
@@ -321,6 +322,27 @@ pub struct OpenDirect {
     /// Several, for a group: at most `MAX_DIRECT_PEOPLE` with you.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub user_ids: Vec<String>,
+}
+
+/// Everything said in a workspace's public channels, archived ones too, with
+/// who's in it: what its owners can download to keep. Private channels and
+/// direct messages aren't included.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Export {
+    /// The workspace's id.
+    pub workspace: String,
+    pub exported_at_ms: i64,
+    pub people: Vec<crate::Person>,
+    pub channels: Vec<ExportedChannel>,
+}
+
+/// One public channel, and every message in it, oldest first, replies
+/// with their `parent_id`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExportedChannel {
+    #[serde(flatten)]
+    pub channel: crate::Channel,
+    pub messages: Vec<crate::Message>,
 }
 
 /// Changes what you've written about yourself in a workspace. Everyone

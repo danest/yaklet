@@ -208,6 +208,28 @@ impl Api {
         )?)
     }
 
+    /// Writes the workspace's export into `to`: its public channels, with
+    /// who's in it. Owners only.
+    pub fn export(&self, workspace: &str, to: &mut impl Write) -> Result<u64> {
+        let path = format!("/workspaces/{workspace}/export");
+        let started = Instant::now();
+        match self.request("GET", &path, FILE_TIMEOUT).call() {
+            Ok(response) => {
+                let status = response.status();
+                let copied = std::io::copy(&mut response.into_reader(), to);
+                if let Some(log) = &self.log {
+                    let size = copied.as_ref().map_or(0, |size| *size);
+                    let note = format!("({} of export)", human_size(size));
+                    log.http("GET", &path, Some(status), started.elapsed(), None, &note);
+                }
+                copied.map_err(|_| {
+                    "Couldn’t save the export. Check your connection and disk space.".to_string()
+                })
+            }
+            failed => self.finish("GET", &path, started, None, failed).map(|_| 0),
+        }
+    }
+
     /// Changes someone's role. Owners only.
     pub fn update_member(&self, workspace: &str, user_id: &str, role: Role) -> Result<Member> {
         let path = format!("/workspaces/{workspace}/members/{user_id}");

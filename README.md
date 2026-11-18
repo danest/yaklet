@@ -313,6 +313,16 @@ them. Invite them again and they're back, with everything said meanwhile
 counted as read. Owners can remove anyone else; admins can remove members.
 Nobody can remove themselves.
 
+### Exporting a workspace
+
+An owner can keep a copy of what's been said: **Export public channels**,
+under **People**, saves a JSON file to Downloads (`dev-team-export-2026-11-18.json`)
+with everyone in the workspace and every message in its public channels,
+archived ones too, oldest first, with their replies, reactions, pins and the
+names of their files. Private channels and direct messages aren't included,
+as they're only their members' to read. The same file comes from `GET
+/workspaces/{id}/export`.
+
 ### Search
 
 Search every channel and direct message you can see with the box in the bar
