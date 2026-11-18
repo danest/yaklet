@@ -19,12 +19,12 @@ use yaklet_protocol::api::{
     AddToChannel, CreateChannel, OpenDirect, Role, UpdateChannel, UpdateProfile,
 };
 use yaklet_protocol::{
-    Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, LinkPreview, MAX_BIO_CHARS,
-    MAX_BODY_CHARS, MAX_FILES_PER_MESSAGE, MAX_IMAGES_PER_MESSAGE, MAX_PICTURE_BYTES,
+    BROADCASTS, Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, LinkPreview, MAX_BIO_CHARS,
+    MAX_BODY_CHARS, MAX_FILES_PER_MESSAGE, MAX_IMAGES_PER_MESSAGE, MAX_PAUSE_MS, MAX_PICTURE_BYTES,
     MAX_PICTURE_SIDE, MAX_REACTIONS, MAX_REPLIERS, MAX_THREAD_REPLIES, MAX_TOPIC_CHARS,
     MAX_UNREAD_COUNTED, Message, PICTURE_TYPES, Person, Reaction, Replies, SEARCH_PAGE,
     SearchQuery, ServerMsg, Unread, channel_name, file_name, file_type, find_links, find_mentions,
-    image_name, is_reaction, link_url, parse_search, tidy_bio, tidy_topic,
+    image_name, is_broadcast, is_reaction, link_url, parse_search, tidy_bio, tidy_topic,
 };
 
 use crate::http::*;
@@ -77,6 +77,12 @@ const SCHEMA: &str = "
         channel_id TEXT NOT NULL REFERENCES channels (id),
         user_id TEXT NOT NULL,
         PRIMARY KEY (channel_id, user_id)
+    );
+    -- Channels and direct messages someone has muted: they don't notify.
+    CREATE TABLE IF NOT EXISTS muted_channels (
+        user_id TEXT NOT NULL,
+        channel_id TEXT NOT NULL REFERENCES channels (id),
+        PRIMARY KEY (user_id, channel_id)
     );
     -- Public channels someone has left: out of their sidebar, unread and
     -- notifications, until they join again. Everyone else is in every
@@ -209,7 +215,7 @@ enum Page {
 
 /// Changes to tables made by earlier versions, run after [`SCHEMA`]. Each
 /// runs once: it's skipped when what it adds is already there.
-const MIGRATIONS: [(&str, &str, &str); 13] = [
+const MIGRATIONS: [(&str, &str, &str); 14] = [
     (
         "messages",
         "client_id",
@@ -291,6 +297,12 @@ const MIGRATIONS: [(&str, &str, &str); 13] = [
         "channels",
         "archived_at_ms",
         "ALTER TABLE channels ADD COLUMN archived_at_ms INTEGER",
+    ),
+    // Until when someone's notifications are paused, if they are.
+    (
+        "people",
+        "paused_until_ms",
+        "ALTER TABLE people ADD COLUMN paused_until_ms INTEGER",
     ),
 ];
 
@@ -739,6 +751,10 @@ impl DurableObject for Workspace {
                 channel_id,
                 message_id,
             }) => self.delete(&sender.user_id, &channel_id, message_id).await,
+            Ok(ClientMsg::Mute { channel_id, muted }) => {
+                self.mute(&sender.user_id, &channel_id, muted)
+            }
+            Ok(ClientMsg::Pause { until_ms }) => self.pause(&sender.user_id, until_ms),
             Ok(ClientMsg::LoadHistory {
                 channel_id,
                 before,
@@ -1012,6 +1028,8 @@ impl Workspace {
             unread: self.unread(&caller.user_id, &followed)?,
             channels,
             left,
+            muted: self.muted_channels(&caller.user_id)?,
+            paused_until: self.paused_until(&caller.user_id)?,
             people: self.people()?,
             search: true,
             online: self.online(),
@@ -1254,6 +1272,79 @@ impl Workspace {
         for (socket, _) in sockets {
             let _ = socket.send_with_str(frame);
         }
+    }
+
+    /// Who has left a public channel.
+    fn left_by(&self, channel_id: &str) -> Api<Vec<String>> {
+        let rows: Vec<UserIdRow> = self
+            .sql
+            .exec(
+                "SELECT user_id FROM left_channels WHERE channel_id = ?",
+                vec![channel_id.into()],
+            )?
+            .to_array()?;
+        Ok(rows.into_iter().map(|row| row.user_id).collect())
+    }
+
+    /// Mutes a channel or direct message for `user_id`, or unmutes it, and
+    /// tells all their devices.
+    fn mute(&self, user_id: &str, channel_id: &str, muted: bool) -> Api<()> {
+        let channel = self.visible_channel(channel_id, user_id)?;
+        let change = if muted {
+            "INSERT OR IGNORE INTO muted_channels (user_id, channel_id) VALUES (?, ?)"
+        } else {
+            "DELETE FROM muted_channels WHERE user_id = ? AND channel_id = ?"
+        };
+        self.sql
+            .exec(change, vec![user_id.into(), channel.id.clone().into()])?;
+        let frame = ServerMsg::Muted {
+            channel_id: channel.id,
+            muted,
+        }
+        .to_json();
+        self.send_to_person(user_id, &frame);
+        Ok(())
+    }
+
+    fn muted_channels(&self, user_id: &str) -> Api<Vec<String>> {
+        let rows: Vec<IdRow> = self
+            .sql
+            .exec(
+                "SELECT channel_id AS id FROM muted_channels WHERE user_id = ?",
+                vec![user_id.into()],
+            )?
+            .to_array()?;
+        Ok(rows.into_iter().map(|row| row.id).collect())
+    }
+
+    /// Pauses `user_id`'s notifications until `until_ms`, at most
+    /// [`MAX_PAUSE_MS`] away, or resumes them, and tells all their devices.
+    fn pause(&self, user_id: &str, until_ms: Option<i64>) -> Api<()> {
+        let now = now_ms();
+        let until = until_ms
+            .filter(|until| *until > now)
+            .map(|until| until.min(now + MAX_PAUSE_MS));
+        self.sql.exec(
+            "UPDATE people SET paused_until_ms = ? WHERE user_id = ?",
+            vec![until.into(), user_id.into()],
+        )?;
+        self.send_to_person(user_id, &ServerMsg::Paused { until_ms: until }.to_json());
+        Ok(())
+    }
+
+    /// Until when `user_id`'s notifications are paused, if that's still to
+    /// come.
+    fn paused_until(&self, user_id: &str) -> Api<Option<i64>> {
+        let until = self
+            .sql
+            .exec(
+                "SELECT paused_until_ms AS n FROM people WHERE user_id = ?",
+                vec![user_id.into()],
+            )?
+            .to_array::<MaybeCount>()?
+            .pop()
+            .and_then(|row| row.n);
+        Ok(until.filter(|until| *until > now_ms()))
     }
 
     /// The public channels `user_id` has left.
@@ -2169,27 +2260,52 @@ impl Workspace {
     /// Who `body` mentions, of the people who can see `channel`, leaving out
     /// its author. Names are matched against everyone in the workspace, so
     /// "@Ana Lopez" never mentions an Ana who is in the channel when Ana
-    /// Lopez isn't.
+    /// Lopez isn't. `@channel` and `@everyone` mention everyone in it, and
+    /// `@here` those of them with the app open; in a public channel, not
+    /// those who've left it.
     fn mentioned(&self, channel: &Channel, author_id: &str, body: &str) -> Api<Vec<String>> {
         if !body.contains('@') {
             return Ok(Vec::new());
         }
         let people = self.people()?;
         // Nobody can mention someone removed.
-        let named: Vec<(&str, &str)> = people
+        let present: Vec<&Person> = people.iter().filter(|person| !person.removed).collect();
+        let mut named: Vec<(&str, &str)> = present
             .iter()
-            .filter(|person| !person.removed)
             .map(|person| (person.user_id.as_str(), person.name.as_str()))
             .collect();
+        named.extend(BROADCASTS);
+        let found = find_mentions(body, &named);
+        let ids: Vec<&str> = found
+            .iter()
+            .flat_map(|(_, ids)| ids.iter().copied())
+            .collect();
+        // @channel or @everyone anywhere is everyone, and @here those online.
+        let all = ids.iter().any(|id| *id == "!channel" || *id == "!everyone");
+        let here = ids.contains(&"!here");
+        let everyone: Vec<&str> = if all || here {
+            let left = if channel.kind == ChannelKind::Public {
+                self.left_by(&channel.id)?
+            } else {
+                Vec::new()
+            };
+            present
+                .iter()
+                .map(|person| person.user_id.as_str())
+                .filter(|id| !left.iter().any(|gone| gone == id))
+                .filter(|id| all || self.connected(id, None))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut mentioned: Vec<String> = Vec::new();
-        for (_, ids) in find_mentions(body, &named) {
-            for id in ids {
-                if id != author_id
-                    && channel.visible_to(id)
-                    && !mentioned.iter().any(|known| known == id)
-                {
-                    mentioned.push(id.to_string());
-                }
+        let named_ids = ids.iter().copied().filter(|id| !is_broadcast(id));
+        for id in named_ids.chain(everyone) {
+            if id != author_id
+                && channel.visible_to(id)
+                && !mentioned.iter().any(|known| known == id)
+            {
+                mentioned.push(id.to_string());
             }
         }
         Ok(mentioned)

@@ -188,6 +188,10 @@ impl Logger {
                 parent_id: Some(parent_id),
                 ..
             } => format!("typing a reply to message {parent_id}"),
+            ClientMsg::Mute { muted: true, .. } => "mute".to_string(),
+            ClientMsg::Mute { muted: false, .. } => "unmute".to_string(),
+            ClientMsg::Pause { until_ms: Some(_) } => "pause notifications".to_string(),
+            ClientMsg::Pause { until_ms: None } => "resume notifications".to_string(),
         };
         self.record(Entry {
             at: Local::now(),
@@ -325,6 +329,14 @@ impl Logger {
                 format!("reactions · {}", shown.join(" "))
             }
             Ok(ServerMsg::Error { message, .. }) => format!("refused: {message}"),
+            Ok(ServerMsg::Muted { channel_id, muted }) => format!(
+                "{} channel {channel_id}",
+                if muted { "muted" } else { "unmuted" }
+            ),
+            Ok(ServerMsg::Paused { until_ms }) => match until_ms {
+                Some(_) => "notifications paused".to_string(),
+                None => "notifications resumed".to_string(),
+            },
             Ok(ServerMsg::Settings { members_can_invite }) => format!(
                 "settings · {} can invite",
                 if members_can_invite {
