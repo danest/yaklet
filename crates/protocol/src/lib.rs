@@ -18,6 +18,8 @@ pub const MAX_NAME_CHARS: usize = 32;
 pub const MAX_CHANNEL_NAME_CHARS: usize = 40;
 /// Longest a channel's topic can be, in characters.
 pub const MAX_TOPIC_CHARS: usize = 250;
+/// Longest a status's words can be, in characters.
+pub const MAX_STATUS_CHARS: usize = 100;
 /// Most messages pinned in one channel at once.
 pub const MAX_PINS: usize = 100;
 /// Most messages one person can have saved in a workspace.
@@ -26,6 +28,8 @@ pub const MAX_SAVED: usize = 500;
 pub const MAX_DIRECT_PEOPLE: usize = 9;
 /// Longest notifications can be paused for at once.
 pub const MAX_PAUSE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+/// Furthest ahead a status can say it ends; one for longer doesn't end.
+pub const MAX_STATUS_MS: i64 = 366 * 24 * 60 * 60 * 1000;
 
 /// Mentions of more than one person, as (id, name) for [`find_mentions`]:
 /// `@channel` and `@everyone` are everyone in the channel, and `@here`
@@ -175,6 +179,61 @@ pub struct Person {
     /// to channels or mentioned.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub removed: bool,
+    /// What they say they're up to, if anything, shown beside their name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<Status>,
+}
+
+/// What someone says they're up to, beside their name: an emoji and a few
+/// words, as "📅 In a meeting", until a time or until they change it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Status {
+    pub emoji: String,
+    /// Up to [`MAX_STATUS_CHARS`]. Empty for the emoji alone.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
+    /// When it clears itself, in milliseconds since the Unix epoch. `None`
+    /// keeps it until it's changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_ms: Option<i64>,
+}
+
+impl Status {
+    /// Whether it still holds at `now_ms`.
+    pub fn current(&self, now_ms: i64) -> bool {
+        self.until_ms.is_none_or(|until| until > now_ms)
+    }
+}
+
+/// Tidies a status as typed: its words on one line, without control or
+/// invisible characters, and an emoji, 💬 if none was chosen. `Ok(None)` is
+/// no status at all, with neither words nor an emoji. An error says what's
+/// wrong with it.
+pub fn tidy_status(status: &Status) -> Result<Option<Status>, String> {
+    let text = visible(&status.text)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    // A joiner at either end joins nothing, and alone would look empty.
+    let text = text.trim_matches('\u{200D}').trim().to_string();
+    if text.chars().count() > MAX_STATUS_CHARS {
+        return Err(format!(
+            "A status can be up to {MAX_STATUS_CHARS} characters."
+        ));
+    }
+    let emoji = status.emoji.trim();
+    if emoji.is_empty() && text.is_empty() {
+        return Ok(None);
+    }
+    let emoji = if emoji.is_empty() { "💬" } else { emoji };
+    if !is_reaction(emoji) {
+        return Err("Choose an emoji for your status.".to_string());
+    }
+    Ok(Some(Status {
+        emoji: emoji.to_string(),
+        text,
+        until_ms: status.until_ms,
+    }))
 }
 
 /// Tidies a bio as typed: control and invisible characters go, as a
@@ -1625,6 +1684,33 @@ mod tests {
         assert!(find_mentions("@herein", &named).is_empty());
         assert!(is_broadcast("!here") && !is_broadcast("u1"));
         assert!(is_broadcast_name(" Everyone ") && !is_broadcast_name("Everyone Else"));
+    }
+
+    #[test]
+    fn statuses_are_tidied() {
+        let typed = |emoji: &str, text: &str| Status {
+            emoji: emoji.into(),
+            text: text.into(),
+            until_ms: Some(9),
+        };
+        assert_eq!(
+            tidy_status(&typed("📅", "  In a\nmeeting\u{202E} ")),
+            Ok(Some(typed("📅", "In a meeting")))
+        );
+        // Words alone get a speech bubble; nothing at all is no status.
+        assert_eq!(
+            tidy_status(&typed("", "Back at 3")).unwrap().unwrap().emoji,
+            "💬"
+        );
+        assert_eq!(tidy_status(&typed(" ", " ")), Ok(None));
+        assert_eq!(tidy_status(&typed("", "\u{200D}")), Ok(None));
+        // The emoji is one as a reaction would be.
+        assert!(tidy_status(&typed("x", "Busy")).is_err());
+        assert!(tidy_status(&typed("🌴", &"a".repeat(MAX_STATUS_CHARS + 1))).is_err());
+        assert!(typed("🌴", "Away").current(8) && !typed("🌴", "Away").current(9));
+        // Older servers send no status.
+        let old: Person = serde_json::from_str(r#"{"user_id":"u1","name":"Ana"}"#).unwrap();
+        assert_eq!(old.status, None);
     }
 
     #[test]

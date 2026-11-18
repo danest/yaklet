@@ -27,9 +27,10 @@ use yaklet_protocol::api::{Invite, Member, Role, UpdateChannel, Workspace};
 use yaklet_protocol::{
     BROADCASTS, Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, LinkPreview, MAX_BIO_CHARS,
     MAX_DIRECT_PEOPLE, MAX_FILES_PER_MESSAGE, MAX_IMAGES_PER_MESSAGE, MAX_NAME_CHARS,
-    MAX_TOPIC_CHARS, MAX_UNREAD_COUNTED, Message, Person, Reaction, Replies, SearchQuery,
-    ServerMsg, TYPING_EVERY_MS, TYPING_FOR_MS, Unread, channel_name, find_links, find_mentions,
-    is_broadcast, link_url, parse_search, search_matches, tidy_bio, tidy_topic, visible,
+    MAX_STATUS_MS, MAX_TOPIC_CHARS, MAX_UNREAD_COUNTED, Message, Person, Reaction, Replies,
+    SearchQuery, ServerMsg, Status, TYPING_EVERY_MS, TYPING_FOR_MS, Unread, channel_name,
+    find_links, find_mentions, is_broadcast, link_url, parse_search, search_matches, tidy_bio,
+    tidy_status, tidy_topic, visible,
 };
 
 actions!(
@@ -131,6 +132,8 @@ enum PickerTarget {
     Reply,
     /// A reaction to a message, from its row in the channel or the thread.
     Reaction(i64, Place),
+    /// The emoji of the status you're setting.
+    Status,
 }
 
 /// Where a message is shown: in the channel's list, or in the thread open
@@ -303,7 +306,43 @@ struct Profile {
     role: Role,
     /// Removed from the workspace: they can't be messaged or added.
     removed: bool,
+    /// What they say they're up to, until it's over.
+    status: Option<Status>,
 }
+
+/// When a status you set clears itself.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ClearAfter {
+    /// When it was going to, as it was when the form was filled in.
+    AsSet(i64),
+    Never,
+    Hour,
+    FourHours,
+    Today,
+    Week,
+}
+
+impl ClearAfter {
+    fn label(self) -> &'static str {
+        match self {
+            ClearAfter::AsSet(_) => "As set",
+            ClearAfter::Never => "Don’t clear",
+            ClearAfter::Hour => "1 hour",
+            ClearAfter::FourHours => "4 hours",
+            ClearAfter::Today => "Today",
+            ClearAfter::Week => "This week",
+        }
+    }
+}
+
+/// Statuses a click away, as people most often set them.
+const STATUS_PRESETS: [(&str, &str, ClearAfter); 5] = [
+    ("📅", "In a meeting", ClearAfter::Hour),
+    ("🚌", "Commuting", ClearAfter::Hour),
+    ("🤒", "Out sick", ClearAfter::Today),
+    ("🌴", "On vacation", ClearAfter::Never),
+    ("🏠", "Working remotely", ClearAfter::Today),
+];
 
 /// Someone's picture, fetched and decoded small for beside their name,
 /// where a big one would shimmer as it's shrunk. It's decoded large only
@@ -590,6 +629,13 @@ pub struct Chat {
     /// Your name and bio, while you change them.
     name_input: Entity<TextInput>,
     bio_input: Entity<TextInput>,
+    /// The words of the status you're setting, its emoji, and when it clears.
+    status_input: Entity<TextInput>,
+    status_emoji: String,
+    status_clear: ClearAfter,
+    /// Redraws when the soonest status showing ends, and when that is.
+    status_timer: Option<gpui::Task<()>>,
+    status_wake: Option<i64>,
     /// Bios and pictures, by person.
     profiles: HashMap<String, Profile>,
     /// People's pictures, by picture id. Kept apart from shared images,
@@ -906,6 +952,13 @@ impl Chat {
             chat.save_profile(window, cx)
         })
         .detach();
+        let status_input = cx.new(|cx| TextInput::new("What’s your status?", input_colors(), cx));
+        cx.subscribe_in(
+            &status_input,
+            window,
+            |chat, _, _: &Submitted, window, cx| chat.save_profile(window, cx),
+        )
+        .detach();
         // Up with nothing typed edits your last message, as in Slack.
         cx.subscribe_in(&composer, window, |chat, _, _: &UpWhenEmpty, window, cx| {
             chat.edit_last(window, cx)
@@ -1021,6 +1074,11 @@ impl Chat {
             invite_input,
             name_input,
             bio_input,
+            status_input,
+            status_emoji: String::new(),
+            status_clear: ClearAfter::Never,
+            status_timer: None,
+            status_wake: None,
             profiles: HashMap::new(),
             pictures: HashMap::new(),
             large_picture: None,
@@ -1887,6 +1945,61 @@ impl Chat {
             this.update(cx, |_, cx| cx.notify()).ok();
         })
         .detach();
+    }
+
+    /// Draws again once the soonest status that's showing is over, with
+    /// one timer for them all.
+    fn watch_status(&mut self, cx: &mut Context<Self>) {
+        let now = now_ms();
+        let soonest = self
+            .profiles
+            .values()
+            .filter_map(|profile| profile.status.as_ref()?.until_ms)
+            .filter(|until| *until > now)
+            .min();
+        let Some(until) = soonest else {
+            self.status_timer = None;
+            self.status_wake = None;
+            return;
+        };
+        if self.status_wake == Some(until) {
+            return;
+        }
+        self.status_wake = Some(until);
+        let wait = std::time::Duration::from_millis((until - now).max(0) as u64 + 500);
+        self.status_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            this.update(cx, |chat, cx| {
+                chat.status_wake = None;
+                chat.watch_status(cx);
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    /// What someone says they're up to now, if anything.
+    fn status_of(&self, user_id: &str) -> Option<&Status> {
+        let now = now_ms();
+        self.profiles
+            .get(user_id)?
+            .status
+            .as_ref()
+            .filter(|status| status.current(now))
+    }
+
+    /// Someone's status emoji, beside their name, saying the rest when
+    /// pointed at.
+    fn status_badge(&self, user_id: &str, id: impl Into<ElementId>) -> Option<Stateful<Div>> {
+        let status = self.status_of(user_id)?;
+        let tip = status_line(status);
+        Some(
+            div()
+                .id(id)
+                .flex_none()
+                .child(status.emoji.clone())
+                .tooltip(move |_, cx| Tip::view(tip.clone().into(), cx)),
+        )
     }
 
     /// "Paused until 4:30 PM", or "until tomorrow 9:00 AM", while your
@@ -3985,7 +4098,8 @@ impl Chat {
         let opener = Rc::new(Cell::new(bounds));
         self.anchors.borrow_mut().followed = Some((anchor.to_string(), opener.clone()));
         let recent = self.recent_emoji.clone();
-        let for_reaction = matches!(target, PickerTarget::Reaction(..));
+        // A status's emoji is held to the same rule as a reaction.
+        let for_reaction = matches!(target, PickerTarget::Reaction(..) | PickerTarget::Status);
         let view = {
             let opener = opener.clone();
             cx.new(|cx| EmojiPicker::new(recent, opener, for_reaction, input_colors(), window, cx))
@@ -4026,6 +4140,10 @@ impl Chat {
                 self.toggle_reaction(message_id, &emoji);
                 self.box_in(place == Place::Thread).clone()
             }
+            PickerTarget::Status => {
+                self.status_emoji = emoji;
+                self.status_input.clone()
+            }
         };
         window.focus(&typing.focus_handle(cx), cx);
         cx.notify();
@@ -4033,6 +4151,11 @@ impl Chat {
 
     fn close_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(open) = self.picker.take() {
+            if open.target == PickerTarget::Status {
+                window.focus(&self.status_input.focus_handle(cx), cx);
+                cx.notify();
+                return;
+            }
             let in_thread = matches!(
                 open.target,
                 PickerTarget::Reply | PickerTarget::Reaction(_, Place::Thread)
@@ -5604,6 +5727,7 @@ impl Chat {
             picture,
             role,
             removed,
+            status,
         } = person;
         let old = self
             .profiles
@@ -5670,8 +5794,10 @@ impl Chat {
                 picture,
                 role,
                 removed,
+                status,
             },
         );
+        self.watch_status(cx);
         // Shown big right now: the card's, or yours as you change it.
         let big = self.profile_card.as_ref() == Some(&user_id)
             || (self.pane == Pane::Profile && self.me.as_ref() == Some(&user_id));
@@ -5820,7 +5946,54 @@ impl Chat {
             .update(cx, |input, cx| input.set_text(name, window, cx));
         self.bio_input
             .update(cx, |input, cx| input.set_text(bio, window, cx));
+        let status = self.status_of(&me).cloned();
+        self.status_emoji = status.as_ref().map(|s| s.emoji.clone()).unwrap_or_default();
+        self.status_clear = match status.as_ref().and_then(|status| status.until_ms) {
+            Some(until) => ClearAfter::AsSet(until),
+            None => ClearAfter::Never,
+        };
+        let text = status.map(|status| status.text).unwrap_or_default();
+        self.status_input
+            .update(cx, |input, cx| input.set_text(text, window, cx));
         window.focus(&self.bio_input.focus_handle(cx), cx);
+    }
+
+    /// Fills in the status form with one of the presets.
+    fn use_preset(
+        &mut self,
+        (emoji, text, clear): (&str, &str, ClearAfter),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.status_emoji = emoji.to_string();
+        self.status_clear = clear;
+        self.status_input
+            .update(cx, |input, cx| input.set_text(text.to_string(), window, cx));
+        window.focus(&self.status_input.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    /// Empties the status form, to save no status.
+    fn clear_status_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.status_emoji.clear();
+        self.status_clear = ClearAfter::Never;
+        self.status_input
+            .update(cx, |input, cx| input.set_text(String::new(), window, cx));
+        cx.notify();
+    }
+
+    /// When the status in the form would clear itself, as chosen.
+    fn status_until(&self) -> Option<i64> {
+        let now = chrono::Local::now();
+        let ms = now.timestamp_millis();
+        match self.status_clear {
+            ClearAfter::AsSet(until) => Some(until),
+            ClearAfter::Never => None,
+            ClearAfter::Hour => Some(ms + 60 * 60 * 1000),
+            ClearAfter::FourHours => Some(ms + 4 * 60 * 60 * 1000),
+            ClearAfter::Today => end_of_day(now),
+            ClearAfter::Week => end_of_week(now),
+        }
     }
 
     /// Asks whether you're emailed about what you miss, for your profile.
@@ -5884,11 +6057,27 @@ impl Chat {
             cx.notify();
             return;
         }
+        let typed = Status {
+            emoji: self.status_emoji.clone(),
+            text: self.status_input.read(cx).text().to_string(),
+            until_ms: self.status_until(),
+        };
+        let status = match tidy_status(&typed) {
+            // Over while the form was open: there's no status to save.
+            Ok(Some(status)) if !status.current(now_ms()) => None,
+            Ok(status) => status,
+            Err(problem) => {
+                self.problem = Some(problem);
+                cx.notify();
+                return;
+            }
+        };
         let bio = bio.unwrap_or_default();
         let rename = (name != self.name(&me)).then_some(name);
         let old_bio = self.profiles.get(&me).map(|profile| profile.bio.as_str());
         let new_bio = (Some(bio.as_str()) != old_bio).then_some(bio);
-        if rename.is_none() && new_bio.is_none() {
+        let new_status = (status.as_ref() != self.status_of(&me)).then_some(status);
+        if rename.is_none() && new_bio.is_none() && new_status.is_none() {
             return self.back_to_messages(window, cx);
         }
         self.run(
@@ -5898,6 +6087,12 @@ impl Chat {
                 // What changed comes back to every window as the server
                 // tells everyone, in the order it happened, so the answers
                 // here aren't used: a slow one could undo something newer.
+                // The status first: if it's refused, as when the time it
+                // ends has passed by the server's clock, nothing else has
+                // changed yet.
+                if let Some(status) = &new_status {
+                    api.set_status(&workspace, status.clone())?;
+                }
                 if let Some(name) = &rename {
                     api.rename(name)?;
                 }
@@ -6226,15 +6421,22 @@ impl Chat {
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .child(self.name(&me)),
                                 )
-                                .when_some(self.pause_note(), |column, note| {
-                                    column.child(
-                                        div()
-                                            .truncate()
-                                            .text_size(px(11.))
-                                            .text_color(rgb(INK_SOFT))
-                                            .child(note),
-                                    )
-                                }),
+                                .when_some(
+                                    self.pause_note().or_else(|| {
+                                        self.status_of(&me).map(|status| {
+                                            format!("{} {}", status.emoji, status.text)
+                                        })
+                                    }),
+                                    |column, note| {
+                                        column.child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(11.))
+                                                .text_color(rgb(INK_SOFT))
+                                                .child(note),
+                                        )
+                                    },
+                                ),
                         )
                         .child(
                             div()
@@ -6483,8 +6685,18 @@ impl Chat {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
-                    .child(self.title(channel)),
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(div().min_w_0().truncate().child(self.title(channel)))
+                    // The other person's status, in a conversation with one.
+                    .children(match self.others_in(channel).as_slice() {
+                        [other] if channel.kind == ChannelKind::Direct => self.status_badge(
+                            other,
+                            ElementId::Name(format!("status-{}", channel.id).into()),
+                        ),
+                        _ => None,
+                    }),
             )
             .when(unread && !selected && count == 0, |row| {
                 row.child(div().size(px(7.)).flex_none().rounded_full().bg(rgb(BLUE)))
@@ -6847,13 +7059,37 @@ impl Chat {
                     .min_w_0()
                     .child(
                         div()
-                            .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(if you {
-                                format!("{} (you)", member.name)
-                            } else {
-                                member.name.clone()
-                            }),
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .max_w(px(220.))
+                                    .truncate()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(if you {
+                                        format!("{} (you)", member.name)
+                                    } else {
+                                        member.name.clone()
+                                    }),
+                            )
+                            .children(self.status_of(&member.user_id).map(|status| {
+                                let line = status_line(status);
+                                let tip = line.clone();
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "member-status-{}",
+                                        member.user_id
+                                    )))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(13.))
+                                    .text_color(rgb(INK_SOFT))
+                                    .tooltip(move |_, cx| Tip::view(tip.clone().into(), cx))
+                                    .child(line)
+                            })),
                     )
                     .child(
                         div()
@@ -9498,6 +9734,10 @@ impl Chat {
                                         }))
                                         .child(author),
                                 )
+                                .children(self.status_badge(
+                                    &message.author_id,
+                                    ElementId::NamedInteger("author-status".into(), id as u64),
+                                ))
                                 .child(
                                     div()
                                         .text_size(px(11.5))
@@ -10482,73 +10722,77 @@ impl Chat {
                 },
             ))
         };
-        let card = div()
-            .id("profile-card")
-            .w(px(340.))
-            .px(px(24.))
-            .pt(px(28.))
-            .pb(px(20.))
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(12.))
-            .rounded(px(14.))
-            .bg(rgb(PAPER))
-            .shadow_lg()
-            // A press on the card isn't one outside it.
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(self.avatar(&user_id, 120.))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(heading_text(20.).text_center().child(name))
-                            .when(!role.is_member() && !removed, |line| {
-                                line.child(role_badge(role))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .text_size(px(12.))
-                            .text_color(rgb(INK_SOFT))
-                            .child(div().size(px(8.)).rounded_full().map(|dot| {
-                                if online {
-                                    dot.bg(rgb(ONLINE))
-                                } else {
-                                    dot.border_1().border_color(rgb(FIELD))
-                                }
-                            }))
-                            .child(match (online, you) {
-                                (true, true) => "Online · you",
-                                (true, false) => "Online now",
-                                (false, true) => "Offline · you",
-                                (false, false) => "Offline",
-                            }),
-                    ),
-            )
-            .child(if bio.is_empty() {
-                div()
-                    .text_size(px(13.))
-                    .text_color(rgb(INK_SOFT))
-                    .child(if you {
-                        "You haven’t written anything about yourself yet."
-                    } else {
-                        "Nothing written here yet."
-                    })
-            } else {
-                div().w_full().text_center().child(bio)
-            })
-            .child(div().pt(px(4.)).child(button));
+        let card =
+            div()
+                .id("profile-card")
+                .w(px(340.))
+                .px(px(24.))
+                .pt(px(28.))
+                .pb(px(20.))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(12.))
+                .rounded(px(14.))
+                .bg(rgb(PAPER))
+                .shadow_lg()
+                // A press on the card isn't one outside it.
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(self.avatar(&user_id, 120.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(heading_text(20.).text_center().child(name))
+                                .when(!role.is_member() && !removed, |line| {
+                                    line.child(role_badge(role))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .text_size(px(12.))
+                                .text_color(rgb(INK_SOFT))
+                                .child(div().size(px(8.)).rounded_full().map(|dot| {
+                                    if online {
+                                        dot.bg(rgb(ONLINE))
+                                    } else {
+                                        dot.border_1().border_color(rgb(FIELD))
+                                    }
+                                }))
+                                .child(match (online, you) {
+                                    (true, true) => "Online · you",
+                                    (true, false) => "Online now",
+                                    (false, true) => "Offline · you",
+                                    (false, false) => "Offline",
+                                }),
+                        )
+                        .children(self.status_of(&user_id).map(|status| {
+                            div().pt(px(4.)).text_center().child(status_line(status))
+                        })),
+                )
+                .child(if bio.is_empty() {
+                    div()
+                        .text_size(px(13.))
+                        .text_color(rgb(INK_SOFT))
+                        .child(if you {
+                            "You haven’t written anything about yourself yet."
+                        } else {
+                            "Nothing written here yet."
+                        })
+                } else {
+                    div().w_full().text_center().child(bio)
+                })
+                .child(div().pt(px(4.)).child(button));
         Some(
             div()
                 .id("profile-backdrop")
@@ -10577,6 +10821,161 @@ impl Chat {
                 .child(card)
                 .into_any_element(),
         )
+    }
+
+    /// Setting your status: an emoji and a few words, a preset to start
+    /// from, and when it clears itself. Saved with the rest of the profile.
+    fn render_status_form(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let workspace = self.workspace_name.clone();
+        // The time the status was set to end, while that's still chosen.
+        let set_until = match self.status_clear {
+            ClearAfter::AsSet(until) => Some(until),
+            _ => None,
+        };
+        let anything =
+            !self.status_emoji.is_empty() || !self.status_input.read(cx).text().trim().is_empty();
+        let emoji_button = div()
+            .id("status-emoji")
+            .relative()
+            .size(px(36.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(FIELD))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(BLUE_TINT)))
+            .tooltip(|_, cx| Tip::view("Choose an emoji".into(), cx))
+            .child(if self.status_emoji.is_empty() {
+                icon("smile", 18.)
+                    .text_color(rgb(INK_SOFT))
+                    .into_any_element()
+            } else {
+                div()
+                    .text_size(px(18.))
+                    .child(self.status_emoji.clone())
+                    .into_any_element()
+            })
+            .child(remember_bounds(
+                &self.anchors,
+                "status-emoji".into(),
+                self.frame,
+            ))
+            .on_click(cx.listener(|chat, _, window, cx| {
+                chat.toggle_picker(PickerTarget::Status, "status-emoji", window, cx)
+            }));
+        let presets =
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(6.))
+                .children(STATUS_PRESETS.iter().enumerate().map(|(ix, &preset)| {
+                    let (emoji, text, _) = preset;
+                    div()
+                        .id(ElementId::NamedInteger("status-preset".into(), ix as u64))
+                        .px(px(10.))
+                        .py(px(3.))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(rgb(LINE))
+                        .text_size(px(13.))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(BLUE_TINT)))
+                        .child(format!("{emoji} {text}"))
+                        .on_click(cx.listener(move |chat, _, window, cx| {
+                            chat.use_preset(preset, window, cx)
+                        }))
+                }));
+        let mut choices = Vec::new();
+        if let Some(until) = set_until {
+            choices.push(ClearAfter::AsSet(until));
+        }
+        choices.extend([
+            ClearAfter::Never,
+            ClearAfter::Hour,
+            ClearAfter::FourHours,
+            ClearAfter::Today,
+            ClearAfter::Week,
+        ]);
+        let clear = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.))
+            .children(choices.into_iter().map(|choice| {
+                let chosen = self.status_clear == choice;
+                let text = match (choice, set_until.and_then(until_note)) {
+                    (ClearAfter::AsSet(_), Some(note)) => capitalized(&note),
+                    _ => choice.label().to_string(),
+                };
+                div()
+                    .id(SharedString::from(format!(
+                        "status-clear-{}",
+                        choice.label()
+                    )))
+                    .px(px(8.))
+                    .py(px(2.))
+                    .rounded(px(6.))
+                    .text_size(px(12.))
+                    .cursor_pointer()
+                    .map(|pill| {
+                        if chosen {
+                            pill.bg(rgb(BLUE_WASH))
+                                .text_color(rgb(BLUE_DEEP))
+                                .font_weight(FontWeight::SEMIBOLD)
+                        } else {
+                            pill.text_color(rgb(INK_SOFT))
+                                .hover(|style| style.bg(rgb(BLUE_TINT)))
+                        }
+                    })
+                    .child(text)
+                    .on_click(cx.listener(move |chat, _, _, cx| {
+                        chat.status_clear = choice;
+                        cx.notify();
+                    }))
+            }));
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(label("Status"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(emoji_button)
+                    .child(div().flex_1().min_w_0().child(field(&self.status_input))),
+            )
+            .child(presets)
+            .child(
+                div()
+                    .pt(px(2.))
+                    .text_size(px(12.))
+                    .text_color(rgb(INK_SOFT))
+                    .child("Clear after"),
+            )
+            .child(clear)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(12.))
+                            .text_color(rgb(INK_SOFT))
+                            .child(format!("Shown beside your name in {workspace}.")),
+                    )
+                    .when(anything, |line| {
+                        line.child(link_button("status-clear", "Clear status").on_click(
+                            cx.listener(|chat, _, window, cx| chat.clear_status_form(window, cx)),
+                        ))
+                    }),
+            )
     }
 
     /// Your profile, to change: your picture, name and bio.
@@ -10657,6 +11056,8 @@ impl Chat {
                                 "Shown to everyone in {workspace}. {typed} of {MAX_BIO_CHARS} characters."
                             )),
                     )
+                    .child(div().h(px(4.)))
+                    .child(self.render_status_form(cx))
                     .child(div().h(px(4.)))
                     .when_some(self.email_missed, |form, on| {
                         form.child(
@@ -11249,6 +11650,7 @@ impl Render for Chat {
                         (Anchor::BottomRight, Anchor::TopRight, px(-6.))
                     }
                     PickerTarget::Reaction(..) => (Anchor::TopRight, Anchor::BottomRight, px(6.)),
+                    PickerTarget::Status => (Anchor::TopLeft, Anchor::BottomLeft, px(6.)),
                 };
                 deferred(
                     anchored()
@@ -11438,6 +11840,83 @@ enum PauseFor {
     /// Until nine in the morning.
     Morning,
     Resume,
+}
+
+/// A status in a line: "📅 In a meeting · until 3:00 PM".
+fn status_line(status: &Status) -> String {
+    let mut line = status.emoji.clone();
+    if !status.text.is_empty() {
+        line.push(' ');
+        line.push_str(&status.text);
+    }
+    if let Some(note) = status.until_ms.and_then(until_note) {
+        line.push_str(" · ");
+        line.push_str(&note);
+    }
+    line
+}
+
+/// When a status clears itself, in words: "until 3:00 PM", "until
+/// tomorrow 9:00 AM", and for one that lasts to the end of a day, "today"
+/// or "until Sunday", not "until 12:00 AM".
+fn until_note(until_ms: i64) -> Option<String> {
+    // Further ahead than the server allows can't be shown as a local time
+    // everywhere: chrono gives up near the end of its range.
+    if until_ms > now_ms() + 2 * MAX_STATUS_MS {
+        return None;
+    }
+    let until = chrono::DateTime::from_timestamp_millis(until_ms)?.with_timezone(&chrono::Local);
+    let today = chrono::Local::now().date_naive();
+    if until.time() == chrono::NaiveTime::MIN {
+        let day = until.date_naive().pred_opt()?;
+        return Some(if day == today {
+            "today".to_string()
+        } else if day < today + chrono::Days::new(7) {
+            format!("until {}", day.format("%A"))
+        } else {
+            format!("until {}", day.format("%b %-d"))
+        });
+    }
+    let day = until.date_naive();
+    Some(if day == today {
+        until.format("until %-I:%M %p").to_string()
+    } else if Some(day) == today.succ_opt() {
+        until.format("until tomorrow %-I:%M %p").to_string()
+    } else if day < today + chrono::Days::new(7) {
+        until.format("until %a %-I:%M %p").to_string()
+    } else {
+        until.format("until %b %-d").to_string()
+    })
+}
+
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
+/// The end of `now`'s day: midnight, local time.
+fn end_of_day(now: chrono::DateTime<chrono::Local>) -> Option<i64> {
+    local_midnight(now.date_naive().succ_opt()?)
+}
+
+/// The end of `now`'s week: midnight going into Monday, local time.
+fn end_of_week(now: chrono::DateTime<chrono::Local>) -> Option<i64> {
+    use chrono::Datelike;
+    let left = 7 - u64::from(now.weekday().num_days_from_monday());
+    local_midnight(now.date_naive() + chrono::Days::new(left))
+}
+
+fn local_midnight(day: chrono::NaiveDate) -> Option<i64> {
+    use chrono::TimeZone;
+    Some(
+        chrono::Local
+            .from_local_datetime(&day.and_hms_opt(0, 0, 0)?)
+            .earliest()?
+            .timestamp_millis(),
+    )
 }
 
 /// The next nine in the morning, here: today's if it's still to come.
@@ -11829,6 +12308,56 @@ fn day_divider(day: &DateTime<Local>, selected_day: bool) -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn statuses_clear_at_the_end_of_a_day_or_week() {
+        use chrono::{Datelike, TimeZone, Timelike};
+        // A Wednesday afternoon.
+        let now = chrono::Local
+            .with_ymd_and_hms(2026, 11, 18, 15, 30, 0)
+            .unwrap();
+        let at = |ms: i64| {
+            chrono::DateTime::from_timestamp_millis(ms)
+                .unwrap()
+                .with_timezone(&chrono::Local)
+        };
+        let day = at(end_of_day(now).unwrap());
+        assert_eq!((day.day(), day.hour(), day.minute()), (19, 0, 0));
+        let week = at(end_of_week(now).unwrap());
+        assert_eq!(
+            (week.weekday(), week.day(), week.hour()),
+            (chrono::Weekday::Mon, 23, 0)
+        );
+        // On a Monday, it's the next Monday.
+        let monday = chrono::Local
+            .with_ymd_and_hms(2026, 11, 23, 8, 0, 0)
+            .unwrap();
+        assert_eq!(at(end_of_week(monday).unwrap()).day(), 30);
+    }
+
+    #[test]
+    fn a_status_in_a_line() {
+        let status = |text: &str, until_ms| Status {
+            emoji: "📅".into(),
+            text: text.into(),
+            until_ms,
+        };
+        assert_eq!(
+            status_line(&status("In a meeting", None)),
+            "📅 In a meeting"
+        );
+        assert_eq!(status_line(&status("", None)), "📅");
+        let tonight = end_of_day(chrono::Local::now()).unwrap();
+        assert_eq!(
+            status_line(&status("Out sick", Some(tonight))),
+            "📅 Out sick · today"
+        );
+        assert_eq!(capitalized("today"), "Today");
+        // chrono's last moment, which a server shouldn't send, isn't shown
+        // as a time: in some zones it can't be one.
+        assert_eq!(until_note(8_210_266_876_799_999), None);
+        assert_eq!(status_line(&status("Away", Some(i64::MAX))), "📅 Away");
+    }
 
     #[test]
     fn put_back_text_comes_out_only_as_whole_lines() {

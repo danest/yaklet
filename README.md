@@ -281,12 +281,20 @@ Click your name at the bottom of the sidebar to change your profile.
 - **Name:** your name in every workspace you're in.
 - **About you:** a bio of up to 500 characters, shown to everyone in the
   workspace.
+- **Status:** an emoji and up to 100 characters, as "📅 In a meeting", shown
+  beside your name on your messages, in direct messages, in the People list
+  and on your profile, and under your name at the bottom of the sidebar.
+  Start from a preset (in a meeting, commuting, out sick, on vacation,
+  working remotely) or write your own and choose the emoji, then say when it
+  clears: never, in 1 or 4 hours, at the end of today or of this week. It
+  disappears for everyone when it's over, or when you're removed from the
+  workspace.
 
 Click anyone's picture or name on a message, in a private channel's or
 group's list of people, or at the top of a one-to-one direct message, to see
 their profile, with a button to message them. Esc or a click outside closes it.
 
-The bio and picture belong to the workspace, as in Slack. The server keeps
+The bio, status and picture belong to the workspace, as in Slack. The server keeps
 them with each person, and the picture's bytes in R2 like an image's.
 Replacing a picture deletes the old one's bytes, and anyone in the workspace
 can fetch the current one.
