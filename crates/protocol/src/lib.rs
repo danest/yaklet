@@ -88,6 +88,14 @@ pub struct Person {
     /// Fetched from `/workspaces/{id}/pictures/{id}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picture: Option<ImageInfo>,
+    /// Whether they're an owner or admin here.
+    #[serde(default, skip_serializing_if = "api::Role::is_member")]
+    pub role: api::Role,
+    /// Removed from the workspace. They stay among its people so what they
+    /// said still has a name and face, but they can't be messaged, added
+    /// to channels or mentioned.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub removed: bool,
 }
 
 /// Tidies a bio as typed: control and invisible characters go, as a
@@ -484,7 +492,13 @@ pub enum ServerMsg {
         /// Who has the app open in this workspace now, you included.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         online: Vec<String>,
+        /// Whether every member may invite people, not only owners and
+        /// admins.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        members_can_invite: bool,
     },
+    /// An owner or admin changed the workspace's settings.
+    Settings { members_can_invite: bool },
     /// Someone opened the app in this workspace, having had it closed
     /// everywhere, or closed it everywhere they had it open.
     Presence { user_id: String, online: bool },
@@ -550,7 +564,8 @@ pub enum ServerMsg {
     Message(Message),
     /// A channel you can now see, or one whose members changed.
     Channel(Channel),
-    /// Someone joined the workspace or changed their name.
+    /// Someone joined the workspace, changed their name, profile or role,
+    /// or was removed.
     Person(Person),
     /// Previews of the links in a message, found after it was sent.
     Previews {
@@ -1357,6 +1372,7 @@ mod tests {
             }],
             search: true,
             online: vec!["u1".into()],
+            members_can_invite: false,
         };
         assert_eq!(
             hello.to_json(),
@@ -1558,6 +1574,53 @@ mod tests {
             serde_json::to_string(&api::Role::Owner).unwrap(),
             r#""owner""#
         );
+        assert_eq!(
+            serde_json::to_string(&api::Role::Admin).unwrap(),
+            r#""admin""#
+        );
+    }
+
+    #[test]
+    fn who_may_do_what() {
+        use api::Role::*;
+        assert!(Owner.may_remove(Owner) && Owner.may_remove(Admin) && Owner.may_remove(Member));
+        assert!(Admin.may_remove(Member) && !Admin.may_remove(Admin) && !Admin.may_remove(Owner));
+        assert!(!Member.may_remove(Member));
+        assert!(Admin.may_invite(false) && !Member.may_invite(false) && Member.may_invite(true));
+    }
+
+    #[test]
+    fn roles_and_removals_on_the_wire() {
+        // Members and those still here say nothing, as before roles.
+        let person = Person {
+            user_id: "u1".into(),
+            name: "Ana".into(),
+            ..Person::default()
+        };
+        assert_eq!(
+            ServerMsg::Person(person.clone()).to_json(),
+            r#"{"type":"person","user_id":"u1","name":"Ana"}"#
+        );
+        let removed_admin = Person {
+            role: api::Role::Admin,
+            removed: true,
+            ..person
+        };
+        assert_eq!(
+            ServerMsg::Person(removed_admin).to_json(),
+            r#"{"type":"person","user_id":"u1","name":"Ana","role":"admin","removed":true}"#
+        );
+        assert_eq!(
+            ServerMsg::Settings {
+                members_can_invite: true
+            }
+            .to_json(),
+            r#"{"type":"settings","members_can_invite":true}"#
+        );
+        // A workspace from before the setting lets only its owner invite.
+        let old: api::Workspace =
+            serde_json::from_str(r#"{"id":"w1","name":"Acme","role":"member"}"#).unwrap();
+        assert!(!old.members_can_invite);
     }
 
     #[test]

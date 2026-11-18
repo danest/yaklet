@@ -297,6 +297,12 @@ impl Logger {
                 if person.picture.is_some() {
                     about.push("picture");
                 }
+                if !person.role.is_member() {
+                    about.push(person.role.as_str());
+                }
+                if person.removed {
+                    about.push("removed");
+                }
                 if about.is_empty() {
                     format!("person {}", person.name)
                 } else {
@@ -311,6 +317,14 @@ impl Logger {
                 format!("reactions · {}", shown.join(" "))
             }
             Ok(ServerMsg::Error { message, .. }) => format!("refused: {message}"),
+            Ok(ServerMsg::Settings { members_can_invite }) => format!(
+                "settings · {} can invite",
+                if members_can_invite {
+                    "everyone"
+                } else {
+                    "owners and admins"
+                }
+            ),
             Ok(ServerMsg::Read { message_id, .. }) => {
                 format!("read up to message {message_id}")
             }

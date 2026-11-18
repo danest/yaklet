@@ -13,7 +13,10 @@
 //! | `GET /me`                                 |                     | [`Me`]           |
 //! | `PATCH /me`                               | [`UpdateMe`]        | [`User`]         |
 //! | `POST /workspaces`                        | [`CreateWorkspace`] | [`Workspace`]    |
+//! | `PATCH /workspaces/{id}`                  | [`UpdateWorkspace`] | [`Workspace`]    |
 //! | `GET /workspaces/{id}/members`            |                     | `Vec<`[`Member`]`>` |
+//! | `PATCH /workspaces/{id}/members/{id}`     | [`UpdateMember`]    | [`Member`]       |
+//! | `DELETE /workspaces/{id}/members/{id}`    |                     | 204              |
 //! | `GET /workspaces/{id}/invites`            |                     | `Vec<`[`Invite`]`>` |
 //! | `POST /workspaces/{id}/invites`           | [`CreateInvite`]    | [`Invite`]       |
 //! | `DELETE /workspaces/{id}/invites/{id}`    |                     | 204              |
@@ -47,6 +50,11 @@
 //! `file_ids`. To show a picture of it, such as its first page, upload that
 //! as an image first and add its id to the query as `preview_id`; it then
 //! goes with the file, and isn't a message's image of its own.
+//!
+//! Removing someone from a workspace (see [`Role::may_remove`]) signs them
+//! out of it at once: their sockets close, and they're taken out of its
+//! private channels. What they said stays, and they're still among its
+//! people, marked as removed. Inviting them again brings them back.
 //!
 //! Your profile in a workspace is your bio, set with [`UpdateProfile`], and
 //! your picture, uploaded to `/pictures` like an image but with only
@@ -145,12 +153,53 @@ pub struct Me {
     pub invites: Vec<Invite>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// What someone may do in a workspace, besides chat.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
-    /// Can invite people. The person who created the workspace.
+    /// Everything an admin can, and changing anyone's role. Whoever created
+    /// the workspace starts as its owner; there's always at least one.
     Owner,
+    /// Invites people, cancels invitations, removes members and changes
+    /// who can invite.
+    Admin,
+    #[default]
     Member,
+}
+
+impl Role {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Role::Owner => "owner",
+            Role::Admin => "admin",
+            Role::Member => "member",
+        }
+    }
+
+    pub fn is_member(&self) -> bool {
+        *self == Role::Member
+    }
+
+    /// Owners and admins: they manage invitations and people.
+    pub fn manages_people(self) -> bool {
+        matches!(self, Role::Owner | Role::Admin)
+    }
+
+    /// Whether someone with this role may invite people, given whether the
+    /// workspace lets every member.
+    pub fn may_invite(self, members_can_invite: bool) -> bool {
+        self.manages_people() || members_can_invite
+    }
+
+    /// Whether someone with this role may remove someone with `theirs`:
+    /// owners anyone else, admins only members.
+    pub fn may_remove(self, theirs: Role) -> bool {
+        match self {
+            Role::Owner => true,
+            Role::Admin => theirs == Role::Member,
+            Role::Member => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,6 +208,22 @@ pub struct Workspace {
     pub name: String,
     /// The signed-in user's role in this workspace.
     pub role: Role,
+    /// Whether every member may invite people, not only owners and admins.
+    #[serde(default)]
+    pub members_can_invite: bool,
+}
+
+/// Changes someone's role in a workspace. Owners only, and a workspace's
+/// last owner stays one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateMember {
+    pub role: Role,
+}
+
+/// Changes a workspace's settings. Owners and admins only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateWorkspace {
+    pub members_can_invite: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

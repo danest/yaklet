@@ -11,13 +11,14 @@ use worker::wasm_bindgen::JsValue;
 use worker::*;
 use yaklet_protocol::api::{
     ApiError, CreateInvite, CreateWorkspace, DEV_PEOPLE, DevSignIn, Invite, Me, Member,
-    RequestCode, Role, ServerInfo, Session, UpdateMe, User, VerifyCode, Workspace,
+    RequestCode, Role, ServerInfo, Session, UpdateMe, UpdateMember, UpdateWorkspace, User,
+    VerifyCode, Workspace,
 };
 use yaklet_protocol::{MAX_NAME_CHARS, Person, is_invisible, visible};
 
 use crate::http::*;
 use crate::mail;
-use crate::{DevSeed, Identity, SeedChannel, dev_tools};
+use crate::{DevSeed, Identity, PersonNews, Removal, SeedChannel, dev_tools};
 
 /// The workspace the [`DEV_PEOPLE`] share on a development server.
 const DEV_WORKSPACE_ID: &str = "dev-team";
@@ -93,6 +94,16 @@ const SCHEMA: &str = "
         created_at_ms INTEGER NOT NULL,
         UNIQUE (workspace_id, email)
     );
+    -- What a workspace's object still has to be told, oldest first: posted
+    -- to its /internal/{route}, and kept, tried again by the alarm, until
+    -- it answers that it has heard.
+    CREATE TABLE IF NOT EXISTS outbox (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        workspace_id TEXT NOT NULL,
+        route TEXT NOT NULL,
+        body TEXT NOT NULL,
+        tries INTEGER NOT NULL DEFAULT 0
+    );
     -- Development servers keep every email here instead of sending it; see
     -- /dev/mail.
     CREATE TABLE IF NOT EXISTS dev_mail (
@@ -104,6 +115,17 @@ const SCHEMA: &str = "
         sent_at_ms INTEGER NOT NULL
     );
 ";
+
+/// Changes to tables made by earlier versions, run after [`SCHEMA`], each
+/// once: skipped when what it adds is already there.
+const MIGRATIONS: [(&str, &str, &str); 1] = [
+    // 1 when every member may invite people, not only owners and admins.
+    (
+        "workspaces",
+        "members_can_invite",
+        "ALTER TABLE workspaces ADD COLUMN members_can_invite INTEGER NOT NULL DEFAULT 0",
+    ),
+];
 
 /// How many emails the development inbox keeps.
 const DEV_MAIL_KEPT: i64 = 200;
@@ -227,6 +249,59 @@ struct RoleRow {
     role: Role,
 }
 
+#[derive(Deserialize)]
+struct WorkspaceRoleRow {
+    workspace_id: String,
+    role: Role,
+}
+
+#[derive(Deserialize)]
+struct MembershipRow {
+    role: Role,
+    joined_at_ms: i64,
+}
+
+#[derive(Deserialize)]
+struct OutboxRow {
+    id: i64,
+    workspace_id: String,
+    route: String,
+    body: String,
+    tries: i64,
+}
+
+/// How soon the alarm tries the outbox again, doubling with each try up to
+/// the longest; given up on after the last.
+const OUTBOX_RETRY_MS: i64 = 15 * 1000;
+const OUTBOX_LONGEST_RETRY_MS: i64 = 30 * MINUTE_MS;
+const OUTBOX_TRIES: i64 = 60;
+
+/// A workspace as someone in it sees it, with its setting as SQL keeps it.
+#[derive(Deserialize)]
+struct WorkspaceRow {
+    id: String,
+    name: String,
+    role: Role,
+    members_can_invite: i64,
+}
+
+impl From<WorkspaceRow> for Workspace {
+    fn from(row: WorkspaceRow) -> Self {
+        Workspace {
+            id: row.id,
+            name: row.name,
+            role: row.role,
+            members_can_invite: row.members_can_invite != 0,
+        }
+    }
+}
+
+/// A workspace's settings, as its object is told them.
+#[derive(serde::Serialize)]
+struct Settings {
+    members_can_invite: bool,
+}
+
 #[durable_object]
 pub struct Directory {
     state: State,
@@ -238,6 +313,18 @@ impl DurableObject for Directory {
     fn new(state: State, env: Env) -> Self {
         let sql = state.storage().sql();
         sql.exec(SCHEMA, None).expect("create directory tables");
+        for (table, column, change) in MIGRATIONS {
+            let present = sql
+                .exec(
+                    "SELECT COUNT(*) AS n FROM pragma_table_info(?) WHERE name = ?",
+                    vec![table.into(), column.into()],
+                )
+                .and_then(|cursor| cursor.one::<Count>())
+                .is_ok_and(|row| row.n > 0);
+            if !present && let Err(error) = sql.exec(change, None) {
+                console_error!("updating {table}.{column}: {error}");
+            }
+        }
         Self { state, sql, env }
     }
 
@@ -248,6 +335,14 @@ impl DurableObject for Directory {
                 Ok(Response::from_json(&ApiError { error })?.with_status(status))
             }
         }
+    }
+
+    /// Set when a workspace didn't hear something: tells it again.
+    async fn alarm(&self) -> Result<Response> {
+        if let Err(Failure(_, error)) = self.empty_outbox().await {
+            console_error!("emptying the outbox: {error}");
+        }
+        Response::empty()
     }
 }
 
@@ -307,7 +402,18 @@ impl Directory {
                 let body = body(&mut req).await?;
                 self.create_workspace(&req, body).await
             }
+            (Method::Patch, ["workspaces", workspace]) => {
+                let body = body(&mut req).await?;
+                self.update_workspace(&req, workspace, body).await
+            }
             (Method::Get, ["workspaces", workspace, "members"]) => self.members(&req, workspace),
+            (Method::Patch, ["workspaces", workspace, "members", member]) => {
+                let body = body(&mut req).await?;
+                self.update_member(&req, workspace, member, body).await
+            }
+            (Method::Delete, ["workspaces", workspace, "members", member]) => {
+                self.remove_member(&req, workspace, member).await
+            }
             (Method::Get, ["workspaces", workspace, "invites"]) => self.invites(&req, workspace),
             (Method::Post, ["workspaces", workspace, "invites"]) => {
                 let body = body(&mut req).await?;
@@ -526,12 +632,8 @@ impl Directory {
                 .to_array()?;
             let session = serde_json::json!({ "session": session_id(&hash) });
             for workspace in workspaces {
-                if let Err(error) = self
-                    .post_to_workspace(&workspace.workspace_id, "close-session", &session)
-                    .await
-                {
-                    console_error!("closing sockets in {}: {error}", workspace.workspace_id);
-                }
+                self.tell(&workspace.workspace_id, "close-session", &session)
+                    .await;
             }
         }
         no_content()
@@ -544,12 +646,15 @@ impl Directory {
         let workspaces = self
             .sql
             .exec(
-                "SELECT w.id, w.name, m.role FROM members m
+                "SELECT w.id, w.name, m.role, w.members_can_invite FROM members m
                  JOIN workspaces w ON w.id = m.workspace_id
                  WHERE m.user_id = ? ORDER BY m.joined_at_ms",
                 vec![user.id.clone().into()],
             )?
-            .to_array()?;
+            .to_array::<WorkspaceRow>()?
+            .into_iter()
+            .map(Workspace::from)
+            .collect();
         let invites = self
             .sql
             .exec(
@@ -571,15 +676,16 @@ impl Directory {
             "UPDATE users SET name = ? WHERE id = ?",
             vec![user.name.clone().into(), user.id.clone().into()],
         )?;
-        let workspaces: Vec<WorkspaceId> = self
+        let workspaces: Vec<WorkspaceRoleRow> = self
             .sql
             .exec(
-                "SELECT workspace_id FROM members WHERE user_id = ?",
+                "SELECT workspace_id, role FROM members WHERE user_id = ?",
                 vec![user.id.clone().into()],
             )?
             .to_array()?;
         for workspace in workspaces {
-            self.tell_workspace(&workspace.workspace_id, &user).await;
+            self.tell_workspace(&workspace.workspace_id, &user, workspace.role, None)
+                .await;
         }
         json(&user)
     }
@@ -599,6 +705,7 @@ impl Directory {
             id: random_hex(8)?,
             name,
             role: Role::Owner,
+            members_can_invite: false,
         };
         self.sql.exec(
             "INSERT INTO workspaces (id, name, created_at_ms) VALUES (?, ?, ?)",
@@ -609,7 +716,14 @@ impl Directory {
             ],
         )?;
         self.add_member(&workspace.id, &user.id, Role::Owner)?;
-        self.tell_workspace(&workspace.id, &user).await;
+        let joined = self.membership(&workspace.id, &user.id)?;
+        self.tell_workspace(
+            &workspace.id,
+            &user,
+            Role::Owner,
+            joined.map(|m| m.joined_at_ms),
+        )
+        .await;
         json(&workspace)
     }
 
@@ -628,10 +742,103 @@ impl Directory {
         json(&members)
     }
 
+    /// Changes someone's role: owners only, and the last owner stays one.
+    async fn update_member(
+        &self,
+        req: &Request,
+        workspace: &str,
+        user_id: &str,
+        body: UpdateMember,
+    ) -> Api<Response> {
+        let caller = self.user(req)?;
+        if self.role(workspace, &caller.id)? != Role::Owner {
+            return fail(403, "Only the workspace’s owners can change roles.");
+        }
+        let Some(theirs) = self.member_role(workspace, user_id)? else {
+            return fail(404, "That person isn’t in this workspace.");
+        };
+        if theirs == Role::Owner && body.role != Role::Owner && self.owners(workspace)? <= 1 {
+            return fail(
+                409,
+                "A workspace needs an owner. Make someone else an owner first.",
+            );
+        }
+        self.sql.exec(
+            "UPDATE members SET role = ? WHERE workspace_id = ? AND user_id = ?",
+            vec![body.role.as_str().into(), workspace.into(), user_id.into()],
+        )?;
+        let member = self.member(workspace, user_id)?;
+        let user = User {
+            id: member.user_id.clone(),
+            email: member.email.clone(),
+            name: member.name.clone(),
+        };
+        self.tell_workspace(workspace, &user, member.role, None)
+            .await;
+        json(&member)
+    }
+
+    /// Removes someone from a workspace: owners can remove anyone else,
+    /// admins only members. Their account stays, as do their other
+    /// workspaces; this one's object signs them out of it.
+    async fn remove_member(&self, req: &Request, workspace: &str, user_id: &str) -> Api<Response> {
+        let caller = self.user(req)?;
+        let mine = self.role(workspace, &caller.id)?;
+        if caller.id == user_id {
+            return fail(400, "You can’t remove yourself.");
+        }
+        let Some(theirs) = self.member_role(workspace, user_id)? else {
+            return fail(404, "That person isn’t in this workspace.");
+        };
+        if !mine.may_remove(theirs) {
+            return fail(
+                403,
+                if mine.manages_people() {
+                    "Only owners can remove admins and owners."
+                } else {
+                    "Only owners and admins can remove people."
+                },
+            );
+        }
+        let member = self.member(workspace, user_id)?;
+        self.sql.exec(
+            "DELETE FROM members WHERE workspace_id = ? AND user_id = ?",
+            vec![workspace.into(), user_id.into()],
+        )?;
+        // From here the directory refuses them; the workspace closes what
+        // they have open there now, or as soon as it hears.
+        let removal = Removal {
+            user_id: user_id.to_string(),
+            name: member.name,
+            removed_at_ms: now_ms(),
+        };
+        self.tell(workspace, "remove-person", &removal).await;
+        no_content()
+    }
+
+    /// Changes a workspace's settings: owners and admins.
+    async fn update_workspace(
+        &self,
+        req: &Request,
+        workspace: &str,
+        body: UpdateWorkspace,
+    ) -> Api<Response> {
+        let caller = self.manager(req, workspace)?;
+        self.sql.exec(
+            "UPDATE workspaces SET members_can_invite = ? WHERE id = ?",
+            vec![i64::from(body.members_can_invite).into(), workspace.into()],
+        )?;
+        let settings = Settings {
+            members_can_invite: body.members_can_invite,
+        };
+        self.tell(workspace, "settings", &settings).await;
+        json(&self.workspace_for(workspace, &caller.id)?)
+    }
+
     // --- Invites ---
 
     fn invites(&self, req: &Request, workspace: &str) -> Api<Response> {
-        self.owner(req, workspace)?;
+        self.manager(req, workspace)?;
         let invites: Vec<Invite> = self
             .sql
             .exec(
@@ -648,7 +855,11 @@ impl Directory {
         workspace: &str,
         body: CreateInvite,
     ) -> Api<Response> {
-        let inviter = self.owner(req, workspace)?;
+        let inviter = self.user(req)?;
+        let role = self.role(workspace, &inviter.id)?;
+        if !role.may_invite(self.members_can_invite(workspace)?) {
+            return fail(403, "Only owners and admins can invite people here.");
+        }
         let email = clean_email(&body.email)?;
         let too_many = "That's a lot of invitations. Try again later.";
         if !self.allow(
@@ -743,7 +954,7 @@ impl Directory {
     }
 
     fn revoke_invite(&self, req: &Request, workspace: &str, invite: &str) -> Api<Response> {
-        self.owner(req, workspace)?;
+        self.manager(req, workspace)?;
         self.sql.exec(
             "DELETE FROM invites WHERE id = ? AND workspace_id = ?",
             vec![invite.into(), workspace.into()],
@@ -768,12 +979,17 @@ impl Directory {
         self.add_member(&invite.workspace_id, &user.id, Role::Member)?;
         self.sql
             .exec("DELETE FROM invites WHERE id = ?", vec![invite.id.into()])?;
-        self.tell_workspace(&invite.workspace_id, &user).await;
-        json(&Workspace {
-            id: invite.workspace_id,
-            name: invite.workspace_name,
-            role: Role::Member,
-        })
+        // Someone already in it keeps their role.
+        let workspace = self.workspace_for(&invite.workspace_id, &user.id)?;
+        let joined = self.membership(&invite.workspace_id, &user.id)?;
+        self.tell_workspace(
+            &invite.workspace_id,
+            &user,
+            workspace.role,
+            joined.map(|m| m.joined_at_ms),
+        )
+        .await;
+        json(&workspace)
     }
 
     // --- Development ---
@@ -826,8 +1042,10 @@ impl Directory {
                 let role = if i == 0 { Role::Owner } else { Role::Member };
                 self.add_member(DEV_WORKSPACE_ID, &user.id, role)?;
             }
-            for user in &people {
-                self.tell_workspace(DEV_WORKSPACE_ID, user).await;
+            for (i, user) in people.iter().enumerate() {
+                let role = if i == 0 { Role::Owner } else { Role::Member };
+                self.tell_workspace(DEV_WORKSPACE_ID, user, role, None)
+                    .await;
             }
             let seed = DevSeed {
                 private_channels: vec![SeedChannel {
@@ -835,12 +1053,7 @@ impl Directory {
                     member_ids: vec![people[0].id.clone(), people[1].id.clone()],
                 }],
             };
-            if let Err(error) = self
-                .post_to_workspace(DEV_WORKSPACE_ID, "dev-seed", &seed)
-                .await
-            {
-                console_error!("seeding the dev workspace: {error}");
-            }
+            self.tell(DEV_WORKSPACE_ID, "dev-seed", &seed).await;
         }
 
         let user = people.swap_remove(wanted);
@@ -853,12 +1066,16 @@ impl Directory {
     /// Tells the Worker who is opening a WebSocket, if they belong to `workspace`.
     fn authorize(&self, req: &Request, workspace: &str) -> Api<Response> {
         let (user, session) = self.session(req)?;
-        self.role(workspace, &user.id)?;
+        let Some(membership) = self.membership(workspace, &user.id)? else {
+            return fail(404, "No such workspace.");
+        };
         json(&Identity {
             user_id: user.id,
             name: user.name,
             session: Some(session.id),
             expires_at_ms: Some(session.expires_at_ms),
+            role: Some(membership.role),
+            joined_at_ms: Some(membership.joined_at_ms),
         })
     }
 
@@ -930,35 +1147,202 @@ impl Directory {
         }
     }
 
-    /// The signed-in user, if they own the workspace.
-    fn owner(&self, req: &Request, workspace: &str) -> Api<User> {
+    /// The signed-in user, if they're an owner or admin of the workspace.
+    fn manager(&self, req: &Request, workspace: &str) -> Api<User> {
         let user = self.user(req)?;
-        match self.role(workspace, &user.id)? {
-            Role::Owner => Ok(user),
-            Role::Member => fail(403, "Only the workspace owner can manage invitations."),
+        if self.role(workspace, &user.id)?.manages_people() {
+            Ok(user)
+        } else {
+            fail(403, "Only owners and admins can do that.")
         }
     }
 
-    /// Tells a workspace's object that someone joined or was renamed, so it can
-    /// list them for direct messages. A failure is logged, not returned: the
-    /// workspace also learns who someone is whenever they connect.
-    async fn tell_workspace(&self, workspace: &str, user: &User) {
-        let person = Person {
-            user_id: user.id.clone(),
-            name: user.name.clone(),
-            ..Person::default()
+    /// Someone's role in the workspace and when they joined it, or `None`
+    /// if they aren't in it.
+    fn membership(&self, workspace: &str, user_id: &str) -> Api<Option<MembershipRow>> {
+        Ok(self
+            .sql
+            .exec(
+                "SELECT role, joined_at_ms FROM members WHERE workspace_id = ? AND user_id = ?",
+                vec![workspace.into(), user_id.into()],
+            )?
+            .to_array::<MembershipRow>()?
+            .pop())
+    }
+
+    /// Someone's role in the workspace, or `None` if they aren't in it.
+    fn member_role(&self, workspace: &str, user_id: &str) -> Api<Option<Role>> {
+        Ok(self
+            .sql
+            .exec(
+                "SELECT role FROM members WHERE workspace_id = ? AND user_id = ?",
+                vec![workspace.into(), user_id.into()],
+            )?
+            .to_array::<RoleRow>()?
+            .pop()
+            .map(|row| row.role))
+    }
+
+    fn member(&self, workspace: &str, user_id: &str) -> Api<Member> {
+        Ok(self
+            .sql
+            .exec(
+                "SELECT u.id AS user_id, u.email, u.name, m.role FROM members m
+                 JOIN users u ON u.id = m.user_id
+                 WHERE m.workspace_id = ? AND m.user_id = ?",
+                vec![workspace.into(), user_id.into()],
+            )?
+            .one()?)
+    }
+
+    fn owners(&self, workspace: &str) -> Api<i64> {
+        self.count(
+            "SELECT COUNT(*) AS n FROM members WHERE workspace_id = ? AND role = 'owner'",
+            vec![workspace.into()],
+        )
+    }
+
+    fn members_can_invite(&self, workspace: &str) -> Api<bool> {
+        Ok(self.count(
+            "SELECT COALESCE(MAX(members_can_invite), 0) AS n FROM workspaces WHERE id = ?",
+            vec![workspace.into()],
+        )? != 0)
+    }
+
+    /// The workspace as `user_id`, who is in it, sees it.
+    fn workspace_for(&self, workspace: &str, user_id: &str) -> Api<Workspace> {
+        let row: WorkspaceRow = self
+            .sql
+            .exec(
+                "SELECT w.id, w.name, m.role, w.members_can_invite FROM members m
+                 JOIN workspaces w ON w.id = m.workspace_id
+                 WHERE m.workspace_id = ? AND m.user_id = ?",
+                vec![workspace.into(), user_id.into()],
+            )?
+            .one()?;
+        Ok(row.into())
+    }
+
+    /// Tells a workspace's object that someone joined (at `joined_at_ms`),
+    /// was renamed or has a new role, so it can list them for direct
+    /// messages.
+    async fn tell_workspace(
+        &self,
+        workspace: &str,
+        user: &User,
+        role: Role,
+        joined_at_ms: Option<i64>,
+    ) {
+        let news = PersonNews {
+            person: Person {
+                user_id: user.id.clone(),
+                name: user.name.clone(),
+                role,
+                ..Person::default()
+            },
+            joined_at_ms,
         };
-        if let Err(error) = self.post_to_workspace(workspace, "person", &person).await {
-            console_error!("telling workspace {workspace} about {}: {error}", user.id);
+        self.tell(workspace, "person", &news).await;
+    }
+
+    /// Tells a workspace's object something through the outbox: now, and
+    /// again from the alarm until it answers that it has heard. Anything
+    /// already waiting for that workspace goes first, so it hears things in
+    /// order.
+    async fn tell(&self, workspace: &str, route: &str, body: &impl serde::Serialize) {
+        let body = match serde_json::to_string(body) {
+            Ok(body) => body,
+            Err(error) => {
+                console_error!("telling {workspace} {route}: {error}");
+                return;
+            }
+        };
+        let queued = self.sql.exec(
+            "INSERT INTO outbox (workspace_id, route, body) VALUES (?, ?, ?)",
+            vec![workspace.into(), route.into(), body.into()],
+        );
+        if let Err(error) = queued {
+            console_error!("queueing {route} for {workspace}: {error}");
+            return;
+        }
+        if let Err(Failure(_, error)) = self.post_waiting(workspace).await {
+            console_error!("telling {workspace} {route}: {error}");
         }
     }
 
-    /// Posts `body` to one of a workspace object's `/internal/` routes.
+    /// Posts what's waiting for `workspace`, oldest first, stopping at the
+    /// first it doesn't take, which the alarm tries again later.
+    async fn post_waiting(&self, workspace: &str) -> Api<()> {
+        let waiting: Vec<OutboxRow> = self
+            .sql
+            .exec(
+                "SELECT id, workspace_id, route, body, tries FROM outbox
+                 WHERE workspace_id = ? ORDER BY id",
+                vec![workspace.into()],
+            )?
+            .to_array()?;
+        for item in waiting {
+            let heard = match self
+                .post_to_workspace(&item.workspace_id, &item.route, &item.body)
+                .await
+            {
+                Ok(response) => (200..300).contains(&response.status_code()),
+                Err(error) => {
+                    console_error!("posting {} to {}: {error}", item.route, item.workspace_id);
+                    false
+                }
+            };
+            if heard || item.tries + 1 >= OUTBOX_TRIES {
+                if !heard {
+                    console_error!(
+                        "giving up telling {} {} after {} tries",
+                        item.workspace_id,
+                        item.route,
+                        OUTBOX_TRIES
+                    );
+                }
+                self.sql
+                    .exec("DELETE FROM outbox WHERE id = ?", vec![item.id.into()])?;
+                continue;
+            }
+            self.sql.exec(
+                "UPDATE outbox SET tries = tries + 1 WHERE id = ?",
+                vec![item.id.into()],
+            )?;
+            let wait = (OUTBOX_RETRY_MS << item.tries.min(20)).min(OUTBOX_LONGEST_RETRY_MS);
+            let storage = self.state.storage();
+            // Unless it's set for sooner, for another workspace.
+            let sooner = storage
+                .get_alarm()
+                .await?
+                .is_some_and(|at| at <= now_ms() + wait);
+            if !sooner {
+                storage.set_alarm(wait).await?;
+            }
+            break;
+        }
+        Ok(())
+    }
+
+    /// Tries everything in the outbox again, workspace by workspace.
+    async fn empty_outbox(&self) -> Api<()> {
+        let workspaces: Vec<WorkspaceId> = self
+            .sql
+            .exec("SELECT DISTINCT workspace_id FROM outbox", None)?
+            .to_array()?;
+        for workspace in workspaces {
+            self.post_waiting(&workspace.workspace_id).await?;
+        }
+        Ok(())
+    }
+
+    /// Posts `body`, some JSON, to one of a workspace object's
+    /// `/internal/` routes.
     async fn post_to_workspace(
         &self,
         workspace: &str,
         route: &str,
-        body: &impl serde::Serialize,
+        body: &str,
     ) -> Result<Response> {
         let headers = Headers::new();
         headers.set("Content-Type", "application/json")?;
@@ -967,7 +1351,7 @@ impl Directory {
             RequestInit::new()
                 .with_method(Method::Post)
                 .with_headers(headers)
-                .with_body(Some(JsValue::from_str(&serde_json::to_string(body)?))),
+                .with_body(Some(JsValue::from_str(body))),
         )?;
         self.env
             .durable_object("WORKSPACE")?
@@ -977,10 +1361,7 @@ impl Directory {
     }
 
     fn add_member(&self, workspace: &str, user_id: &str, role: Role) -> Api<()> {
-        let role = match role {
-            Role::Owner => "owner",
-            Role::Member => "member",
-        };
+        let role = role.as_str();
         self.sql.exec(
             "INSERT OR IGNORE INTO members (workspace_id, user_id, role, joined_at_ms)
              VALUES (?, ?, ?, ?)",

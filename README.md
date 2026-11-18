@@ -246,6 +246,32 @@ them with each person, and the picture's bytes in R2 like an image's.
 Replacing a picture deletes the old one's bytes, and anyone in the workspace
 can fetch the current one.
 
+### People, roles and removing someone
+
+Everyone in a workspace is an owner, an admin or a member:
+- **Owners** do everything admins do and can change anyone's role. Whoever
+  creates the workspace is its first owner. There's always at least one, so
+  the last owner can't step down until they've made someone else an owner.
+- **Admins** invite people, cancel invitations, remove members and choose
+  who can invite.
+- **Members** chat. They can invite people too if an owner or admin lets
+  everyone (**Who can invite people**). Only owners and admins see and
+  cancel the invitations waiting.
+
+Owners and admins find all this under **People** in the sidebar, and on the
+workspace's page in the web app. Owners pick each person's role there;
+others see an Owner or Admin badge, which also shows on profiles.
+
+**Remove** signs someone out of the workspace at once. Their open windows
+close, they're taken out of its private channels, and the server refuses
+anything more they ask of it, so their app says they're no longer in it.
+Their account stays, with any other workspaces they're in. What they said
+stays, under their name, and so do your direct messages with them, but
+nobody can message them, add them to a channel or start a conversation with
+them. Invite them again and they're back, with everything said meanwhile
+counted as read. Owners can remove anyone else; admins can remove members.
+Nobody can remove themselves.
+
 ### Search
 
 Search every channel and direct message you can see with the box in the bar
@@ -404,9 +430,12 @@ for each one (`✉ “Your yaklet sign-in code is 482913” to dana@example.com`
 made-up details, to check a change to one without making it happen. The
 emails themselves are in `crates/server/src/mail.rs`.
 
-To try inviting someone: as Ana (an owner of Dev Team), pick **Invite people**
-in the sidebar and invite an address such as `dana@example.com`. Open another
+To try inviting someone: as Ana (the owner of Dev Team), pick **People** in
+the sidebar and invite an address such as `dana@example.com`. Open another
 window, sign in with that address using the code from the inbox, and join.
+To try removing someone, remove Dana there: her window says she's no longer
+in Dev Team. Bob and Cara are members; make one an admin to see what admins
+see.
 
 ### Seeing what is sent
 
@@ -451,7 +480,10 @@ window, sign in with that address using the code from the inbox, and join.
   replies`. The hello says how many people are online, and then they come
   and go as `↓ Bob is online` and `↓ Bob is offline`. Typing goes out as
   `↑ typing` (or `↑ typing a reply to message 1203`) and comes in as
-  `↓ Bob is typing`.
+  `↓ Bob is typing`. A new role comes in as `↓ person Bob · admin`, someone
+  removed as `↓ person Dana · removed`, and a change to who can invite as
+  `↓ settings · everyone can invite`. The removed person's window logs
+  `• socket refused: not in the workspace`.
 - **In the app.** The network panel lists the same events along the bottom of
   its window, filtered to All, HTTP or Socket. Click one to see the full
   request and response, or the full message.

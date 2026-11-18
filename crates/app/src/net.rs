@@ -35,6 +35,9 @@ pub enum NetEvent {
     Disconnected,
     /// The server turned the session away (401): reconnecting won't help.
     SignedOut,
+    /// The server says you aren't in the workspace (404): you were removed
+    /// from it.
+    Removed,
     Server(ServerMsg),
 }
 
@@ -43,6 +46,7 @@ enum Ended {
     Closed,
     Failed(Box<dyn std::error::Error>),
     SignedOut,
+    Removed,
 }
 
 impl<E: std::error::Error + 'static> From<E> for Ended {
@@ -81,11 +85,21 @@ pub fn connect(url: String, token: String, log: Option<Logger>) -> Connection {
                                 log.link(format!("socket dropped: {error}"), true)
                             }
                             Ended::SignedOut => log.link("socket refused: signed out", true),
+                            Ended::Removed => {
+                                log.link("socket refused: not in the workspace", true)
+                            }
                         }
                     }
-                    if let Ended::SignedOut = ended {
-                        let _ = events_tx.send(NetEvent::SignedOut).await;
-                        return;
+                    match ended {
+                        Ended::SignedOut => {
+                            let _ = events_tx.send(NetEvent::SignedOut).await;
+                            return;
+                        }
+                        Ended::Removed => {
+                            let _ = events_tx.send(NetEvent::Removed).await;
+                            return;
+                        }
+                        Ended::Closed | Ended::Failed(_) => {}
                     }
                     // The UI is gone once nobody listens for events.
                     if events_tx.send(NetEvent::Disconnected).await.is_err() {
@@ -142,6 +156,11 @@ async fn session(
             if response.status() == 401 =>
         {
             return Ended::SignedOut;
+        }
+        Ok(Err(tokio_tungstenite::tungstenite::Error::Http(response)))
+            if response.status() == 404 =>
+        {
+            return Ended::Removed;
         }
         Ok(Err(error)) => return error.into(),
         Err(elapsed) => return elapsed.into(),

@@ -1,6 +1,7 @@
 // Mirrors crates/protocol/src/api.rs. Keep the two in step.
 
-export type Role = "owner" | "member";
+/** Owners change roles; owners and admins invite and remove people. */
+export type Role = "owner" | "admin" | "member";
 
 export interface ServerInfo {
   hosted: boolean;
@@ -21,6 +22,8 @@ export interface Workspace {
   id: string;
   name: string;
   role: Role;
+  /** Whether every member may invite people, not only owners and admins. */
+  members_can_invite?: boolean;
 }
 
 export interface Invite {
