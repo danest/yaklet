@@ -11,8 +11,8 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 use yaklet_protocol::api::{
     AddToChannel, ApiError, CreateChannel, CreateInvite, CreateWorkspace, DevSignIn, Invite, Me,
-    Member, OpenDirect, RequestCode, ServerInfo, Session, UpdateMe, UpdateProfile, User,
-    VerifyCode, Workspace,
+    Member, OpenDirect, RequestCode, Role, ServerInfo, Session, UpdateMe, UpdateMember,
+    UpdateProfile, UpdateWorkspace, User, VerifyCode, Workspace,
 };
 use yaklet_protocol::{Channel, FileInfo, ImageInfo, MAX_FILE_BYTES, MAX_IMAGE_BYTES, Person};
 
@@ -198,7 +198,26 @@ impl Api {
         )?)
     }
 
-    /// Invitations not accepted yet. Owners only.
+    /// Changes someone's role. Owners only.
+    pub fn update_member(&self, workspace: &str, user_id: &str, role: Role) -> Result<Member> {
+        let path = format!("/workspaces/{workspace}/members/{user_id}");
+        json(self.send("PATCH", &path, Some(&UpdateMember { role }))?)
+    }
+
+    /// Removes someone from the workspace. Owners and admins, as
+    /// [`Role::may_remove`] says.
+    pub fn remove_member(&self, workspace: &str, user_id: &str) -> Result<()> {
+        let path = format!("/workspaces/{workspace}/members/{user_id}");
+        self.send("DELETE", &path, None::<&()>).map(drop)
+    }
+
+    /// Changes who can invite people. Owners and admins only.
+    pub fn update_workspace(&self, workspace: &str, members_can_invite: bool) -> Result<Workspace> {
+        let body = UpdateWorkspace { members_can_invite };
+        json(self.send("PATCH", &format!("/workspaces/{workspace}"), Some(&body))?)
+    }
+
+    /// Invitations not accepted yet. Owners and admins only.
     pub fn invites(&self, workspace: &str) -> Result<Vec<Invite>> {
         json(self.send(
             "GET",
@@ -207,7 +226,8 @@ impl Api {
         )?)
     }
 
-    /// Invites `email` to the workspace, which emails them. Owners only.
+    /// Invites `email` to the workspace, which emails them. Owners and
+    /// admins, or anyone if the workspace lets every member.
     pub fn create_invite(&self, workspace: &str, email: &str) -> Result<Invite> {
         let body = CreateInvite {
             email: email.to_string(),

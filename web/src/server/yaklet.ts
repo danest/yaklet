@@ -18,6 +18,7 @@ import type {
   Me,
   Member,
   Result,
+  Role,
   ServerInfo,
   User,
   Workspace,
@@ -180,7 +181,7 @@ export const acceptInvite = createServerFn({ method: "POST" })
     ),
   );
 
-/** Members of a workspace, plus its pending invites if the caller owns it. */
+/** Members of a workspace, plus its pending invites for owners and admins. */
 export const getWorkspace = createServerFn({ method: "GET" })
   .validator((data: { workspaceId: string }) => ({
     workspaceId: text(data?.workspaceId),
@@ -192,7 +193,7 @@ export const getWorkspace = createServerFn({ method: "GET" })
       const id = encodeURIComponent(data.workspaceId);
       const members = await read<Member[]>(`/workspaces/${id}/members`);
       if (!members.ok) return null;
-      // Only owners may list invites; everyone else is refused.
+      // Only owners and admins may list invites; everyone else is refused.
       const invites = await read<Invite[]>(`/workspaces/${id}/invites`);
       return {
         members: members.value,
@@ -225,5 +226,47 @@ export const revokeInvite = createServerFn({ method: "POST" })
     api<void>(
       "DELETE",
       `/workspaces/${encodeURIComponent(data.workspaceId)}/invites/${encodeURIComponent(data.inviteId)}`,
+    ),
+  );
+
+/** Gives someone another role. Owners only. */
+export const updateMember = createServerFn({ method: "POST" })
+  .validator((data: { workspaceId: string; userId: string; role: Role }) => ({
+    workspaceId: text(data?.workspaceId),
+    userId: text(data?.userId),
+    role: text(data?.role),
+  }))
+  .handler(({ data }) =>
+    api<Member>(
+      "PATCH",
+      `/workspaces/${encodeURIComponent(data.workspaceId)}/members/${encodeURIComponent(data.userId)}`,
+      { role: data.role },
+    ),
+  );
+
+/** Removes someone from a workspace. Owners anyone else, admins members. */
+export const removeMember = createServerFn({ method: "POST" })
+  .validator((data: { workspaceId: string; userId: string }) => ({
+    workspaceId: text(data?.workspaceId),
+    userId: text(data?.userId),
+  }))
+  .handler(({ data }) =>
+    api<void>(
+      "DELETE",
+      `/workspaces/${encodeURIComponent(data.workspaceId)}/members/${encodeURIComponent(data.userId)}`,
+    ),
+  );
+
+/** Changes who can invite people. Owners and admins only. */
+export const updateWorkspace = createServerFn({ method: "POST" })
+  .validator((data: { workspaceId: string; membersCanInvite: boolean }) => ({
+    workspaceId: text(data?.workspaceId),
+    membersCanInvite: data?.membersCanInvite === true,
+  }))
+  .handler(({ data }) =>
+    api<Workspace>(
+      "PATCH",
+      `/workspaces/${encodeURIComponent(data.workspaceId)}`,
+      { members_can_invite: data.membersCanInvite },
     ),
   );

@@ -10,8 +10,28 @@ import type { FormEvent } from "react";
 import { Avatar } from "#/components/Avatar";
 import { Button, Card, Field, Page, Problem } from "#/components/ui";
 import { SOMETHING_WRONG } from "#/lib/messages";
-import type { Invite } from "#/lib/types";
-import { createInvite, getWorkspace, revokeInvite } from "#/server/yaklet";
+import type { Invite, Member, Role } from "#/lib/types";
+import {
+  createInvite,
+  getWorkspace,
+  removeMember,
+  revokeInvite,
+  updateMember,
+  updateWorkspace,
+} from "#/server/yaklet";
+
+const ROLE_NAMES: Record<Role, string> = {
+  owner: "Owner",
+  admin: "Admin",
+  member: "Member",
+};
+
+const managesPeople = (role: Role) => role === "owner" || role === "admin";
+
+/** Whether `mine` may remove someone with `theirs`: owners anyone else, admins only members. */
+function mayRemove(mine: Role, theirs: Role) {
+  return mine === "owner" || (mine === "admin" && theirs === "member");
+}
 
 export const Route = createFileRoute("/w/$workspaceId")({
   beforeLoad: ({ context, params }) => {
@@ -35,7 +55,8 @@ export const Route = createFileRoute("/w/$workspaceId")({
 function WorkspacePage() {
   const { me, workspace } = Route.useRouteContext();
   const { members, invites } = Route.useLoaderData();
-  const owner = workspace.role === "owner";
+  const manager = managesPeople(workspace.role);
+  const canInvite = manager || workspace.members_can_invite === true;
 
   return (
     <Page>
@@ -52,7 +73,20 @@ function WorkspacePage() {
           </h1>
         </div>
 
-        {owner && <InvitePeople workspaceId={workspace.id} invites={invites} />}
+        {canInvite && (
+          <InvitePeople
+            workspaceId={workspace.id}
+            invites={invites}
+            canCancel={manager}
+          />
+        )}
+
+        {manager && (
+          <WhoCanInvite
+            workspaceId={workspace.id}
+            everyone={workspace.members_can_invite === true}
+          />
+        )}
 
         <Card>
           <h2 className="text-[15px] font-semibold">
@@ -62,25 +96,14 @@ function WorkspacePage() {
           </h2>
           <ul className="mt-2.5 space-y-2.5">
             {members.map((member) => (
-              <li key={member.user_id} className="flex items-center gap-2.5">
-                <Avatar id={member.user_id} />
-                <div className="min-w-0 flex-1">
-                  <div className="truncate font-semibold">
-                    {member.name}
-                    {member.user_id === me.user.id && (
-                      <span className="font-normal text-ink-soft"> (you)</span>
-                    )}
-                  </div>
-                  <div className="truncate text-[13px] text-ink-soft">
-                    {member.email}
-                  </div>
-                </div>
-                {member.role === "owner" && (
-                  <span className="rounded-full bg-blue-wash px-2 py-0.5 text-xs font-semibold text-blue-deep">
-                    Owner
-                  </span>
-                )}
-              </li>
+              <MemberRow
+                key={member.user_id}
+                workspaceId={workspace.id}
+                workspaceName={workspace.name}
+                member={member}
+                you={member.user_id === me.user.id}
+                mine={workspace.role}
+              />
             ))}
           </ul>
         </Card>
@@ -89,12 +112,197 @@ function WorkspacePage() {
   );
 }
 
+/** Someone in the workspace: their role, and what you may change about them. */
+function MemberRow({
+  workspaceId,
+  workspaceName,
+  member,
+  you,
+  mine,
+}: {
+  workspaceId: string;
+  workspaceName: string;
+  member: Member;
+  you: boolean;
+  mine: Role;
+}) {
+  const router = useRouter();
+  const [confirming, setConfirming] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState("");
+  const removable = !you && mayRemove(mine, member.role);
+
+  async function change(role: Role) {
+    setProblem("");
+    try {
+      const result = await updateMember({
+        data: { workspaceId, userId: member.user_id, role },
+      });
+      if (!result.ok) setProblem(result.error);
+      await router.invalidate();
+    } catch {
+      setProblem(SOMETHING_WRONG);
+    }
+  }
+
+  async function remove() {
+    setBusy(true);
+    setProblem("");
+    try {
+      const result = await removeMember({
+        data: { workspaceId, userId: member.user_id },
+      });
+      if (!result.ok) return setProblem(result.error);
+      setConfirming(false);
+      await router.invalidate();
+    } catch {
+      setProblem(SOMETHING_WRONG);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <li>
+      <div className="flex items-center gap-2.5">
+        <Avatar id={member.user_id} />
+        <div className="min-w-0 flex-1">
+          <div className="truncate font-semibold">
+            {member.name}
+            {you && <span className="font-normal text-ink-soft"> (you)</span>}
+          </div>
+          <div className="truncate text-[13px] text-ink-soft">
+            {member.email}
+          </div>
+        </div>
+        {mine === "owner" ? (
+          <select
+            aria-label={`${member.name}’s role`}
+            className="min-h-8 shrink-0 cursor-pointer rounded-lg border border-field bg-paper px-2 text-sm"
+            value={member.role}
+            onChange={(event) => change(event.target.value as Role)}
+          >
+            <option value="member">Member</option>
+            <option value="admin">Admin</option>
+            <option value="owner">Owner</option>
+          </select>
+        ) : (
+          member.role !== "member" && (
+            <span className="shrink-0 rounded-full bg-blue-wash px-2 py-0.5 text-xs font-semibold text-blue-deep">
+              {ROLE_NAMES[member.role]}
+            </span>
+          )
+        )}
+        {removable && !confirming && (
+          <button
+            type="button"
+            className="min-h-6 shrink-0 cursor-pointer text-sm font-semibold text-coral underline-offset-4 hover:underline"
+            onClick={() => setConfirming(true)}
+          >
+            Remove
+          </button>
+        )}
+      </div>
+      {confirming && (
+        <div className="mt-2 ml-11 rounded-lg bg-coral-wash px-3 py-2.5 text-sm">
+          <p>
+            Remove {member.name} from {workspaceName}? They’re signed out of it
+            right away and can’t come back unless they’re invited again. What
+            they’ve said stays.
+          </p>
+          <div className="mt-2 flex items-center gap-4">
+            <button
+              type="button"
+              disabled={busy}
+              className="pressable min-h-9 cursor-pointer rounded-lg bg-coral px-3 font-semibold text-white disabled:opacity-60"
+              onClick={remove}
+            >
+              {busy ? "One sec…" : `Remove ${member.name}`}
+            </button>
+            <Button variant="quiet" onClick={() => setConfirming(false)}>
+              Cancel
+            </Button>
+          </div>
+        </div>
+      )}
+      <Problem>{problem}</Problem>
+    </li>
+  );
+}
+
+/** Whether only owners and admins can invite people, or everyone. */
+function WhoCanInvite({
+  workspaceId,
+  everyone,
+}: {
+  workspaceId: string;
+  everyone: boolean;
+}) {
+  const router = useRouter();
+  const [problem, setProblem] = useState("");
+
+  async function choose(membersCanInvite: boolean) {
+    if (membersCanInvite === everyone) return;
+    setProblem("");
+    try {
+      const result = await updateWorkspace({
+        data: { workspaceId, membersCanInvite },
+      });
+      if (!result.ok) setProblem(result.error);
+      await router.invalidate();
+    } catch {
+      setProblem(SOMETHING_WRONG);
+    }
+  }
+
+  return (
+    <Card>
+      <h2 className="text-[15px] font-semibold">Who can invite people</h2>
+      <div className="mt-2 space-y-1">
+        {[
+          {
+            value: false,
+            title: "Owners and admins",
+            text: "Only they can invite people.",
+          },
+          {
+            value: true,
+            title: "Everyone",
+            text: "Anyone in the workspace can invite people.",
+          },
+        ].map((option) => (
+          <label
+            key={option.title}
+            className="flex cursor-pointer gap-2.5 rounded-lg px-2.5 py-2 hover:bg-blue-tint"
+          >
+            <input
+              type="radio"
+              name="who-can-invite"
+              className="mt-1"
+              checked={everyone === option.value}
+              onChange={() => choose(option.value)}
+            />
+            <span>
+              <span className="block font-semibold">{option.title}</span>
+              <span className="block text-sm text-ink-soft">{option.text}</span>
+            </span>
+          </label>
+        ))}
+      </div>
+      <Problem>{problem}</Problem>
+    </Card>
+  );
+}
+
 function InvitePeople({
   workspaceId,
   invites,
+  canCancel,
 }: {
   workspaceId: string;
   invites: Invite[];
+  /** Owners and admins see who's waiting to join, and can cancel. */
+  canCancel: boolean;
 }) {
   const router = useRouter();
   const [email, setEmail] = useState("");
@@ -168,7 +376,7 @@ function InvitePeople({
         </p>
       )}
 
-      {invites.length > 0 && (
+      {canCancel && invites.length > 0 && (
         <>
           <h3 className="mt-4 text-[13px] font-semibold text-ink-soft">
             Waiting to join

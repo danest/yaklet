@@ -299,6 +299,9 @@ enum Source {
 struct Profile {
     bio: String,
     picture: Option<ImageInfo>,
+    role: Role,
+    /// Removed from the workspace: they can't be messaged or added.
+    removed: bool,
 }
 
 /// Someone's picture, fetched and decoded small for beside their name,
@@ -512,6 +515,12 @@ pub struct SignOut;
 
 impl EventEmitter<SignOut> for Chat {}
 
+/// The server says you aren't in this workspace any more, most likely
+/// because you were removed from it.
+pub struct LeftWorkspace;
+
+impl EventEmitter<LeftWorkspace> for Chat {}
+
 /// What fills the main area beside the sidebar.
 #[derive(Clone, Copy, PartialEq)]
 enum Pane {
@@ -537,8 +546,12 @@ pub struct Chat {
     api: Api,
     workspace_id: String,
     workspace_name: String,
-    /// Owners can invite people.
+    /// Your role here: owners and admins manage people and invitations.
     role: Role,
+    /// Whether everyone may invite people, not only owners and admins.
+    members_can_invite: bool,
+    /// Whose removal from the workspace is waiting to be confirmed.
+    removing: Option<String>,
     /// Development servers: the page showing the emails they'd have sent.
     dev_inbox: Option<String>,
     invite_input: Entity<TextInput>,
@@ -742,6 +755,7 @@ impl Chat {
             id: workspace_id,
             name: workspace_name,
             role,
+            members_can_invite,
         } = workspace;
         // Shift-Return starts a new line; the box grows to ten before it
         // scrolls.
@@ -922,6 +936,8 @@ impl Chat {
             workspace_id,
             workspace_name,
             role,
+            members_can_invite,
+            removing: None,
             dev_inbox,
             invite_input,
             name_input,
@@ -1046,6 +1062,10 @@ impl Chat {
                 }
             }
             NetEvent::SignedOut => cx.emit(SignOut),
+            NetEvent::Removed => cx.emit(LeftWorkspace),
+            NetEvent::Server(ServerMsg::Settings { members_can_invite }) => {
+                self.members_can_invite = members_can_invite;
+            }
             NetEvent::Server(ServerMsg::Error { client_id, message }) => {
                 let refused = client_id.and_then(|id| {
                     let ix = self
@@ -1066,8 +1086,10 @@ impl Chat {
                 unread,
                 search,
                 online,
+                members_can_invite,
             }) => {
                 self.me = Some(user_id);
+                self.members_can_invite = members_can_invite;
                 self.channels = channels;
                 self.server_searches = search;
                 self.online = online.into_iter().collect();
@@ -3377,7 +3399,7 @@ impl Chat {
             .people
             .iter()
             .filter(|(id, _)| Some(id.as_str()) != self.me.as_deref())
-            .filter(|(id, _)| channel.visible_to(id))
+            .filter(|(id, _)| channel.visible_to(id) && !self.is_removed(id))
             .map(|(id, name)| (id.as_str(), name.as_str()))
             .collect();
         mention::suggestions(typed, &people)
@@ -4704,11 +4726,19 @@ impl Chat {
         self.roster_loads += 1;
         let load = self.roster_loads;
         let (api, workspace) = (self.api.clone(), self.workspace_id.clone());
+        // Only owners and admins see who's waiting to join.
+        let manages = self.role.manages_people();
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    api::Result::Ok((api.members(&workspace)?, api.invites(&workspace)?))
+                    let members = api.members(&workspace)?;
+                    let invites = if manages {
+                        api.invites(&workspace)?
+                    } else {
+                        Vec::new()
+                    };
+                    api::Result::Ok((members, invites))
                 })
                 .await;
             this.update_in(cx, |chat, _, cx| {
@@ -4806,7 +4836,64 @@ impl Chat {
         );
     }
 
+    /// Gives someone another role. Owners only.
+    fn change_role(
+        &mut self,
+        user_id: String,
+        role: Role,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run(
+            window,
+            cx,
+            move |api, workspace| api.update_member(&workspace, &user_id, role),
+            |chat, member, _, _| {
+                if let Some(roster) = &mut chat.roster
+                    && let Some(known) = roster
+                        .members
+                        .iter_mut()
+                        .find(|known| known.user_id == member.user_id)
+                {
+                    *known = member;
+                }
+            },
+        );
+    }
+
+    /// Removes someone from the workspace, once confirmed.
+    fn remove_member(&mut self, user_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let removed = user_id.clone();
+        self.run(
+            window,
+            cx,
+            move |api, workspace| api.remove_member(&workspace, &user_id),
+            move |chat, (), _, _| {
+                chat.removing = None;
+                if let Some(roster) = &mut chat.roster {
+                    roster.members.retain(|member| member.user_id != removed);
+                }
+            },
+        );
+    }
+
+    /// Lets everyone invite people, or only owners and admins.
+    fn set_members_can_invite(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.members_can_invite == on {
+            return;
+        }
+        self.run(
+            window,
+            cx,
+            move |api, workspace| api.update_workspace(&workspace, on),
+            |chat, workspace, _, _| chat.members_can_invite = workspace.members_can_invite,
+        );
+    }
+
     fn show(&mut self, pane: Pane, window: &mut Window, cx: &mut Context<Self>) {
+        if pane != Pane::Invite {
+            self.removing = None;
+        }
         if pane == Pane::Profile && self.pane != Pane::Profile {
             self.fill_profile_form(window, cx);
             if let Some(me) = self.me.clone() {
@@ -4838,6 +4925,8 @@ impl Chat {
             name,
             bio,
             picture,
+            role,
+            removed,
         } = person;
         let old = self
             .profiles
@@ -4864,10 +4953,28 @@ impl Chat {
         if self.me.as_deref() == Some(user_id.as_str()) {
             // Tells your windows apart, as main.rs names them.
             window.set_window_title(&format!("yaklet · {name}"));
+            if self.role != role {
+                self.role = role;
+                // What you can see of the people pane changes with it.
+                if self.pane == Pane::Invite {
+                    if role.may_invite(self.members_can_invite) {
+                        self.load_roster(window, cx);
+                    } else {
+                        self.back_to_messages(window, cx);
+                    }
+                }
+            }
         }
         self.people.insert(user_id.clone(), name);
-        self.profiles
-            .insert(user_id.clone(), Profile { bio, picture });
+        self.profiles.insert(
+            user_id.clone(),
+            Profile {
+                bio,
+                picture,
+                role,
+                removed,
+            },
+        );
         // Shown big right now: the card's, or yours as you change it.
         let big = self.profile_card.as_ref() == Some(&user_id)
             || (self.pane == Pane::Profile && self.me.as_ref() == Some(&user_id));
@@ -5180,6 +5287,29 @@ impl Chat {
             .unwrap_or_else(|| "Someone".to_string())
     }
 
+    /// Whether someone was removed from the workspace.
+    fn is_removed(&self, user_id: &str) -> bool {
+        self.profiles
+            .get(user_id)
+            .is_some_and(|profile| profile.removed)
+    }
+
+    /// Whether you may invite people here.
+    fn can_invite(&self) -> bool {
+        self.role.may_invite(self.members_can_invite)
+    }
+
+    /// The name of the other person in a direct message, if they've been
+    /// removed from the workspace, as nobody can message them then.
+    fn removed_from(&self, channel: &Channel) -> Option<String> {
+        if channel.kind != ChannelKind::Direct {
+            return None;
+        }
+        self.other_person(channel)
+            .filter(|other| self.is_removed(other))
+            .map(|other| self.name(&other))
+    }
+
     /// The other person in a direct message.
     fn other_person(&self, channel: &Channel) -> Option<String> {
         channel
@@ -5201,11 +5331,13 @@ impl Chat {
     }
 
     /// Everyone but you, sorted by name.
+    /// Everyone else still in the workspace, by name.
     fn others(&self) -> Vec<(String, String)> {
         let mut others: Vec<(String, String)> = self
             .people
             .iter()
             .filter(|(id, _)| Some(id.as_str()) != self.me.as_deref())
+            .filter(|(id, _)| !self.is_removed(id))
             .map(|(id, name)| (id.clone(), name.clone()))
             .collect();
         others.sort_by_key(|(_, name)| name.to_lowercase());
@@ -5260,9 +5392,7 @@ impl Chat {
                             .into_iter()
                             .map(|channel| self.sidebar_row(channel, cx)),
                     )
-                    .when(self.role == Role::Owner, |list| {
-                        list.child(self.invite_row(cx))
-                    }),
+                    .when(self.can_invite(), |list| list.child(self.invite_row(cx))),
             )
             .when(!me.is_empty(), |sidebar| {
                 sidebar.child(
@@ -5439,7 +5569,8 @@ impl Chat {
             })
     }
 
-    /// "Invite people", under the direct messages.
+    /// "Invite people", or "People" for owners and admins, who manage them
+    /// there too, under the direct messages.
     fn invite_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let chosen = self.pane == Pane::Invite;
         div()
@@ -5468,7 +5599,11 @@ impl Chat {
             .child(div().w(px(20.)).flex_none().flex().justify_center().child(
                 icon("plus", 14.).text_color(rgb(if chosen { BLUE_DEEP } else { INK_SOFT })),
             ))
-            .child("Invite people")
+            .child(if self.role.manages_people() {
+                "People"
+            } else {
+                "Invite people"
+            })
     }
 
     fn render_invite(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -5479,8 +5614,13 @@ impl Chat {
             (false, true) => "Send invites",
             (false, false) => "Send invite",
         };
+        let title = if self.role.manages_people() {
+            format!("People in {workspace}")
+        } else {
+            format!("Invite people to {workspace}")
+        };
         let mut pane = self
-            .pane(format!("Invite people to {workspace}"))
+            .pane(title)
             .child(
                 div()
                     .max_w(px(460.))
@@ -5592,56 +5732,224 @@ impl Chat {
                 ),
             );
         }
+        if self.role.manages_people() {
+            pane = pane.child(section_title("Who can invite people")).child(
+                div()
+                    .w_full()
+                    .max_w(px(460.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        radio_option(
+                            "invite-managers",
+                            !self.members_can_invite,
+                            "Owners and admins",
+                            "Only they can invite people.".to_string(),
+                        )
+                        .on_click(cx.listener(|chat, _, window, cx| {
+                            chat.set_members_can_invite(false, window, cx)
+                        })),
+                    )
+                    .child(
+                        radio_option(
+                            "invite-everyone",
+                            self.members_can_invite,
+                            "Everyone",
+                            format!("Anyone in {workspace} can invite people."),
+                        )
+                        .on_click(cx.listener(|chat, _, window, cx| {
+                            chat.set_members_can_invite(true, window, cx)
+                        })),
+                    ),
+            );
+        }
         let mut members: Vec<&Member> = roster.members.iter().collect();
         members.sort_by_key(|member| member.name.to_lowercase());
         pane.child(section_title(format!("In {workspace} · {}", members.len())))
             .child(
                 div()
                     .w_full()
-                    .max_w(px(460.))
+                    .max_w(px(560.))
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .children(members.into_iter().map(|member| {
+                    .children(
+                        members
+                            .into_iter()
+                            .map(|member| self.member_row(member, cx)),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Someone in the people pane: their name, address and role, with what
+    /// you may change about them.
+    fn member_row(&self, member: &Member, cx: &mut Context<Self>) -> AnyElement {
+        let you = self.me.as_deref() == Some(member.user_id.as_str());
+        let owner = self.role == Role::Owner;
+        let removable = !you && self.role.may_remove(member.role);
+        let user_id = member.user_id.clone();
+        let row = div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .child(self.avatar(&member.user_id, 28.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(if you {
+                                format!("{} (you)", member.name)
+                            } else {
+                                member.name.clone()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(rgb(INK_SOFT))
+                            .child(member.email.clone()),
+                    ),
+            )
+            // Owners pick anyone's role; everyone else sees it.
+            .map(|row| {
+                if owner {
+                    row.child(self.role_picker(member, cx))
+                } else if member.role.is_member() {
+                    row
+                } else {
+                    row.child(role_badge(member.role))
+                }
+            })
+            // A column of its own, so the roles line up whether or not
+            // someone can be removed.
+            .when(self.role.manages_people(), |row| {
+                let user_id = user_id.clone();
+                row.child(div().w(px(64.)).flex_none().flex().justify_end().when(
+                    removable,
+                    |slot| {
+                        slot.child(
+                            div()
+                                .id(ElementId::Name(format!("remove-{}", member.user_id).into()))
+                                .text_color(rgb(CORAL))
+                                .cursor_pointer()
+                                .hover(|style| style.underline())
+                                .on_click(cx.listener(move |chat, _, _, cx| {
+                                    chat.removing = Some(user_id.clone());
+                                    chat.problem = None;
+                                    cx.notify();
+                                }))
+                                .child("Remove"),
+                        )
+                    },
+                ))
+            });
+        if self.removing.as_ref() != Some(&member.user_id) {
+            return row.into_any_element();
+        }
+        let workspace = self.workspace_name.clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(row)
+            .child(
+                div()
+                    .ml(px(38.))
+                    .px(px(12.))
+                    .py(px(10.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .rounded(px(8.))
+                    .bg(rgb(CORAL_WASH))
+                    .child(format!(
+                        "Remove {} from {workspace}? They’re signed out of it right away \
+                         and can’t come back unless they’re invited again. What they’ve \
+                         said stays.",
+                        member.name
+                    ))
+                    .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(10.))
-                            .child(self.avatar(&member.user_id, 28.))
+                            .gap(px(16.))
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(member.name.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_size(px(12.))
-                                            .text_color(rgb(INK_SOFT))
-                                            .child(member.email.clone()),
-                                    ),
+                                    .id("confirm-remove")
+                                    .h(px(30.))
+                                    .px(px(12.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(8.))
+                                    .bg(rgb(CORAL))
+                                    .text_color(rgb(PAPER))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |chat, _, window, cx| {
+                                        chat.remove_member(user_id.clone(), window, cx)
+                                    }))
+                                    .child(if self.busy {
+                                        "One sec…".to_string()
+                                    } else {
+                                        format!("Remove {}", member.name)
+                                    }),
                             )
-                            .when(member.role == Role::Owner, |row| {
-                                row.child(
-                                    div()
-                                        .px(px(8.))
-                                        .py(px(2.))
-                                        .rounded_full()
-                                        .bg(rgb(BLUE_WASH))
-                                        .text_size(px(12.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(BLUE_DEEP))
-                                        .child("Owner"),
-                                )
-                            })
-                    })),
+                            .child(link_button("cancel-remove", "Cancel").on_click(cx.listener(
+                                |chat, _, _, cx| {
+                                    chat.removing = None;
+                                    cx.notify();
+                                },
+                            ))),
+                    ),
             )
             .into_any_element()
+    }
+
+    /// Member, Admin and Owner side by side, the one someone has chosen:
+    /// clicking another gives it to them.
+    fn role_picker(&self, member: &Member, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex_none()
+            .flex()
+            .p(px(2.))
+            .gap(px(2.))
+            .rounded(px(8.))
+            .bg(rgb(SIDEBAR))
+            .children([Role::Member, Role::Admin, Role::Owner].map(|role| {
+                let chosen = member.role == role;
+                let user_id = member.user_id.clone();
+                div()
+                    .id(ElementId::Name(
+                        format!("role-{}-{}", member.user_id, role.as_str()).into(),
+                    ))
+                    .px(px(8.))
+                    .py(px(2.))
+                    .rounded(px(6.))
+                    .text_size(px(12.))
+                    .map(|pill| {
+                        if chosen {
+                            pill.bg(rgb(PAPER))
+                                .text_color(rgb(BLUE_DEEP))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .shadow_sm()
+                        } else {
+                            pill.text_color(rgb(INK_SOFT))
+                                .cursor_pointer()
+                                .hover(|style| style.text_color(rgb(INK)))
+                                .on_click(cx.listener(move |chat, _, window, cx| {
+                                    chat.change_role(user_id.clone(), role, window, cx)
+                                }))
+                        }
+                    })
+                    .child(role_name(role))
+            }))
     }
 
     fn render_main(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -6212,7 +6520,21 @@ impl Chat {
                             .then(|| self.render_suggestions(cx))
                             .flatten(),
                     )
-                    .child(composer)
+                    // Nobody can message someone removed from the workspace.
+                    .child(match self.removed_from(channel) {
+                        Some(gone) => div()
+                            .px(px(12.))
+                            .py(px(10.))
+                            .rounded(px(8.))
+                            .bg(rgb(SIDEBAR))
+                            .text_color(rgb(INK_SOFT))
+                            .child(format!(
+                                "{gone} is no longer in {}, so you can’t message them.",
+                                self.workspace_name
+                            ))
+                            .into_any_element(),
+                        None => composer.into_any_element(),
+                    })
                     .children(self.typing_line(&channel.id, None))
                     .when(waiting, |area| {
                         area.child(
@@ -8162,47 +8484,10 @@ impl Chat {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let chosen = self.new_channel_private == private;
-        div()
-            .id(id)
-            .px(px(10.))
-            .py(px(8.))
-            .flex()
-            .gap(px(10.))
-            .rounded(px(8.))
-            .cursor_pointer()
-            .bg(rgb(if chosen { BLUE_TINT } else { PAPER }))
-            .hover(|style| style.bg(rgb(BLUE_TINT)))
-            .on_click(cx.listener(move |chat, _, _, cx| {
-                chat.new_channel_private = private;
-                cx.notify();
-            }))
-            .child(
-                div()
-                    .mt(px(2.))
-                    .size(px(16.))
-                    .flex_none()
-                    .rounded_full()
-                    .border_1()
-                    .border_color(rgb(if chosen { BLUE } else { FIELD }))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when(chosen, |circle| {
-                        circle.child(div().size(px(8.)).rounded_full().bg(rgb(BLUE)))
-                    }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .text_color(rgb(INK_SOFT))
-                            .child(text),
-                    ),
-            )
+        radio_option(id, chosen, title, text).on_click(cx.listener(move |chat, _, _, cx| {
+            chat.new_channel_private = private;
+            cx.notify();
+        }))
     }
 
     fn render_new_direct(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -8215,7 +8500,7 @@ impl Chat {
                     .gap(px(4.))
                     .text_color(rgb(INK_SOFT))
                     .child("Nobody else is here yet.")
-                    .when(self.role == Role::Owner, |note| {
+                    .when(self.can_invite(), |note| {
                         note.child(link_button("invite-from-direct", "Invite people").on_click(
                             cx.listener(|chat, _, window, cx| chat.show(Pane::Invite, window, cx)),
                         ))
@@ -8251,7 +8536,18 @@ impl Chat {
             .map(|profile| profile.bio.clone())
             .unwrap_or_default();
         let name = self.name(&user_id);
-        let button = if you {
+        let (role, removed) = self
+            .profiles
+            .get(&user_id)
+            .map_or((Role::Member, false), |profile| {
+                (profile.role, profile.removed)
+            });
+        let button = if removed {
+            div()
+                .id("profile-removed")
+                .text_color(rgb(INK_SOFT))
+                .child(format!("No longer in {}.", self.workspace_name))
+        } else if you {
             primary_button("profile-edit", "Edit profile").on_click(cx.listener(
                 |chat, _, window, cx| {
                     chat.close_profile(window, cx);
@@ -8289,7 +8585,16 @@ impl Chat {
                     .flex_col()
                     .items_center()
                     .gap(px(2.))
-                    .child(heading_text(20.).text_center().child(name))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(heading_text(20.).text_center().child(name))
+                            .when(!role.is_member() && !removed, |line| {
+                                line.child(role_badge(role))
+                            }),
+                    )
                     .child(
                         div()
                             .flex()
@@ -9120,6 +9425,75 @@ fn and_list(items: &[String]) -> String {
         [one] => one.clone(),
         [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     }
+}
+
+/// One of several choices, with a round button that's filled when it's the
+/// one chosen. The caller adds `on_click`.
+fn radio_option(
+    id: &'static str,
+    chosen: bool,
+    title: &'static str,
+    text: String,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px(px(10.))
+        .py(px(8.))
+        .flex()
+        .gap(px(10.))
+        .rounded(px(8.))
+        .cursor_pointer()
+        .bg(rgb(if chosen { BLUE_TINT } else { PAPER }))
+        .hover(|style| style.bg(rgb(BLUE_TINT)))
+        .child(
+            div()
+                .mt(px(2.))
+                .size(px(16.))
+                .flex_none()
+                .rounded_full()
+                .border_1()
+                .border_color(rgb(if chosen { BLUE } else { FIELD }))
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(chosen, |circle| {
+                    circle.child(div().size(px(8.)).rounded_full().bg(rgb(BLUE)))
+                }),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(rgb(INK_SOFT))
+                        .child(text),
+                ),
+        )
+}
+
+fn role_name(role: Role) -> &'static str {
+    match role {
+        Role::Owner => "Owner",
+        Role::Admin => "Admin",
+        Role::Member => "Member",
+    }
+}
+
+/// "Owner" or "Admin", in a pill beside a name.
+fn role_badge(role: Role) -> impl IntoElement {
+    div()
+        .flex_none()
+        .px(px(8.))
+        .py(px(2.))
+        .rounded_full()
+        .bg(rgb(BLUE_WASH))
+        .text_size(px(12.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(BLUE_DEEP))
+        .child(role_name(role))
 }
 
 fn section_title(text: impl Into<SharedString>) -> impl IntoElement {

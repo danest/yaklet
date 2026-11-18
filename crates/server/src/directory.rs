@@ -11,7 +11,8 @@ use worker::wasm_bindgen::JsValue;
 use worker::*;
 use yaklet_protocol::api::{
     ApiError, CreateInvite, CreateWorkspace, DEV_PEOPLE, DevSignIn, Invite, Me, Member,
-    RequestCode, Role, ServerInfo, Session, UpdateMe, User, VerifyCode, Workspace,
+    RequestCode, Role, ServerInfo, Session, UpdateMe, UpdateMember, UpdateWorkspace, User,
+    VerifyCode, Workspace,
 };
 use yaklet_protocol::{MAX_NAME_CHARS, Person, is_invisible, visible};
 
@@ -104,6 +105,17 @@ const SCHEMA: &str = "
         sent_at_ms INTEGER NOT NULL
     );
 ";
+
+/// Changes to tables made by earlier versions, run after [`SCHEMA`], each
+/// once: skipped when what it adds is already there.
+const MIGRATIONS: [(&str, &str, &str); 1] = [
+    // 1 when every member may invite people, not only owners and admins.
+    (
+        "workspaces",
+        "members_can_invite",
+        "ALTER TABLE workspaces ADD COLUMN members_can_invite INTEGER NOT NULL DEFAULT 0",
+    ),
+];
 
 /// How many emails the development inbox keeps.
 const DEV_MAIL_KEPT: i64 = 200;
@@ -227,6 +239,44 @@ struct RoleRow {
     role: Role,
 }
 
+#[derive(Deserialize)]
+struct WorkspaceRoleRow {
+    workspace_id: String,
+    role: Role,
+}
+
+/// A workspace as someone in it sees it, with its setting as SQL keeps it.
+#[derive(Deserialize)]
+struct WorkspaceRow {
+    id: String,
+    name: String,
+    role: Role,
+    members_can_invite: i64,
+}
+
+impl From<WorkspaceRow> for Workspace {
+    fn from(row: WorkspaceRow) -> Self {
+        Workspace {
+            id: row.id,
+            name: row.name,
+            role: row.role,
+            members_can_invite: row.members_can_invite != 0,
+        }
+    }
+}
+
+/// Someone a workspace is told has been removed.
+#[derive(serde::Serialize)]
+struct Removed<'a> {
+    user_id: &'a str,
+}
+
+/// A workspace's settings, as its object is told them.
+#[derive(serde::Serialize)]
+struct Settings {
+    members_can_invite: bool,
+}
+
 #[durable_object]
 pub struct Directory {
     state: State,
@@ -238,6 +288,18 @@ impl DurableObject for Directory {
     fn new(state: State, env: Env) -> Self {
         let sql = state.storage().sql();
         sql.exec(SCHEMA, None).expect("create directory tables");
+        for (table, column, change) in MIGRATIONS {
+            let present = sql
+                .exec(
+                    "SELECT COUNT(*) AS n FROM pragma_table_info(?) WHERE name = ?",
+                    vec![table.into(), column.into()],
+                )
+                .and_then(|cursor| cursor.one::<Count>())
+                .is_ok_and(|row| row.n > 0);
+            if !present && let Err(error) = sql.exec(change, None) {
+                console_error!("updating {table}.{column}: {error}");
+            }
+        }
         Self { state, sql, env }
     }
 
@@ -307,7 +369,18 @@ impl Directory {
                 let body = body(&mut req).await?;
                 self.create_workspace(&req, body).await
             }
+            (Method::Patch, ["workspaces", workspace]) => {
+                let body = body(&mut req).await?;
+                self.update_workspace(&req, workspace, body).await
+            }
             (Method::Get, ["workspaces", workspace, "members"]) => self.members(&req, workspace),
+            (Method::Patch, ["workspaces", workspace, "members", member]) => {
+                let body = body(&mut req).await?;
+                self.update_member(&req, workspace, member, body).await
+            }
+            (Method::Delete, ["workspaces", workspace, "members", member]) => {
+                self.remove_member(&req, workspace, member).await
+            }
             (Method::Get, ["workspaces", workspace, "invites"]) => self.invites(&req, workspace),
             (Method::Post, ["workspaces", workspace, "invites"]) => {
                 let body = body(&mut req).await?;
@@ -544,12 +617,15 @@ impl Directory {
         let workspaces = self
             .sql
             .exec(
-                "SELECT w.id, w.name, m.role FROM members m
+                "SELECT w.id, w.name, m.role, w.members_can_invite FROM members m
                  JOIN workspaces w ON w.id = m.workspace_id
                  WHERE m.user_id = ? ORDER BY m.joined_at_ms",
                 vec![user.id.clone().into()],
             )?
-            .to_array()?;
+            .to_array::<WorkspaceRow>()?
+            .into_iter()
+            .map(Workspace::from)
+            .collect();
         let invites = self
             .sql
             .exec(
@@ -571,15 +647,16 @@ impl Directory {
             "UPDATE users SET name = ? WHERE id = ?",
             vec![user.name.clone().into(), user.id.clone().into()],
         )?;
-        let workspaces: Vec<WorkspaceId> = self
+        let workspaces: Vec<WorkspaceRoleRow> = self
             .sql
             .exec(
-                "SELECT workspace_id FROM members WHERE user_id = ?",
+                "SELECT workspace_id, role FROM members WHERE user_id = ?",
                 vec![user.id.clone().into()],
             )?
             .to_array()?;
         for workspace in workspaces {
-            self.tell_workspace(&workspace.workspace_id, &user).await;
+            self.tell_workspace(&workspace.workspace_id, &user, workspace.role)
+                .await;
         }
         json(&user)
     }
@@ -599,6 +676,7 @@ impl Directory {
             id: random_hex(8)?,
             name,
             role: Role::Owner,
+            members_can_invite: false,
         };
         self.sql.exec(
             "INSERT INTO workspaces (id, name, created_at_ms) VALUES (?, ?, ?)",
@@ -609,7 +687,7 @@ impl Directory {
             ],
         )?;
         self.add_member(&workspace.id, &user.id, Role::Owner)?;
-        self.tell_workspace(&workspace.id, &user).await;
+        self.tell_workspace(&workspace.id, &user, Role::Owner).await;
         json(&workspace)
     }
 
@@ -628,10 +706,106 @@ impl Directory {
         json(&members)
     }
 
+    /// Changes someone's role: owners only, and the last owner stays one.
+    async fn update_member(
+        &self,
+        req: &Request,
+        workspace: &str,
+        user_id: &str,
+        body: UpdateMember,
+    ) -> Api<Response> {
+        let caller = self.user(req)?;
+        if self.role(workspace, &caller.id)? != Role::Owner {
+            return fail(403, "Only the workspace’s owners can change roles.");
+        }
+        let Some(theirs) = self.member_role(workspace, user_id)? else {
+            return fail(404, "That person isn’t in this workspace.");
+        };
+        if theirs == Role::Owner && body.role != Role::Owner && self.owners(workspace)? <= 1 {
+            return fail(
+                409,
+                "A workspace needs an owner. Make someone else an owner first.",
+            );
+        }
+        self.sql.exec(
+            "UPDATE members SET role = ? WHERE workspace_id = ? AND user_id = ?",
+            vec![body.role.as_str().into(), workspace.into(), user_id.into()],
+        )?;
+        let member = self.member(workspace, user_id)?;
+        let user = User {
+            id: member.user_id.clone(),
+            email: member.email.clone(),
+            name: member.name.clone(),
+        };
+        self.tell_workspace(workspace, &user, member.role).await;
+        json(&member)
+    }
+
+    /// Removes someone from a workspace: owners can remove anyone else,
+    /// admins only members. Their account stays, as do their other
+    /// workspaces; this one's object signs them out of it.
+    async fn remove_member(&self, req: &Request, workspace: &str, user_id: &str) -> Api<Response> {
+        let caller = self.user(req)?;
+        let mine = self.role(workspace, &caller.id)?;
+        if caller.id == user_id {
+            return fail(400, "You can’t remove yourself.");
+        }
+        let Some(theirs) = self.member_role(workspace, user_id)? else {
+            return fail(404, "That person isn’t in this workspace.");
+        };
+        if !mine.may_remove(theirs) {
+            return fail(
+                403,
+                if mine.manages_people() {
+                    "Only owners can remove admins and owners."
+                } else {
+                    "Only owners and admins can remove people."
+                },
+            );
+        }
+        self.sql.exec(
+            "DELETE FROM members WHERE workspace_id = ? AND user_id = ?",
+            vec![workspace.into(), user_id.into()],
+        )?;
+        // From here the directory refuses them; the workspace closes what
+        // they have open there now.
+        if let Err(error) = self
+            .post_to_workspace(workspace, "remove-person", &Removed { user_id })
+            .await
+        {
+            console_error!("removing {user_id} from {workspace}: {error}");
+        }
+        no_content()
+    }
+
+    /// Changes a workspace's settings: owners and admins.
+    async fn update_workspace(
+        &self,
+        req: &Request,
+        workspace: &str,
+        body: UpdateWorkspace,
+    ) -> Api<Response> {
+        let caller = self.manager(req, workspace)?;
+        self.sql.exec(
+            "UPDATE workspaces SET members_can_invite = ? WHERE id = ?",
+            vec![i64::from(body.members_can_invite).into(), workspace.into()],
+        )?;
+        let settings = Settings {
+            members_can_invite: body.members_can_invite,
+        };
+        if let Err(error) = self
+            .post_to_workspace(workspace, "settings", &settings)
+            .await
+        {
+            console_error!("telling {workspace} its settings: {error}");
+        }
+        json(&self.workspace_for(workspace, &caller.id)?)
+    }
+
     // --- Invites ---
 
     fn invites(&self, req: &Request, workspace: &str) -> Api<Response> {
-        self.owner(req, workspace)?;
+        self.manager(req, workspace)?;
         let invites: Vec<Invite> = self
             .sql
             .exec(
@@ -648,7 +822,11 @@ impl Directory {
         workspace: &str,
         body: CreateInvite,
     ) -> Api<Response> {
-        let inviter = self.owner(req, workspace)?;
+        let inviter = self.user(req)?;
+        let role = self.role(workspace, &inviter.id)?;
+        if !role.may_invite(self.members_can_invite(workspace)?) {
+            return fail(403, "Only owners and admins can invite people here.");
+        }
         let email = clean_email(&body.email)?;
         let too_many = "That's a lot of invitations. Try again later.";
         if !self.allow(
@@ -743,7 +921,7 @@ impl Directory {
     }
 
     fn revoke_invite(&self, req: &Request, workspace: &str, invite: &str) -> Api<Response> {
-        self.owner(req, workspace)?;
+        self.manager(req, workspace)?;
         self.sql.exec(
             "DELETE FROM invites WHERE id = ? AND workspace_id = ?",
             vec![invite.into(), workspace.into()],
@@ -768,12 +946,11 @@ impl Directory {
         self.add_member(&invite.workspace_id, &user.id, Role::Member)?;
         self.sql
             .exec("DELETE FROM invites WHERE id = ?", vec![invite.id.into()])?;
-        self.tell_workspace(&invite.workspace_id, &user).await;
-        json(&Workspace {
-            id: invite.workspace_id,
-            name: invite.workspace_name,
-            role: Role::Member,
-        })
+        // Someone already in it keeps their role.
+        let workspace = self.workspace_for(&invite.workspace_id, &user.id)?;
+        self.tell_workspace(&invite.workspace_id, &user, workspace.role)
+            .await;
+        json(&workspace)
     }
 
     // --- Development ---
@@ -826,8 +1003,9 @@ impl Directory {
                 let role = if i == 0 { Role::Owner } else { Role::Member };
                 self.add_member(DEV_WORKSPACE_ID, &user.id, role)?;
             }
-            for user in &people {
-                self.tell_workspace(DEV_WORKSPACE_ID, user).await;
+            for (i, user) in people.iter().enumerate() {
+                let role = if i == 0 { Role::Owner } else { Role::Member };
+                self.tell_workspace(DEV_WORKSPACE_ID, user, role).await;
             }
             let seed = DevSeed {
                 private_channels: vec![SeedChannel {
@@ -853,12 +1031,13 @@ impl Directory {
     /// Tells the Worker who is opening a WebSocket, if they belong to `workspace`.
     fn authorize(&self, req: &Request, workspace: &str) -> Api<Response> {
         let (user, session) = self.session(req)?;
-        self.role(workspace, &user.id)?;
+        let role = self.role(workspace, &user.id)?;
         json(&Identity {
             user_id: user.id,
             name: user.name,
             session: Some(session.id),
             expires_at_ms: Some(session.expires_at_ms),
+            role: Some(role),
         })
     }
 
@@ -930,22 +1109,78 @@ impl Directory {
         }
     }
 
-    /// The signed-in user, if they own the workspace.
-    fn owner(&self, req: &Request, workspace: &str) -> Api<User> {
+    /// The signed-in user, if they're an owner or admin of the workspace.
+    fn manager(&self, req: &Request, workspace: &str) -> Api<User> {
         let user = self.user(req)?;
-        match self.role(workspace, &user.id)? {
-            Role::Owner => Ok(user),
-            Role::Member => fail(403, "Only the workspace owner can manage invitations."),
+        if self.role(workspace, &user.id)?.manages_people() {
+            Ok(user)
+        } else {
+            fail(403, "Only owners and admins can do that.")
         }
     }
 
-    /// Tells a workspace's object that someone joined or was renamed, so it can
-    /// list them for direct messages. A failure is logged, not returned: the
-    /// workspace also learns who someone is whenever they connect.
-    async fn tell_workspace(&self, workspace: &str, user: &User) {
+    /// Someone's role in the workspace, or `None` if they aren't in it.
+    fn member_role(&self, workspace: &str, user_id: &str) -> Api<Option<Role>> {
+        Ok(self
+            .sql
+            .exec(
+                "SELECT role FROM members WHERE workspace_id = ? AND user_id = ?",
+                vec![workspace.into(), user_id.into()],
+            )?
+            .to_array::<RoleRow>()?
+            .pop()
+            .map(|row| row.role))
+    }
+
+    fn member(&self, workspace: &str, user_id: &str) -> Api<Member> {
+        Ok(self
+            .sql
+            .exec(
+                "SELECT u.id AS user_id, u.email, u.name, m.role FROM members m
+                 JOIN users u ON u.id = m.user_id
+                 WHERE m.workspace_id = ? AND m.user_id = ?",
+                vec![workspace.into(), user_id.into()],
+            )?
+            .one()?)
+    }
+
+    fn owners(&self, workspace: &str) -> Api<i64> {
+        self.count(
+            "SELECT COUNT(*) AS n FROM members WHERE workspace_id = ? AND role = 'owner'",
+            vec![workspace.into()],
+        )
+    }
+
+    fn members_can_invite(&self, workspace: &str) -> Api<bool> {
+        Ok(self.count(
+            "SELECT COALESCE(MAX(members_can_invite), 0) AS n FROM workspaces WHERE id = ?",
+            vec![workspace.into()],
+        )? != 0)
+    }
+
+    /// The workspace as `user_id`, who is in it, sees it.
+    fn workspace_for(&self, workspace: &str, user_id: &str) -> Api<Workspace> {
+        let row: WorkspaceRow = self
+            .sql
+            .exec(
+                "SELECT w.id, w.name, m.role, w.members_can_invite FROM members m
+                 JOIN workspaces w ON w.id = m.workspace_id
+                 WHERE m.workspace_id = ? AND m.user_id = ?",
+                vec![workspace.into(), user_id.into()],
+            )?
+            .one()?;
+        Ok(row.into())
+    }
+
+    /// Tells a workspace's object that someone joined, was renamed or has a
+    /// new role, so it can list them for direct messages. A failure is
+    /// logged, not returned: the workspace also learns who someone is, and
+    /// their role, whenever they connect.
+    async fn tell_workspace(&self, workspace: &str, user: &User, role: Role) {
         let person = Person {
             user_id: user.id.clone(),
             name: user.name.clone(),
+            role,
             ..Person::default()
         };
         if let Err(error) = self.post_to_workspace(workspace, "person", &person).await {
@@ -977,10 +1212,7 @@ impl Directory {
     }
 
     fn add_member(&self, workspace: &str, user_id: &str, role: Role) -> Api<()> {
-        let role = match role {
-            Role::Owner => "owner",
-            Role::Member => "member",
-        };
+        let role = role.as_str();
         self.sql.exec(
             "INSERT OR IGNORE INTO members (workspace_id, user_id, role, joined_at_ms)
              VALUES (?, ?, ?, ?)",

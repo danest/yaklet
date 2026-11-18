@@ -25,7 +25,7 @@ use gpui::{
 use yaklet_protocol::api::{DEV_PEOPLE, Me, ServerInfo, Session, Workspace};
 
 use crate::api::Api;
-use crate::chat::{Chat, FocusSearch, SignOut, input_colors};
+use crate::chat::{Chat, FocusSearch, LeftWorkspace, SignOut, input_colors};
 use crate::devtools::{Logger, NetworkPanel};
 use crate::session::Sessions;
 use crate::text_input::{Submitted, TextInput};
@@ -84,6 +84,9 @@ struct Shell {
     /// Development builds: the list of those requests.
     network: Option<Entity<NetworkPanel>>,
     network_open: bool,
+    /// The workspace the server said you're no longer in, to say so once
+    /// the account has loaded again, if it's gone from it.
+    left: Option<Workspace>,
 }
 
 impl Shell {
@@ -158,6 +161,7 @@ impl Shell {
             log,
             network,
             network_open: false,
+            left: None,
         };
         if shell.token.is_some() {
             shell.screen = Screen::Loading;
@@ -390,11 +394,19 @@ impl Shell {
         // tells windows apart when there are several people signed in.
         window.set_window_title(&format!("yaklet · {}", me.user.name));
         let workspace = me.workspaces.first().cloned();
+        let left = self.left.take().filter(|left| {
+            !me.workspaces
+                .iter()
+                .any(|workspace| workspace.id == left.id)
+        });
         self.me = Some(me);
         self.info = Some(info);
         match workspace {
             Some(workspace) => self.open(workspace, window, cx),
             None => self.show(Screen::Setup, window, cx),
+        }
+        if let Some(left) = left {
+            self.problem = Some(format!("You’re no longer in {}.", left.name));
         }
     }
 
@@ -410,10 +422,22 @@ impl Shell {
         );
         let api = self.api();
         let dev_inbox = self.info.as_ref().and_then(|info| info.dev_inbox.clone());
-        let chat = cx.new(|cx| Chat::new(api, url, token, workspace, dev_inbox, window, cx));
+        let chat =
+            cx.new(|cx| Chat::new(api, url, token, workspace.clone(), dev_inbox, window, cx));
         cx.subscribe_in(&chat, window, |this, _, _: &SignOut, window, cx| {
             this.sign_out(window, cx)
         })
+        .detach();
+        // Most likely removed from it: the account loads again, to see.
+        cx.subscribe_in(
+            &chat,
+            window,
+            move |this, _, _: &LeftWorkspace, window, cx| {
+                this.left = Some(workspace.clone());
+                this.show(Screen::Loading, window, cx);
+                this.load_account(window, cx);
+            },
+        )
         .detach();
         self.show(Screen::Chat(chat), window, cx);
     }

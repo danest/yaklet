@@ -12,6 +12,7 @@
 use serde::{Deserialize, Serialize};
 use worker::wasm_bindgen::JsValue;
 use worker::*;
+use yaklet_protocol::api::Role;
 use yaklet_protocol::{FileInfo, ImageInfo};
 
 mod directory;
@@ -36,6 +37,9 @@ struct Identity {
     /// When that session runs out, in milliseconds since the Unix epoch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     expires_at_ms: Option<i64>,
+    /// Their role in the workspace, which it keeps up to date with this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    role: Option<Role>,
 }
 
 /// Channels the directory asks a development workspace to start with.
@@ -210,6 +214,9 @@ async fn call_workspace(
     if let Some(expires) = caller.expires_at_ms {
         url.query_pairs_mut()
             .append_pair("expires_at_ms", &expires.to_string());
+    }
+    if let Some(role) = caller.role {
+        url.query_pairs_mut().append_pair("role", role.as_str());
     }
     let headers = Headers::new();
     let mut init = RequestInit::new();
