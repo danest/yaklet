@@ -748,6 +748,9 @@ pub struct Chat {
     /// Its messages, as `list` is the channel's: the one it's about, then
     /// its replies.
     thread_list: ListState,
+    /// How tall the thread's replies were when it was last drawn, if known:
+    /// its list is no taller, so the box sits under them.
+    thread_fit: Rc<Cell<Option<Pixels>>>,
     /// Where they were drawn, to find what's under the mouse.
     thread_painted: Rc<RefCell<Painted>>,
     /// The box replies are written in.
@@ -1077,6 +1080,7 @@ impl Chat {
             thread: None,
             // Read from the top, from the message it's about.
             thread_list: ListState::new(0, ListAlignment::Top, px(500.)),
+            thread_fit: Rc::default(),
             thread_painted: Rc::default(),
             reply_input,
             reply_drafts: HashMap::new(),
@@ -2479,8 +2483,10 @@ impl Chat {
             // Followed into view if it's yours, or the end was in view.
             let at_end = self.thread_list.is_scrolled_to_end().unwrap_or(true);
             self.thread_list.splice(end..end, 1);
+            // To the very end: it isn't measured yet, so revealing it would
+            // stop just short.
             if mine || at_end {
-                self.thread_list.scroll_to_reveal_item(end);
+                self.thread_list.scroll_to_end();
             }
         }
         if looking && !mine {
@@ -2531,6 +2537,8 @@ impl Chat {
             .and_then(|messages| messages.iter().find(|message| message.id == parent_id))
             .cloned();
         self.thread_list.reset(usize::from(parent.is_some()));
+        // A new thread's height isn't the last one's.
+        self.thread_fit.set(None);
         self.thread = Some(OpenThread {
             channel_id: channel_id.clone(),
             parent_id,
@@ -7285,7 +7293,7 @@ impl Chat {
                     .pb(px(16.))
                     .children(
                         (self.suggesting_for == Writing::Message)
-                            .then(|| self.render_suggestions(cx))
+                            .then(|| self.render_suggestions(false, cx))
                             .flatten(),
                     )
                     // Nobody can message someone removed from the workspace,
@@ -7473,12 +7481,17 @@ impl Chat {
                     .on_click(cx.listener(|chat, _, window, cx| chat.close_thread(window, cx)))
                     .child(icon("close", 14.).text_color(rgb(INK_SOFT))),
             );
+        // As tall as the replies, as last laid out at the panel's width, so
+        // the box sits just under the last one; with more than fit, they
+        // fill the panel and scroll, and the box stays at the bottom.
+        // A reply not measured yet keeps the last height for a frame,
+        // rather than the box dropping to the bottom and back.
+        let fit = thread_height(&self.thread_list).or(self.thread_fit.get());
+        self.thread_fit.set(fit);
         let messages = if thread.parent.is_none() {
             div()
-                .flex_1()
-                .flex()
-                .items_center()
-                .justify_center()
+                .px(px(16.))
+                .py(px(24.))
                 .text_color(rgb(INK_SOFT))
                 .child("Loading…")
                 .into_any_element()
@@ -7488,7 +7501,9 @@ impl Chat {
                 cx.processor(|chat, ix, _, cx| chat.render_thread_item(ix, cx)),
             )
             .flex_1()
-            .py(px(8.))
+            .min_h_0()
+            .when_some(fit, |list, fit| list.max_h(fit))
+            .py(px(THREAD_PADDING))
             .into_any_element()
         };
         let composer = div()
@@ -7545,7 +7560,14 @@ impl Chat {
                         .pb(px(16.))
                         .children(
                             (self.suggesting_for == Writing::Reply)
-                                .then(|| self.render_suggestions(cx))
+                                .then(|| {
+                                    self.render_suggestions(
+                                        self.thread_fit
+                                            .get()
+                                            .is_some_and(|fit| fit < px(SUGGESTIONS_ROOM)),
+                                        cx,
+                                    )
+                                })
                                 .flatten(),
                         )
                         .child(match self.channel(&thread.channel_id) {
@@ -7573,6 +7595,26 @@ impl Chat {
                                 .child(problem)
                         })),
                 )
+                // Once the replies are laid out, a new height for them
+                // draws the panel again, to fit.
+                .child({
+                    let (list, fitted) = (self.thread_list.clone(), self.thread_fit.clone());
+                    canvas(
+                        move |_, window, _| {
+                            let now = thread_height(&list);
+                            let changed = match (now, fitted.get()) {
+                                (Some(now), Some(was)) => (now - was).abs() > px(0.5),
+                                (now, was) => now.is_some() != was.is_some(),
+                            };
+                            if changed {
+                                window.request_animation_frame();
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .size_0()
+                })
                 .into_any_element(),
         )
     }
@@ -7928,7 +7970,9 @@ impl Chat {
 
     /// Emoji named like the `:name` being typed, in a list over the
     /// messages just above the box.
-    fn render_suggestions(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    /// `below` opens them under the box, for one high in its panel, as a
+    /// short thread's is, where there isn't room above.
+    fn render_suggestions(&self, below: bool, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         if self.suggestions.is_empty() {
             return None;
         }
@@ -7981,7 +8025,13 @@ impl Chat {
                 .absolute()
                 .left(px(16.))
                 .right(px(16.))
-                .bottom(relative(1.))
+                .map(|list| {
+                    if below {
+                        list.top(relative(1.))
+                    } else {
+                        list.bottom(relative(1.))
+                    }
+                })
                 .p(px(4.))
                 .rounded(px(8.))
                 .border_1()
@@ -10740,6 +10790,35 @@ fn and_list(items: &[String]) -> String {
         [one] => one.clone(),
         [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     }
+}
+
+/// Above and below a thread's replies.
+const THREAD_PADDING: f32 = 8.;
+/// How much room above the box the suggestions need, or they open under it:
+/// eight of them, and the line saying how to choose.
+const SUGGESTIONS_ROOM: f32 = 290.;
+
+/// How tall a thread's replies are, padding and all, as last laid out at
+/// the list's width. A short thread's are all measured, as the list
+/// measures what's on screen and a little more; a long one's needn't be,
+/// as then they only have to be taller than the panel. `None` until it's
+/// drawn, or while the first or last isn't measured.
+fn thread_height(list: &ListState) -> Option<Pixels> {
+    let count = list.item_count();
+    let viewport = list.viewport_bounds();
+    if count == 0 || viewport.size.height <= px(0.) {
+        return None;
+    }
+    // Taller than the list: by how much it can scroll.
+    let more = list.max_offset_for_scrollbar().y;
+    let replies = if more > px(0.) {
+        viewport.size.height + more
+    } else {
+        let first = list.bounds_for_item(0)?;
+        let last = list.bounds_for_item(count - 1)?;
+        last.bottom() - first.top()
+    };
+    Some(replies + px(2. * THREAD_PADDING))
 }
 
 /// Milliseconds since the Unix epoch, as the server counts time.

@@ -190,7 +190,8 @@ message can change or delete it.
 
 Point at a message for a speech bubble beside the pencil, and click it to
 reply in a thread: the message and its replies open beside the channel, with
-a box of their own. Return sends, Shift-Return starts a new line, and `@` and
+a box of their own just under the last reply, or at the bottom once there
+are more replies than fit, which then scroll above it. Return sends, Shift-Return starts a new line, and `@` and
 `:` suggest as in the main box. Escape, or the cross, closes the thread, and
 what you'd typed waits there for next time; if the message is deleted, it
 moves to the channel's box instead. Replies are text, emoji and
