@@ -313,8 +313,8 @@ The ⓘ at the right of a channel's header opens its details:
   until you join it again. Nobody leaves #general.
 - **Archive:** whoever may rename a channel can archive it. It leaves
   everyone's sidebar and becomes read-only: nobody can post, reply, react,
-  edit, delete or change its topic. Everything in it stays, to read and to
-  search, and it can be unarchived.
+  pin, edit, delete or change its topic. Everything in it stays, to read and
+  to search, and it can be unarchived.
 
 **Browse channels**, under the channels in the sidebar, lists every public
 channel, with its topic, to open or join, and the archived channels you

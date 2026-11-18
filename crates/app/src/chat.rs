@@ -1490,6 +1490,15 @@ impl Chat {
             }
             NetEvent::Server(ServerMsg::Edited(mut message)) => {
                 let showing = self.selected.as_deref() == Some(message.channel_id.as_str());
+                // The pins showing say what it says now.
+                if let Some((_, pins)) = &mut self.pins
+                    && let Some(pin) = pins.iter_mut().find(|pin| pin.id == message.id)
+                {
+                    *pin = Message {
+                        client_id: None,
+                        ..message.clone()
+                    };
+                }
                 self.change_in_thread(message.id, |shown| {
                     *shown = Message {
                         client_id: shown.client_id.take(),
@@ -4159,6 +4168,10 @@ impl Chat {
         cx: &mut Context<Self>,
     ) {
         let showing = self.selected.as_deref() == Some(channel_id);
+        // A deleted message is unpinned with it.
+        if let Some((_, pins)) = &mut self.pins {
+            pins.retain(|pin| pin.id != message_id);
+        }
         if showing {
             if self.editing == Some(message_id) {
                 self.stop_editing(window, cx);
@@ -9700,8 +9713,9 @@ impl Chat {
                 .children(pins.iter().map(|message| {
                     let id = message.id;
                     let opened = message.clone();
-                    // Its first few lines.
-                    let body = message.body.trim();
+                    // Its first few lines, as shown.
+                    let formatted = format(&message.body).text;
+                    let body = formatted.trim();
                     let mut shown: String = body.lines().take(3).collect::<Vec<_>>().join("\n");
                     if body.lines().count() > 3 {
                         shown.push('…');

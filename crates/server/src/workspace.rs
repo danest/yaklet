@@ -1388,6 +1388,14 @@ impl Workspace {
                 ],
             )?;
         } else {
+            let pinned = self.count(
+                "SELECT COUNT(*) AS n FROM pins WHERE message_id = ?",
+                vec![message_id.into()],
+            )? > 0;
+            // Not pinned: nothing to tell anyone.
+            if !pinned {
+                return Ok(());
+            }
             self.sql.exec(
                 "DELETE FROM pins WHERE message_id = ?",
                 vec![message_id.into()],
@@ -1404,7 +1412,8 @@ impl Workspace {
     }
 
     /// Sends `ws` a channel's pinned messages, the most recently pinned
-    /// first.
+    /// first. Each is filled in on its own, as search does, so a channel's
+    /// whole history isn't read for a hundred pins.
     fn send_pins(&self, ws: &WebSocket, user_id: &str, channel_id: &str) -> Api<()> {
         let channel = self.visible_channel(channel_id, user_id)?;
         let mut messages: Vec<Message> = self
@@ -1413,28 +1422,18 @@ impl Workspace {
                 &format!(
                     "SELECT {JOINED_MESSAGE_COLUMNS} FROM pins p
                      JOIN messages m ON m.id = p.message_id
-                     WHERE p.channel_id = ? ORDER BY m.id"
+                     WHERE p.channel_id = ? ORDER BY p.pinned_at_ms DESC, m.id DESC"
                 ),
                 vec![channel.id.clone().into()],
             )?
             .to_array()?;
-        self.attach_extras(&channel.id, &mut messages)?;
-        #[derive(Deserialize)]
-        struct When {
-            message_id: i64,
-            pinned_at_ms: i64,
+        for message in &mut messages {
+            self.attach_extras(&channel.id, std::slice::from_mut(message))?;
+            // Only its sender's own apps learn how they sent it.
+            if message.author_id != user_id {
+                message.client_id = None;
+            }
         }
-        let when: HashMap<i64, i64> = self
-            .sql
-            .exec(
-                "SELECT message_id, pinned_at_ms FROM pins WHERE channel_id = ?",
-                vec![channel.id.clone().into()],
-            )?
-            .to_array::<When>()?
-            .into_iter()
-            .map(|row| (row.message_id, row.pinned_at_ms))
-            .collect();
-        messages.sort_by_key(|message| std::cmp::Reverse(when.get(&message.id).copied()));
         ws.send_with_str(
             ServerMsg::Pins {
                 channel_id: channel.id,
