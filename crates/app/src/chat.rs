@@ -17,11 +17,12 @@ use emojis::Emoji;
 use gpui::{
     Anchor, Animation, AnimationExt, AnyElement, Bounds, ClipboardItem, Context, DispatchPhase,
     Div, ElementId, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, FontWeight,
-    HighlightStyle, ImageSource, KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, PathPromptOptions, Pixels, Point,
-    PromptButton, PromptLevel, RenderImage, ScrollHandle, SharedString, Stateful, StyledImage,
-    StyledText, Subscription, WeakEntity, Window, actions, anchored, canvas, deferred, div,
-    ease_out_quint, img, list, point, prelude::*, px, relative, rgb, rgba,
+    HighlightStyle, ImageSource, KeyDownEvent, ListAlignment, ListOffset, ListSizingBehavior,
+    ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
+    PathPromptOptions, Pixels, Point, PromptButton, PromptLevel, RenderImage, ScrollHandle,
+    SharedString, Stateful, StyledImage, StyledText, Subscription, WeakEntity, Window, actions,
+    anchored, canvas, deferred, div, ease_out_quint, img, list, point, prelude::*, px, relative,
+    rgb, rgba,
 };
 use yaklet_protocol::api::{Invite, Member, Role, UpdateChannel, Workspace};
 use yaklet_protocol::{
@@ -7386,12 +7387,13 @@ impl Chat {
                     .on_click(cx.listener(|chat, _, window, cx| chat.close_thread(window, cx)))
                     .child(icon("close", 14.).text_color(rgb(INK_SOFT))),
             );
+        // As tall as the replies, so the box sits just under the last one,
+        // up to the panel's height, when it scrolls and the box stays at
+        // the bottom.
         let messages = if thread.parent.is_none() {
             div()
-                .flex_1()
-                .flex()
-                .items_center()
-                .justify_center()
+                .px(px(16.))
+                .py(px(24.))
                 .text_color(rgb(INK_SOFT))
                 .child("Loading…")
                 .into_any_element()
@@ -7400,7 +7402,9 @@ impl Chat {
                 self.thread_list.clone(),
                 cx.processor(|chat, ix, _, cx| chat.render_thread_item(ix, cx)),
             )
-            .flex_1()
+            .with_sizing_behavior(ListSizingBehavior::Infer)
+            .flex_shrink(1.)
+            .min_h_0()
             .py(px(8.))
             .into_any_element()
         };
@@ -7486,6 +7490,9 @@ impl Chat {
                                 .child(problem)
                         })),
                 )
+                // What's left over goes under the box, not between it and
+                // the replies.
+                .child(div().flex_1())
                 .into_any_element(),
         )
     }
