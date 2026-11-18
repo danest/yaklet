@@ -18,7 +18,7 @@ use yaklet_protocol::{MAX_NAME_CHARS, Person, is_broadcast_name, is_invisible, v
 
 use crate::http::*;
 use crate::mail;
-use crate::{DevSeed, Identity, PersonNews, Removal, SeedChannel, dev_tools};
+use crate::{DevSeed, Identity, MissedNews, PersonNews, Removal, SeedChannel, dev_tools};
 
 /// The workspace the [`DEV_PEOPLE`] share on a development server.
 const DEV_WORKSPACE_ID: &str = "dev-team";
@@ -118,12 +118,18 @@ const SCHEMA: &str = "
 
 /// Changes to tables made by earlier versions, run after [`SCHEMA`], each
 /// once: skipped when what it adds is already there.
-const MIGRATIONS: [(&str, &str, &str); 1] = [
+const MIGRATIONS: [(&str, &str, &str); 2] = [
     // 1 when every member may invite people, not only owners and admins.
     (
         "workspaces",
         "members_can_invite",
         "ALTER TABLE workspaces ADD COLUMN members_can_invite INTEGER NOT NULL DEFAULT 0",
+    ),
+    // 0 when someone doesn't want emails about messages they've missed.
+    (
+        "users",
+        "email_missed",
+        "ALTER TABLE users ADD COLUMN email_missed INTEGER NOT NULL DEFAULT 1",
     ),
 ];
 
@@ -424,6 +430,11 @@ impl Directory {
             }
             (Method::Post, ["invites", invite, "accept"]) => self.accept_invite(&req, invite).await,
             (Method::Get, ["internal", "authorize", workspace]) => self.authorize(&req, workspace),
+            // A workspace, about messages someone hasn't read.
+            (Method::Post, ["internal", "email-missed"]) => {
+                let news: MissedNews = body(&mut req).await?;
+                self.email_missed(news, &req)
+            }
             _ => fail(404, "not found"),
         }
     }
@@ -666,25 +677,46 @@ impl Directory {
                 vec![user.email.clone().into()],
             )?
             .to_array()?;
+        let email_missed = self.count(
+            "SELECT email_missed AS n FROM users WHERE id = ?",
+            vec![user.id.clone().into()],
+        )? != 0;
         json(&Me {
             user,
             workspaces,
             invites,
+            email_missed,
         })
     }
 
     async fn update_me(&self, req: &Request, body: UpdateMe) -> Api<Response> {
         let mut user = self.user(req)?;
-        user.name = clean_name(&body.name)?;
-        if is_broadcast_name(&user.name) {
-            return fail(
-                400,
-                &format!(
-                    "“{}” is kept for mentioning everyone at once. Pick another name.",
-                    user.name
-                ),
-            );
+        // Checked before anything is saved, so a refused name changes nothing.
+        let name = match body.name {
+            Some(name) => {
+                let name = clean_name(&name)?;
+                if is_broadcast_name(&name) {
+                    return fail(
+                        400,
+                        &format!(
+                            "“{name}” is kept for mentioning everyone at once. Pick another name."
+                        ),
+                    );
+                }
+                Some(name)
+            }
+            None => None,
+        };
+        if let Some(on) = body.email_missed {
+            self.sql.exec(
+                "UPDATE users SET email_missed = ? WHERE id = ?",
+                vec![i64::from(on).into(), user.id.clone().into()],
+            )?;
         }
+        let Some(name) = name else {
+            return json(&user);
+        };
+        user.name = name;
         self.sql.exec(
             "UPDATE users SET name = ? WHERE id = ?",
             vec![user.name.clone().into(), user.id.clone().into()],
@@ -701,6 +733,52 @@ impl Directory {
                 .await;
         }
         json(&user)
+    }
+
+    /// Emails someone about direct messages and mentions they haven't read
+    /// in a workspace, if they're still in it and want these emails.
+    fn email_missed(&self, news: MissedNews, req: &Request) -> Api<Response> {
+        if news.missed.is_empty() || self.member_role(&news.workspace, &news.user_id)?.is_none() {
+            return no_content();
+        }
+        #[derive(Deserialize)]
+        struct Row {
+            email: String,
+            email_missed: i64,
+            workspace_name: String,
+        }
+        let Some(row) = self
+            .sql
+            .exec(
+                "SELECT u.email, u.email_missed, w.name AS workspace_name
+                 FROM users u, workspaces w WHERE u.id = ? AND w.id = ?",
+                vec![news.user_id.into(), news.workspace.into()],
+            )?
+            .to_array::<Row>()?
+            .pop()
+        else {
+            return no_content();
+        };
+        if row.email_missed == 0 {
+            return no_content();
+        }
+        let site = self.site_name(req);
+        let message = mail::missed(
+            &row.email,
+            &row.workspace_name,
+            &news.missed,
+            news.more,
+            site.as_deref(),
+        );
+        // A development server's workspaces are told so through DEV_TOOLS,
+        // as their request isn't from this computer. (A deployed server
+        // with DEV_TOOLS set by mistake would keep these in its inbox,
+        // which only this computer can open.)
+        if let Err(error) = self.send(&message, dev_tools(&self.env), None) {
+            console_error!("emailing about missed messages failed: {error}");
+            return fail(502, "Could not send the email.");
+        }
+        no_content()
     }
 
     // --- Workspaces ---
@@ -1460,7 +1538,14 @@ impl Directory {
     /// A real send finishes after the request is answered, so how long it
     /// takes doesn't tell anyone whether an address has an account.
     fn deliver(&self, email: &mail::Email, req: &Request) -> Result<bool> {
-        if self.dev(req) {
+        let origin = req.url().ok().map(|url| url.origin().ascii_serialization());
+        self.send(email, self.dev(req), origin)
+    }
+
+    /// Sends `email`, to the development inbox when `dev`, saying where to
+    /// see it there if `origin` is known.
+    fn send(&self, email: &mail::Email, dev: bool, origin: Option<String>) -> Result<bool> {
+        if dev {
             let id: IdRow = self
                 .sql
                 .exec(
@@ -1479,7 +1564,7 @@ impl Directory {
                 "DELETE FROM dev_mail WHERE id <= ?",
                 vec![(id.id - DEV_MAIL_KEPT).into()],
             )?;
-            let origin = req.url()?.origin().ascii_serialization();
+            let origin = origin.unwrap_or_else(|| "http://localhost:8787".to_string());
             console_log!(
                 "✉ “{}” to {} — see it at {origin}/dev/mail?id={}",
                 email.subject,
