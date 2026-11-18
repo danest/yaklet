@@ -14,7 +14,7 @@ use yaklet_protocol::api::{
     RequestCode, Role, ServerInfo, Session, UpdateMe, UpdateMember, UpdateWorkspace, User,
     VerifyCode, Workspace,
 };
-use yaklet_protocol::{MAX_NAME_CHARS, Person, is_invisible, visible};
+use yaklet_protocol::{MAX_NAME_CHARS, Person, is_broadcast_name, is_invisible, visible};
 
 use crate::http::*;
 use crate::mail;
@@ -559,10 +559,14 @@ impl Directory {
             Some(user) => user,
             None => {
                 // New accounts start out named after the mailbox; PATCH /me changes it.
-                let name: String = visible(email.split('@').next().unwrap_or_default())
+                let mut name: String = visible(email.split('@').next().unwrap_or_default())
                     .chars()
-                    .take(MAX_NAME_CHARS)
+                    .take(MAX_NAME_CHARS - 1)
                     .collect();
+                // "everyone@" isn't @everyone.
+                if is_broadcast_name(&name) {
+                    name.push('1');
+                }
                 self.create_user(email, name)?
             }
         };
@@ -672,6 +676,15 @@ impl Directory {
     async fn update_me(&self, req: &Request, body: UpdateMe) -> Api<Response> {
         let mut user = self.user(req)?;
         user.name = clean_name(&body.name)?;
+        if is_broadcast_name(&user.name) {
+            return fail(
+                400,
+                &format!(
+                    "“{}” is kept for mentioning everyone at once. Pick another name.",
+                    user.name
+                ),
+            );
+        }
         self.sql.exec(
             "UPDATE users SET name = ? WHERE id = ?",
             vec![user.name.clone().into(), user.id.clone().into()],

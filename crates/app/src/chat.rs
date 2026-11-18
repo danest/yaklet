@@ -25,11 +25,11 @@ use gpui::{
 };
 use yaklet_protocol::api::{Invite, Member, Role, UpdateChannel, Workspace};
 use yaklet_protocol::{
-    Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, LinkPreview, MAX_BIO_CHARS,
+    BROADCASTS, Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, LinkPreview, MAX_BIO_CHARS,
     MAX_FILES_PER_MESSAGE, MAX_IMAGES_PER_MESSAGE, MAX_NAME_CHARS, MAX_TOPIC_CHARS,
     MAX_UNREAD_COUNTED, Message, Person, Reaction, Replies, SearchQuery, ServerMsg,
-    TYPING_EVERY_MS, TYPING_FOR_MS, Unread, channel_name, find_links, find_mentions, link_url,
-    parse_search, search_matches, tidy_bio, tidy_topic, visible,
+    TYPING_EVERY_MS, TYPING_FOR_MS, Unread, channel_name, find_links, find_mentions, is_broadcast,
+    link_url, parse_search, search_matches, tidy_bio, tidy_topic, visible,
 };
 
 actions!(
@@ -704,6 +704,13 @@ pub struct Chat {
     details_from: (String, String),
     /// Whether archiving the open channel is waiting to be confirmed.
     archiving: bool,
+    /// Channels and direct messages you've muted: they don't notify.
+    muted: HashSet<String>,
+    /// Until when your notifications are paused, in milliseconds since the
+    /// Unix epoch.
+    paused_until: Option<i64>,
+    /// Whether the menu for pausing notifications is open.
+    pause_menu: bool,
     busy: bool,
     problem: Option<String>,
     /// What went wrong sending or uploading in channels that aren't open,
@@ -1040,6 +1047,9 @@ impl Chat {
             rename_input,
             details_from: (String::new(), String::new()),
             archiving: false,
+            muted: HashSet::new(),
+            paused_until: None,
+            pause_menu: false,
             new_channel_private: false,
             busy: false,
             problem: None,
@@ -1129,7 +1139,12 @@ impl Chat {
                 online,
                 members_can_invite,
                 left,
+                muted,
+                paused_until,
             }) => {
+                self.muted = muted.into_iter().collect();
+                self.paused_until = paused_until;
+                self.watch_pause(cx);
                 self.me = Some(user_id);
                 self.members_can_invite = members_can_invite;
                 self.left = left.into_iter().collect();
@@ -1621,6 +1636,18 @@ impl Chat {
                         .update(cx, |input, cx| input.set_placeholder(placeholder, cx));
                 }
             }
+            NetEvent::Server(ServerMsg::Muted { channel_id, muted }) => {
+                if muted {
+                    self.muted.insert(channel_id);
+                } else {
+                    self.muted.remove(&channel_id);
+                }
+                self.update_badge();
+            }
+            NetEvent::Server(ServerMsg::Paused { until_ms }) => {
+                self.paused_until = until_ms;
+                self.watch_pause(cx);
+            }
             NetEvent::Server(ServerMsg::Joined { channel_id, joined }) => {
                 if joined {
                     self.left.remove(&channel_id);
@@ -1688,6 +1715,63 @@ impl Chat {
         if let Some(general) = self.general_id() {
             self.select(general, window, cx);
         }
+    }
+
+    /// Mutes a channel or direct message, or unmutes it: here at once, and
+    /// on your other devices once the server hears.
+    fn set_muted(&mut self, channel_id: String, muted: bool, cx: &mut Context<Self>) {
+        if muted {
+            self.muted.insert(channel_id.clone());
+        } else {
+            self.muted.remove(&channel_id);
+        }
+        let _ = self
+            .outgoing
+            .try_send(ClientMsg::Mute { channel_id, muted });
+        self.update_badge();
+        cx.notify();
+    }
+
+    /// Pauses notifications until then, or resumes them with `None`.
+    fn pause_until(&mut self, until: Option<i64>, cx: &mut Context<Self>) {
+        self.paused_until = until;
+        self.pause_menu = false;
+        let _ = self.outgoing.try_send(ClientMsg::Pause { until_ms: until });
+        self.watch_pause(cx);
+        cx.notify();
+    }
+
+    fn paused(&self) -> bool {
+        self.paused_until.is_some_and(|until| until > now_ms())
+    }
+
+    /// Redraws once the pause is over, so the sidebar stops saying so.
+    fn watch_pause(&mut self, cx: &mut Context<Self>) {
+        let Some(until) = self.paused_until.filter(|until| *until > now_ms()) else {
+            return;
+        };
+        let wait = std::time::Duration::from_millis((until - now_ms()).max(0) as u64 + 500);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            this.update(cx, |_, cx| cx.notify()).ok();
+        })
+        .detach();
+    }
+
+    /// "Paused until 4:30 PM", or "until tomorrow 9:00 AM", while your
+    /// notifications are.
+    fn pause_note(&self) -> Option<String> {
+        let until = self.paused_until.filter(|_| self.paused())?;
+        let until = chrono::DateTime::from_timestamp_millis(until)?.with_timezone(&chrono::Local);
+        let today = chrono::Local::now().date_naive();
+        let when = if until.date_naive() == today {
+            until.format("%-I:%M %p").to_string()
+        } else if Some(until.date_naive()) == today.succ_opt() {
+            until.format("tomorrow %-I:%M %p").to_string()
+        } else {
+            until.format("%a %-I:%M %p").to_string()
+        };
+        Some(format!("Paused until {when}"))
     }
 
     /// What a channel's message box says while empty.
@@ -1895,6 +1979,10 @@ impl Chat {
         }
         unseen.newest = message.id;
         self.update_badge();
+        // Counted, but quiet.
+        if self.muted.contains(&message.channel_id) || self.paused() {
+            return;
+        }
 
         let Some(channel) = self.channel(&message.channel_id) else {
             return;
@@ -1928,6 +2016,8 @@ impl Chat {
             .iter()
             .map(
                 |(id, unseen)| match self.channel(id).map(|channel| channel.kind) {
+                    // Muted, only mentions count.
+                    _ if self.muted.contains(id) => unseen.mentions,
                     Some(ChannelKind::Direct) => unseen.messages,
                     Some(_) => unseen.mentions,
                     None => 0,
@@ -3531,8 +3621,17 @@ impl Chat {
             .filter(|(id, _)| channel.visible_to(id) && !self.is_removed(id))
             .map(|(id, name)| (id.as_str(), name.as_str()))
             .collect();
-        mention::suggestions(typed, &people)
+        // Everyone at once, in a channel, after the people.
+        let broadcasts = if channel.kind == ChannelKind::Direct {
+            Vec::new()
+        } else {
+            mention::suggestions(typed, &BROADCASTS)
+        };
+        let mut found = mention::suggestions(typed, &people);
+        found.truncate(mention::MAX_SUGGESTIONS.saturating_sub(broadcasts.len()));
+        found
             .into_iter()
+            .chain(broadcasts)
             .map(|(user_id, name)| Suggestion::Person {
                 user_id: user_id.to_string(),
                 name: name.to_string(),
@@ -5654,6 +5753,7 @@ impl Chat {
         div()
             .w(px(216.))
             .flex_none()
+            .relative()
             .flex()
             .flex_col()
             .bg(rgb(SIDEBAR))
@@ -5708,13 +5808,149 @@ impl Chat {
                         .child(self.avatar_online(&me, 24., SIDEBAR))
                         .child(
                             div()
+                                .flex_1()
                                 .min_w_0()
-                                .truncate()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(self.name(&me)),
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(self.name(&me)),
+                                )
+                                .when_some(self.pause_note(), |column, note| {
+                                    column.child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(11.))
+                                            .text_color(rgb(INK_SOFT))
+                                            .child(note),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("pause-button")
+                                .relative()
+                                .size(px(26.))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .when(self.pause_menu, |button| button.bg(rgb(SIDEBAR_PRESSED)))
+                                .hover(|style| style.bg(rgb(SIDEBAR_PRESSED)))
+                                .tooltip(|_, cx| Tip::view("Pause notifications".into(), cx))
+                                .child(remember_bounds(
+                                    &self.anchors,
+                                    "pause-button".into(),
+                                    self.frame,
+                                ))
+                                .on_click(cx.listener(|chat, _, _, cx| {
+                                    cx.stop_propagation();
+                                    chat.pause_menu = !chat.pause_menu;
+                                    cx.notify();
+                                }))
+                                .child(icon("moon", 15.).text_color(rgb(if self.paused() {
+                                    BLUE
+                                } else {
+                                    INK_SOFT
+                                }))),
                         ),
                 )
             })
+            .children(self.render_pause_menu(cx))
+    }
+
+    /// The choices for pausing notifications, over the bottom of the
+    /// sidebar.
+    fn render_pause_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.pause_menu {
+            return None;
+        }
+        // Worked out when clicked, not when the menu opened.
+        let now = chrono::Local::now();
+        let morning = if now.format("%H").to_string().as_str() < "09" {
+            "Until 9 this morning"
+        } else {
+            "Until tomorrow morning"
+        };
+        let mut choices: Vec<(&'static str, &'static str, PauseFor)> = vec![
+            ("pause-30", "For 30 minutes", PauseFor::Minutes(30)),
+            ("pause-60", "For 1 hour", PauseFor::Minutes(60)),
+            ("pause-120", "For 2 hours", PauseFor::Minutes(120)),
+        ];
+        // Unless nine o'clock is skipped, as clocks going forward can.
+        if next_morning(now).is_some() {
+            choices.push(("pause-morning", morning, PauseFor::Morning));
+        }
+        if self.paused() {
+            choices.push(("pause-resume", "Resume notifications", PauseFor::Resume));
+        }
+        let rows = choices.into_iter().map(|(id, label, pause)| {
+            div()
+                .id(id)
+                .h(px(30.))
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(BLUE_TINT)))
+                .on_click(cx.listener(move |chat, _, _, cx| {
+                    let now = chrono::Local::now();
+                    let until = match pause {
+                        PauseFor::Minutes(minutes) => {
+                            Some((now + chrono::Duration::minutes(minutes)).timestamp_millis())
+                        }
+                        PauseFor::Morning => next_morning(now),
+                        PauseFor::Resume => None,
+                    };
+                    chat.pause_until(until, cx)
+                }))
+                .child(label)
+        });
+        Some(
+            div()
+                .id("pause-menu")
+                .absolute()
+                .left(px(8.))
+                .right(px(8.))
+                .bottom(px(46.))
+                .p(px(4.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(rgb(LINE))
+                .bg(rgb(PAPER))
+                .shadow_md()
+                .occlude()
+                .on_mouse_down_out(cx.listener(|chat, event: &MouseDownEvent, _, cx| {
+                    // A press on the button is the start of its click,
+                    // which closes the menu itself.
+                    let on_button = chat
+                        .anchors
+                        .borrow()
+                        .drawn
+                        .get("pause-button")
+                        .is_some_and(|(_, bounds)| bounds.contains(&event.position));
+                    if !on_button {
+                        chat.pause_menu = false;
+                        cx.notify();
+                    }
+                }))
+                .child(
+                    div()
+                        .px(px(10.))
+                        .pt(px(4.))
+                        .pb(px(2.))
+                        .text_size(px(12.))
+                        .text_color(rgb(INK_SOFT))
+                        .child("Pause notifications"),
+                )
+                .children(rows)
+                .into_any_element(),
+        )
     }
 
     fn section_heading(
@@ -5762,10 +5998,13 @@ impl Chat {
         let selected =
             self.selected.as_deref() == Some(channel.id.as_str()) && self.pane == Pane::Messages;
         let unseen = self.unread.get(&channel.id).copied();
-        let unread = unseen.is_some();
+        let muted = self.muted.contains(&channel.id);
+        // Muted, it's quiet: faded, and only mentions count.
+        let unread = unseen.is_some() && !muted;
         // Direct messages count every message; channels only mentions.
         let count = unseen
             .map(|unseen| match channel.kind {
+                _ if muted => unseen.mentions,
                 ChannelKind::Direct => unseen.messages,
                 _ => unseen.mentions,
             })
@@ -5815,6 +6054,10 @@ impl Chat {
                 } else if unread {
                     row.text_color(rgb(INK))
                         .font_weight(FontWeight::BOLD)
+                        .hover(|style| style.bg(rgb(SIDEBAR_HOVER)))
+                        .active(|style| style.bg(rgb(SIDEBAR_PRESSED)))
+                } else if muted {
+                    row.text_color(rgb(FIELD))
                         .hover(|style| style.bg(rgb(SIDEBAR_HOVER)))
                         .active(|style| style.bg(rgb(SIDEBAR_PRESSED)))
                 } else {
@@ -6668,6 +6911,37 @@ impl Chat {
                 header.child(link_button("add-people", "Add people").on_click(
                     cx.listener(|chat, _, window, cx| chat.show(Pane::AddPeople, window, cx)),
                 ))
+            })
+            .child({
+                let muted = self.muted.contains(&channel.id);
+                let id = channel.id.clone();
+                div()
+                    .id("mute-channel")
+                    .size(px(28.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(BLUE_TINT)))
+                    .tooltip(move |_, cx| {
+                        Tip::view(
+                            if muted {
+                                "Muted · click to be notified again".into()
+                            } else {
+                                "Mute: no notifications from here".into()
+                            },
+                            cx,
+                        )
+                    })
+                    .on_click(
+                        cx.listener(move |chat, _, _, cx| chat.set_muted(id.clone(), !muted, cx)),
+                    )
+                    .child(
+                        icon(if muted { "bell-off" } else { "bell" }, 16.)
+                            .text_color(rgb(INK_SOFT)),
+                    )
             })
             .when(channel.kind != ChannelKind::Direct, |header| {
                 header.child(
@@ -7543,6 +7817,24 @@ impl Chat {
                 Suggestion::Emoji(emoji) => row
                     .child(div().text_size(px(18.)).child(emoji.as_str()))
                     .child(format!(":{}:", emoji.shortcode().unwrap_or_default())),
+                Suggestion::Person { user_id, name } if is_broadcast(user_id) => row
+                    .child(
+                        div()
+                            .size(px(20.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon("bell", 14.).text_color(rgb(INK_SOFT))),
+                    )
+                    .child(div().flex_none().child(format!("@{name}")))
+                    .child(div().min_w_0().truncate().text_color(rgb(INK_SOFT)).child(
+                        if user_id == "!here" {
+                            "Notifies everyone here with yaklet open"
+                        } else {
+                            "Notifies everyone in this channel"
+                        },
+                    )),
                 Suggestion::Person { user_id, name } => row
                     .child(self.avatar(user_id, 20.))
                     .child(div().min_w_0().truncate().child(name.clone())),
@@ -8536,21 +8828,27 @@ impl Chat {
         let fresh_mention = mentions_me
             && message.author_id != me
             && self.fresh_after.is_some_and(|after| message.id > after);
-        let mentions: Vec<(Range<usize>, bool)> = if message.mentions.is_empty() {
+        let mentions: Vec<(Range<usize>, bool)> = if !message.body.contains('@') {
             Vec::new()
         } else {
-            let named: Vec<(&str, &str)> = self
+            let mut named: Vec<(&str, &str)> = self
                 .people
                 .iter()
                 .map(|(id, name)| (id.as_str(), name.as_str()))
                 .collect();
+            named.extend(BROADCASTS);
             find_mentions(&message.body, &named)
                 .into_iter()
                 .filter(|(_, ids)| {
                     ids.iter()
-                        .any(|id| message.mentions.iter().any(|m| m == id))
+                        .any(|id| is_broadcast(id) || message.mentions.iter().any(|m| m == id))
                 })
-                .map(|(range, ids)| (range, ids.contains(&me)))
+                // @channel and @here are to you if they reached you.
+                .map(|(range, ids)| {
+                    let yours =
+                        ids.contains(&me) || (mentions_me && ids.iter().any(|id| is_broadcast(id)));
+                    (range, yours)
+                })
                 .collect()
         };
 
@@ -10191,6 +10489,40 @@ fn and_list(items: &[String]) -> String {
         [one] => one.clone(),
         [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     }
+}
+
+/// Milliseconds since the Unix epoch, as the server counts time.
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as i64)
+}
+
+/// How long notifications are paused for, from the menu.
+#[derive(Clone, Copy)]
+enum PauseFor {
+    Minutes(i64),
+    /// Until nine in the morning.
+    Morning,
+    Resume,
+}
+
+/// The next nine in the morning, here: today's if it's still to come.
+fn next_morning(now: chrono::DateTime<chrono::Local>) -> Option<i64> {
+    use chrono::TimeZone;
+    let today = now.date_naive().and_hms_opt(9, 0, 0)?;
+    let day = if now.naive_local() < today {
+        now.date_naive()
+    } else {
+        now.date_naive().succ_opt()?
+    };
+    let morning = day.and_hms_opt(9, 0, 0)?;
+    Some(
+        chrono::Local
+            .from_local_datetime(&morning)
+            .earliest()?
+            .timestamp_millis(),
+    )
 }
 
 /// What shows in place of a message box where nothing can be said, with

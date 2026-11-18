@@ -357,6 +357,27 @@ conversation takes its notifications out of the Notification Center. The first
 time, macOS asks whether yaklet may send notifications. They come only while
 yaklet is open: nothing is sent to a closed app yet.
 
+### Fewer notifications, or everyone at once
+
+- **Mute** a channel or direct message with the bell at the right of its
+  header. It stops notifying you, mentions included, and fades in the
+  sidebar; it isn't bold for new messages, and only mentions of you are
+  counted, in the sidebar and on the Dock icon. Muting is remembered on
+  every device. Click the bell again to unmute.
+- **Pause notifications** with the moon beside your name at the bottom of
+  the sidebar: for 30 minutes, an hour, two hours, or until nine tomorrow
+  morning. The sidebar says until when, and **Resume notifications** ends it
+  early. Unread counts carry on as usual; only the notifications stop. A
+  pause is per workspace, at most a week, and the same on every device.
+- **@channel** or **@everyone** mentions everyone in the channel, and
+  **@here** those of them with yaklet open right now. In a thread reply they
+  reach only the people in that thread. They leave out whoever has muted
+  the channel and, in a public channel, whoever has left it, and they do
+  nothing in direct messages. Fixing a typo in such a message keeps it
+  mentioning whoever it reached when it was sent. They're suggested after
+  people when you type `@` in a channel, and nobody can take "channel",
+  "everyone" or "here" as their name.
+
 ### A double-clickable Mac app
 
 ```sh
@@ -508,7 +529,9 @@ see.
   `↓ settings · everyone can invite`. The removed person's window logs
   `• socket refused: not in the workspace`. Leaving or joining a public
   channel comes back as `↓ left channel …` or `↓ joined channel …`, and a
-  channel archived as `↓ channel #sales · archived`.
+  channel archived as `↓ channel #sales · archived`. Muting goes out as
+  `↑ mute` and comes back as `↓ muted channel …`, and pausing as
+  `↑ pause notifications` and `↓ notifications paused`.
 - **In the app.** The network panel lists the same events along the bottom of
   its window, filtered to All, HTTP or Socket. Click one to see the full
   request and response, or the full message.

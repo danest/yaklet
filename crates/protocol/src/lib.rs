@@ -18,6 +18,31 @@ pub const MAX_NAME_CHARS: usize = 32;
 pub const MAX_CHANNEL_NAME_CHARS: usize = 40;
 /// Longest a channel's topic can be, in characters.
 pub const MAX_TOPIC_CHARS: usize = 250;
+/// Longest notifications can be paused for at once.
+pub const MAX_PAUSE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+/// Mentions of more than one person, as (id, name) for [`find_mentions`]:
+/// `@channel` and `@everyone` are everyone in the channel, and `@here`
+/// those of them with the app open. The server turns them into the people
+/// they mean, so a message's `mentions` never holds these ids.
+pub const BROADCASTS: [(&str, &str); 3] = [
+    ("!channel", "channel"),
+    ("!everyone", "everyone"),
+    ("!here", "here"),
+];
+
+/// Whether an id from [`find_mentions`] is one of the [`BROADCASTS`].
+pub fn is_broadcast(id: &str) -> bool {
+    id.starts_with('!')
+}
+
+/// Whether `name` is that of one of the [`BROADCASTS`], which nobody may
+/// take.
+pub fn is_broadcast_name(name: &str) -> bool {
+    BROADCASTS
+        .iter()
+        .any(|(_, broadcast)| broadcast.eq_ignore_ascii_case(name.trim()))
+}
 /// Longest bio the server accepts, in characters.
 pub const MAX_BIO_CHARS: usize = 500;
 /// Largest picture of someone the server accepts, in bytes. The app sends
@@ -512,6 +537,18 @@ pub enum ClientMsg {
     /// Deletes a message you sent, with its images, for everyone. Answered
     /// with [`ServerMsg::Deleted`].
     Delete { channel_id: String, message_id: i64 },
+    /// Mutes a channel or direct message for you, or unmutes it: it
+    /// doesn't notify you, even of mentions. Answered with
+    /// [`ServerMsg::Muted`], to all your devices.
+    Mute { channel_id: String, muted: bool },
+    /// Pauses your notifications in this workspace until then, in
+    /// milliseconds since the Unix epoch, at most [`MAX_PAUSE_MS`] away, or
+    /// with `None` resumes them. Answered with [`ServerMsg::Paused`], to all
+    /// your devices.
+    Pause {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until_ms: Option<i64>,
+    },
 }
 
 /// Sent by the server.
@@ -543,6 +580,20 @@ pub enum ServerMsg {
         /// your sidebar until you join them again.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         left: Vec<String>,
+        /// The channels and direct messages you've muted.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        muted: Vec<String>,
+        /// Until when your notifications are paused, if they are.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        paused_until: Option<i64>,
+    },
+    /// You muted or unmuted a channel, maybe on another device.
+    Muted { channel_id: String, muted: bool },
+    /// You paused your notifications until then, or resumed them with
+    /// `None`, maybe on another device.
+    Paused {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until_ms: Option<i64>,
     },
     /// You joined or left a public channel, maybe on another device.
     Joined { channel_id: String, joined: bool },
@@ -1426,6 +1477,8 @@ mod tests {
             online: vec!["u1".into()],
             members_can_invite: false,
             left: vec![],
+            muted: vec![],
+            paused_until: None,
         };
         assert_eq!(
             hello.to_json(),
@@ -1478,6 +1531,51 @@ mod tests {
         channel.member_ids = vec!["u1".into()];
         assert!(channel.visible_to("u1"));
         assert!(!channel.visible_to("u2"));
+    }
+
+    #[test]
+    fn everyone_at_once() {
+        let named = [("u1", "Ana"), BROADCASTS[0], BROADCASTS[1], BROADCASTS[2]];
+        let found: Vec<Vec<&str>> = find_mentions("@here, @Channel and @everyone and @Ana", &named)
+            .into_iter()
+            .map(|(_, ids)| ids)
+            .collect();
+        assert_eq!(
+            found,
+            [
+                vec!["!here"],
+                vec!["!channel"],
+                vec!["!everyone"],
+                vec!["u1"]
+            ]
+        );
+        assert!(find_mentions("@herein", &named).is_empty());
+        assert!(is_broadcast("!here") && !is_broadcast("u1"));
+        assert!(is_broadcast_name(" Everyone ") && !is_broadcast_name("Everyone Else"));
+    }
+
+    #[test]
+    fn muting_and_pausing_on_the_wire() {
+        assert_eq!(
+            ClientMsg::Mute {
+                channel_id: "c1".into(),
+                muted: true
+            }
+            .to_json(),
+            r#"{"type":"mute","channel_id":"c1","muted":true}"#
+        );
+        assert_eq!(
+            ClientMsg::Pause { until_ms: None }.to_json(),
+            r#"{"type":"pause"}"#
+        );
+        let paused: ServerMsg =
+            serde_json::from_str(r#"{"type":"paused","until_ms":1700000000000}"#).unwrap();
+        assert_eq!(
+            paused,
+            ServerMsg::Paused {
+                until_ms: Some(1_700_000_000_000)
+            }
+        );
     }
 
     #[test]
