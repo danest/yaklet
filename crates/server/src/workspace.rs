@@ -22,11 +22,11 @@ use yaklet_protocol::api::{
 use yaklet_protocol::{
     BROADCASTS, Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, LinkPreview, MAX_BIO_CHARS,
     MAX_BODY_CHARS, MAX_DIRECT_PEOPLE, MAX_FILES_PER_MESSAGE, MAX_IMAGES_PER_MESSAGE, MAX_PAUSE_MS,
-    MAX_PICTURE_BYTES, MAX_PICTURE_SIDE, MAX_PINS, MAX_REACTIONS, MAX_REPLIERS, MAX_THREAD_REPLIES,
-    MAX_TOPIC_CHARS, MAX_UNREAD_COUNTED, Message, PICTURE_TYPES, Person, Reaction, Replies,
-    SEARCH_PAGE, SearchQuery, ServerMsg, Unread, channel_name, file_name, file_type, find_links,
-    find_mentions, image_name, is_broadcast, is_reaction, link_url, parse_search, tidy_bio,
-    tidy_topic,
+    MAX_PICTURE_BYTES, MAX_PICTURE_SIDE, MAX_PINS, MAX_REACTIONS, MAX_REPLIERS, MAX_SAVED,
+    MAX_THREAD_REPLIES, MAX_TOPIC_CHARS, MAX_UNREAD_COUNTED, Message, PICTURE_TYPES, Person,
+    Reaction, Replies, SEARCH_PAGE, SearchQuery, ServerMsg, Unread, channel_name, file_name,
+    file_type, find_links, find_mentions, image_name, is_broadcast, is_reaction, link_url,
+    parse_search, tidy_bio, tidy_topic,
 };
 
 use crate::http::*;
@@ -100,6 +100,14 @@ const SCHEMA: &str = "
         pinned_at_ms INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS pins_by_channel ON pins (channel_id, pinned_at_ms);
+    -- Messages people saved for later, each for themselves.
+    CREATE TABLE IF NOT EXISTS saved (
+        user_id TEXT NOT NULL,
+        message_id INTEGER NOT NULL REFERENCES messages (id),
+        saved_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (user_id, message_id)
+    );
+    CREATE INDEX IF NOT EXISTS saved_by_message ON saved (message_id);
     -- Channels and direct messages someone has muted: they don't notify.
     CREATE TABLE IF NOT EXISTS muted_channels (
         user_id TEXT NOT NULL,
@@ -598,6 +606,13 @@ struct UserIdRow {
     user_id: String,
 }
 
+/// A message someone saved, and where it is.
+#[derive(Deserialize)]
+struct SavedRow {
+    message_id: i64,
+    channel_id: String,
+}
+
 #[derive(Deserialize)]
 struct BodyRow {
     body: String,
@@ -822,6 +837,12 @@ impl DurableObject for Workspace {
             Ok(ClientMsg::LoadPins { channel_id }) => {
                 self.send_pins(&ws, &sender.user_id, &channel_id)
             }
+            Ok(ClientMsg::Save {
+                channel_id,
+                message_id,
+                saved,
+            }) => self.save(&sender.user_id, &channel_id, message_id, saved),
+            Ok(ClientMsg::LoadSaved) => self.send_saved(&ws, &sender.user_id),
             Ok(ClientMsg::Mute { channel_id, muted }) => {
                 self.mute(&sender.user_id, &channel_id, muted)
             }
@@ -1102,12 +1123,14 @@ impl Workspace {
             .filter(|channel| !channel.archived && !left.contains(&channel.id))
             .cloned()
             .collect();
+        let saved = self.saved_ids(&caller.user_id, &channels)?;
         let hello = ServerMsg::Hello {
             unread: self.unread(&caller.user_id, &followed)?,
             channels,
             left,
             muted: self.muted_channels(&caller.user_id)?,
             paused_until: self.paused_until(&caller.user_id)?,
+            saved,
             people: self.people()?,
             search: true,
             online: self.online(),
@@ -1325,6 +1348,7 @@ impl Workspace {
             "DELETE FROM channel_members WHERE channel_id = ? AND user_id = ?",
             vec![channel.id.clone().into(), user_id.into()],
         )?;
+        self.forget_saves_in(user_id, &channel.id)?;
         // The others see who's left, and so do they: their apps let it go.
         let channel = self.channel(&channel.id)?;
         let frame = ServerMsg::Channel(channel.clone()).to_json();
@@ -1508,6 +1532,154 @@ impl Workspace {
             }
             .to_json(),
         )?;
+        Ok(())
+    }
+
+    // --- Saved for later ---
+
+    /// Saves a message for `user_id` alone, or stops saving it, and tells
+    /// all their devices, even when it was already as asked, so they agree.
+    /// Saving needs only to see the channel, archived or not; unsaving not
+    /// even that, so nothing saved is ever stuck.
+    fn save(&self, user_id: &str, channel_id: &str, message_id: i64, saved: bool) -> Api<()> {
+        let frame = |channel_id: String| {
+            ServerMsg::Saved {
+                channel_id,
+                message_id,
+                saved,
+            }
+            .to_json()
+        };
+        if !saved {
+            self.sql.exec(
+                "DELETE FROM saved WHERE user_id = ? AND message_id = ?",
+                vec![user_id.into(), message_id.into()],
+            )?;
+            self.send_to_person(user_id, &frame(channel_id.to_string()));
+            return Ok(());
+        }
+        let channel = self.visible_channel(channel_id, user_id)?;
+        let there = self.count(
+            "SELECT COUNT(*) AS n FROM messages WHERE id = ? AND channel_id = ?",
+            vec![message_id.into(), channel.id.clone().into()],
+        )? > 0;
+        if !there {
+            return fail(404, "That message is gone.");
+        }
+        let already = self.count(
+            "SELECT COUNT(*) AS n FROM saved WHERE user_id = ? AND message_id = ?",
+            vec![user_id.into(), message_id.into()],
+        )? > 0;
+        if !already {
+            let count = self.count(
+                "SELECT COUNT(*) AS n FROM saved WHERE user_id = ?",
+                vec![user_id.into()],
+            )?;
+            if count >= MAX_SAVED as i64 {
+                return fail(
+                    400,
+                    &format!("You can save up to {MAX_SAVED} messages. Remove one first."),
+                );
+            }
+            self.sql.exec(
+                "INSERT INTO saved (user_id, message_id, saved_at_ms) VALUES (?, ?, ?)",
+                vec![user_id.into(), message_id.into(), now_ms().into()],
+            )?;
+        }
+        self.send_to_person(user_id, &frame(channel.id));
+        Ok(())
+    }
+
+    /// Forgets what `user_id` saved in a channel they can no longer see, and
+    /// tells their devices, so it neither shows nor counts towards their
+    /// limit, nor comes back unseen if they're let in again.
+    fn forget_saves_in(&self, user_id: &str, channel_id: &str) -> Api<()> {
+        let rows: Vec<SavedRow> = self
+            .sql
+            .exec(
+                "SELECT s.message_id, m.channel_id FROM saved s
+                 JOIN messages m ON m.id = s.message_id
+                 WHERE s.user_id = ? AND m.channel_id = ?",
+                vec![user_id.into(), channel_id.into()],
+            )?
+            .to_array()?;
+        for row in rows {
+            self.sql.exec(
+                "DELETE FROM saved WHERE user_id = ? AND message_id = ?",
+                vec![user_id.into(), row.message_id.into()],
+            )?;
+            let frame = ServerMsg::Saved {
+                channel_id: row.channel_id,
+                message_id: row.message_id,
+                saved: false,
+            }
+            .to_json();
+            self.send_to_person(user_id, &frame);
+        }
+        Ok(())
+    }
+
+    /// The ids of the messages `user_id` has saved in the channels they can
+    /// see, `visible`.
+    fn saved_ids(&self, user_id: &str, visible: &[Channel]) -> Api<Vec<i64>> {
+        let visible: HashSet<&str> = visible.iter().map(|channel| channel.id.as_str()).collect();
+        let rows: Vec<SavedRow> = self
+            .sql
+            .exec(
+                "SELECT s.message_id, m.channel_id FROM saved s
+                 JOIN messages m ON m.id = s.message_id
+                 WHERE s.user_id = ? ORDER BY s.saved_at_ms DESC",
+                vec![user_id.into()],
+            )?
+            .to_array()?;
+        Ok(rows
+            .into_iter()
+            .filter(|row| visible.contains(row.channel_id.as_str()))
+            .map(|row| row.message_id)
+            .collect())
+    }
+
+    /// Sends `ws` the messages `user_id` has saved, the most recently saved
+    /// first, leaving out those in channels they can no longer see. Each
+    /// comes with its images and files, all in one query, and nothing else
+    /// the list doesn't show, so even 500 cost little.
+    fn send_saved(&self, ws: &WebSocket, user_id: &str) -> Api<()> {
+        let visible: HashSet<String> = self
+            .visible_channels(user_id)?
+            .into_iter()
+            .map(|channel| channel.id)
+            .collect();
+        let mut messages: Vec<Message> = self
+            .sql
+            .exec(
+                &format!(
+                    "SELECT {JOINED_MESSAGE_COLUMNS} FROM saved s
+                     JOIN messages m ON m.id = s.message_id
+                     WHERE s.user_id = ? ORDER BY s.saved_at_ms DESC, m.id DESC"
+                ),
+                vec![user_id.into()],
+            )?
+            .to_array()?;
+        messages.retain(|message| visible.contains(&message.channel_id));
+        let rows: Vec<ImageRow> = self
+            .sql
+            .exec(
+                &format!(
+                    "SELECT {IMAGE_COLUMNS} FROM images
+                     WHERE message_id IN (SELECT message_id FROM saved WHERE user_id = ?)
+                     ORDER BY message_id, position"
+                ),
+                vec![user_id.into()],
+            )?
+            .to_array()?;
+        attach_files(rows, &mut messages);
+        for message in &mut messages {
+            // Only its sender's own apps learn how they sent it.
+            if message.author_id != user_id {
+                message.client_id = None;
+            }
+        }
+        ws.send_with_str(ServerMsg::SavedMessages { messages }.to_json())?;
         Ok(())
     }
 
@@ -2299,39 +2471,7 @@ impl Workspace {
                 vec![channel_id.into(), oldest.into(), newest.into()],
             )?
             .to_array()?;
-        let mut images: HashMap<i64, Vec<ImageInfo>> = HashMap::new();
-        let mut files: HashMap<i64, Vec<FileInfo>> = HashMap::new();
-        // Files' pictures, and which file wants which.
-        let mut previews: HashMap<String, ImageInfo> = HashMap::new();
-        let mut wanted: Vec<(i64, usize, String)> = Vec::new();
-        for row in rows {
-            let Some(message_id) = row.message_id else {
-                continue;
-            };
-            if row.is(Kind::Preview) {
-                previews.insert(row.id.clone(), row.into());
-            } else if row.is(Kind::File) {
-                let list = files.entry(message_id).or_default();
-                if let Some(preview_id) = row.preview_id.clone() {
-                    wanted.push((message_id, list.len(), preview_id));
-                }
-                list.push(row.into());
-            } else {
-                images.entry(message_id).or_default().push(row.into());
-            }
-        }
-        for (message_id, index, preview_id) in wanted {
-            if let Some(file) = files
-                .get_mut(&message_id)
-                .and_then(|list| list.get_mut(index))
-            {
-                file.preview = previews.remove(&preview_id);
-            }
-        }
-        for message in messages.iter_mut() {
-            message.images = images.remove(&message.id).unwrap_or_default();
-            message.files = files.remove(&message.id).unwrap_or_default();
-        }
+        attach_files(rows, messages);
 
         let rows: Vec<PreviewRow> = self
             .sql
@@ -3054,7 +3194,7 @@ impl Workspace {
             vec![message_id.into()],
         )?;
         self.forget_previews(message_id)?;
-        for table in ["reactions", "mentions", "pins"] {
+        for table in ["reactions", "mentions", "pins", "saved"] {
             self.sql.exec(
                 &format!("DELETE FROM {table} WHERE message_id = ?"),
                 vec![message_id.into()],
@@ -4107,6 +4247,9 @@ impl Workspace {
         {
             return Ok(());
         }
+        // What they saved goes with them; their sockets are about to close.
+        self.sql
+            .exec("DELETE FROM saved WHERE user_id = ?", vec![user_id.into()])?;
         let private: Vec<IdRow> = self
             .sql
             .exec(
@@ -4375,6 +4518,44 @@ impl Workspace {
 
     fn count(&self, query: &str, bindings: Vec<SqlStorageValue>) -> Api<i64> {
         Ok(self.sql.exec(query, bindings)?.one::<Count>()?.n)
+    }
+}
+
+/// Puts each message's images and files, `rows` of the images table, on
+/// it, with each file's picture.
+fn attach_files(rows: Vec<ImageRow>, messages: &mut [Message]) {
+    let mut images: HashMap<i64, Vec<ImageInfo>> = HashMap::new();
+    let mut files: HashMap<i64, Vec<FileInfo>> = HashMap::new();
+    // Files' pictures, and which file wants which.
+    let mut previews: HashMap<String, ImageInfo> = HashMap::new();
+    let mut wanted: Vec<(i64, usize, String)> = Vec::new();
+    for row in rows {
+        let Some(message_id) = row.message_id else {
+            continue;
+        };
+        if row.is(Kind::Preview) {
+            previews.insert(row.id.clone(), row.into());
+        } else if row.is(Kind::File) {
+            let list = files.entry(message_id).or_default();
+            if let Some(preview_id) = row.preview_id.clone() {
+                wanted.push((message_id, list.len(), preview_id));
+            }
+            list.push(row.into());
+        } else {
+            images.entry(message_id).or_default().push(row.into());
+        }
+    }
+    for (message_id, index, preview_id) in wanted {
+        if let Some(file) = files
+            .get_mut(&message_id)
+            .and_then(|list| list.get_mut(index))
+        {
+            file.preview = previews.remove(&preview_id);
+        }
+    }
+    for message in messages.iter_mut() {
+        message.images = images.remove(&message.id).unwrap_or_default();
+        message.files = files.remove(&message.id).unwrap_or_default();
     }
 }
 

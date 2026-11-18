@@ -4,13 +4,18 @@ use std::borrow::Cow;
 
 use gpui::{AssetSource, Result, SharedString};
 
-const ICONS: [(&str, &str); 23] = [
+const ICONS: [(&str, &str); 24] = [
     // The figure on a default profile picture. Clipped to the picture's
     // rounded corners (see `theme::avatar`), so the shoulders follow them.
     // web/src/components/Avatar.tsx draws the same shapes.
     (
         "icons/person.svg",
         r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><defs><clipPath id="tile"><rect width="100" height="100" rx="26"/></clipPath></defs><g clip-path="url(#tile)"><circle cx="50" cy="40" r="17"/><path d="M13 100C13 79 29 66 50 66s37 13 37 34Z"/></g></svg>"##,
+    ),
+    // Saving a message for later.
+    (
+        "icons/bookmark.svg",
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 3.5h10a1 1 0 0 1 1 1V21l-6-4-6 4V4.5a1 1 0 0 1 1-1Z"/></svg>"##,
     ),
     (
         "icons/hash.svg",

@@ -195,6 +195,13 @@ impl Logger {
             } => format!("pin message {message_id}"),
             ClientMsg::Pin { message_id, .. } => format!("unpin message {message_id}"),
             ClientMsg::LoadPins { .. } => "load pins".to_string(),
+            ClientMsg::Save {
+                message_id,
+                saved: true,
+                ..
+            } => format!("save message {message_id}"),
+            ClientMsg::Save { message_id, .. } => format!("unsave message {message_id}"),
+            ClientMsg::LoadSaved => "load saved".to_string(),
             ClientMsg::Mute { muted: true, .. } => "mute".to_string(),
             ClientMsg::Mute { muted: false, .. } => "unmute".to_string(),
             ClientMsg::Pause { until_ms: Some(_) } => "pause notifications".to_string(),
@@ -343,6 +350,15 @@ impl Logger {
             }) => format!("{} pinned message {message_id}", self.name(&by)),
             Ok(ServerMsg::Pinned { message_id, .. }) => format!("message {message_id} unpinned"),
             Ok(ServerMsg::Pins { messages, .. }) => format!("pins · {} messages", messages.len()),
+            Ok(ServerMsg::Saved {
+                message_id, saved, ..
+            }) => format!(
+                "message {message_id} {}",
+                if saved { "saved" } else { "unsaved" }
+            ),
+            Ok(ServerMsg::SavedMessages { messages }) => {
+                format!("saved · {} messages", messages.len())
+            }
             Ok(ServerMsg::Muted { channel_id, muted }) => format!(
                 "{} channel {channel_id}",
                 if muted { "muted" } else { "unmuted" }

@@ -550,6 +550,22 @@ enum Pane {
     Browse,
     /// The open channel's pinned messages.
     Pins,
+    /// The messages you've saved for later, from every channel.
+    Saved,
+}
+
+/// What a message's hover bar offers, from what's true of the message.
+#[derive(Clone, Copy)]
+struct Marks {
+    /// You sent it, so can edit and delete it.
+    mine: bool,
+    pinned: bool,
+    /// You've saved it for later.
+    saved: bool,
+    /// Its channel is archived, so it can only be saved.
+    archived: bool,
+    /// It can have a thread: it isn't a reply, nor shown in one.
+    threadable: bool,
 }
 
 /// Who's in the workspace and who's been invited, for the invite pane.
@@ -728,6 +744,10 @@ pub struct Chat {
     /// The pinned messages of the channel they're for, once they've come,
     /// the most recently pinned first.
     pins: Option<(String, Vec<Message>)>,
+    /// The messages you've saved for later.
+    saved: HashSet<i64>,
+    /// Those messages, filled in, for the Saved pane, once they've come.
+    saved_list: Option<Vec<Message>>,
     busy: bool,
     problem: Option<String>,
     /// What went wrong sending or uploading in channels that aren't open,
@@ -1076,6 +1096,8 @@ impl Chat {
             exporting: false,
             export_problem: None,
             pins: None,
+            saved: HashSet::new(),
+            saved_list: None,
             new_channel_private: false,
             busy: false,
             problem: None,
@@ -1168,8 +1190,14 @@ impl Chat {
                 left,
                 muted,
                 paused_until,
+                saved,
             }) => {
                 self.muted = muted.into_iter().collect();
+                self.saved = saved.into_iter().collect();
+                // What's saved may have changed while the connection was down.
+                if self.pane == Pane::Saved {
+                    self.load_saved();
+                }
                 self.paused_until = paused_until;
                 self.watch_pause(cx);
                 self.me = Some(user_id);
@@ -1496,14 +1524,15 @@ impl Chat {
             }
             NetEvent::Server(ServerMsg::Edited(mut message)) => {
                 let showing = self.selected.as_deref() == Some(message.channel_id.as_str());
-                // The pins showing say what it says now.
-                if let Some((_, pins)) = &mut self.pins
-                    && let Some(pin) = pins.iter_mut().find(|pin| pin.id == message.id)
-                {
-                    *pin = Message {
-                        client_id: None,
-                        ..message.clone()
-                    };
+                // The pins and saved messages showing say what it says now.
+                let pins = self.pins.as_mut().map(|(_, pins)| pins);
+                for list in pins.into_iter().chain(self.saved_list.as_mut()) {
+                    if let Some(shown) = list.iter_mut().find(|shown| shown.id == message.id) {
+                        *shown = Message {
+                            client_id: None,
+                            ..message.clone()
+                        };
+                    }
                 }
                 self.change_in_thread(message.id, |shown| {
                     *shown = Message {
@@ -1702,6 +1731,37 @@ impl Chat {
                     self.pins = Some((channel_id, messages));
                 }
             }
+            NetEvent::Server(ServerMsg::Saved {
+                channel_id: _,
+                message_id,
+                saved,
+            }) => {
+                if saved {
+                    self.saved.insert(message_id);
+                    if self.pane == Pane::Saved {
+                        self.load_saved();
+                    }
+                } else {
+                    self.saved.remove(&message_id);
+                    if let Some(list) = &mut self.saved_list {
+                        list.retain(|message| message.id != message_id);
+                    }
+                }
+                // Its "Saved for later" line comes or goes, wherever it's
+                // showing.
+                self.remeasure_message(message_id);
+            }
+            NetEvent::Server(ServerMsg::SavedMessages { messages }) => {
+                // The list is what's saved now, where you can still see it:
+                // not what was saved in a channel you've since been taken out
+                // of. A save after it comes in its own frame, after this.
+                let saved: HashSet<i64> = messages.iter().map(|message| message.id).collect();
+                for changed in self.saved.symmetric_difference(&saved) {
+                    self.remeasure_message(*changed);
+                }
+                self.saved = saved;
+                self.saved_list = Some(messages);
+            }
             NetEvent::Server(ServerMsg::Muted { channel_id, muted }) => {
                 if muted {
                     self.muted.insert(channel_id);
@@ -1752,6 +1812,11 @@ impl Chat {
             return;
         };
         self.channels.retain(|channel| channel.visible_to(&me));
+        // What was saved there isn't yours to see now.
+        if let Some(list) = &mut self.saved_list {
+            let channels = &self.channels;
+            list.retain(|message| channels.iter().any(|c| c.id == message.channel_id));
+        }
         let quiet: Vec<String> = self
             .unread
             .keys()
@@ -1855,6 +1920,27 @@ impl Chat {
         cx.notify();
     }
 
+    /// Saves a message for later, or stops saving it.
+    fn set_saved(
+        &mut self,
+        channel_id: String,
+        message_id: i64,
+        saved: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self.outgoing.try_send(ClientMsg::Save {
+            channel_id,
+            message_id,
+            saved,
+        });
+        cx.notify();
+    }
+
+    /// Asks for the messages you've saved.
+    fn load_saved(&mut self) {
+        let _ = self.outgoing.try_send(ClientMsg::LoadSaved);
+    }
+
     /// Asks for the open channel's pinned messages.
     fn load_pins(&mut self) {
         if let Some(channel_id) = self.selected.clone() {
@@ -1866,6 +1952,11 @@ impl Chat {
     /// thread, beside what it replies to.
     fn open_pin(&mut self, message: &Message, window: &mut Window, cx: &mut Context<Self>) {
         let (channel_id, id) = (message.channel_id.clone(), message.id);
+        // Its channel gone since: nothing to open, and no thread to open
+        // over whichever channel is open instead.
+        if self.channel(&channel_id).is_none() {
+            return;
+        }
         self.show(Pane::Messages, window, cx);
         match message.parent_id {
             Some(parent_id) => {
@@ -4174,9 +4265,13 @@ impl Chat {
         cx: &mut Context<Self>,
     ) {
         let showing = self.selected.as_deref() == Some(channel_id);
-        // A deleted message is unpinned with it.
+        // A deleted message is unpinned with it, and no longer saved.
         if let Some((_, pins)) = &mut self.pins {
             pins.retain(|pin| pin.id != message_id);
+        }
+        self.saved.remove(&message_id);
+        if let Some(list) = &mut self.saved_list {
+            list.retain(|message| message.id != message_id);
         }
         if showing {
             if self.editing == Some(message_id) {
@@ -4398,19 +4493,19 @@ impl Chat {
     /// react.
     fn render_reaction_bar(
         &self,
-        message_id: i64,
-        mine: bool,
-        pinned: bool,
+        message: &Message,
+        marks: Marks,
         place: Place,
-        threadable: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let anchor = format!("react-{message_id}-{place:?}");
-        let target = PickerTarget::Reaction(message_id, place);
-        let open = self
-            .picker
-            .as_ref()
-            .is_some_and(|open| open.target == target);
+        let Marks {
+            mine,
+            pinned,
+            saved,
+            archived,
+            threadable,
+        } = marks;
+        let message_id = message.id;
         let button = |id: &'static str, icon_name: &'static str, tip: &'static str| {
             div()
                 .id(ElementId::NamedInteger(id.into(), message_id as u64))
@@ -4424,7 +4519,21 @@ impl Chat {
                 .tooltip(move |_, cx| Tip::view(tip.into(), cx))
                 .child(icon(icon_name, 16.).text_color(rgb(INK_SOFT)))
         };
-        div()
+        let channel_id = message.channel_id.clone();
+        let save_button = button(
+            "save-message",
+            "bookmark",
+            if saved {
+                "Remove from saved"
+            } else {
+                "Save for later"
+            },
+        )
+        .when(saved, |save| save.bg(rgb(BLUE_WASH)))
+        .on_click(cx.listener(move |chat, _, _, cx| {
+            chat.set_saved(channel_id.clone(), message_id, !saved, cx)
+        }));
+        let bar = div()
             .absolute()
             .top(px(4.))
             .right(px(16.))
@@ -4434,59 +4543,64 @@ impl Chat {
             .border_1()
             .border_color(rgb(LINE))
             .bg(rgb(PAPER))
-            .shadow_sm()
-            .when(threadable, |bar| {
-                bar.child(
-                    button("reply-in-thread", "thread", "Reply in thread").on_click(cx.listener(
-                        move |chat, _, window, cx| chat.open_thread_clicked(message_id, window, cx),
-                    )),
-                )
-            })
-            .child(
-                button(
-                    "pin-message",
-                    "pin",
-                    if pinned {
-                        "Unpin from this conversation"
-                    } else {
-                        "Pin to this conversation"
-                    },
-                )
-                .when(pinned, |pin| pin.bg(rgb(BLUE_WASH)))
-                .on_click(
-                    cx.listener(move |chat, _, _, cx| chat.set_pinned(message_id, !pinned, cx)),
-                ),
+            .shadow_sm();
+        // Nothing else can be done to a message in an archived channel.
+        if archived {
+            return bar.child(save_button);
+        }
+        let anchor = format!("react-{message_id}-{place:?}");
+        let target = PickerTarget::Reaction(message_id, place);
+        let open = self
+            .picker
+            .as_ref()
+            .is_some_and(|open| open.target == target);
+        bar.when(threadable, |bar| {
+            bar.child(
+                button("reply-in-thread", "thread", "Reply in thread").on_click(cx.listener(
+                    move |chat, _, window, cx| chat.open_thread_clicked(message_id, window, cx),
+                )),
             )
-            .when(mine, |bar| {
-                bar.child(
-                    button("edit-message", "pencil", "Edit").on_click(cx.listener(
-                        move |chat, _, window, cx| chat.start_editing(message_id, window, cx),
-                    )),
-                )
-                .child(
-                    button("delete-message", "trash", "Delete").on_click(cx.listener(
-                        move |chat, _, window, cx| chat.confirm_delete(message_id, window, cx),
-                    )),
-                )
-            })
-            .child(
-                div()
-                    .id(ElementId::Name(anchor.clone().into()))
-                    .relative()
-                    .size(px(28.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .when(open, |button| button.bg(rgb(BLUE_WASH)))
-                    .hover(|style| style.bg(rgb(BLUE_TINT)))
-                    .child(icon("smile", 16.).text_color(rgb(INK_SOFT)))
-                    .child(remember_bounds(&self.anchors, anchor.clone(), self.frame))
-                    .on_click(cx.listener(move |chat, _, window, cx| {
-                        chat.toggle_picker(target, &anchor, window, cx)
-                    })),
+        })
+        .child(
+            button(
+                "pin-message",
+                "pin",
+                if pinned {
+                    "Unpin from this conversation"
+                } else {
+                    "Pin to this conversation"
+                },
             )
+            .when(pinned, |pin| pin.bg(rgb(BLUE_WASH)))
+            .on_click(cx.listener(move |chat, _, _, cx| chat.set_pinned(message_id, !pinned, cx))),
+        )
+        .child(save_button)
+        .when(mine, |bar| {
+            bar.child(button("edit-message", "pencil", "Edit").on_click(
+                cx.listener(move |chat, _, window, cx| chat.start_editing(message_id, window, cx)),
+            ))
+            .child(button("delete-message", "trash", "Delete").on_click(
+                cx.listener(move |chat, _, window, cx| chat.confirm_delete(message_id, window, cx)),
+            ))
+        })
+        .child(
+            div()
+                .id(ElementId::Name(anchor.clone().into()))
+                .relative()
+                .size(px(28.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .when(open, |button| button.bg(rgb(BLUE_WASH)))
+                .hover(|style| style.bg(rgb(BLUE_TINT)))
+                .child(icon("smile", 16.).text_color(rgb(INK_SOFT)))
+                .child(remember_bounds(&self.anchors, anchor.clone(), self.frame))
+                .on_click(cx.listener(move |chat, _, window, cx| {
+                    chat.toggle_picker(target, &anchor, window, cx)
+                })),
+        )
     }
 
     fn hover_message(
@@ -5448,6 +5562,10 @@ impl Chat {
             self.pins = None;
             self.load_pins();
         }
+        if pane == Pane::Saved && self.pane != Pane::Saved {
+            self.saved_list = None;
+            self.load_saved();
+        }
         if pane == Pane::ChannelDetails && self.pane != Pane::ChannelDetails {
             self.archiving = false;
             self.fill_details(window, cx);
@@ -6054,6 +6172,7 @@ impl Chat {
                     .flex_1()
                     .overflow_y_scroll()
                     .pb(px(8.))
+                    .child(self.saved_row(cx))
                     .child(self.section_heading("Channels", "new-channel", Pane::NewChannel, cx))
                     .children(
                         rooms
@@ -6424,6 +6543,45 @@ impl Chat {
                 icon("list", 14.).text_color(rgb(if chosen { BLUE_DEEP } else { INK_SOFT })),
             ))
             .child("Browse channels")
+    }
+
+    /// "Saved", above the channels: the messages you've saved for later.
+    fn saved_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let chosen = self.pane == Pane::Saved;
+        div()
+            .id("saved-messages")
+            .mx(px(8.))
+            .mt(px(10.))
+            .h(px(26.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .map(|row| {
+                if chosen {
+                    row.bg(rgb(BLUE_WASH))
+                        .text_color(rgb(BLUE_DEEP))
+                        .font_weight(FontWeight::SEMIBOLD)
+                } else {
+                    row.hover(|style| style.bg(rgb(SIDEBAR_HOVER)))
+                        .active(|style| style.bg(rgb(SIDEBAR_PRESSED)))
+                }
+            })
+            .on_click(cx.listener(|chat, _, window, cx| chat.show(Pane::Saved, window, cx)))
+            .child(div().w(px(20.)).flex_none().flex().justify_center().child(
+                icon("bookmark", 14.).text_color(rgb(if chosen { BLUE_DEEP } else { INK_SOFT })),
+            ))
+            .child(div().flex_1().child("Saved"))
+            .when(!self.saved.is_empty(), |row| {
+                row.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(INK_SOFT))
+                        .child(self.saved.len().to_string()),
+                )
+            })
     }
 
     /// "Invite people", or "People" for owners and admins, who manage them
@@ -6862,6 +7020,7 @@ impl Chat {
             Pane::ChannelDetails => self.render_channel_details(cx),
             Pane::Browse => self.render_browse(cx),
             Pane::Pins => self.render_pins(cx),
+            Pane::Saved => self.render_saved(cx),
         }
     }
 
@@ -9264,6 +9423,7 @@ impl Chat {
         let here = in_thread == message.parent_id.is_some();
         let editing = self.editing == Some(id) && here;
         let mine = self.sent_by_me(message) && here;
+        let saved = self.saved.contains(&id);
         // A few emoji on their own are shown big.
         let big = emoji::only_emoji(&message.body).is_some_and(|count| count <= 8);
         let row = div()
@@ -9348,7 +9508,7 @@ impl Chat {
                                 ),
                         )
                     })
-                    .when_some(message.pinned_by.clone(), |column, by| {
+                    .when(message.pinned_by.is_some() || saved, |column| {
                         column.child(
                             div()
                                 .flex()
@@ -9356,8 +9516,15 @@ impl Chat {
                                 .gap(px(4.))
                                 .text_size(px(12.))
                                 .text_color(rgb(INK_SOFT))
-                                .child(icon("pin", 12.).text_color(rgb(INK_SOFT)))
-                                .child(format!("Pinned by {}", self.name_or_you(&by))),
+                                .when_some(message.pinned_by.clone(), |line, by| {
+                                    line.child(icon("pin", 12.).text_color(rgb(INK_SOFT)))
+                                        .child(format!("Pinned by {}", self.name_or_you(&by)))
+                                })
+                                .when(message.pinned_by.is_some() && saved, |line| line.child("·"))
+                                .when(saved, |line| {
+                                    line.child(icon("bookmark", 12.).text_color(rgb(BLUE)))
+                                        .child("Saved for later")
+                                }),
                         )
                     })
                     .when(editing, |column| column.child(self.render_editor(cx)))
@@ -9441,21 +9608,27 @@ impl Chat {
                     ),
             )
             // Only on the message pointed at: one bar, not one per message.
-            // Nothing can be done to a message in an archived channel.
+            // In an archived channel, a message can only be saved.
             .when(
                 !editing
-                    && !self
-                        .channel(&message.channel_id)
-                        .is_some_and(|c| c.archived)
                     && (self.hovered_message == Some((id, place))
                         || self
                             .picker
                             .as_ref()
                             .is_some_and(|open| open.target == PickerTarget::Reaction(id, place))),
                 |row| {
+                    let archived = self
+                        .channel(&message.channel_id)
+                        .is_some_and(|c| c.archived);
                     let threadable = !in_thread && message.parent_id.is_none();
-                    let pinned = message.pinned_by.is_some();
-                    row.child(self.render_reaction_bar(id, mine, pinned, place, threadable, cx))
+                    let marks = Marks {
+                        mine,
+                        pinned: message.pinned_by.is_some(),
+                        saved,
+                        archived,
+                        threadable,
+                    };
+                    row.child(self.render_reaction_bar(message, marks, place, cx))
                 },
             );
         (row, top_selected)
@@ -9765,7 +9938,7 @@ impl Chat {
     }
 
     /// The open channel's pinned messages, the most recently pinned first,
-    /// each to open where it was said, or to unpin.
+    /// each opening where it was said.
     fn render_pins(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(channel) = self.selected_channel() else {
             return div().into_any_element();
@@ -9781,11 +9954,85 @@ impl Chat {
                 .into_any_element();
         };
         let archived = channel.archived;
-        let list = if pins.is_empty() {
-            div().text_color(rgb(INK_SOFT)).child(
-                "Nothing's pinned here yet. Point at a message and click the pin to keep it here \
-                 for everyone.",
-            )
+        let rows: Vec<Stateful<Div>> = pins
+            .iter()
+            .map(|message| {
+                let id = message.id;
+                // Nothing changes in an archived channel.
+                let unpin = (!archived).then(|| {
+                    link_button(ElementId::NamedInteger("unpin".into(), id as u64), "Unpin")
+                        .on_click(cx.listener(move |chat, _, _, cx| {
+                            cx.stop_propagation();
+                            chat.set_pinned(id, false, cx)
+                        }))
+                });
+                self.summary_row("pin", message, None, unpin, cx)
+            })
+            .collect();
+        self.summary_list(
+            pane,
+            "pins",
+            pins.is_empty(),
+            "Nothing's pinned here yet. Point at a message and click the pin to keep it here \
+             for everyone.",
+            rows,
+            cx,
+        )
+    }
+
+    /// The messages you've saved for later, from every channel you can
+    /// see, the most recently saved first, each opening where it was said.
+    fn render_saved(&self, cx: &mut Context<Self>) -> AnyElement {
+        let pane = self.pane("Saved for later");
+        let Some(saved) = self.saved_list.as_ref() else {
+            return pane
+                .child(div().text_color(rgb(INK_SOFT)).child("Loading…"))
+                .into_any_element();
+        };
+        let rows: Vec<Stateful<Div>> = saved
+            .iter()
+            .map(|message| {
+                let (id, channel_id) = (message.id, message.channel_id.clone());
+                let place = match self.channel(&message.channel_id) {
+                    Some(channel) if channel.kind == ChannelKind::Direct => self.title(channel),
+                    Some(channel) => format!("#{}", channel.name),
+                    None => String::new(),
+                };
+                let remove = link_button(
+                    ElementId::NamedInteger("unsave".into(), id as u64),
+                    "Remove",
+                )
+                .on_click(cx.listener(move |chat, _, _, cx| {
+                    cx.stop_propagation();
+                    chat.set_saved(channel_id.clone(), id, false, cx)
+                }));
+                self.summary_row("saved", message, Some(place), Some(remove), cx)
+            })
+            .collect();
+        self.summary_list(
+            pane,
+            "saved",
+            saved.is_empty(),
+            "Nothing's saved yet. Point at a message and click the bookmark to keep it here, \
+             just for you.",
+            rows,
+            cx,
+        )
+    }
+
+    /// A pane's list of messages, scrolling once it's longer than the pane,
+    /// or what to say when there are none, and Back.
+    fn summary_list(
+        &self,
+        pane: Div,
+        name: &'static str,
+        empty: bool,
+        nothing: &'static str,
+        rows: Vec<Stateful<Div>>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let list = if empty {
+            div().text_color(rgb(INK_SOFT)).child(nothing)
         } else {
             div()
                 .w_full()
@@ -9793,86 +10040,93 @@ impl Chat {
                 .flex()
                 .flex_col()
                 .gap(px(4.))
-                .children(pins.iter().map(|message| {
-                    let id = message.id;
-                    let opened = message.clone();
-                    // Its first few lines, as shown.
-                    let formatted = format(&message.body).text;
-                    let body = formatted.trim();
-                    let mut shown: String = body.lines().take(3).collect::<Vec<_>>().join("\n");
-                    if body.lines().count() > 3 {
-                        shown.push('…');
-                    }
-                    let sent = local(message.sent_at_ms);
-                    div()
-                        .id(ElementId::NamedInteger("pin".into(), id as u64))
-                        .px(px(10.))
-                        .py(px(8.))
-                        .flex()
-                        .gap(px(10.))
-                        .rounded(px(8.))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(rgb(BLUE_TINT)))
-                        .on_click(cx.listener(move |chat, _, window, cx| {
-                            chat.open_pin(&opened, window, cx)
-                        }))
-                        .child(self.avatar(&message.author_id, 28.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(8.))
-                                        .child(
-                                            div()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .child(self.author_of(message)),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(12.))
-                                                .text_color(rgb(INK_SOFT))
-                                                .child(
-                                                    sent.format("%b %-d, %-I:%M %p").to_string(),
-                                                ),
-                                        ),
-                                )
-                                .child(div().line_clamp(3).child(if shown.is_empty() {
-                                    notice_text(message)
-                                } else {
-                                    shown
-                                })),
-                        )
-                        .when(!archived, |row| {
-                            row.child(
-                                link_button(
-                                    ElementId::NamedInteger("unpin".into(), id as u64),
-                                    "Unpin",
-                                )
-                                .on_click(cx.listener(
-                                    move |chat, _, _, cx| {
-                                        cx.stop_propagation();
-                                        chat.set_pinned(id, false, cx)
-                                    },
-                                )),
-                            )
-                        })
-                }))
+                .children(rows)
         };
-        pane.child(list)
+        pane.child(
+            div()
+                .id(SharedString::from(format!("{name}-list")))
+                // Its own height, until that's more than the pane has.
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(list),
+        )
+        .child(
+            div().pt(px(6.)).child(
+                link_button(SharedString::from(format!("{name}-back")), "Back")
+                    .on_click(cx.listener(|chat, _, window, cx| chat.back_to_messages(window, cx))),
+            ),
+        )
+        .into_any_element()
+    }
+
+    /// A message in a list of them: who said it, where if `place` says,
+    /// when, and its first few lines. A click opens it where it was said.
+    fn summary_row(
+        &self,
+        kind: &'static str,
+        message: &Message,
+        place: Option<String>,
+        action: Option<Stateful<Div>>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let opened = message.clone();
+        // Its first few lines, as shown.
+        let formatted = format(&message.body).text;
+        let body = formatted.trim();
+        let mut shown: String = body.lines().take(3).collect::<Vec<_>>().join("\n");
+        if body.lines().count() > 3 {
+            shown.push('…');
+        }
+        let sent = local(message.sent_at_ms)
+            .format("%b %-d, %-I:%M %p")
+            .to_string();
+        let when = match place {
+            Some(place) if !place.is_empty() => format!("{place} · {sent}"),
+            _ => sent,
+        };
+        div()
+            .id(ElementId::NamedInteger(kind.into(), message.id as u64))
+            .px(px(10.))
+            .py(px(8.))
+            .flex()
+            .gap(px(10.))
+            .rounded(px(8.))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(BLUE_TINT)))
+            .on_click(cx.listener(move |chat, _, window, cx| chat.open_pin(&opened, window, cx)))
+            .child(self.avatar(&message.author_id, 28.))
             .child(
                 div()
-                    .pt(px(6.))
-                    .child(link_button("pins-back", "Back").on_click(
-                        cx.listener(|chat, _, window, cx| chat.back_to_messages(window, cx)),
-                    )),
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(self.author_of(message)),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(INK_SOFT))
+                                    .child(when),
+                            ),
+                    )
+                    .child(div().line_clamp(3).child(if shown.is_empty() {
+                        notice_text(message)
+                    } else {
+                        shown
+                    })),
             )
-            .into_any_element()
+            .children(action)
     }
 
     /// Every public channel, joined or not, and the archived channels you

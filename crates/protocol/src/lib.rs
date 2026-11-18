@@ -20,6 +20,8 @@ pub const MAX_CHANNEL_NAME_CHARS: usize = 40;
 pub const MAX_TOPIC_CHARS: usize = 250;
 /// Most messages pinned in one channel at once.
 pub const MAX_PINS: usize = 100;
+/// Most messages one person can have saved in a workspace.
+pub const MAX_SAVED: usize = 500;
 /// Most people in one direct message, you included.
 pub const MAX_DIRECT_PEOPLE: usize = 9;
 /// Longest notifications can be paused for at once.
@@ -560,6 +562,18 @@ pub enum ClientMsg {
     /// Asks for a channel's pinned messages; answered with
     /// [`ServerMsg::Pins`].
     LoadPins { channel_id: String },
+    /// Saves a message for later, for you alone, or stops saving it.
+    /// Answered with [`ServerMsg::Saved`], to all your devices, even when
+    /// it was already as asked. At most [`MAX_SAVED`]. Saving needs only to
+    /// see the channel, archived or not; unsaving, not even that.
+    Save {
+        channel_id: String,
+        message_id: i64,
+        saved: bool,
+    },
+    /// Asks for the messages you've saved; answered with
+    /// [`ServerMsg::SavedMessages`].
+    LoadSaved,
     /// Mutes a channel or direct message for you, or unmutes it: it
     /// doesn't notify you, even of mentions. Answered with
     /// [`ServerMsg::Muted`], to all your devices.
@@ -609,6 +623,10 @@ pub enum ServerMsg {
         /// Until when your notifications are paused, if they are.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         paused_until: Option<i64>,
+        /// The ids of the messages you've saved for later, in the channels
+        /// you can still see.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        saved: Vec<i64>,
     },
     /// Someone pinned a message, or with `pinned_by: None` unpinned it.
     Pinned {
@@ -623,6 +641,19 @@ pub enum ServerMsg {
         channel_id: String,
         messages: Vec<Message>,
     },
+    /// You saved a message for later, or stopped saving it, maybe on
+    /// another device, or it was forgotten as you were taken out of its
+    /// channel.
+    Saved {
+        channel_id: String,
+        message_id: i64,
+        saved: bool,
+    },
+    /// The messages you've saved, the most recently saved first, in the
+    /// channels you can still see, answering [`ClientMsg::LoadSaved`]. Each
+    /// comes with its images and files, but not its reactions, previews or
+    /// replies, which the list doesn't show.
+    SavedMessages { messages: Vec<Message> },
     /// You muted or unmuted a channel, maybe on another device.
     Muted { channel_id: String, muted: bool },
     /// You paused your notifications until then, or resumed them with
@@ -1520,6 +1551,7 @@ mod tests {
             left: vec![],
             muted: vec![],
             paused_until: None,
+            saved: vec![],
         };
         assert_eq!(
             hello.to_json(),
@@ -1621,6 +1653,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!(old.pinned_by, None);
+    }
+
+    #[test]
+    fn saving_on_the_wire() {
+        assert_eq!(
+            ClientMsg::Save {
+                channel_id: "c1".into(),
+                message_id: 7,
+                saved: true
+            }
+            .to_json(),
+            r#"{"type":"save","channel_id":"c1","message_id":7,"saved":true}"#
+        );
+        assert_eq!(ClientMsg::LoadSaved.to_json(), r#"{"type":"load_saved"}"#);
+        assert_eq!(
+            ServerMsg::SavedMessages { messages: vec![] }.to_json(),
+            r#"{"type":"saved_messages","messages":[]}"#
+        );
+        // A server from before saving says nothing's saved.
+        let old: ServerMsg =
+            serde_json::from_str(r#"{"type":"hello","user_id":"u1","channels":[],"people":[]}"#)
+                .unwrap();
+        assert!(matches!(old, ServerMsg::Hello { saved, .. } if saved.is_empty()));
     }
 
     #[test]
