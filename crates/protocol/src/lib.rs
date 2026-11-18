@@ -28,6 +28,8 @@ pub const MAX_SAVED: usize = 500;
 pub const MAX_DIRECT_PEOPLE: usize = 9;
 /// Longest notifications can be paused for at once.
 pub const MAX_PAUSE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+/// Furthest ahead a status can say it ends; one for longer doesn't end.
+pub const MAX_STATUS_MS: i64 = 366 * 24 * 60 * 60 * 1000;
 
 /// Mentions of more than one person, as (id, name) for [`find_mentions`]:
 /// `@channel` and `@everyone` are everyone in the channel, and `@here`
@@ -212,6 +214,8 @@ pub fn tidy_status(status: &Status) -> Result<Option<Status>, String> {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
+    // A joiner at either end joins nothing, and alone would look empty.
+    let text = text.trim_matches('\u{200D}').trim().to_string();
     if text.chars().count() > MAX_STATUS_CHARS {
         return Err(format!(
             "A status can be up to {MAX_STATUS_CHARS} characters."
@@ -1699,6 +1703,7 @@ mod tests {
             "💬"
         );
         assert_eq!(tidy_status(&typed(" ", " ")), Ok(None));
+        assert_eq!(tidy_status(&typed("", "\u{200D}")), Ok(None));
         // The emoji is one as a reaction would be.
         assert!(tidy_status(&typed("x", "Busy")).is_err());
         assert!(tidy_status(&typed("🌴", &"a".repeat(MAX_STATUS_CHARS + 1))).is_err());

@@ -378,7 +378,8 @@ pub struct ExportedChannel {
 
 /// Sets your status in a workspace, or with `None` clears it: shown beside
 /// your name to everyone in it, and tidied by
-/// [`tidy_status`](crate::tidy_status). Answered with your
+/// [`tidy_status`](crate::tidy_status), ending no more than
+/// [`MAX_STATUS_MS`](crate::MAX_STATUS_MS) from now. Answered with your
 /// [`Person`](crate::Person), and everyone connected hears of it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SetStatus {

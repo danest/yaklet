@@ -27,10 +27,10 @@ use yaklet_protocol::api::{Invite, Member, Role, UpdateChannel, Workspace};
 use yaklet_protocol::{
     BROADCASTS, Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, LinkPreview, MAX_BIO_CHARS,
     MAX_DIRECT_PEOPLE, MAX_FILES_PER_MESSAGE, MAX_IMAGES_PER_MESSAGE, MAX_NAME_CHARS,
-    MAX_TOPIC_CHARS, MAX_UNREAD_COUNTED, Message, Person, Reaction, Replies, SearchQuery,
-    ServerMsg, Status, TYPING_EVERY_MS, TYPING_FOR_MS, Unread, channel_name, find_links,
-    find_mentions, is_broadcast, link_url, parse_search, search_matches, tidy_bio, tidy_status,
-    tidy_topic, visible,
+    MAX_STATUS_MS, MAX_TOPIC_CHARS, MAX_UNREAD_COUNTED, Message, Person, Reaction, Replies,
+    SearchQuery, ServerMsg, Status, TYPING_EVERY_MS, TYPING_FOR_MS, Unread, channel_name,
+    find_links, find_mentions, is_broadcast, link_url, parse_search, search_matches, tidy_bio,
+    tidy_status, tidy_topic, visible,
 };
 
 actions!(
@@ -313,8 +313,8 @@ struct Profile {
 /// When a status you set clears itself.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ClearAfter {
-    /// When it was going to: the status's own time, unchanged.
-    AsSet,
+    /// When it was going to, as it was when the form was filled in.
+    AsSet(i64),
     Never,
     Hour,
     FourHours,
@@ -325,7 +325,7 @@ enum ClearAfter {
 impl ClearAfter {
     fn label(self) -> &'static str {
         match self {
-            ClearAfter::AsSet => "As set",
+            ClearAfter::AsSet(_) => "As set",
             ClearAfter::Never => "Don’t clear",
             ClearAfter::Hour => "1 hour",
             ClearAfter::FourHours => "4 hours",
@@ -633,6 +633,9 @@ pub struct Chat {
     status_input: Entity<TextInput>,
     status_emoji: String,
     status_clear: ClearAfter,
+    /// Redraws when the soonest status showing ends, and when that is.
+    status_timer: Option<gpui::Task<()>>,
+    status_wake: Option<i64>,
     /// Bios and pictures, by person.
     profiles: HashMap<String, Profile>,
     /// People's pictures, by picture id. Kept apart from shared images,
@@ -1074,6 +1077,8 @@ impl Chat {
             status_input,
             status_emoji: String::new(),
             status_clear: ClearAfter::Never,
+            status_timer: None,
+            status_wake: None,
             profiles: HashMap::new(),
             pictures: HashMap::new(),
             large_picture: None,
@@ -1942,17 +1947,35 @@ impl Chat {
         .detach();
     }
 
-    /// Draws again once a status that's showing is over.
-    fn watch_status(&mut self, until: i64, cx: &mut Context<Self>) {
-        if until <= now_ms() {
+    /// Draws again once the soonest status that's showing is over, with
+    /// one timer for them all.
+    fn watch_status(&mut self, cx: &mut Context<Self>) {
+        let now = now_ms();
+        let soonest = self
+            .profiles
+            .values()
+            .filter_map(|profile| profile.status.as_ref()?.until_ms)
+            .filter(|until| *until > now)
+            .min();
+        let Some(until) = soonest else {
+            self.status_timer = None;
+            self.status_wake = None;
+            return;
+        };
+        if self.status_wake == Some(until) {
             return;
         }
-        let wait = std::time::Duration::from_millis((until - now_ms()) as u64 + 500);
-        cx.spawn(async move |this, cx| {
+        self.status_wake = Some(until);
+        let wait = std::time::Duration::from_millis((until - now).max(0) as u64 + 500);
+        self.status_timer = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(wait).await;
-            this.update(cx, |_, cx| cx.notify()).ok();
-        })
-        .detach();
+            this.update(cx, |chat, cx| {
+                chat.status_wake = None;
+                chat.watch_status(cx);
+                cx.notify();
+            })
+            .ok();
+        }));
     }
 
     /// What someone says they're up to now, if anything.
@@ -5706,9 +5729,6 @@ impl Chat {
             removed,
             status,
         } = person;
-        if let Some(until) = status.as_ref().and_then(|status| status.until_ms) {
-            self.watch_status(until, cx);
-        }
         let old = self
             .profiles
             .get(&user_id)
@@ -5777,6 +5797,7 @@ impl Chat {
                 status,
             },
         );
+        self.watch_status(cx);
         // Shown big right now: the card's, or yours as you change it.
         let big = self.profile_card.as_ref() == Some(&user_id)
             || (self.pane == Pane::Profile && self.me.as_ref() == Some(&user_id));
@@ -5927,9 +5948,9 @@ impl Chat {
             .update(cx, |input, cx| input.set_text(bio, window, cx));
         let status = self.status_of(&me).cloned();
         self.status_emoji = status.as_ref().map(|s| s.emoji.clone()).unwrap_or_default();
-        self.status_clear = match &status {
-            Some(status) if status.until_ms.is_some() => ClearAfter::AsSet,
-            _ => ClearAfter::Never,
+        self.status_clear = match status.as_ref().and_then(|status| status.until_ms) {
+            Some(until) => ClearAfter::AsSet(until),
+            None => ClearAfter::Never,
         };
         let text = status.map(|status| status.text).unwrap_or_default();
         self.status_input
@@ -5966,11 +5987,7 @@ impl Chat {
         let now = chrono::Local::now();
         let ms = now.timestamp_millis();
         match self.status_clear {
-            ClearAfter::AsSet => self
-                .me
-                .as_deref()
-                .and_then(|me| self.status_of(me))
-                .and_then(|status| status.until_ms),
+            ClearAfter::AsSet(until) => Some(until),
             ClearAfter::Never => None,
             ClearAfter::Hour => Some(ms + 60 * 60 * 1000),
             ClearAfter::FourHours => Some(ms + 4 * 60 * 60 * 1000),
@@ -6046,6 +6063,8 @@ impl Chat {
             until_ms: self.status_until(),
         };
         let status = match tidy_status(&typed) {
+            // Over while the form was open: there's no status to save.
+            Ok(Some(status)) if !status.current(now_ms()) => None,
             Ok(status) => status,
             Err(problem) => {
                 self.problem = Some(problem);
@@ -6068,14 +6087,17 @@ impl Chat {
                 // What changed comes back to every window as the server
                 // tells everyone, in the order it happened, so the answers
                 // here aren't used: a slow one could undo something newer.
+                // The status first: if it's refused, as when the time it
+                // ends has passed by the server's clock, nothing else has
+                // changed yet.
+                if let Some(status) = &new_status {
+                    api.set_status(&workspace, status.clone())?;
+                }
                 if let Some(name) = &rename {
                     api.rename(name)?;
                 }
                 if let Some(bio) = &new_bio {
                     api.update_profile(&workspace, bio)?;
-                }
-                if let Some(status) = &new_status {
-                    api.set_status(&workspace, status.clone())?;
                 }
                 Ok(())
             },
@@ -7042,7 +7064,8 @@ impl Chat {
                             .gap(px(6.))
                             .child(
                                 div()
-                                    .min_w_0()
+                                    .flex_none()
+                                    .max_w(px(220.))
                                     .truncate()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(if you {
@@ -7052,12 +7075,20 @@ impl Chat {
                                     }),
                             )
                             .children(self.status_of(&member.user_id).map(|status| {
+                                let line = status_line(status);
+                                let tip = line.clone();
                                 div()
+                                    .id(SharedString::from(format!(
+                                        "member-status-{}",
+                                        member.user_id
+                                    )))
+                                    .flex_1()
                                     .min_w_0()
                                     .truncate()
                                     .text_size(px(13.))
                                     .text_color(rgb(INK_SOFT))
-                                    .child(status_line(status))
+                                    .tooltip(move |_, cx| Tip::view(tip.clone().into(), cx))
+                                    .child(line)
                             })),
                     )
                     .child(
@@ -10796,8 +10827,11 @@ impl Chat {
     /// from, and when it clears itself. Saved with the rest of the profile.
     fn render_status_form(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let workspace = self.workspace_name.clone();
-        let current = self.me.as_deref().and_then(|me| self.status_of(me));
-        let set_until = current.and_then(|status| status.until_ms);
+        // The time the status was set to end, while that's still chosen.
+        let set_until = match self.status_clear {
+            ClearAfter::AsSet(until) => Some(until),
+            _ => None,
+        };
         let anything =
             !self.status_emoji.is_empty() || !self.status_input.read(cx).text().trim().is_empty();
         let emoji_button = div()
@@ -10855,8 +10889,8 @@ impl Chat {
                         }))
                 }));
         let mut choices = Vec::new();
-        if set_until.is_some() {
-            choices.push(ClearAfter::AsSet);
+        if let Some(until) = set_until {
+            choices.push(ClearAfter::AsSet(until));
         }
         choices.extend([
             ClearAfter::Never,
@@ -10873,11 +10907,14 @@ impl Chat {
             .children(choices.into_iter().map(|choice| {
                 let chosen = self.status_clear == choice;
                 let text = match (choice, set_until.and_then(until_note)) {
-                    (ClearAfter::AsSet, Some(note)) => capitalized(&note),
+                    (ClearAfter::AsSet(_), Some(note)) => capitalized(&note),
                     _ => choice.label().to_string(),
                 };
                 div()
-                    .id(SharedString::from(format!("status-clear-{choice:?}")))
+                    .id(SharedString::from(format!(
+                        "status-clear-{}",
+                        choice.label()
+                    )))
                     .px(px(8.))
                     .py(px(2.))
                     .rounded(px(6.))
@@ -11805,7 +11842,6 @@ enum PauseFor {
     Resume,
 }
 
-/// The next nine in the morning, here: today's if it's still to come.
 /// A status in a line: "📅 In a meeting · until 3:00 PM".
 fn status_line(status: &Status) -> String {
     let mut line = status.emoji.clone();
@@ -11824,6 +11860,11 @@ fn status_line(status: &Status) -> String {
 /// tomorrow 9:00 AM", and for one that lasts to the end of a day, "today"
 /// or "until Sunday", not "until 12:00 AM".
 fn until_note(until_ms: i64) -> Option<String> {
+    // Further ahead than the server allows can't be shown as a local time
+    // everywhere: chrono gives up near the end of its range.
+    if until_ms > now_ms() + 2 * MAX_STATUS_MS {
+        return None;
+    }
     let until = chrono::DateTime::from_timestamp_millis(until_ms)?.with_timezone(&chrono::Local);
     let today = chrono::Local::now().date_naive();
     if until.time() == chrono::NaiveTime::MIN {
@@ -11878,6 +11919,7 @@ fn local_midnight(day: chrono::NaiveDate) -> Option<i64> {
     )
 }
 
+/// The next nine in the morning, here: today's if it's still to come.
 fn next_morning(now: chrono::DateTime<chrono::Local>) -> Option<i64> {
     use chrono::TimeZone;
     let today = now.date_naive().and_hms_opt(9, 0, 0)?;
@@ -12311,6 +12353,10 @@ mod tests {
             "📅 Out sick · today"
         );
         assert_eq!(capitalized("today"), "Today");
+        // chrono's last moment, which a server shouldn't send, isn't shown
+        // as a time: in some zones it can't be one.
+        assert_eq!(until_note(8_210_266_876_799_999), None);
+        assert_eq!(status_line(&status("Away", Some(i64::MAX))), "📅 Away");
     }
 
     #[test]

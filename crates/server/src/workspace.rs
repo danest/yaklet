@@ -23,8 +23,8 @@ use yaklet_protocol::{
     BROADCASTS, Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, LinkPreview, MAX_BIO_CHARS,
     MAX_BODY_CHARS, MAX_DIRECT_PEOPLE, MAX_FILES_PER_MESSAGE, MAX_IMAGES_PER_MESSAGE, MAX_PAUSE_MS,
     MAX_PICTURE_BYTES, MAX_PICTURE_SIDE, MAX_PINS, MAX_REACTIONS, MAX_REPLIERS, MAX_SAVED,
-    MAX_THREAD_REPLIES, MAX_TOPIC_CHARS, MAX_UNREAD_COUNTED, Message, PICTURE_TYPES, Person,
-    Reaction, Replies, SEARCH_PAGE, SearchQuery, ServerMsg, Status, Unread, channel_name,
+    MAX_STATUS_MS, MAX_THREAD_REPLIES, MAX_TOPIC_CHARS, MAX_UNREAD_COUNTED, Message, PICTURE_TYPES,
+    Person, Reaction, Replies, SEARCH_PAGE, SearchQuery, ServerMsg, Status, Unread, channel_name,
     file_name, file_type, find_links, find_mentions, image_name, is_broadcast, is_reaction,
     link_url, parse_search, tidy_bio, tidy_status, tidy_topic,
 };
@@ -4478,11 +4478,20 @@ impl Workspace {
             Some(Ok(status)) => status,
             None => None,
         };
+        let now = now_ms();
+        if status.as_ref().is_some_and(|status| !status.current(now)) {
+            return fail(400, "That time has already passed.");
+        }
+        // Far enough ahead and the time can't even be stored, nor shown.
         if status
             .as_ref()
-            .is_some_and(|status| !status.current(now_ms()))
+            .and_then(|status| status.until_ms)
+            .is_some_and(|until| until > now + MAX_STATUS_MS)
         {
-            return fail(400, "That time has already passed.");
+            return fail(
+                400,
+                "A status can end up to a year from now. For longer, don’t have it clear.",
+            );
         }
         let (emoji, text, until_ms) = match status {
             Some(status) => (Some(status.emoji), Some(status.text), status.until_ms),

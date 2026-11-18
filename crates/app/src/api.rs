@@ -159,7 +159,6 @@ impl Api {
         json(self.send("PATCH", "/me", Some(&body))?)
     }
 
-    /// Changes what you've written about yourself in `workspace`.
     /// Sets your status in a workspace, or with `None` clears it.
     pub fn set_status(
         &self,
@@ -170,6 +169,7 @@ impl Api {
         json(self.send("POST", &path, Some(&SetStatus { status }))?)
     }
 
+    /// Changes what you've written about yourself in `workspace`.
     pub fn update_profile(&self, workspace: &str, bio: &str) -> Result<Person> {
         let body = UpdateProfile {
             bio: bio.to_string(),
