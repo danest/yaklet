@@ -185,7 +185,7 @@ const SCHEMA: &str = "
 /// A channel with its members as one comma-separated column. Public channels
 /// have no member rows: everyone in the workspace can see them.
 const CHANNEL_COLUMNS: &str = "
-    SELECT c.id, c.kind, c.name, c.topic, c.archived_at_ms, c.created_by,
+    SELECT c.id, c.kind, c.name, c.topic, c.archived_at_ms, c.created_by, c.direct_key,
         (SELECT group_concat(m.user_id) FROM channel_members m WHERE m.channel_id = c.id)
             AS member_ids
     FROM channels c";
@@ -483,6 +483,10 @@ struct ChannelRow {
     topic: Option<String>,
     archived_at_ms: Option<i64>,
     created_by: Option<String>,
+    /// A direct message's people, sorted and joined with `:`: two for one
+    /// between two people, more for a group, and none for a group whose
+    /// people left have a conversation of their own.
+    direct_key: Option<String>,
     member_ids: Option<String>,
 }
 
@@ -499,6 +503,11 @@ impl From<ChannelRow> for Channel {
             topic: row.topic.unwrap_or_default(),
             archived: row.archived_at_ms.is_some(),
             created_by: row.created_by.unwrap_or_default(),
+            group: row.kind == ChannelKind::Direct
+                && row
+                    .direct_key
+                    .as_ref()
+                    .is_none_or(|key| key.split(':').count() > 2),
         }
     }
 }
@@ -1593,8 +1602,7 @@ impl Workspace {
                      WHERE c.kind = 'public'
                         OR (c.id IN (SELECT channel_id FROM channel_members WHERE user_id = ?1)
                             AND NOT (c.kind = 'direct' AND c.created_by != ?1
-                                AND (SELECT COUNT(*) FROM channel_members m
-                                     WHERE m.channel_id = c.id) > 2
+                                AND (c.direct_key IS NULL OR c.direct_key LIKE '%:%:%')
                                 AND NOT EXISTS (SELECT 1 FROM messages
                                      WHERE channel_id = c.id)))
                      ORDER BY c.created_at_ms"
@@ -1767,7 +1775,7 @@ impl Workspace {
         }
         // A group's first message brings it to the others' sidebars.
         if channel.kind == ChannelKind::Direct
-            && channel.member_ids.len() > 2
+            && channel.group
             && self.count(
                 "SELECT COUNT(*) AS n FROM messages WHERE channel_id = ?",
                 vec![channel.id.clone().into()],
@@ -3186,7 +3194,7 @@ impl Workspace {
                 continue;
             }
             let place = match (channel.kind, row.parent_id) {
-                (ChannelKind::Direct, _) if channel.member_ids.len() > 2 => {
+                (ChannelKind::Direct, _) if channel.group => {
                     let mut others: Vec<String> = Vec::new();
                     for id in channel.member_ids.iter().filter(|id| *id != user_id) {
                         others.push(self.name_of(id)?.unwrap_or_else(|| "someone".to_string()));
@@ -3918,7 +3926,7 @@ impl Workspace {
             .exec(
                 "SELECT c.id FROM channels c JOIN channel_members m ON m.channel_id = c.id
                  WHERE m.user_id = ? AND c.kind = 'direct'
-                   AND (SELECT COUNT(*) FROM channel_members n WHERE n.channel_id = c.id) > 2",
+                   AND (c.direct_key IS NULL OR c.direct_key LIKE '%:%:%')",
                 vec![user_id.into()],
             )?
             .to_array()?;
@@ -3928,14 +3936,16 @@ impl Workspace {
                 vec![group.id.clone().into(), user_id.into()],
             )?;
             let channel = self.channel(&group.id)?;
-            // Known now by who's left, unless they already have one.
+            // Known now by who's left, unless they already have one, or
+            // they're two: a group stays a group, apart from their own.
             let mut left: Vec<&str> = channel.member_ids.iter().map(String::as_str).collect();
             left.sort();
             let key = left.join(":");
-            let taken = self.count(
-                "SELECT COUNT(*) AS n FROM channels WHERE direct_key = ? AND id != ?",
-                vec![key.clone().into(), group.id.clone().into()],
-            )? > 0;
+            let taken = left.len() <= 2
+                || self.count(
+                    "SELECT COUNT(*) AS n FROM channels WHERE direct_key = ? AND id != ?",
+                    vec![key.clone().into(), group.id.clone().into()],
+                )? > 0;
             let key = if taken {
                 SqlStorageValue::Null
             } else {

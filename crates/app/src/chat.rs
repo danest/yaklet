@@ -5778,7 +5778,7 @@ impl Chat {
 
     /// A direct message with more than one other person in it.
     fn is_group(channel: &Channel) -> bool {
-        channel.kind == ChannelKind::Direct && channel.member_ids.len() > 2
+        channel.kind == ChannelKind::Direct && (channel.group || channel.member_ids.len() > 2)
     }
 
     /// What stands for a group direct message where a person's picture

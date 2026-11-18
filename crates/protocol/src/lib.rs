@@ -104,6 +104,11 @@ pub struct Channel {
     /// Who made it; empty for #general, which nobody did.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub created_by: String,
+    /// A group direct message, even once it's down to two people, as
+    /// removing someone from the workspace can leave it: it's shown as a
+    /// group, not as those two's own conversation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub group: bool,
 }
 
 impl Channel {
