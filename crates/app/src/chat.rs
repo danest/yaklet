@@ -17,12 +17,11 @@ use emojis::Emoji;
 use gpui::{
     Anchor, Animation, AnimationExt, AnyElement, Bounds, ClipboardItem, Context, DispatchPhase,
     Div, ElementId, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, FontWeight,
-    HighlightStyle, ImageSource, KeyDownEvent, ListAlignment, ListOffset, ListSizingBehavior,
-    ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
-    PathPromptOptions, Pixels, Point, PromptButton, PromptLevel, RenderImage, ScrollHandle,
-    SharedString, Stateful, StyledImage, StyledText, Subscription, WeakEntity, Window, actions,
-    anchored, canvas, deferred, div, ease_out_quint, img, list, point, prelude::*, px, relative,
-    rgb, rgba,
+    HighlightStyle, ImageSource, KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, PathPromptOptions, Pixels, Point,
+    PromptButton, PromptLevel, RenderImage, ScrollHandle, SharedString, Stateful, StyledImage,
+    StyledText, Subscription, WeakEntity, Window, actions, anchored, canvas, deferred, div,
+    ease_out_quint, img, list, point, prelude::*, px, relative, rgb, rgba,
 };
 use yaklet_protocol::api::{Invite, Member, Role, UpdateChannel, Workspace};
 use yaklet_protocol::{
@@ -749,6 +748,9 @@ pub struct Chat {
     /// Its messages, as `list` is the channel's: the one it's about, then
     /// its replies.
     thread_list: ListState,
+    /// How tall the thread's replies were when it was last drawn, if known:
+    /// its list is no taller, so the box sits under them.
+    thread_fit: Rc<Cell<Option<Pixels>>>,
     /// Where they were drawn, to find what's under the mouse.
     thread_painted: Rc<RefCell<Painted>>,
     /// The box replies are written in.
@@ -1077,7 +1079,10 @@ impl Chat {
             lits: 0,
             thread: None,
             // Read from the top, from the message it's about.
-            thread_list: ListState::new(0, ListAlignment::Top, px(500.)),
+            // Every reply measured, at the panel's width, so the list knows
+            // how tall they are together.
+            thread_list: ListState::new(0, ListAlignment::Top, px(500.)).measure_all(),
+            thread_fit: Rc::default(),
             thread_painted: Rc::default(),
             reply_input,
             reply_drafts: HashMap::new(),
@@ -7286,7 +7291,7 @@ impl Chat {
                     .pb(px(16.))
                     .children(
                         (self.suggesting_for == Writing::Message)
-                            .then(|| self.render_suggestions(cx))
+                            .then(|| self.render_suggestions(false, cx))
                             .flatten(),
                     )
                     // Nobody can message someone removed from the workspace,
@@ -7474,9 +7479,11 @@ impl Chat {
                     .on_click(cx.listener(|chat, _, window, cx| chat.close_thread(window, cx)))
                     .child(icon("close", 14.).text_color(rgb(INK_SOFT))),
             );
-        // As tall as the replies, so the box sits just under the last one,
-        // up to the panel's height, when it scrolls and the box stays at
-        // the bottom.
+        // As tall as the replies, as last laid out at the panel's width, so
+        // the box sits just under the last one; with more than fit, they
+        // fill the panel and scroll, and the box stays at the bottom.
+        let fit = thread_height(&self.thread_list);
+        self.thread_fit.set(fit);
         let messages = if thread.parent.is_none() {
             div()
                 .px(px(16.))
@@ -7489,10 +7496,10 @@ impl Chat {
                 self.thread_list.clone(),
                 cx.processor(|chat, ix, _, cx| chat.render_thread_item(ix, cx)),
             )
-            .with_sizing_behavior(ListSizingBehavior::Infer)
-            .flex_shrink(1.)
+            .flex_1()
             .min_h_0()
-            .py(px(8.))
+            .when_some(fit, |list, fit| list.max_h(fit))
+            .py(px(THREAD_PADDING))
             .into_any_element()
         };
         let composer = div()
@@ -7549,7 +7556,14 @@ impl Chat {
                         .pb(px(16.))
                         .children(
                             (self.suggesting_for == Writing::Reply)
-                                .then(|| self.render_suggestions(cx))
+                                .then(|| {
+                                    self.render_suggestions(
+                                        self.thread_fit
+                                            .get()
+                                            .is_some_and(|fit| fit < px(SUGGESTIONS_ROOM)),
+                                        cx,
+                                    )
+                                })
                                 .flatten(),
                         )
                         .child(match self.channel(&thread.channel_id) {
@@ -7580,6 +7594,26 @@ impl Chat {
                 // What's left over goes under the box, not between it and
                 // the replies.
                 .child(div().flex_1())
+                // Once the replies are laid out, a new height for them
+                // draws the panel again, to fit.
+                .child({
+                    let (list, fitted) = (self.thread_list.clone(), self.thread_fit.clone());
+                    canvas(
+                        move |_, window, _| {
+                            let now = thread_height(&list);
+                            let changed = match (now, fitted.get()) {
+                                (Some(now), Some(was)) => (now - was).abs() > px(0.5),
+                                (now, was) => now.is_some() != was.is_some(),
+                            };
+                            if changed {
+                                window.request_animation_frame();
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .size_0()
+                })
                 .into_any_element(),
         )
     }
@@ -7935,7 +7969,9 @@ impl Chat {
 
     /// Emoji named like the `:name` being typed, in a list over the
     /// messages just above the box.
-    fn render_suggestions(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    /// `below` opens them under the box, for one high in its panel, as a
+    /// short thread's is, where there isn't room above.
+    fn render_suggestions(&self, below: bool, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         if self.suggestions.is_empty() {
             return None;
         }
@@ -7988,7 +8024,13 @@ impl Chat {
                 .absolute()
                 .left(px(16.))
                 .right(px(16.))
-                .bottom(relative(1.))
+                .map(|list| {
+                    if below {
+                        list.top(relative(1.))
+                    } else {
+                        list.bottom(relative(1.))
+                    }
+                })
                 .p(px(4.))
                 .rounded(px(8.))
                 .border_1()
@@ -10747,6 +10789,31 @@ fn and_list(items: &[String]) -> String {
         [one] => one.clone(),
         [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     }
+}
+
+/// Above and below a thread's replies.
+const THREAD_PADDING: f32 = 8.;
+/// How much room above the box the suggestions need, or they open under it.
+const SUGGESTIONS_ROOM: f32 = 320.;
+
+/// How tall a thread's replies are, padding and all, as last laid out:
+/// every one is measured, at the list's width. `None` until it's drawn.
+fn thread_height(list: &ListState) -> Option<Pixels> {
+    let count = list.item_count();
+    let viewport = list.viewport_bounds();
+    if count == 0 || viewport.size.height <= px(0.) {
+        return None;
+    }
+    // Taller than the list: by how much it can scroll.
+    let more = list.max_offset_for_scrollbar().y;
+    let replies = if more > px(0.) {
+        viewport.size.height + more
+    } else {
+        let first = list.bounds_for_item(0)?;
+        let last = list.bounds_for_item(count - 1)?;
+        last.bottom() - first.top()
+    };
+    Some(replies + px(2. * THREAD_PADDING))
 }
 
 /// Milliseconds since the Unix epoch, as the server counts time.
