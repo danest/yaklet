@@ -56,6 +56,12 @@ actions!(
         SuggestionAccept,
         /// Close the suggestions.
         SuggestionDismiss,
+        /// Wraps what's selected in `*` for bold, or takes them off.
+        Bold,
+        /// The same with `_`, for italic.
+        Italic,
+        /// The same with `~`, struck through.
+        Strike,
     ]
 );
 
@@ -209,6 +215,9 @@ impl TextInput {
             KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, context),
             KeyBinding::new("enter", Enter, context),
             KeyBinding::new("shift-enter", Newline, context),
+            KeyBinding::new("cmd-b", Bold, context),
+            KeyBinding::new("cmd-i", Italic, context),
+            KeyBinding::new("cmd-shift-x", Strike, context),
             KeyBinding::new("escape", Cancel, Some("TextInput && cancellable")),
         ]);
         // Added after the keys above so they win while suggesting. The
@@ -289,6 +298,18 @@ impl TextInput {
     ) {
         self.placeholder = placeholder.into();
         cx.notify();
+    }
+
+    /// Wraps what's selected in `mark` on both sides, or takes them off if
+    /// it already is, keeping it selected; with nothing selected, puts a
+    /// pair to type between. See [`crate::format`].
+    fn toggle_mark(&mut self, mark: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let range = self.selected_range.clone();
+        let (changed, selected) = crate::format::toggle(&self.content, range, mark);
+        let all = 0..self.content.len();
+        self.replace(all, &changed, window, cx);
+        self.move_to(selected.start, window, cx);
+        self.select_to(selected.end, window, cx);
     }
 
     /// Drops the selection, leaving the cursor where it was, so Copy goes to
@@ -1257,6 +1278,15 @@ impl Render for TextInput {
             .key_context(context)
             .track_focus(&self.focus_handle(cx))
             .cursor(CursorStyle::IBeam)
+            .on_action(
+                cx.listener(|input, _: &Bold, window, cx| input.toggle_mark("*", window, cx)),
+            )
+            .on_action(
+                cx.listener(|input, _: &Italic, window, cx| input.toggle_mark("_", window, cx)),
+            )
+            .on_action(
+                cx.listener(|input, _: &Strike, window, cx| input.toggle_mark("~", window, cx)),
+            )
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))
             .on_action(cx.listener(Self::left))
