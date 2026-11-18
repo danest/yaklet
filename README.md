@@ -205,6 +205,16 @@ pinned first. Click one to go to it, or **Unpin** it. Anyone who can write in
 a channel can pin and unpin, up to 100 messages a channel; deleting a pinned
 message unpins it, and nothing can be pinned in an archived channel.
 
+### Saved for later
+
+Point at a message and click the bookmark to save it for later, just for you:
+it says "Saved for later", on all your devices, and nobody else knows. **Saved**,
+at the top of the sidebar, lists what you've saved from every channel and
+direct message, the most recently saved first. Click one to go to it, or
+**Remove** it. You can save up to 500 messages, in archived channels too;
+deleting a message takes it off everyone's list, and what you saved in a
+private channel you're taken out of no longer shows.
+
 ### Editing and deleting messages
 
 Point at a message you sent for a pencil and a bin beside the smiley. The
