@@ -29,7 +29,7 @@ use yaklet_protocol::{
     MAX_FILES_PER_MESSAGE, MAX_IMAGES_PER_MESSAGE, MAX_NAME_CHARS, MAX_TOPIC_CHARS,
     MAX_UNREAD_COUNTED, Message, Person, Reaction, Replies, SearchQuery, ServerMsg,
     TYPING_EVERY_MS, TYPING_FOR_MS, Unread, channel_name, find_links, find_mentions, link_url,
-    parse_search, search_matches, tidy_bio, visible,
+    parse_search, search_matches, tidy_bio, tidy_topic, visible,
 };
 
 actions!(
@@ -699,6 +699,9 @@ pub struct Chat {
     /// The open channel's topic and name, in its details, while changed.
     topic_input: Entity<TextInput>,
     rename_input: Entity<TextInput>,
+    /// The topic and name the details were opened with, so saving sends
+    /// only what you changed, not over what someone else changed meanwhile.
+    details_from: (String, String),
     /// Whether archiving the open channel is waiting to be confirmed.
     archiving: bool,
     busy: bool,
@@ -1035,6 +1038,7 @@ impl Chat {
             left: HashSet::new(),
             topic_input,
             rename_input,
+            details_from: (String::new(), String::new()),
             archiving: false,
             new_channel_private: false,
             busy: false,
@@ -1607,15 +1611,28 @@ impl Chat {
                 }
             }
             NetEvent::Server(ServerMsg::Channel(channel)) => {
+                let open = self.selected.as_ref() == Some(&channel.id);
                 self.upsert(channel);
                 self.let_go_of_channels(window, cx);
+                // Renamed while open: its box says so.
+                if open && let Some(channel) = self.selected_channel() {
+                    let placeholder = self.box_placeholder(channel);
+                    self.composer
+                        .update(cx, |input, cx| input.set_placeholder(placeholder, cx));
+                }
             }
             NetEvent::Server(ServerMsg::Joined { channel_id, joined }) => {
                 if joined {
                     self.left.remove(&channel_id);
                 } else {
+                    // Left elsewhere while open here: off to #general, as
+                    // leaving here does.
+                    let open = self.selected.as_ref() == Some(&channel_id);
                     self.left.insert(channel_id);
                     self.let_go_of_channels(window, cx);
+                    if open {
+                        self.open_general(window, cx);
+                    }
                 }
             }
             NetEvent::Server(ServerMsg::Person(person)) => self.know(person, window, cx),
@@ -1636,7 +1653,7 @@ impl Chat {
 
     /// Forgets private channels you're no longer in, and what's unread
     /// where you've left or nobody can say anything. If the open channel is
-    /// one you've left, or are out of, #general opens instead.
+    /// one you're out of, #general opens instead.
     fn let_go_of_channels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(me) = self.me.clone() else {
             return;
@@ -1645,19 +1662,39 @@ impl Chat {
         let quiet: Vec<String> = self
             .unread
             .keys()
-            .filter(|id| self.hushed(id))
+            .filter(|id| self.hushed(id) || self.channel(id).is_none())
             .cloned()
             .collect();
         for id in quiet {
             self.unread.remove(&id);
         }
         self.update_badge();
+        // Their notifications go too.
+        notify::tidy(
+            &me,
+            &self.workspace_id,
+            self.unread.keys().cloned().collect(),
+        );
         let gone = self
             .selected
             .as_ref()
-            .is_some_and(|id| self.channel(id).is_none() || self.left.contains(id));
-        if gone && let Some(general) = self.general_id() {
+            .is_some_and(|id| self.channel(id).is_none());
+        if gone {
+            self.open_general(window, cx);
+        }
+    }
+
+    fn open_general(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(general) = self.general_id() {
             self.select(general, window, cx);
+        }
+    }
+
+    /// What a channel's message box says while empty.
+    fn box_placeholder(&self, channel: &Channel) -> String {
+        match channel.kind {
+            ChannelKind::Direct => format!("Message {}", self.title(channel)),
+            _ => format!("Message #{}", channel.name),
         }
     }
 
@@ -1742,10 +1779,7 @@ impl Chat {
         let draft = self.drafts.remove(&channel_id).unwrap_or_default();
         let placeholder = self
             .channel(&channel_id)
-            .map(|channel| match channel.kind {
-                ChannelKind::Direct => format!("Message {}", self.title(channel)),
-                _ => format!("Message #{}", channel.name),
-            })
+            .map(|channel| self.box_placeholder(channel))
             .unwrap_or_default();
         self.composer.update(cx, |input, cx| {
             input.set_text(draft, window, cx);
@@ -4999,6 +5033,7 @@ impl Chat {
         let Some(channel) = self.selected_channel().cloned() else {
             return;
         };
+        self.details_from = (channel.topic.clone(), channel.name.clone());
         self.topic_input
             .update(cx, |input, cx| input.set_text(channel.topic, window, cx));
         self.rename_input
@@ -5012,11 +5047,16 @@ impl Chat {
         let Some(channel) = self.selected_channel().cloned() else {
             return;
         };
+        // Only what was changed here: tidied as the server would, so
+        // spaces or capitals alone change nothing.
+        let (topic_from, name_from) = self.details_from.clone();
         let topic = self.topic_input.read(cx).text().to_string();
-        let name = self.rename_input.read(cx).text().trim().to_string();
+        let name = self.rename_input.read(cx).text().to_string();
+        let topic_changed = tidy_topic(&topic).is_none_or(|tidied| tidied != topic_from);
+        let name_changed = channel_name(&name).map_or(true, |tidied| tidied != name_from);
         let update = UpdateChannel {
-            topic: (topic.trim() != channel.topic).then_some(topic),
-            name: (self.may_manage(&channel) && name != channel.name).then_some(name),
+            topic: topic_changed.then_some(topic),
+            name: (self.may_manage(&channel) && name_changed).then_some(name),
             archived: None,
         };
         if update.topic.is_none() && update.name.is_none() {
@@ -5073,7 +5113,7 @@ impl Chat {
                     chat.channels.retain(|known| known.id != channel.id);
                 }
                 chat.let_go_of_channels(window, cx);
-                chat.show(Pane::Messages, window, cx);
+                chat.open_general(window, cx);
             },
         );
     }
@@ -8681,8 +8721,12 @@ impl Chat {
                     ),
             )
             // Only on the message pointed at: one bar, not one per message.
+            // Nothing can be done to a message in an archived channel.
             .when(
                 !editing
+                    && !self
+                        .channel(&message.channel_id)
+                        .is_some_and(|c| c.archived)
                     && (self.hovered_message == Some((id, place))
                         || self
                             .picker
@@ -8779,11 +8823,14 @@ impl Chat {
         let name = channel.name.clone();
         let typed = self.rename_input.read(cx).text().to_string();
         let renamed = match channel_name(&typed) {
-            _ if typed.trim().is_empty() || typed.trim() == channel.name => None,
+            _ if typed.trim().is_empty() => None,
+            Ok(name) if name == channel.name => None,
             Ok(name) => Some(format!("It will be called #{name}.")),
             Err(problem) => Some(problem.to_string()),
         };
-        let topic_count = self.topic_input.read(cx).text().trim().chars().count();
+        let typed_topic = self.topic_input.read(cx).text().to_string();
+        let topic_count =
+            tidy_topic(&typed_topic).map_or(MAX_TOPIC_CHARS + 1, |topic| topic.chars().count());
 
         let mut form = div().w_full().max_w(px(460.)).flex().flex_col().gap(px(6.));
         if channel.archived {
@@ -8895,7 +8942,7 @@ impl Chat {
         }
 
         // Leaving, and archiving.
-        let leavable = !channel.is_general();
+        let leavable = !channel.is_general() && !self.left.contains(&channel.id);
         let mut actions = div().flex().flex_col().gap(px(10.)).max_w(px(460.));
         if leavable {
             actions = actions.child(

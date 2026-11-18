@@ -1126,6 +1126,38 @@ impl Workspace {
         if channel.archived && !unarchiving {
             return fail(403, &format!("#{} is archived.", channel.name));
         }
+        // Everything is checked before anything is saved, so a change is
+        // made whole or not at all.
+        let name = match &body.name {
+            Some(typed) => {
+                let name = match channel_name(typed) {
+                    Ok(name) => name,
+                    Err(problem) => return fail(400, problem),
+                };
+                let taken = self.count(
+                    "SELECT COUNT(*) AS n FROM channels
+                     WHERE kind != 'direct' AND name = ? AND id != ?",
+                    vec![name.clone().into(), channel.id.clone().into()],
+                )?;
+                if taken > 0 {
+                    return fail(409, &format!("There’s already a channel called #{name}."));
+                }
+                Some(name)
+            }
+            None => None,
+        };
+        let topic = match &body.topic {
+            Some(typed) => match tidy_topic(typed) {
+                Some(topic) => Some(topic),
+                None => {
+                    return fail(
+                        400,
+                        &format!("A topic can be up to {MAX_TOPIC_CHARS} characters."),
+                    );
+                }
+            },
+            None => None,
+        };
         if let Some(archived) = body.archived {
             let at: Option<i64> = archived.then(now_ms);
             self.sql.exec(
@@ -1133,30 +1165,13 @@ impl Workspace {
                 vec![at.into(), channel.id.clone().into()],
             )?;
         }
-        if let Some(typed) = &body.name {
-            let name = match channel_name(typed) {
-                Ok(name) => name,
-                Err(problem) => return fail(400, problem),
-            };
-            let taken = self.count(
-                "SELECT COUNT(*) AS n FROM channels WHERE kind != 'direct' AND name = ? AND id != ?",
-                vec![name.clone().into(), channel.id.clone().into()],
-            )?;
-            if taken > 0 {
-                return fail(409, &format!("There’s already a channel called #{name}."));
-            }
+        if let Some(name) = name {
             self.sql.exec(
                 "UPDATE channels SET name = ? WHERE id = ?",
                 vec![name.into(), channel.id.clone().into()],
             )?;
         }
-        if let Some(typed) = &body.topic {
-            let Some(topic) = tidy_topic(typed) else {
-                return fail(
-                    400,
-                    &format!("A topic can be up to {MAX_TOPIC_CHARS} characters."),
-                );
-            };
+        if let Some(topic) = topic {
             self.sql.exec(
                 "UPDATE channels SET topic = ? WHERE id = ?",
                 vec![topic.into(), channel.id.clone().into()],
@@ -1193,6 +1208,10 @@ impl Workspace {
                 return fail(400, "Everyone can see a public channel.");
             }
             _ => {}
+        }
+        // Archived, only leaving changes anything.
+        if !you && channel.archived {
+            return fail(403, &format!("#{} is archived.", channel.name));
         }
         if !you && !channel.may_manage(&caller.user_id, caller.role.unwrap_or_default()) {
             return fail(
