@@ -46,7 +46,7 @@ use crate::devtools;
 use crate::emoji;
 use crate::emoji_picker::{EmojiPicker, PickerEvent};
 use crate::files::{self, Tint, Viewable};
-use crate::format::format;
+use crate::format::shown as format;
 use crate::images::{self, human_size};
 use crate::mention;
 use crate::net::{self, NetEvent};
@@ -9018,7 +9018,7 @@ impl Chat {
         let fresh_mention = mentions_me
             && message.author_id != me
             && self.fresh_after.is_some_and(|after| message.id > after);
-        let mentions: Vec<(Range<usize>, bool)> = if !shown.text.contains('@') {
+        let mentions: Vec<(Range<usize>, bool)> = if !message.body.contains('@') {
             Vec::new()
         } else {
             let mut named: Vec<(&str, &str)> = self
@@ -9027,8 +9027,11 @@ impl Chat {
                 .map(|(id, name)| (id.as_str(), name.as_str()))
                 .collect();
             named.extend(BROADCASTS);
-            find_mentions(&shown.text, &named)
+            // Found as the server found them, in what was typed, and drawn
+            // where they are in what's shown.
+            find_mentions(&message.body, &named)
                 .into_iter()
+                .filter_map(|(range, ids)| Some((shown.shown(range)?, ids)))
                 .filter(|(_, ids)| {
                     ids.iter()
                         .any(|id| is_broadcast(id) || message.mentions.iter().any(|m| m == id))
@@ -9134,11 +9137,11 @@ impl Chat {
                     })
                     .when(editing, |column| column.child(self.render_editor(cx)))
                     .when(!editing && !message.body.is_empty(), |column| {
-                        let links = find_links(&shown.text)
+                        let links = find_links(&message.body)
                             .into_iter()
-                            .map(|range| {
-                                let url = link_url(&shown.text[range.clone()]);
-                                (range, url)
+                            .filter_map(|range| {
+                                let url = link_url(&message.body[range.clone()]);
+                                Some((shown.shown(range)?, url))
                             })
                             .collect();
                         let id = message.id;
