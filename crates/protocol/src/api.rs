@@ -22,7 +22,12 @@
 //! | `DELETE /workspaces/{id}/invites/{id}`    |                     | 204              |
 //! | `POST /invites/{id}/accept`               |                     | [`Workspace`]    |
 //! | `GET /workspaces/{id}/ws`                 | WebSocket upgrade   | chat protocol    |
-//! | `GET /workspaces/{id}/export`             |                     | [`Export`], as a download |
+//! | `GET /workspaces/{id}/export`             |                     | [`ExportStart`]  |
+//! | `GET /workspaces/{id}/export/channels/{id}/{after}` |           | [`ExportPage`]   |
+//!
+//! (An export comes in pages: the start, then each channel's messages after
+//! the last one fetched, beginning `after` 0, until a page has no `more`.)
+//!
 //! | `POST /workspaces/{id}/channels`          | [`CreateChannel`]   | [`Channel`]      |
 //! | `PATCH /workspaces/{id}/channels/{id}`    | [`UpdateChannel`]   | [`Channel`]      |
 //! | `POST /workspaces/{id}/channels/{id}/members` | [`AddToChannel`] | [`Channel`]     |
@@ -324,20 +329,45 @@ pub struct OpenDirect {
     pub user_ids: Vec<String>,
 }
 
-/// Everything said in a workspace's public channels, archived ones too, with
-/// who's in it: what its owners can download to keep. Private channels and
-/// direct messages aren't included.
+/// Most messages in one [`ExportPage`].
+pub const EXPORT_PAGE: usize = 500;
+
+/// The start of a workspace's export, for its owners: who's in it, and its
+/// public channels, archived ones too. Each channel's messages come a page
+/// at a time ([`ExportPage`]), so a big workspace is never all in memory
+/// at once. Private channels and direct messages aren't included.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Export {
+pub struct ExportStart {
     /// The workspace's id.
     pub workspace: String,
+    /// When the export was started, in milliseconds since the Unix epoch.
+    pub exported_at_ms: i64,
+    pub people: Vec<crate::Person>,
+    pub channels: Vec<crate::Channel>,
+}
+
+/// Up to [`EXPORT_PAGE`] of a public channel's messages after the one
+/// asked for, oldest first, replies with their `parent_id`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExportPage {
+    pub messages: Vec<crate::Message>,
+    /// Whether there are more after these.
+    pub more: bool,
+}
+
+/// The file an export makes: the [`ExportStart`], with the workspace's name
+/// and each channel's messages put together.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Export {
+    pub workspace: String,
+    pub name: String,
     pub exported_at_ms: i64,
     pub people: Vec<crate::Person>,
     pub channels: Vec<ExportedChannel>,
 }
 
-/// One public channel, and every message in it, oldest first, replies
-/// with their `parent_id`.
+/// One public channel in an [`Export`], and every message in it, oldest
+/// first, replies with their `parent_id`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExportedChannel {
     #[serde(flatten)]

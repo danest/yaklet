@@ -723,6 +723,8 @@ pub struct Chat {
     direct_picks: Vec<String>,
     /// Whether the workspace's export is downloading.
     exporting: bool,
+    /// Why the last export didn't save, shown under its button.
+    export_problem: Option<String>,
     /// The pinned messages of the channel they're for, once they've come,
     /// the most recently pinned first.
     pins: Option<(String, Vec<Message>)>,
@@ -1072,6 +1074,7 @@ impl Chat {
             email_missed_changes: 0,
             direct_picks: Vec::new(),
             exporting: false,
+            export_problem: None,
             pins: None,
             new_channel_private: false,
             busy: false,
@@ -5201,12 +5204,14 @@ impl Chat {
             return;
         }
         self.exporting = true;
-        self.problem = None;
+        self.export_problem = None;
         cx.notify();
         let (api, workspace) = (self.api.clone(), self.workspace_id.clone());
+        let workspace_name = self.workspace_name.clone();
+        // A slash in the workspace's name would otherwise cut the file's.
         let name = format!(
             "{}-export-{}.json",
-            self.workspace_name,
+            workspace_name.replace(['/', '\\'], "-"),
             chrono::Local::now().format("%Y-%m-%d")
         );
         cx.spawn(async move |this, cx| {
@@ -5215,10 +5220,11 @@ impl Chat {
                 .spawn(async move {
                     let mut problem = None;
                     let path = images::save_new(&yaklet_protocol::file_name(&name), |out| {
-                        api.export(&workspace, out).map(drop).map_err(|error| {
-                            problem = Some(error);
-                            std::io::Error::other("export failed")
-                        })
+                        api.export(&workspace, &workspace_name, out)
+                            .map_err(|error| {
+                                problem = Some(error);
+                                std::io::Error::other("export failed")
+                            })
                     });
                     path.ok_or_else(|| {
                         problem.unwrap_or_else(|| "Couldn’t save it to Downloads.".to_string())
@@ -5229,7 +5235,7 @@ impl Chat {
                 chat.exporting = false;
                 match saved {
                     Ok(path) => cx.reveal_path(&path),
-                    Err(problem) => chat.problem = Some(problem),
+                    Err(problem) => chat.export_problem = Some(problem),
                 }
                 cx.notify();
             })
@@ -6638,6 +6644,11 @@ impl Chat {
                             },
                         )
                         .on_click(cx.listener(|chat, _, _, cx| chat.export(cx))),
+                    )
+                    .children(
+                        self.export_problem
+                            .clone()
+                            .map(|problem| div().text_color(rgb(CORAL)).child(problem)),
                     ),
             );
         }

@@ -16,8 +16,8 @@ use std::collections::{HashMap, HashSet};
 use serde::Deserialize;
 use worker::*;
 use yaklet_protocol::api::{
-    AddToChannel, CreateChannel, Export, ExportedChannel, OpenDirect, Role, UpdateChannel,
-    UpdateProfile,
+    AddToChannel, CreateChannel, EXPORT_PAGE, ExportPage, ExportStart, OpenDirect, Role,
+    UpdateChannel, UpdateProfile,
 };
 use yaklet_protocol::{
     BROADCASTS, Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, LinkPreview, MAX_BIO_CHARS,
@@ -1000,7 +1000,13 @@ impl Workspace {
 
         match (req.method(), segments.as_slice()) {
             (Method::Get, ["ws"]) => self.open_socket(&req, caller),
-            (Method::Get, ["export"]) => self.export(&caller),
+            (Method::Get, ["export"]) => self.export_start(&caller),
+            (Method::Get, ["export", "channels", channel, after]) => {
+                let Ok(after) = after.parse() else {
+                    return fail(400, "That’s not a message id.");
+                };
+                self.export_page(&caller, channel, after)
+            }
             (Method::Post, ["channels"]) => {
                 let body: CreateChannel = body(&mut req).await?;
                 self.create_channel(&caller, body)
@@ -1348,10 +1354,10 @@ impl Workspace {
 
     // --- Exporting ---
 
-    /// Everything said in the workspace's public channels, archived ones
-    /// too, and who's in it, as a JSON download for its owners. Private
-    /// channels and direct messages stay out.
-    fn export(&self, caller: &Identity) -> Api<Response> {
+    /// The start of the workspace's export, for its owners: its people and
+    /// its public channels, archived ones too. Private channels and direct
+    /// messages stay out.
+    fn export_start(&self, caller: &Identity) -> Api<Response> {
         if caller.role != Some(Role::Owner) {
             return fail(403, "Only the workspace’s owners can export it.");
         }
@@ -1362,41 +1368,47 @@ impl Workspace {
                 None,
             )?
             .to_array()?;
-        let mut channels = Vec::new();
-        for row in rows {
-            let channel = Channel::from(row);
-            let mut messages: Vec<Message> = self
-                .sql
-                .exec(
-                    &format!(
-                        "SELECT {MESSAGE_COLUMNS} FROM messages WHERE channel_id = ? ORDER BY id"
-                    ),
-                    vec![channel.id.clone().into()],
-                )?
-                .to_array()?;
-            self.attach_extras(&channel.id, &mut messages)?;
-            for message in &mut messages {
-                // Who sent what from where is nobody else's business.
-                message.client_id = None;
-            }
-            channels.push(ExportedChannel { channel, messages });
-        }
-        let workspace = self.workspace_name()?.unwrap_or_default();
-        let now = now_ms();
-        let export = Export {
-            workspace: workspace.clone(),
-            exported_at_ms: now,
+        json(&ExportStart {
+            workspace: self.workspace_name()?.unwrap_or_default(),
+            exported_at_ms: now_ms(),
             people: self.people()?,
-            channels,
-        };
-        let (year, month, day) = civil_date(now);
-        let name = format!("{workspace}-export-{year:04}-{month:02}-{day:02}.json");
-        let mut response = Response::from_json(&export)?;
-        response.headers_mut().set(
-            "Content-Disposition",
-            &format!("attachment; filename=\"{name}\""),
-        )?;
-        Ok(response)
+            channels: rows.into_iter().map(Channel::from).collect(),
+        })
+    }
+
+    /// A page of a public channel's messages after `after`, oldest first,
+    /// for its export: a page at a time, so a big workspace is never all
+    /// in memory at once.
+    fn export_page(&self, caller: &Identity, channel_id: &str, after: i64) -> Api<Response> {
+        if caller.role != Some(Role::Owner) {
+            return fail(403, "Only the workspace’s owners can export it.");
+        }
+        let channel = self.channel(channel_id)?;
+        if channel.kind != ChannelKind::Public {
+            return fail(404, "No such channel.");
+        }
+        let mut messages: Vec<Message> = self
+            .sql
+            .exec(
+                &format!(
+                    "SELECT {MESSAGE_COLUMNS} FROM messages
+                     WHERE channel_id = ? AND id > ? ORDER BY id LIMIT ?"
+                ),
+                vec![
+                    channel.id.clone().into(),
+                    after.into(),
+                    (EXPORT_PAGE as i64 + 1).into(),
+                ],
+            )?
+            .to_array()?;
+        let more = messages.len() > EXPORT_PAGE;
+        messages.truncate(EXPORT_PAGE);
+        self.attach_extras(&channel.id, &mut messages)?;
+        for message in &mut messages {
+            // Who sent what from where is nobody else's business.
+            message.client_id = None;
+        }
+        json(&ExportPage { messages, more })
     }
 
     // --- Pins ---
@@ -4366,26 +4378,6 @@ impl Workspace {
     }
 }
 
-/// The year, month and day, in UTC, `ms` milliseconds after the Unix
-/// epoch: Howard Hinnant's days-from-civil, backwards.
-fn civil_date(ms: i64) -> (i64, u32, u32) {
-    let days = ms.div_euclid(86_400_000) + 719_468;
-    let era = days.div_euclid(146_097);
-    let day_of_era = days.rem_euclid(146_097);
-    let year_of_era =
-        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_index = (5 * day_of_year + 2) / 153;
-    let day = (day_of_year - (153 * month_index + 2) / 5 + 1) as u32;
-    let month = if month_index < 10 {
-        month_index + 3
-    } else {
-        month_index - 9
-    } as u32;
-    let year = year_of_era + era * 400 + i64::from(month <= 2);
-    (year, month, day)
-}
-
 /// Who a direct message started by `caller` with the people `named` is
 /// with, besides them, each once and in order, and the key the same people
 /// always make. Refused when that's nobody else, or more than
@@ -4476,15 +4468,6 @@ fn links_of(body: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn dates_from_milliseconds() {
-        assert_eq!(civil_date(0), (1970, 1, 1));
-        // 2026-11-18T12:00:00Z, and a leap day.
-        assert_eq!(civil_date(1_795_003_200_000), (2026, 11, 18));
-        assert_eq!(civil_date(1_709_164_800_000), (2024, 2, 29));
-        assert_eq!(civil_date(-86_400_000), (1969, 12, 31));
-    }
 
     #[test]
     fn the_same_people_make_the_same_direct_message() {

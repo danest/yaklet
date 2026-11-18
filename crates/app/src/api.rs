@@ -10,9 +10,10 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use yaklet_protocol::api::{
-    AddToChannel, ApiError, CreateChannel, CreateInvite, CreateWorkspace, DevSignIn, Invite, Me,
-    Member, OpenDirect, RequestCode, Role, ServerInfo, Session, UpdateChannel, UpdateMe,
-    UpdateMember, UpdateProfile, UpdateWorkspace, User, VerifyCode, Workspace,
+    AddToChannel, ApiError, CreateChannel, CreateInvite, CreateWorkspace, DevSignIn, ExportPage,
+    ExportStart, Invite, Me, Member, OpenDirect, RequestCode, Role, ServerInfo, Session,
+    UpdateChannel, UpdateMe, UpdateMember, UpdateProfile, UpdateWorkspace, User, VerifyCode,
+    Workspace,
 };
 use yaklet_protocol::{Channel, FileInfo, ImageInfo, MAX_FILE_BYTES, MAX_IMAGE_BYTES, Person};
 
@@ -208,25 +209,41 @@ impl Api {
         )?)
     }
 
-    /// Writes the workspace's export into `to`: its public channels, with
-    /// who's in it. Owners only.
-    pub fn export(&self, workspace: &str, to: &mut impl Write) -> Result<u64> {
+    /// Writes the workspace's export into `to`, named `name`: its people
+    /// and public channels, as an [`Export`](yaklet_protocol::api::Export).
+    /// It comes a page of messages at a time, so neither the server nor the
+    /// app ever holds a big workspace's all at once. Owners only.
+    pub fn export(&self, workspace: &str, name: &str, to: &mut impl Write) -> Result<()> {
         let path = format!("/workspaces/{workspace}/export");
+        let start: ExportStart = json(self.send("GET", &path, None::<&()>)?)?;
+        write_export(
+            &start,
+            name,
+            |channel_id, after| self.export_page(workspace, channel_id, after),
+            to,
+        )
+    }
+
+    /// A page of a public channel's messages after `after`, for its export.
+    fn export_page(&self, workspace: &str, channel_id: &str, after: i64) -> Result<ExportPage> {
+        let path = format!("/workspaces/{workspace}/export/channels/{channel_id}/{after}");
         let started = Instant::now();
         match self.request("GET", &path, FILE_TIMEOUT).call() {
             Ok(response) => {
                 let status = response.status();
-                let copied = std::io::copy(&mut response.into_reader(), to);
+                let mut text = String::new();
+                let read = response.into_reader().read_to_string(&mut text);
+                // Its size, not its text, which could be megabytes.
                 if let Some(log) = &self.log {
-                    let size = copied.as_ref().map_or(0, |size| *size);
-                    let note = format!("({} of export)", human_size(size));
+                    let note = format!("({} of export)", human_size(text.len() as u64));
                     log.http("GET", &path, Some(status), started.elapsed(), None, &note);
                 }
-                copied.map_err(|_| {
-                    "Couldn’t save the export. Check your connection and disk space.".to_string()
-                })
+                read.map_err(|_| UNREACHABLE.to_string())?;
+                json(text)
             }
-            failed => self.finish("GET", &path, started, None, failed).map(|_| 0),
+            failed => self
+                .finish("GET", &path, started, None, failed)
+                .and_then(json),
         }
     }
 
@@ -551,6 +568,114 @@ impl<R: Read> Read for Counting<R> {
     }
 }
 
+/// Writes an export into `to` as one [`Export`](yaklet_protocol::api::Export),
+/// asking `page` for each channel's messages after the last one written,
+/// so only a page of them is ever in memory.
+fn write_export(
+    start: &ExportStart,
+    name: &str,
+    mut page: impl FnMut(&str, i64) -> Result<ExportPage>,
+    to: &mut impl Write,
+) -> Result<()> {
+    let full = |_| "Couldn’t save the export. Check there’s room on your disk.".to_string();
+    fn text(value: &(impl Serialize + ?Sized)) -> String {
+        serde_json::to_string(value).unwrap_or_else(|_| "null".to_string())
+    }
+    write!(
+        to,
+        "{{\"workspace\":{},\"name\":{},\"exported_at_ms\":{},\"people\":{},\"channels\":[",
+        text(&start.workspace),
+        text(name),
+        start.exported_at_ms,
+        text(&start.people),
+    )
+    .map_err(full)?;
+    for (index, channel) in start.channels.iter().enumerate() {
+        let comma = if index > 0 { "," } else { "" };
+        // The channel's own fields, then its messages beside them.
+        let fields = text(channel);
+        let fields = fields.strip_suffix('}').unwrap_or("{");
+        let between = if fields.len() > 1 { "," } else { "" };
+        write!(to, "{comma}{fields}{between}\"messages\":[").map_err(full)?;
+        let (mut after, mut first) = (0, true);
+        loop {
+            let ExportPage { messages, more } = page(&channel.id, after)?;
+            for message in &messages {
+                let comma = if first { "" } else { "," };
+                first = false;
+                write!(to, "{comma}{}", text(message)).map_err(full)?;
+            }
+            match messages.last() {
+                Some(last) if more => after = last.id,
+                _ => break,
+            }
+        }
+        write!(to, "]}}").map_err(full)?;
+    }
+    write!(to, "]}}").map_err(full)?;
+    to.flush().map_err(full)
+}
+
 fn json<T: DeserializeOwned>(body: String) -> Result<T> {
     serde_json::from_str(&body).map_err(|_| "The server sent something unexpected.".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use yaklet_protocol::Channel;
+    use yaklet_protocol::api::Export;
+
+    use super::*;
+
+    #[test]
+    fn an_export_is_written_a_page_at_a_time() {
+        let channel = |id: &str| Channel {
+            id: id.to_string(),
+            name: id.to_string(),
+            ..Channel::default()
+        };
+        let start = ExportStart {
+            workspace: "w1".to_string(),
+            exported_at_ms: 7,
+            people: Vec::new(),
+            channels: vec![channel("a"), channel("b")],
+        };
+        // Channel a has messages 1 to 5, two to a page; b has none.
+        let mut asked = Vec::new();
+        let mut out = Vec::new();
+        write_export(
+            &start,
+            "Dev \"Team\"",
+            |channel_id, after| {
+                asked.push((channel_id.to_string(), after));
+                let ids: Vec<i64> = match channel_id {
+                    "a" => (after + 1..=5).take(2).collect(),
+                    _ => Vec::new(),
+                };
+                let more = ids.last().is_some_and(|last| *last < 5);
+                let messages = ids
+                    .into_iter()
+                    .map(|id| {
+                        serde_json::from_value(json!({
+                            "id": id, "channel_id": channel_id, "author_id": "u1",
+                            "author": "Ana", "body": format!("message {id}"), "sent_at_ms": id,
+                        }))
+                        .unwrap()
+                    })
+                    .collect();
+                Ok(ExportPage { messages, more })
+            },
+            &mut out,
+        )
+        .unwrap();
+        let export: Export = serde_json::from_slice(&out).unwrap();
+        assert_eq!(export.name, "Dev \"Team\"");
+        assert_eq!(export.workspace, "w1");
+        assert_eq!(export.channels[0].channel.name, "a");
+        let ids: Vec<i64> = export.channels[0].messages.iter().map(|m| m.id).collect();
+        assert_eq!(ids, [1, 2, 3, 4, 5]);
+        assert!(export.channels[1].messages.is_empty());
+        let asked: Vec<(&str, i64)> = asked.iter().map(|(c, a)| (c.as_str(), *a)).collect();
+        assert_eq!(asked, [("a", 0), ("a", 2), ("a", 4), ("b", 0)]);
+    }
 }

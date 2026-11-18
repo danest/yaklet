@@ -354,8 +354,12 @@ under **People**, saves a JSON file to Downloads (`dev-team-export-2026-11-18.js
 with everyone in the workspace and every message in its public channels,
 archived ones too, oldest first, with their replies, reactions, pins and the
 names of their files. Private channels and direct messages aren't included,
-as they're only their members' to read. The same file comes from `GET
-/workspaces/{id}/export`.
+as they're only their members' to read. It comes a page at a time, so a big
+workspace is never all in memory: `GET /workspaces/{id}/export` gives its
+people and public channels, then `GET
+/workspaces/{id}/export/channels/{channel}/{after}` up to 500 of a channel's
+messages after the one with id `after`, starting from 0, with `more` saying
+whether there's another page.
 
 ### Search
 
