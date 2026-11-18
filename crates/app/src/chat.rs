@@ -1079,9 +1079,7 @@ impl Chat {
             lits: 0,
             thread: None,
             // Read from the top, from the message it's about.
-            // Every reply measured, at the panel's width, so the list knows
-            // how tall they are together.
-            thread_list: ListState::new(0, ListAlignment::Top, px(500.)).measure_all(),
+            thread_list: ListState::new(0, ListAlignment::Top, px(500.)),
             thread_fit: Rc::default(),
             thread_painted: Rc::default(),
             reply_input,
@@ -2485,8 +2483,10 @@ impl Chat {
             // Followed into view if it's yours, or the end was in view.
             let at_end = self.thread_list.is_scrolled_to_end().unwrap_or(true);
             self.thread_list.splice(end..end, 1);
+            // To the very end: it isn't measured yet, so revealing it would
+            // stop just short.
             if mine || at_end {
-                self.thread_list.scroll_to_reveal_item(end);
+                self.thread_list.scroll_to_end();
             }
         }
         if looking && !mine {
@@ -2537,6 +2537,8 @@ impl Chat {
             .and_then(|messages| messages.iter().find(|message| message.id == parent_id))
             .cloned();
         self.thread_list.reset(usize::from(parent.is_some()));
+        // A new thread's height isn't the last one's.
+        self.thread_fit.set(None);
         self.thread = Some(OpenThread {
             channel_id: channel_id.clone(),
             parent_id,
@@ -7482,7 +7484,9 @@ impl Chat {
         // As tall as the replies, as last laid out at the panel's width, so
         // the box sits just under the last one; with more than fit, they
         // fill the panel and scroll, and the box stays at the bottom.
-        let fit = thread_height(&self.thread_list);
+        // A reply not measured yet keeps the last height for a frame,
+        // rather than the box dropping to the bottom and back.
+        let fit = thread_height(&self.thread_list).or(self.thread_fit.get());
         self.thread_fit.set(fit);
         let messages = if thread.parent.is_none() {
             div()
@@ -7591,9 +7595,6 @@ impl Chat {
                                 .child(problem)
                         })),
                 )
-                // What's left over goes under the box, not between it and
-                // the replies.
-                .child(div().flex_1())
                 // Once the replies are laid out, a new height for them
                 // draws the panel again, to fit.
                 .child({
@@ -10793,11 +10794,15 @@ fn and_list(items: &[String]) -> String {
 
 /// Above and below a thread's replies.
 const THREAD_PADDING: f32 = 8.;
-/// How much room above the box the suggestions need, or they open under it.
-const SUGGESTIONS_ROOM: f32 = 320.;
+/// How much room above the box the suggestions need, or they open under it:
+/// eight of them, and the line saying how to choose.
+const SUGGESTIONS_ROOM: f32 = 290.;
 
-/// How tall a thread's replies are, padding and all, as last laid out:
-/// every one is measured, at the list's width. `None` until it's drawn.
+/// How tall a thread's replies are, padding and all, as last laid out at
+/// the list's width. A short thread's are all measured, as the list
+/// measures what's on screen and a little more; a long one's needn't be,
+/// as then they only have to be taller than the panel. `None` until it's
+/// drawn, or while the first or last isn't measured.
 fn thread_height(list: &ListState) -> Option<Pixels> {
     let count = list.item_count();
     let viewport = list.viewport_bounds();
