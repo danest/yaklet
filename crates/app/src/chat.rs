@@ -548,6 +548,8 @@ enum Pane {
     ChannelDetails,
     /// Every public channel, to join, and archived ones, to read.
     Browse,
+    /// The open channel's pinned messages.
+    Pins,
 }
 
 /// Who's in the workspace and who's been invited, for the invite pane.
@@ -719,6 +721,9 @@ pub struct Chat {
     email_missed_changes: u64,
     /// Who's picked so far for a new direct message.
     direct_picks: Vec<String>,
+    /// The pinned messages of the channel they're for, once they've come,
+    /// the most recently pinned first.
+    pins: Option<(String, Vec<Message>)>,
     busy: bool,
     problem: Option<String>,
     /// What went wrong sending or uploading in channels that aren't open,
@@ -1064,6 +1069,7 @@ impl Chat {
             email_missed: None,
             email_missed_changes: 0,
             direct_picks: Vec::new(),
+            pins: None,
             new_channel_private: false,
             busy: false,
             problem: None,
@@ -1484,6 +1490,15 @@ impl Chat {
             }
             NetEvent::Server(ServerMsg::Edited(mut message)) => {
                 let showing = self.selected.as_deref() == Some(message.channel_id.as_str());
+                // The pins showing say what it says now.
+                if let Some((_, pins)) = &mut self.pins
+                    && let Some(pin) = pins.iter_mut().find(|pin| pin.id == message.id)
+                {
+                    *pin = Message {
+                        client_id: None,
+                        ..message.clone()
+                    };
+                }
                 self.change_in_thread(message.id, |shown| {
                     *shown = Message {
                         client_id: shown.client_id.take(),
@@ -1651,6 +1666,36 @@ impl Chat {
                         .update(cx, |input, cx| input.set_placeholder(placeholder, cx));
                 }
             }
+            NetEvent::Server(ServerMsg::Pinned {
+                channel_id,
+                message_id,
+                pinned_by,
+            }) => {
+                let showing = self.selected.as_deref() == Some(channel_id.as_str());
+                if let Some(message) = self
+                    .messages
+                    .get_mut(&channel_id)
+                    .and_then(|messages| messages.iter_mut().find(|m| m.id == message_id))
+                {
+                    message.pinned_by = pinned_by.clone();
+                }
+                self.change_in_thread(message_id, |shown| shown.pinned_by = pinned_by.clone());
+                if showing {
+                    self.remeasure_message(message_id);
+                }
+                // The pins showing change with it.
+                if self.pane == Pane::Pins && showing {
+                    self.load_pins();
+                }
+            }
+            NetEvent::Server(ServerMsg::Pins {
+                channel_id,
+                messages,
+            }) => {
+                if self.selected.as_deref() == Some(channel_id.as_str()) {
+                    self.pins = Some((channel_id, messages));
+                }
+            }
             NetEvent::Server(ServerMsg::Muted { channel_id, muted }) => {
                 if muted {
                     self.muted.insert(channel_id);
@@ -1787,6 +1832,42 @@ impl Chat {
             until.format("%a %-I:%M %p").to_string()
         };
         Some(format!("Paused until {when}"))
+    }
+
+    // --- Pins ---
+
+    /// Pins a message to the open channel, for everyone, or unpins it.
+    fn set_pinned(&mut self, message_id: i64, pinned: bool, cx: &mut Context<Self>) {
+        let Some(channel_id) = self.selected.clone() else {
+            return;
+        };
+        let _ = self.outgoing.try_send(ClientMsg::Pin {
+            channel_id,
+            message_id,
+            pinned,
+        });
+        cx.notify();
+    }
+
+    /// Asks for the open channel's pinned messages.
+    fn load_pins(&mut self) {
+        if let Some(channel_id) = self.selected.clone() {
+            let _ = self.outgoing.try_send(ClientMsg::LoadPins { channel_id });
+        }
+    }
+
+    /// Opens a pinned message where it was said, lit up: a reply in its
+    /// thread, beside what it replies to.
+    fn open_pin(&mut self, message: &Message, window: &mut Window, cx: &mut Context<Self>) {
+        let (channel_id, id) = (message.channel_id.clone(), message.id);
+        self.show(Pane::Messages, window, cx);
+        match message.parent_id {
+            Some(parent_id) => {
+                self.jump_to(channel_id, parent_id, window, cx);
+                self.open_thread_panel(parent_id, Some(id), window, cx);
+            }
+            None => self.jump_to(channel_id, id, window, cx),
+        }
     }
 
     /// What a channel's message box says while empty.
@@ -4087,6 +4168,10 @@ impl Chat {
         cx: &mut Context<Self>,
     ) {
         let showing = self.selected.as_deref() == Some(channel_id);
+        // A deleted message is unpinned with it.
+        if let Some((_, pins)) = &mut self.pins {
+            pins.retain(|pin| pin.id != message_id);
+        }
         if showing {
             if self.editing == Some(message_id) {
                 self.stop_editing(window, cx);
@@ -4309,6 +4394,7 @@ impl Chat {
         &self,
         message_id: i64,
         mine: bool,
+        pinned: bool,
         place: Place,
         threadable: bool,
         cx: &mut Context<Self>,
@@ -4350,6 +4436,21 @@ impl Chat {
                     )),
                 )
             })
+            .child(
+                button(
+                    "pin-message",
+                    "pin",
+                    if pinned {
+                        "Unpin from this conversation"
+                    } else {
+                        "Pin to this conversation"
+                    },
+                )
+                .when(pinned, |pin| pin.bg(rgb(BLUE_WASH)))
+                .on_click(
+                    cx.listener(move |chat, _, _, cx| chat.set_pinned(message_id, !pinned, cx)),
+                ),
+            )
             .when(mine, |bar| {
                 bar.child(
                     button("edit-message", "pencil", "Edit").on_click(cx.listener(
@@ -5291,6 +5392,10 @@ impl Chat {
         if pane == Pane::NewDirect && self.pane != Pane::NewDirect {
             self.direct_picks.clear();
         }
+        if pane == Pane::Pins {
+            self.pins = None;
+            self.load_pins();
+        }
         if pane == Pane::ChannelDetails && self.pane != Pane::ChannelDetails {
             self.archiving = false;
             self.fill_details(window, cx);
@@ -5742,6 +5847,15 @@ impl Chat {
             .get(user_id)
             .cloned()
             .unwrap_or_else(|| "Someone".to_string())
+    }
+
+    /// "you" for you, or someone's name.
+    fn name_or_you(&self, user_id: &str) -> String {
+        if self.me.as_deref() == Some(user_id) {
+            "you".to_string()
+        } else {
+            self.name(user_id)
+        }
     }
 
     /// Whether someone was removed from the workspace.
@@ -6664,6 +6778,7 @@ impl Chat {
             Pane::Search => self.render_search(cx),
             Pane::ChannelDetails => self.render_channel_details(cx),
             Pane::Browse => self.render_browse(cx),
+            Pane::Pins => self.render_pins(cx),
         }
     }
 
@@ -7049,6 +7164,21 @@ impl Chat {
                     cx.listener(|chat, _, window, cx| chat.show(Pane::AddPeople, window, cx)),
                 ))
             })
+            .child(
+                div()
+                    .id("channel-pins")
+                    .size(px(28.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(BLUE_TINT)))
+                    .tooltip(|_, cx| Tip::view("Pinned messages".into(), cx))
+                    .on_click(cx.listener(|chat, _, window, cx| chat.show(Pane::Pins, window, cx)))
+                    .child(icon("pin", 16.).text_color(rgb(INK_SOFT))),
+            )
             .child({
                 let muted = self.muted.contains(&channel.id);
                 let id = channel.id.clone();
@@ -9135,6 +9265,18 @@ impl Chat {
                                 ),
                         )
                     })
+                    .when_some(message.pinned_by.clone(), |column, by| {
+                        column.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .text_size(px(12.))
+                                .text_color(rgb(INK_SOFT))
+                                .child(icon("pin", 12.).text_color(rgb(INK_SOFT)))
+                                .child(format!("Pinned by {}", self.name_or_you(&by))),
+                        )
+                    })
                     .when(editing, |column| column.child(self.render_editor(cx)))
                     .when(!editing && !message.body.is_empty(), |column| {
                         let links = find_links(&message.body)
@@ -9229,7 +9371,8 @@ impl Chat {
                             .is_some_and(|open| open.target == PickerTarget::Reaction(id, place))),
                 |row| {
                     let threadable = !in_thread && message.parent_id.is_none();
-                    row.child(self.render_reaction_bar(id, mine, place, threadable, cx))
+                    let pinned = message.pinned_by.is_some();
+                    row.child(self.render_reaction_bar(id, mine, pinned, place, threadable, cx))
                 },
             );
         (row, top_selected)
@@ -9536,6 +9679,117 @@ impl Chat {
                 .child(actions);
         }
         pane.into_any_element()
+    }
+
+    /// The open channel's pinned messages, the most recently pinned first,
+    /// each to open where it was said, or to unpin.
+    fn render_pins(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(channel) = self.selected_channel() else {
+            return div().into_any_element();
+        };
+        let place = match channel.kind {
+            ChannelKind::Direct => "this conversation".to_string(),
+            _ => format!("#{}", channel.name),
+        };
+        let pane = self.pane(format!("Pinned in {place}"));
+        let Some((_, pins)) = self.pins.as_ref().filter(|(id, _)| *id == channel.id) else {
+            return pane
+                .child(div().text_color(rgb(INK_SOFT)).child("Loading…"))
+                .into_any_element();
+        };
+        let archived = channel.archived;
+        let list = if pins.is_empty() {
+            div().text_color(rgb(INK_SOFT)).child(
+                "Nothing's pinned here yet. Point at a message and click the pin to keep it here \
+                 for everyone.",
+            )
+        } else {
+            div()
+                .w_full()
+                .max_w(px(560.))
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .children(pins.iter().map(|message| {
+                    let id = message.id;
+                    let opened = message.clone();
+                    // Its first few lines, as shown.
+                    let formatted = format(&message.body).text;
+                    let body = formatted.trim();
+                    let mut shown: String = body.lines().take(3).collect::<Vec<_>>().join("\n");
+                    if body.lines().count() > 3 {
+                        shown.push('…');
+                    }
+                    let sent = local(message.sent_at_ms);
+                    div()
+                        .id(ElementId::NamedInteger("pin".into(), id as u64))
+                        .px(px(10.))
+                        .py(px(8.))
+                        .flex()
+                        .gap(px(10.))
+                        .rounded(px(8.))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(BLUE_TINT)))
+                        .on_click(cx.listener(move |chat, _, window, cx| {
+                            chat.open_pin(&opened, window, cx)
+                        }))
+                        .child(self.avatar(&message.author_id, 28.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(self.author_of(message)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .text_color(rgb(INK_SOFT))
+                                                .child(
+                                                    sent.format("%b %-d, %-I:%M %p").to_string(),
+                                                ),
+                                        ),
+                                )
+                                .child(div().line_clamp(3).child(if shown.is_empty() {
+                                    notice_text(message)
+                                } else {
+                                    shown
+                                })),
+                        )
+                        .when(!archived, |row| {
+                            row.child(
+                                link_button(
+                                    ElementId::NamedInteger("unpin".into(), id as u64),
+                                    "Unpin",
+                                )
+                                .on_click(cx.listener(
+                                    move |chat, _, _, cx| {
+                                        cx.stop_propagation();
+                                        chat.set_pinned(id, false, cx)
+                                    },
+                                )),
+                            )
+                        })
+                }))
+        };
+        pane.child(list)
+            .child(
+                div()
+                    .pt(px(6.))
+                    .child(link_button("pins-back", "Back").on_click(
+                        cx.listener(|chat, _, window, cx| chat.back_to_messages(window, cx)),
+                    )),
+            )
+            .into_any_element()
     }
 
     /// Every public channel, joined or not, and the archived channels you
@@ -11290,6 +11544,7 @@ mod tests {
             parent_id: None,
             replies: None,
             thread_people: vec![],
+            pinned_by: None,
         }
     }
 

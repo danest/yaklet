@@ -196,6 +196,15 @@ when one is yours; click it to add yours or take it back, point at it to see
 who, or use the smiley after them for another. A message can have up to 20
 different emoji.
 
+### Pinned messages
+
+Point at a message and click the pin to pin it to its channel or direct
+message, for everyone in it: it says "Pinned by" whoever did, and the pin at
+the top right of the channel lists everything pinned there, the most recently
+pinned first. Click one to go to it, or **Unpin** it. Anyone who can write in
+a channel can pin and unpin, up to 100 messages a channel; deleting a pinned
+message unpins it, and nothing can be pinned in an archived channel.
+
 ### Editing and deleting messages
 
 Point at a message you sent for a pencil and a bin beside the smiley. The
@@ -304,8 +313,8 @@ The ⓘ at the right of a channel's header opens its details:
   until you join it again. Nobody leaves #general.
 - **Archive:** whoever may rename a channel can archive it. It leaves
   everyone's sidebar and becomes read-only: nobody can post, reply, react,
-  edit, delete or change its topic. Everything in it stays, to read and to
-  search, and it can be unarchived.
+  pin, edit, delete or change its topic. Everything in it stays, to read and
+  to search, and it can be unarchived.
 
 **Browse channels**, under the channels in the sidebar, lists every public
 channel, with its topic, to open or join, and the archived channels you
@@ -593,7 +602,9 @@ see.
   channel comes back as `↓ left channel …` or `↓ joined channel …`, and a
   channel archived as `↓ channel #sales · archived`. Muting goes out as
   `↑ mute` and comes back as `↓ muted channel …`, and pausing as
-  `↑ pause notifications` and `↓ notifications paused`.
+  `↑ pause notifications` and `↓ notifications paused`. Pinning is
+  `↑ pin message 1203` and `↓ Bob pinned message 1203`, and opening the
+  pins `↑ load pins` and `↓ pins · 3 messages`.
 - **In the app.** The network panel lists the same events along the bottom of
   its window, filtered to All, HTTP or Socket. Click one to see the full
   request and response, or the full message.
