@@ -254,7 +254,10 @@ where and when it was said and what it matched lit up. ↑ ↓ choose one and
 Return opens it, or click it: its channel opens at that message, lit up for
 a moment, with the messages around it. If those stop short of the newest,
 scrolling down loads more, and Jump to recent messages goes straight back.
-Esc goes back to the channel, and the search stays in the box for next time.
+The search stays in the box while you're where a result took you, so ⌘F, or
+a click on the box, brings its results back. Going to a channel or direct
+message (even the one that's open) or to another thread empties it, and so
+does Esc, which goes back to the channel.
 
 A word finds messages with a word starting with it, in any case and ignoring
 accents, so "inv" finds "Invoice" and "cafe" finds "café". Every word has to
