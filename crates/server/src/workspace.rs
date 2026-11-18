@@ -21,7 +21,7 @@ use yaklet_protocol::api::{
 use yaklet_protocol::{
     BROADCASTS, Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, LinkPreview, MAX_BIO_CHARS,
     MAX_BODY_CHARS, MAX_DIRECT_PEOPLE, MAX_FILES_PER_MESSAGE, MAX_IMAGES_PER_MESSAGE, MAX_PAUSE_MS,
-    MAX_PICTURE_BYTES, MAX_PICTURE_SIDE, MAX_REACTIONS, MAX_REPLIERS, MAX_THREAD_REPLIES,
+    MAX_PICTURE_BYTES, MAX_PICTURE_SIDE, MAX_PINS, MAX_REACTIONS, MAX_REPLIERS, MAX_THREAD_REPLIES,
     MAX_TOPIC_CHARS, MAX_UNREAD_COUNTED, Message, PICTURE_TYPES, Person, Reaction, Replies,
     SEARCH_PAGE, SearchQuery, ServerMsg, Unread, channel_name, file_name, file_type, find_links,
     find_mentions, image_name, is_broadcast, is_reaction, link_url, parse_search, tidy_bio,
@@ -91,6 +91,14 @@ const SCHEMA: &str = "
         PRIMARY KEY (user_id, message_id)
     );
     CREATE INDEX IF NOT EXISTS email_due_by_time ON email_due (due_at_ms);
+    -- Messages pinned to their channel, and by whom.
+    CREATE TABLE IF NOT EXISTS pins (
+        message_id INTEGER PRIMARY KEY REFERENCES messages (id),
+        channel_id TEXT NOT NULL REFERENCES channels (id),
+        pinned_by TEXT NOT NULL,
+        pinned_at_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS pins_by_channel ON pins (channel_id, pinned_at_ms);
     -- Channels and direct messages someone has muted: they don't notify.
     CREATE TABLE IF NOT EXISTS muted_channels (
         user_id TEXT NOT NULL,
@@ -805,6 +813,14 @@ impl DurableObject for Workspace {
                 channel_id,
                 message_id,
             }) => self.delete(&sender.user_id, &channel_id, message_id).await,
+            Ok(ClientMsg::Pin {
+                channel_id,
+                message_id,
+                pinned,
+            }) => self.pin(&sender.user_id, &channel_id, message_id, pinned),
+            Ok(ClientMsg::LoadPins { channel_id }) => {
+                self.send_pins(&ws, &sender.user_id, &channel_id)
+            }
             Ok(ClientMsg::Mute { channel_id, muted }) => {
                 self.mute(&sender.user_id, &channel_id, muted)
             }
@@ -1326,6 +1342,107 @@ impl Workspace {
         for (socket, _) in sockets {
             let _ = socket.send_with_str(frame);
         }
+    }
+
+    // --- Pins ---
+
+    /// Pins a message to its channel, or unpins it, and tells everyone who
+    /// can see the channel. Anyone who can write there can.
+    fn pin(&self, user_id: &str, channel_id: &str, message_id: i64, pinned: bool) -> Api<()> {
+        let channel = self.writable_channel(channel_id, user_id)?;
+        let there = self.count(
+            "SELECT COUNT(*) AS n FROM messages WHERE id = ? AND channel_id = ?",
+            vec![message_id.into(), channel.id.clone().into()],
+        )? > 0;
+        if !there {
+            return fail(404, "That message is gone.");
+        }
+        if pinned {
+            let already = self.count(
+                "SELECT COUNT(*) AS n FROM pins WHERE message_id = ?",
+                vec![message_id.into()],
+            )? > 0;
+            if already {
+                return Ok(());
+            }
+            let count = self.count(
+                "SELECT COUNT(*) AS n FROM pins WHERE channel_id = ?",
+                vec![channel.id.clone().into()],
+            )?;
+            if count >= MAX_PINS as i64 {
+                return fail(
+                    400,
+                    &format!(
+                        "A channel can have up to {MAX_PINS} pinned messages. Unpin one first."
+                    ),
+                );
+            }
+            self.sql.exec(
+                "INSERT INTO pins (message_id, channel_id, pinned_by, pinned_at_ms)
+                 VALUES (?, ?, ?, ?)",
+                vec![
+                    message_id.into(),
+                    channel.id.clone().into(),
+                    user_id.into(),
+                    now_ms().into(),
+                ],
+            )?;
+        } else {
+            self.sql.exec(
+                "DELETE FROM pins WHERE message_id = ?",
+                vec![message_id.into()],
+            )?;
+        }
+        let frame = ServerMsg::Pinned {
+            channel_id: channel.id.clone(),
+            message_id,
+            pinned_by: pinned.then(|| user_id.to_string()),
+        }
+        .to_json();
+        self.send_to_channel(&channel, &frame);
+        Ok(())
+    }
+
+    /// Sends `ws` a channel's pinned messages, the most recently pinned
+    /// first.
+    fn send_pins(&self, ws: &WebSocket, user_id: &str, channel_id: &str) -> Api<()> {
+        let channel = self.visible_channel(channel_id, user_id)?;
+        let mut messages: Vec<Message> = self
+            .sql
+            .exec(
+                &format!(
+                    "SELECT {JOINED_MESSAGE_COLUMNS} FROM pins p
+                     JOIN messages m ON m.id = p.message_id
+                     WHERE p.channel_id = ? ORDER BY m.id"
+                ),
+                vec![channel.id.clone().into()],
+            )?
+            .to_array()?;
+        self.attach_extras(&channel.id, &mut messages)?;
+        #[derive(Deserialize)]
+        struct When {
+            message_id: i64,
+            pinned_at_ms: i64,
+        }
+        let when: HashMap<i64, i64> = self
+            .sql
+            .exec(
+                "SELECT message_id, pinned_at_ms FROM pins WHERE channel_id = ?",
+                vec![channel.id.clone().into()],
+            )?
+            .to_array::<When>()?
+            .into_iter()
+            .map(|row| (row.message_id, row.pinned_at_ms))
+            .collect();
+        messages.sort_by_key(|message| std::cmp::Reverse(when.get(&message.id).copied()));
+        ws.send_with_str(
+            ServerMsg::Pins {
+                channel_id: channel.id,
+                messages,
+            }
+            .to_json(),
+        )?;
+        Ok(())
     }
 
     /// Who has muted a channel.
@@ -2188,6 +2305,27 @@ impl Workspace {
             message.reactions = by_message.remove(&message.id).unwrap_or_default();
         }
 
+        #[derive(Deserialize)]
+        struct PinRow {
+            message_id: i64,
+            pinned_by: String,
+        }
+        let pins: Vec<PinRow> = self
+            .sql
+            .exec(
+                "SELECT message_id, pinned_by FROM pins
+                     WHERE channel_id = ? AND message_id BETWEEN ? AND ?",
+                vec![channel_id.into(), oldest.into(), newest.into()],
+            )?
+            .to_array()?;
+        let mut pinned: HashMap<i64, String> = pins
+            .into_iter()
+            .map(|pin| (pin.message_id, pin.pinned_by))
+            .collect();
+        for message in messages.iter_mut() {
+            message.pinned_by = pinned.remove(&message.id);
+        }
+
         let rows: Vec<MentionRow> = self
             .sql
             .exec(
@@ -2850,7 +2988,7 @@ impl Workspace {
             vec![message_id.into()],
         )?;
         self.forget_previews(message_id)?;
-        for table in ["reactions", "mentions"] {
+        for table in ["reactions", "mentions", "pins"] {
             self.sql.exec(
                 &format!("DELETE FROM {table} WHERE message_id = ?"),
                 vec![message_id.into()],
