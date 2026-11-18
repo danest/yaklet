@@ -35,6 +35,14 @@ pub const BROADCASTS: [(&str, &str); 3] = [
 pub fn is_broadcast(id: &str) -> bool {
     id.starts_with('!')
 }
+
+/// Whether `name` is that of one of the [`BROADCASTS`], which nobody may
+/// take.
+pub fn is_broadcast_name(name: &str) -> bool {
+    BROADCASTS
+        .iter()
+        .any(|(_, broadcast)| broadcast.eq_ignore_ascii_case(name.trim()))
+}
 /// Longest bio the server accepts, in characters.
 pub const MAX_BIO_CHARS: usize = 500;
 /// Largest picture of someone the server accepts, in bytes. The app sends
@@ -1543,6 +1551,7 @@ mod tests {
         );
         assert!(find_mentions("@herein", &named).is_empty());
         assert!(is_broadcast("!here") && !is_broadcast("u1"));
+        assert!(is_broadcast_name(" Everyone ") && !is_broadcast_name("Everyone Else"));
     }
 
     #[test]

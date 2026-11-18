@@ -370,9 +370,13 @@ yaklet is open: nothing is sent to a closed app yet.
   early. Unread counts carry on as usual; only the notifications stop. A
   pause is per workspace, at most a week, and the same on every device.
 - **@channel** or **@everyone** mentions everyone in the channel, and
-  **@here** those of them with yaklet open right now. They're suggested
-  after people when you type `@` in a channel. In a public channel, people
-  who've left it aren't included, and they don't work in direct messages.
+  **@here** those of them with yaklet open right now. In a thread reply they
+  reach only the people in that thread. They leave out whoever has muted
+  the channel and, in a public channel, whoever has left it, and they do
+  nothing in direct messages. Fixing a typo in such a message keeps it
+  mentioning whoever it reached when it was sent. They're suggested after
+  people when you type `@` in a channel, and nobody can take "channel",
+  "everyone" or "here" as their name.
 
 ### A double-clickable Mac app
 

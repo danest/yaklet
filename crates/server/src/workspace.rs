@@ -11,7 +11,7 @@
 //! keeping each preview's picture in R2 the same way.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::Deserialize;
 use worker::*;
@@ -1274,6 +1274,18 @@ impl Workspace {
         }
     }
 
+    /// Who has muted a channel.
+    fn muted_by(&self, channel_id: &str) -> Api<Vec<String>> {
+        let rows: Vec<UserIdRow> = self
+            .sql
+            .exec(
+                "SELECT user_id FROM muted_channels WHERE channel_id = ?",
+                vec![channel_id.into()],
+            )?
+            .to_array()?;
+        Ok(rows.into_iter().map(|row| row.user_id).collect())
+    }
+
     /// Who has left a public channel.
     fn left_by(&self, channel_id: &str) -> Api<Vec<String>> {
         let rows: Vec<UserIdRow> = self
@@ -1660,7 +1672,8 @@ impl Workspace {
         if let Err(error) = indexed {
             console_error!("adding a message to the search index: {error}");
         }
-        message.mentions = self.mentioned(&channel, user_id, &message.body)?;
+        message.mentions =
+            self.mentioned(&channel, user_id, &message.body, message.parent_id, None)?;
         for mentioned in &message.mentions {
             self.sql.exec(
                 "INSERT OR IGNORE INTO mentions (message_id, channel_id, user_id) VALUES (?, ?, ?)",
@@ -2260,55 +2273,117 @@ impl Workspace {
     /// Who `body` mentions, of the people who can see `channel`, leaving out
     /// its author. Names are matched against everyone in the workspace, so
     /// "@Ana Lopez" never mentions an Ana who is in the channel when Ana
-    /// Lopez isn't. `@channel` and `@everyone` mention everyone in it, and
-    /// `@here` those of them with the app open; in a public channel, not
-    /// those who've left it.
-    fn mentioned(&self, channel: &Channel, author_id: &str, body: &str) -> Api<Vec<String>> {
+    /// Lopez isn't. `@channel`, `@everyone` and `@here` mention those they
+    /// reach (see [`Self::reached`]), but not in a direct message. An edit
+    /// that keeps the same ones passes the message's mentions as `kept`:
+    /// they reached those people then, whoever is online now.
+    fn mentioned(
+        &self,
+        channel: &Channel,
+        author_id: &str,
+        body: &str,
+        parent_id: Option<i64>,
+        kept: Option<&[String]>,
+    ) -> Api<Vec<String>> {
         if !body.contains('@') {
             return Ok(Vec::new());
         }
         let people = self.people()?;
         // Nobody can mention someone removed.
-        let present: Vec<&Person> = people.iter().filter(|person| !person.removed).collect();
-        let mut named: Vec<(&str, &str)> = present
+        let mut named: Vec<(&str, &str)> = people
+            .iter()
+            .filter(|person| !person.removed)
+            .map(|person| (person.user_id.as_str(), person.name.as_str()))
+            .collect();
+        named.extend(BROADCASTS);
+        let ids: Vec<&str> = find_mentions(body, &named)
+            .into_iter()
+            .flat_map(|(_, ids)| ids)
+            .collect();
+        let mut mentioned: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut add = |id: &str| {
+            if id != author_id && channel.visible_to(id) && seen.insert(id.to_string()) {
+                mentioned.push(id.to_string());
+            }
+        };
+        for id in ids.iter().filter(|id| !is_broadcast(id)) {
+            add(id);
+        }
+        let all = ids.iter().any(|id| *id == "!channel" || *id == "!everyone");
+        let here = ids.contains(&"!here");
+        if (all || here) && channel.kind != ChannelKind::Direct {
+            let reached = match kept {
+                Some(kept) => kept.to_vec(),
+                None => self.reached(channel, parent_id, !all)?,
+            };
+            for id in &reached {
+                add(id);
+            }
+        }
+        Ok(mentioned)
+    }
+
+    /// Whether `body` has `@channel` or `@everyone`, and whether `@here`.
+    fn broadcasts_in(&self, body: &str) -> Api<(bool, bool)> {
+        if !body.contains('@') {
+            return Ok((false, false));
+        }
+        let people = self.people()?;
+        let mut named: Vec<(&str, &str)> = people
             .iter()
             .map(|person| (person.user_id.as_str(), person.name.as_str()))
             .collect();
         named.extend(BROADCASTS);
-        let found = find_mentions(body, &named);
-        let ids: Vec<&str> = found
-            .iter()
-            .flat_map(|(_, ids)| ids.iter().copied())
+        let ids: Vec<&str> = find_mentions(body, &named)
+            .into_iter()
+            .flat_map(|(_, ids)| ids)
             .collect();
-        // @channel or @everyone anywhere is everyone, and @here those online.
-        let all = ids.iter().any(|id| *id == "!channel" || *id == "!everyone");
-        let here = ids.contains(&"!here");
-        let everyone: Vec<&str> = if all || here {
-            let left = if channel.kind == ChannelKind::Public {
-                self.left_by(&channel.id)?
-            } else {
-                Vec::new()
-            };
-            present
-                .iter()
-                .map(|person| person.user_id.as_str())
-                .filter(|id| !left.iter().any(|gone| gone == id))
-                .filter(|id| all || self.connected(id, None))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let mut mentioned: Vec<String> = Vec::new();
-        let named_ids = ids.iter().copied().filter(|id| !is_broadcast(id));
-        for id in named_ids.chain(everyone) {
-            if id != author_id
-                && channel.visible_to(id)
-                && !mentioned.iter().any(|known| known == id)
-            {
-                mentioned.push(id.to_string());
+        Ok((
+            ids.iter().any(|id| *id == "!channel" || *id == "!everyone"),
+            ids.contains(&"!here"),
+        ))
+    }
+
+    /// Who `@channel` and `@everyone` reach in `channel`, or `@here` when
+    /// `online_only`: everyone who can see it, or for a reply in the thread
+    /// of `parent_id`, everyone in that thread. Not those who've muted the
+    /// channel nor, in a public channel, left it; for `@here`, only those
+    /// with the app open.
+    fn reached(
+        &self,
+        channel: &Channel,
+        parent_id: Option<i64>,
+        online_only: bool,
+    ) -> Api<Vec<String>> {
+        let people = self.people()?;
+        let removed: HashSet<&str> = people
+            .iter()
+            .filter(|person| person.removed)
+            .map(|person| person.user_id.as_str())
+            .collect();
+        let candidates: Vec<String> = match parent_id {
+            Some(parent_id) => self.thread_people(parent_id, NEWEST)?,
+            None if channel.kind == ChannelKind::Public => {
+                people.iter().map(|person| person.user_id.clone()).collect()
             }
+            None => channel.member_ids.clone(),
+        };
+        let mut quiet: HashSet<String> = self.muted_by(&channel.id)?.into_iter().collect();
+        if channel.kind == ChannelKind::Public {
+            quiet.extend(self.left_by(&channel.id)?);
         }
-        Ok(mentioned)
+        let online: HashSet<String> = if online_only {
+            self.online().into_iter().collect()
+        } else {
+            HashSet::new()
+        };
+        Ok(candidates
+            .into_iter()
+            .filter(|id| channel.visible_to(id) && !removed.contains(id.as_str()))
+            .filter(|id| !quiet.contains(id))
+            .filter(|id| !online_only || online.contains(id))
+            .collect())
     }
 
     // --- Reading ---
@@ -2562,7 +2637,13 @@ impl Workspace {
             console_error!("changing a message in the search index: {error}");
         }
         let mut mentioned_before = self.mentions_of(message_id)?;
-        let mut mentioned = self.mentioned(&channel, user_id, &body)?;
+        // The same @channel or @here as before reached the same people, so
+        // fixing a typo doesn't move it to whoever is online now.
+        let broadcasts = self.broadcasts_in(&body)?;
+        let kept = (broadcasts != (false, false)
+            && broadcasts == self.broadcasts_in(&message.body)?)
+        .then_some(mentioned_before.as_slice());
+        let mut mentioned = self.mentioned(&channel, user_id, &body, message.parent_id, kept)?;
         mentioned_before.sort();
         mentioned.sort();
         let mentions_changed = mentioned != mentioned_before;

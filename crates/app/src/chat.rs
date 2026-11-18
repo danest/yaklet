@@ -3628,7 +3628,7 @@ impl Chat {
             mention::suggestions(typed, &BROADCASTS)
         };
         let mut found = mention::suggestions(typed, &people);
-        found.truncate(mention::MAX_SUGGESTIONS - broadcasts.len());
+        found.truncate(mention::MAX_SUGGESTIONS.saturating_sub(broadcasts.len()));
         found
             .into_iter()
             .chain(broadcasts)
@@ -5869,22 +5869,26 @@ impl Chat {
         if !self.pause_menu {
             return None;
         }
+        // Worked out when clicked, not when the menu opened.
         let now = chrono::Local::now();
-        let minutes = |minutes: i64| (now + chrono::Duration::minutes(minutes)).timestamp_millis();
-        let mut choices: Vec<(&'static str, &'static str, Option<i64>)> = vec![
-            ("pause-30", "For 30 minutes", Some(minutes(30))),
-            ("pause-60", "For 1 hour", Some(minutes(60))),
-            ("pause-120", "For 2 hours", Some(minutes(120))),
-            (
-                "pause-tomorrow",
-                "Until tomorrow morning",
-                tomorrow_morning(now),
-            ),
+        let morning = if now.format("%H").to_string().as_str() < "09" {
+            "Until 9 this morning"
+        } else {
+            "Until tomorrow morning"
+        };
+        let mut choices: Vec<(&'static str, &'static str, PauseFor)> = vec![
+            ("pause-30", "For 30 minutes", PauseFor::Minutes(30)),
+            ("pause-60", "For 1 hour", PauseFor::Minutes(60)),
+            ("pause-120", "For 2 hours", PauseFor::Minutes(120)),
         ];
-        if self.paused() {
-            choices.push(("pause-resume", "Resume notifications", None));
+        // Unless nine o'clock is skipped, as clocks going forward can.
+        if next_morning(now).is_some() {
+            choices.push(("pause-morning", morning, PauseFor::Morning));
         }
-        let rows = choices.into_iter().map(|(id, label, until)| {
+        if self.paused() {
+            choices.push(("pause-resume", "Resume notifications", PauseFor::Resume));
+        }
+        let rows = choices.into_iter().map(|(id, label, pause)| {
             div()
                 .id(id)
                 .h(px(30.))
@@ -5894,7 +5898,17 @@ impl Chat {
                 .rounded(px(6.))
                 .cursor_pointer()
                 .hover(|style| style.bg(rgb(BLUE_TINT)))
-                .on_click(cx.listener(move |chat, _, _, cx| chat.pause_until(until, cx)))
+                .on_click(cx.listener(move |chat, _, _, cx| {
+                    let now = chrono::Local::now();
+                    let until = match pause {
+                        PauseFor::Minutes(minutes) => {
+                            Some((now + chrono::Duration::minutes(minutes)).timestamp_millis())
+                        }
+                        PauseFor::Morning => next_morning(now),
+                        PauseFor::Resume => None,
+                    };
+                    chat.pause_until(until, cx)
+                }))
                 .child(label)
         });
         Some(
@@ -8814,7 +8828,7 @@ impl Chat {
         let fresh_mention = mentions_me
             && message.author_id != me
             && self.fresh_after.is_some_and(|after| message.id > after);
-        let mentions: Vec<(Range<usize>, bool)> = if message.mentions.is_empty() {
+        let mentions: Vec<(Range<usize>, bool)> = if !message.body.contains('@') {
             Vec::new()
         } else {
             let mut named: Vec<(&str, &str)> = self
@@ -10484,10 +10498,25 @@ fn now_ms() -> i64 {
         .map_or(0, |since| since.as_millis() as i64)
 }
 
-/// Nine tomorrow morning, here.
-fn tomorrow_morning(now: chrono::DateTime<chrono::Local>) -> Option<i64> {
+/// How long notifications are paused for, from the menu.
+#[derive(Clone, Copy)]
+enum PauseFor {
+    Minutes(i64),
+    /// Until nine in the morning.
+    Morning,
+    Resume,
+}
+
+/// The next nine in the morning, here: today's if it's still to come.
+fn next_morning(now: chrono::DateTime<chrono::Local>) -> Option<i64> {
     use chrono::TimeZone;
-    let morning = now.date_naive().succ_opt()?.and_hms_opt(9, 0, 0)?;
+    let today = now.date_naive().and_hms_opt(9, 0, 0)?;
+    let day = if now.naive_local() < today {
+        now.date_naive()
+    } else {
+        now.date_naive().succ_opt()?
+    };
+    let morning = day.and_hms_opt(9, 0, 0)?;
     Some(
         chrono::Local
             .from_local_datetime(&morning)
