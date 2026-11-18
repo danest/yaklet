@@ -357,14 +357,17 @@ conversation takes its notifications out of the Notification Center. The first
 time, macOS asks whether yaklet may send notifications. They come only while
 yaklet is open.
 
-When yaklet is closed, a direct message or a mention that's still unread 10
-minutes later comes by email instead: who said it, where, and what, for
-everything you haven't read, with a count of any more. At most one such
-email goes out an hour; what comes in between waits for the next. Nothing
-is emailed for a conversation you've muted or a channel you've left or that's
-archived, or while your notifications are paused (it waits until the pause
-is over), and a message you read in the meantime, on any device, isn't
-included. Turn these emails off with **Email me about what I miss** in your
+When you don't have yaklet open in a workspace, a direct message or a
+mention of you by name that's still unread 10 minutes later comes by email
+instead: who said it, where, and what, for everything for you that you
+haven't read, newer messages included, with a count of any more. At most
+one such email goes out an hour for each workspace; what comes in between
+waits for the next. @channel, @everyone and @here aren't emailed, so nobody
+can email the whole workspace at once. Nothing is emailed for a conversation
+you've muted or a channel you've left or that's archived, nor a mention
+since edited out, nor while your notifications are paused (it waits until
+the pause is over, or until you resume them), and a message you read in the
+meantime, on any device, isn't included. Turn these emails off with **Email me about what I miss** in your
 profile. The workspace's object keeps what's due and sets its alarm for it;
 the directory, which knows your address, sends the email.
 

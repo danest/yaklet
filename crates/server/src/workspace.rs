@@ -797,7 +797,7 @@ impl DurableObject for Workspace {
             Ok(ClientMsg::Mute { channel_id, muted }) => {
                 self.mute(&sender.user_id, &channel_id, muted)
             }
-            Ok(ClientMsg::Pause { until_ms }) => self.pause(&sender.user_id, until_ms),
+            Ok(ClientMsg::Pause { until_ms }) => self.pause(&sender.user_id, until_ms).await,
             Ok(ClientMsg::LoadHistory {
                 channel_id,
                 before,
@@ -1374,7 +1374,9 @@ impl Workspace {
 
     /// Pauses `user_id`'s notifications until `until_ms`, at most
     /// [`MAX_PAUSE_MS`] away, or resumes them, and tells all their devices.
-    fn pause(&self, user_id: &str, until_ms: Option<i64>) -> Api<()> {
+    /// Emails held for the end of a pause come no later than they would
+    /// have without it.
+    async fn pause(&self, user_id: &str, until_ms: Option<i64>) -> Api<()> {
         let now = now_ms();
         let until = until_ms
             .filter(|until| *until > now)
@@ -1384,7 +1386,12 @@ impl Workspace {
             vec![until.into(), user_id.into()],
         )?;
         self.send_to_person(user_id, &ServerMsg::Paused { until_ms: until }.to_json());
-        Ok(())
+        let soonest = until.unwrap_or(now) + self.email_after();
+        self.sql.exec(
+            "UPDATE email_due SET due_at_ms = ? WHERE user_id = ? AND due_at_ms > ?",
+            vec![soonest.into(), user_id.into(), soonest.into()],
+        )?;
+        self.wake_for_emails().await
     }
 
     /// Until when `user_id`'s notifications are paused, if that's still to
@@ -2932,8 +2939,9 @@ impl Workspace {
     // --- Emails about missed messages ---
 
     /// Who a new message should email about it if they haven't read it in a
-    /// while: the other person in a direct message, and whoever it
-    /// mentions elsewhere. Not those who've muted it.
+    /// while: the others in a direct message, and whoever it mentions by
+    /// name elsewhere. Not @channel, @everyone or @here, which would let
+    /// anyone email the whole workspace, and not those who've muted it.
     async fn plan_emails(&self, channel: &Channel, message: &Message) -> Api<()> {
         let recipients: Vec<String> = match channel.kind {
             ChannelKind::Direct => channel
@@ -2942,18 +2950,20 @@ impl Workspace {
                 .filter(|id| **id != message.author_id)
                 .cloned()
                 .collect(),
-            _ => message.mentions.clone(),
+            // Broadcasts reaching nobody leaves the names.
+            _ => self.mentioned(
+                channel,
+                &message.author_id,
+                &message.body,
+                message.parent_id,
+                Some(&[]),
+            )?,
         };
         if recipients.is_empty() {
             return Ok(());
         }
         let muted: HashSet<String> = self.muted_by(&channel.id)?.into_iter().collect();
-        let after = if self.trace {
-            DEV_EMAIL_AFTER_MS
-        } else {
-            EMAIL_AFTER_MS
-        };
-        let due = now_ms() + after;
+        let due = now_ms() + self.email_after();
         let mut planned = false;
         for user_id in recipients.iter().filter(|id| !muted.contains(*id)) {
             self.sql.exec(
@@ -2967,6 +2977,15 @@ impl Workspace {
             self.wake_for_emails().await?;
         }
         Ok(())
+    }
+
+    /// How long a direct message or mention waits before it's emailed.
+    fn email_after(&self) -> i64 {
+        if self.trace {
+            DEV_EMAIL_AFTER_MS
+        } else {
+            EMAIL_AFTER_MS
+        }
     }
 
     /// Makes sure the alarm goes off by the time the next email is due,
@@ -3015,18 +3034,32 @@ impl Workspace {
                     vec![at.into(), user_id.as_str().into(), at.into()],
                 )
             };
-            let forget = || {
+            // Up to the newest message looked at: one posted while the
+            // directory sends this email waits for the next.
+            let forget = |upto: i64| {
                 self.sql.exec(
-                    "DELETE FROM email_due WHERE user_id = ?",
-                    vec![user_id.as_str().into()],
+                    "DELETE FROM email_due WHERE user_id = ? AND message_id <= ?",
+                    vec![user_id.as_str().into(), upto.into()],
                 )
             };
+            let newest = self.count(
+                "SELECT COALESCE(MAX(message_id), 0) AS n FROM email_due WHERE user_id = ?",
+                vec![user_id.as_str().into()],
+            )?;
             let present = self
                 .person_row(&user_id)?
                 .is_some_and(|person| !person.removed());
-            // With yaklet open, they had a notification instead.
-            if !present || self.connected(&user_id, None) {
-                forget()?;
+            if !present {
+                forget(newest)?;
+                continue;
+            }
+            // With yaklet open, they had a notification for what's due;
+            // what isn't due yet may still be missed.
+            if self.connected(&user_id, None) {
+                self.sql.exec(
+                    "DELETE FROM email_due WHERE user_id = ? AND due_at_ms <= ?",
+                    vec![user_id.as_str().into(), now.into()],
+                )?;
                 continue;
             }
             if let Some(until) = self.paused_until(&user_id)? {
@@ -3046,9 +3079,9 @@ impl Workspace {
                 later(emailed + gap)?;
                 continue;
             }
-            let missed = self.missed_by(&user_id)?;
+            let missed = self.missed_by(&user_id, newest)?;
             if missed.is_empty() {
-                forget()?;
+                forget(newest)?;
                 continue;
             }
             let more = missed.len().saturating_sub(MAX_EMAILED);
@@ -3058,8 +3091,10 @@ impl Workspace {
                 missed: missed.into_iter().take(MAX_EMAILED).collect(),
                 more,
             };
+            // Should the directory send it but its answer be lost, it's sent
+            // again: twice is better than never.
             if self.ask_directory_to_email(&news).await {
-                forget()?;
+                forget(newest)?;
                 self.sql.exec(
                     "UPDATE people SET emailed_at_ms = ? WHERE user_id = ?",
                     vec![now.into(), user_id.as_str().into()],
@@ -3071,10 +3106,11 @@ impl Workspace {
         Ok(())
     }
 
-    /// What's waiting to be emailed to `user_id` that they still haven't
-    /// read, oldest first: not what's gone, nor where they can no longer
-    /// look, have muted, have left or is archived.
-    fn missed_by(&self, user_id: &str) -> Api<Vec<Missed>> {
+    /// What's waiting to be emailed to `user_id`, up to message `upto`,
+    /// that they still haven't read, oldest first: not what's gone, nor
+    /// where they can no longer look, have muted, have left or is archived,
+    /// nor a mention since edited out.
+    fn missed_by(&self, user_id: &str, upto: i64) -> Api<Vec<Missed>> {
         #[derive(Deserialize)]
         struct DueRow {
             id: i64,
@@ -3089,8 +3125,8 @@ impl Workspace {
             .exec(
                 "SELECT m.id, m.channel_id, m.author_id, m.author, m.body, m.parent_id
                  FROM email_due d JOIN messages m ON m.id = d.message_id
-                 WHERE d.user_id = ? ORDER BY m.id",
-                vec![user_id.into()],
+                 WHERE d.user_id = ? AND d.message_id <= ? ORDER BY m.id",
+                vec![user_id.into(), upto.into()],
             )?
             .to_array()?;
         let muted: HashSet<String> = self.muted_channels(user_id)?.into_iter().collect();
@@ -3105,6 +3141,14 @@ impl Workspace {
                 || left.contains(&channel.id)
                 || self.read_position(user_id, &channel.id)? >= row.id
             {
+                continue;
+            }
+            let still_mentioned = channel.kind == ChannelKind::Direct
+                || self.count(
+                    "SELECT COUNT(*) AS n FROM mentions WHERE message_id = ? AND user_id = ?",
+                    vec![row.id.into(), user_id.into()],
+                )? > 0;
+            if !still_mentioned {
                 continue;
             }
             let place = match (channel.kind, row.parent_id) {

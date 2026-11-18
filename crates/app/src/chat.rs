@@ -714,6 +714,8 @@ pub struct Chat {
     /// Whether you're emailed about direct messages and mentions you miss:
     /// asked for when your profile opens.
     email_missed: Option<bool>,
+    /// Counts changes to it, so an answer to an older ask doesn't undo one.
+    email_missed_changes: u64,
     busy: bool,
     problem: Option<String>,
     /// What went wrong sending or uploading in channels that aren't open,
@@ -1054,6 +1056,7 @@ impl Chat {
             paused_until: None,
             pause_menu: false,
             email_missed: None,
+            email_missed_changes: 0,
             new_channel_private: false,
             busy: false,
             problem: None,
@@ -5521,13 +5524,16 @@ impl Chat {
     /// Asks whether you're emailed about what you miss, for your profile.
     fn load_email_setting(&mut self, cx: &mut Context<Self>) {
         let api = self.api.clone();
+        let changes = self.email_missed_changes;
         cx.spawn(async move |this, cx| {
             let me = cx
                 .background_executor()
                 .spawn(async move { api.me() })
                 .await;
             this.update(cx, |chat, cx| {
-                if let Ok(me) = me {
+                if let Ok(me) = me
+                    && chat.email_missed_changes == changes
+                {
                     chat.email_missed = Some(me.email_missed);
                     cx.notify();
                 }
@@ -5543,7 +5549,10 @@ impl Chat {
             window,
             cx,
             move |api, _| api.set_email_missed(on),
-            move |chat, _, _, _| chat.email_missed = Some(on),
+            move |chat, _, _, _| {
+                chat.email_missed = Some(on);
+                chat.email_missed_changes += 1;
+            },
         );
     }
 
@@ -9876,9 +9885,9 @@ impl Chat {
                                                 .text_size(px(12.))
                                                 .text_color(rgb(INK_SOFT))
                                                 .child(
-                                                    "Direct messages and mentions still unread \
-                                                     10 minutes later, while yaklet is closed. \
-                                                     At most one email an hour.",
+                                                    "Direct messages and mentions by name still \
+                                                     unread 10 minutes later, while yaklet isn’t \
+                                                     open here. At most one email an hour.",
                                                 ),
                                         ),
                                 ),

@@ -691,25 +691,32 @@ impl Directory {
 
     async fn update_me(&self, req: &Request, body: UpdateMe) -> Api<Response> {
         let mut user = self.user(req)?;
+        // Checked before anything is saved, so a refused name changes nothing.
+        let name = match body.name {
+            Some(name) => {
+                let name = clean_name(&name)?;
+                if is_broadcast_name(&name) {
+                    return fail(
+                        400,
+                        &format!(
+                            "“{name}” is kept for mentioning everyone at once. Pick another name."
+                        ),
+                    );
+                }
+                Some(name)
+            }
+            None => None,
+        };
         if let Some(on) = body.email_missed {
             self.sql.exec(
                 "UPDATE users SET email_missed = ? WHERE id = ?",
                 vec![i64::from(on).into(), user.id.clone().into()],
             )?;
         }
-        let Some(name) = body.name else {
+        let Some(name) = name else {
             return json(&user);
         };
-        user.name = clean_name(&name)?;
-        if is_broadcast_name(&user.name) {
-            return fail(
-                400,
-                &format!(
-                    "“{}” is kept for mentioning everyone at once. Pick another name.",
-                    user.name
-                ),
-            );
-        }
+        user.name = name;
         self.sql.exec(
             "UPDATE users SET name = ? WHERE id = ?",
             vec![user.name.clone().into(), user.id.clone().into()],
@@ -764,7 +771,9 @@ impl Directory {
             site.as_deref(),
         );
         // A development server's workspaces are told so through DEV_TOOLS,
-        // as their request isn't from this computer.
+        // as their request isn't from this computer. (A deployed server
+        // with DEV_TOOLS set by mistake would keep these in its inbox,
+        // which only this computer can open.)
         if let Err(error) = self.send(&message, dev_tools(&self.env), None) {
             console_error!("emailing about missed messages failed: {error}");
             return fail(502, "Could not send the email.");
