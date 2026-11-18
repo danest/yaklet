@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use gpui::{AssetSource, Result, SharedString};
 
-const ICONS: [(&str, &str); 22] = [
+const ICONS: [(&str, &str); 23] = [
     // The figure on a default profile picture. Clipped to the picture's
     // rounded corners (see `theme::avatar`), so the shoulders follow them.
     // web/src/components/Avatar.tsx draws the same shapes.
@@ -92,6 +92,11 @@ const ICONS: [(&str, &str); 22] = [
     (
         "icons/bell-off.svg",
         r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M6 16V11a6 6 0 0 1 9.5-4.9M18 11v5l1.5 2H8"/><path d="M10 20.5a2.2 2.2 0 0 0 4 0"/><path d="M4 4l16 16"/></svg>"##,
+    ),
+    // Pinning a message to its channel.
+    (
+        "icons/pin.svg",
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M9 4h6l-1 6 3 3v2H7v-2l3-3-1-6Z"/><path d="M12 15v6"/></svg>"##,
     ),
     // Pausing notifications.
     (

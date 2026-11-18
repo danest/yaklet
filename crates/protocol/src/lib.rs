@@ -18,6 +18,8 @@ pub const MAX_NAME_CHARS: usize = 32;
 pub const MAX_CHANNEL_NAME_CHARS: usize = 40;
 /// Longest a channel's topic can be, in characters.
 pub const MAX_TOPIC_CHARS: usize = 250;
+/// Most messages pinned in one channel at once.
+pub const MAX_PINS: usize = 100;
 /// Most people in one direct message, you included.
 pub const MAX_DIRECT_PEOPLE: usize = 9;
 /// Longest notifications can be paused for at once.
@@ -245,6 +247,9 @@ pub struct Message {
     /// them. Empty in history.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub thread_people: Vec<String>,
+    /// Who pinned it to its channel, if it's pinned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_by: Option<String>,
 }
 
 /// The replies to a message, as shown under it.
@@ -544,6 +549,17 @@ pub enum ClientMsg {
     /// Deletes a message you sent, with its images, for everyone. Answered
     /// with [`ServerMsg::Deleted`].
     Delete { channel_id: String, message_id: i64 },
+    /// Pins a message to its channel, for everyone, or unpins it. Answered
+    /// with [`ServerMsg::Pinned`], to everyone who can see the channel. At
+    /// most [`MAX_PINS`] in one channel.
+    Pin {
+        channel_id: String,
+        message_id: i64,
+        pinned: bool,
+    },
+    /// Asks for a channel's pinned messages; answered with
+    /// [`ServerMsg::Pins`].
+    LoadPins { channel_id: String },
     /// Mutes a channel or direct message for you, or unmutes it: it
     /// doesn't notify you, even of mentions. Answered with
     /// [`ServerMsg::Muted`], to all your devices.
@@ -593,6 +609,19 @@ pub enum ServerMsg {
         /// Until when your notifications are paused, if they are.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         paused_until: Option<i64>,
+    },
+    /// Someone pinned a message, or with `pinned_by: None` unpinned it.
+    Pinned {
+        channel_id: String,
+        message_id: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pinned_by: Option<String>,
+    },
+    /// A channel's pinned messages, the most recently pinned first,
+    /// answering [`ClientMsg::LoadPins`].
+    Pins {
+        channel_id: String,
+        messages: Vec<Message>,
     },
     /// You muted or unmuted a channel, maybe on another device.
     Muted { channel_id: String, muted: bool },
@@ -787,7 +816,9 @@ pub fn find_links(text: &str) -> Vec<std::ops::Range<usize>> {
             .next_back()
             .is_some_and(|c| c.is_alphanumeric() || matches!(c, '@' | '/' | '.' | '-' | '_'));
         let mut end = text[start..]
-            .find(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"'))
+            .find(|c: char| {
+                c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '`')
+            })
             .map_or(text.len(), |len| start + len);
         // Sentence punctuation after a link isn't part of it; a closing
         // bracket is only when the link opened one.
@@ -1126,6 +1157,7 @@ mod tests {
             parent_id: None,
             replies: None,
             thread_people: vec![],
+            pinned_by: None,
         };
         assert_eq!(
             ServerMsg::Message(msg.clone()).to_json(),
@@ -1334,6 +1366,7 @@ mod tests {
             parent_id,
             replies: None,
             thread_people: vec![],
+            pinned_by: None,
         }
     }
 
@@ -1434,6 +1467,7 @@ mod tests {
             parent_id: None,
             replies: None,
             thread_people: vec![],
+            pinned_by: None,
         });
         let json = message.to_json();
         assert!(json.ends_with(
@@ -1559,6 +1593,34 @@ mod tests {
         assert!(find_mentions("@herein", &named).is_empty());
         assert!(is_broadcast("!here") && !is_broadcast("u1"));
         assert!(is_broadcast_name(" Everyone ") && !is_broadcast_name("Everyone Else"));
+    }
+
+    #[test]
+    fn pins_on_the_wire() {
+        assert_eq!(
+            ClientMsg::Pin {
+                channel_id: "c1".into(),
+                message_id: 7,
+                pinned: true
+            }
+            .to_json(),
+            r#"{"type":"pin","channel_id":"c1","message_id":7,"pinned":true}"#
+        );
+        // Unpinned says nobody pinned it.
+        assert_eq!(
+            ServerMsg::Pinned {
+                channel_id: "c1".into(),
+                message_id: 7,
+                pinned_by: None
+            }
+            .to_json(),
+            r#"{"type":"pinned","channel_id":"c1","message_id":7}"#
+        );
+        let old: Message = serde_json::from_str(
+            r#"{"id":1,"channel_id":"c1","author_id":"u1","author":"Ana","body":"hi","sent_at_ms":5}"#,
+        )
+        .unwrap();
+        assert_eq!(old.pinned_by, None);
     }
 
     #[test]
@@ -1905,6 +1967,8 @@ mod tests {
             ["https://example.com/menu"]
         );
         assert_eq!(found("see www.yaklet.app."), ["www.yaklet.app"]);
+        // Code marks around a link aren't part of it.
+        assert_eq!(found("```https://x.com```"), ["https://x.com"]);
         assert_eq!(
             found("(https://en.wikipedia.org/wiki/Rust_(programming_language))"),
             ["https://en.wikipedia.org/wiki/Rust_(programming_language)"]

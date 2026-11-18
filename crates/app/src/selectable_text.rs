@@ -13,10 +13,16 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    App, Bounds, CursorStyle, DispatchPhase, Element, ElementId, FontWeight, GlobalElementId,
-    HighlightStyle, Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId, MouseMoveEvent,
-    Pixels, Point, SharedString, StyledText, TextLayout, UnderlineStyle, Window, px,
+    App, Bounds, CursorStyle, DispatchPhase, Element, ElementId, FontStyle, FontWeight,
+    GlobalElementId, HighlightStyle, Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId,
+    MouseMoveEvent, Pixels, Point, SharedString, StrikethroughStyle, StyledText, TextLayout,
+    TextRun, TextStyle, UnderlineStyle, Window, px,
 };
+
+use crate::format::Mark;
+
+/// The font code is shown in.
+const MONOSPACE: &str = "Menlo";
 use unicode_segmentation::UnicodeSegmentation;
 
 /// A place in a channel's messages, between two characters. Spots sort in
@@ -141,8 +147,13 @@ pub struct TextColors {
     /// Yours.
     pub you: Hsla,
     pub you_wash: Hsla,
-    /// A note after the text, such as "(edited)".
+    /// A note after the text, such as "(edited)", and quoted lines.
     pub soft: Hsla,
+    /// Code, and behind it.
+    pub code: Hsla,
+    pub code_wash: Hsla,
+    /// The bar a quoted line starts with.
+    pub bar: Hsla,
 }
 
 type HoverListener = Rc<dyn Fn(Option<usize>, &mut Window, &mut App)>;
@@ -150,7 +161,15 @@ type HoverListener = Rc<dyn Fn(Option<usize>, &mut Window, &mut App)>;
 /// A message's text, with links, mentions and the `selected` part
 /// highlighted.
 pub struct SelectableText {
-    text: StyledText,
+    text: SharedString,
+    /// How formatting styles it: these may overlap, unlike `highlights`.
+    marks: Vec<(Range<usize>, HighlightStyle)>,
+    /// What's code, in a monospace font.
+    code: Vec<Range<usize>>,
+    /// Links, mentions and the selection, over the formatting.
+    highlights: Vec<(Range<usize>, HighlightStyle)>,
+    /// Laid out with all of those, once the text style is known.
+    styled: StyledText,
     message_id: i64,
     links: Rc<Vec<(Range<usize>, String)>>,
     /// The start of the link drawn underlined, as the mouse is over it.
@@ -168,6 +187,7 @@ impl SelectableText {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         text: impl Into<SharedString>,
+        marks: &[(Range<usize>, Mark)],
         suffix: Option<&str>,
         selected: Option<Range<usize>>,
         links: Vec<(Range<usize>, String)>,
@@ -250,6 +270,53 @@ impl SelectableText {
             ))
         });
         let mut highlights: Vec<_> = highlights.collect();
+        let code: Vec<Range<usize>> = marks
+            .iter()
+            .filter(|(range, mark)| matches!(mark, Mark::Code | Mark::Block) && usable(range))
+            .map(|(range, _)| range.clone())
+            .collect();
+        let marks: Vec<(Range<usize>, HighlightStyle)> = marks
+            .iter()
+            .filter(|(range, _)| usable(range))
+            .map(|(range, mark)| {
+                let style = match mark {
+                    Mark::Bold => HighlightStyle {
+                        font_weight: Some(FontWeight::BOLD),
+                        ..Default::default()
+                    },
+                    Mark::Italic => HighlightStyle {
+                        font_style: Some(FontStyle::Italic),
+                        ..Default::default()
+                    },
+                    Mark::Strike => HighlightStyle {
+                        strikethrough: Some(StrikethroughStyle {
+                            thickness: px(1.),
+                            color: None,
+                        }),
+                        ..Default::default()
+                    },
+                    Mark::Code => HighlightStyle {
+                        color: Some(colors.code),
+                        background_color: Some(colors.code_wash),
+                        ..Default::default()
+                    },
+                    Mark::Block => HighlightStyle {
+                        background_color: Some(colors.code_wash),
+                        ..Default::default()
+                    },
+                    Mark::Quote => HighlightStyle {
+                        color: Some(colors.soft),
+                        ..Default::default()
+                    },
+                    Mark::Bar => HighlightStyle {
+                        color: Some(colors.bar),
+                        font_weight: Some(FontWeight::BOLD),
+                        ..Default::default()
+                    },
+                };
+                (range.clone(), style)
+            })
+            .collect();
         // Selecting stops where the text does (see `TextSelection::covers`),
         // so the suffix is never copied.
         let text = match suffix {
@@ -266,7 +333,11 @@ impl SelectableText {
             None => text,
         };
         Self {
-            text: StyledText::new(text).with_highlights(highlights),
+            styled: StyledText::new(text.clone()),
+            text,
+            marks,
+            code,
+            highlights,
             message_id,
             links: Rc::new(links),
             hovered_link,
@@ -295,7 +366,15 @@ impl Element for SelectableText {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        self.text.request_layout(id, inspector_id, window, cx)
+        let runs = runs(
+            &self.text,
+            &window.text_style(),
+            &self.marks,
+            &self.code,
+            &self.highlights,
+        );
+        self.styled = StyledText::new(self.text.clone()).with_runs(runs);
+        self.styled.request_layout(id, inspector_id, window, cx)
     }
 
     fn prepaint(
@@ -307,7 +386,7 @@ impl Element for SelectableText {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        self.text
+        self.styled
             .prepaint(id, inspector_id, bounds, request_layout, window, cx);
         window.insert_hitbox(bounds, HitboxBehavior::Normal)
     }
@@ -322,7 +401,7 @@ impl Element for SelectableText {
         window: &mut Window,
         cx: &mut App,
     ) {
-        self.text.paint(
+        self.styled.paint(
             id,
             inspector_id,
             bounds,
@@ -332,7 +411,7 @@ impl Element for SelectableText {
             cx,
         );
         // Laid out and placed by now, so it can map points to offsets.
-        let layout = self.text.layout().clone();
+        let layout = self.styled.layout().clone();
         let over_link = hitbox.is_hovered(window)
             && link_under(&layout, &self.links, window.mouse_position()).is_some();
         window.set_cursor_style(
@@ -375,6 +454,48 @@ impl Element for SelectableText {
             },
         );
     }
+}
+
+/// How each piece of `text` is drawn: in `base`, with the formatting's
+/// `marks`, code in a monospace font, and `highlights` over them all.
+fn runs(
+    text: &str,
+    base: &TextStyle,
+    marks: &[(Range<usize>, HighlightStyle)],
+    code: &[Range<usize>],
+    highlights: &[(Range<usize>, HighlightStyle)],
+) -> Vec<TextRun> {
+    let mut cuts: Vec<usize> = marks
+        .iter()
+        .chain(highlights)
+        .map(|(range, _)| range)
+        .chain(code)
+        .flat_map(|range| [range.start, range.end])
+        .chain([0, text.len()])
+        .filter(|cut| *cut <= text.len() && text.is_char_boundary(*cut))
+        .collect();
+    cuts.sort_unstable();
+    cuts.dedup();
+    let covers = |range: &Range<usize>, piece: &Range<usize>| {
+        range.start <= piece.start && piece.end <= range.end
+    };
+    cuts.windows(2)
+        .map(|cut| {
+            let piece = cut[0]..cut[1];
+            let mut style = base.clone();
+            if code.iter().any(|range| covers(range, &piece)) {
+                style.font_family = MONOSPACE.into();
+            }
+            for (_, highlight) in marks
+                .iter()
+                .chain(highlights)
+                .filter(|(range, _)| covers(range, &piece))
+            {
+                style = style.highlight(*highlight);
+            }
+            style.to_run(piece.len())
+        })
+        .collect()
 }
 
 /// The word around byte offset `index`, as a double-click selects it. Between

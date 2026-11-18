@@ -188,6 +188,13 @@ impl Logger {
                 parent_id: Some(parent_id),
                 ..
             } => format!("typing a reply to message {parent_id}"),
+            ClientMsg::Pin {
+                message_id,
+                pinned: true,
+                ..
+            } => format!("pin message {message_id}"),
+            ClientMsg::Pin { message_id, .. } => format!("unpin message {message_id}"),
+            ClientMsg::LoadPins { .. } => "load pins".to_string(),
             ClientMsg::Mute { muted: true, .. } => "mute".to_string(),
             ClientMsg::Mute { muted: false, .. } => "unmute".to_string(),
             ClientMsg::Pause { until_ms: Some(_) } => "pause notifications".to_string(),
@@ -329,6 +336,13 @@ impl Logger {
                 format!("reactions · {}", shown.join(" "))
             }
             Ok(ServerMsg::Error { message, .. }) => format!("refused: {message}"),
+            Ok(ServerMsg::Pinned {
+                message_id,
+                pinned_by: Some(by),
+                ..
+            }) => format!("{} pinned message {message_id}", self.name(&by)),
+            Ok(ServerMsg::Pinned { message_id, .. }) => format!("message {message_id} unpinned"),
+            Ok(ServerMsg::Pins { messages, .. }) => format!("pins · {} messages", messages.len()),
             Ok(ServerMsg::Muted { channel_id, muted }) => format!(
                 "{} channel {channel_id}",
                 if muted { "muted" } else { "unmuted" }
