@@ -27,10 +27,10 @@ use gpui::{
 use yaklet_protocol::api::{Invite, Member, Role, UpdateChannel, Workspace};
 use yaklet_protocol::{
     BROADCASTS, Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, LinkPreview, MAX_BIO_CHARS,
-    MAX_FILES_PER_MESSAGE, MAX_IMAGES_PER_MESSAGE, MAX_NAME_CHARS, MAX_TOPIC_CHARS,
-    MAX_UNREAD_COUNTED, Message, Person, Reaction, Replies, SearchQuery, ServerMsg,
-    TYPING_EVERY_MS, TYPING_FOR_MS, Unread, channel_name, find_links, find_mentions, is_broadcast,
-    link_url, parse_search, search_matches, tidy_bio, tidy_topic, visible,
+    MAX_DIRECT_PEOPLE, MAX_FILES_PER_MESSAGE, MAX_IMAGES_PER_MESSAGE, MAX_NAME_CHARS,
+    MAX_TOPIC_CHARS, MAX_UNREAD_COUNTED, Message, Person, Reaction, Replies, SearchQuery,
+    ServerMsg, TYPING_EVERY_MS, TYPING_FOR_MS, Unread, channel_name, find_links, find_mentions,
+    is_broadcast, link_url, parse_search, search_matches, tidy_bio, tidy_topic, visible,
 };
 
 actions!(
@@ -717,6 +717,8 @@ pub struct Chat {
     email_missed: Option<bool>,
     /// Counts changes to it, so an answer to an older ask doesn't undo one.
     email_missed_changes: u64,
+    /// Who's picked so far for a new direct message.
+    direct_picks: Vec<String>,
     busy: bool,
     problem: Option<String>,
     /// What went wrong sending or uploading in channels that aren't open,
@@ -1058,6 +1060,7 @@ impl Chat {
             pause_menu: false,
             email_missed: None,
             email_missed_changes: 0,
+            direct_picks: Vec::new(),
             new_channel_private: false,
             busy: false,
             problem: None,
@@ -1999,8 +2002,14 @@ impl Chat {
         let title = match (channel.kind, message.parent_id.is_some()) {
             // Replies reaching here are for you: in your thread, or
             // mentioning you.
+            (ChannelKind::Direct, true) if Self::is_group(channel) => {
+                format!("{author} replied in {}", self.title(channel))
+            }
             (ChannelKind::Direct, true) => format!("{author} replied"),
             (_, true) => format!("{author} replied in #{}", channel.name),
+            (ChannelKind::Direct, false) if Self::is_group(channel) => {
+                format!("{author} in {}", self.title(channel))
+            }
             (ChannelKind::Direct, false) => author,
             _ if mentions_me => format!("{author} in #{}", channel.name),
             _ => return,
@@ -4929,11 +4938,12 @@ impl Chat {
         );
     }
 
-    fn open_direct(&mut self, user_id: String, window: &mut Window, cx: &mut Context<Self>) {
+    /// Opens the direct message with these people, one or a few.
+    fn open_direct(&mut self, user_ids: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
         self.run(
             window,
             cx,
-            move |api, workspace| api.open_direct(&workspace, &user_id),
+            move |api, workspace| api.open_direct(&workspace, &user_ids),
             |chat, channel, window, cx| {
                 let id = channel.id.clone();
                 chat.upsert(channel);
@@ -5269,6 +5279,9 @@ impl Chat {
         if pane != Pane::Invite {
             self.removing = None;
         }
+        if pane == Pane::NewDirect && self.pane != Pane::NewDirect {
+            self.direct_picks.clear();
+        }
         if pane == Pane::ChannelDetails && self.pane != Pane::ChannelDetails {
             self.archiving = false;
             self.fill_details(window, cx);
@@ -5360,6 +5373,10 @@ impl Chat {
         }
         if removed && self.removing.as_ref() == Some(&user_id) {
             self.removing = None;
+        }
+        // Nobody can start a conversation with them now.
+        if removed {
+            self.direct_picks.retain(|id| *id != user_id);
         }
         self.people.insert(user_id.clone(), name);
         self.profiles.insert(
@@ -5731,14 +5748,60 @@ impl Chat {
     }
 
     /// The name of the other person in a direct message, if they've been
-    /// removed from the workspace, as nobody can message them then.
+    /// removed from the workspace, as nobody can message them then; in a
+    /// group, only once everyone else has been.
     fn removed_from(&self, channel: &Channel) -> Option<String> {
         if channel.kind != ChannelKind::Direct {
             return None;
         }
-        self.other_person(channel)
-            .filter(|other| self.is_removed(other))
-            .map(|other| self.name(&other))
+        let others = self.others_in(channel);
+        if !others.iter().all(|id| self.is_removed(id)) {
+            return None;
+        }
+        Some(match others.as_slice() {
+            [one] => self.name(one),
+            // Removed, or taken out of the group as they were.
+            _ => "Everyone else".to_string(),
+        })
+    }
+
+    /// Everyone in a private channel or direct message but you, by name.
+    fn others_in(&self, channel: &Channel) -> Vec<String> {
+        let mut others: Vec<String> = channel
+            .member_ids
+            .iter()
+            .filter(|id| Some(id.as_str()) != self.me.as_deref())
+            .cloned()
+            .collect();
+        others.sort_by_key(|id| self.name(id).to_lowercase());
+        others
+    }
+
+    /// A direct message with more than one other person in it.
+    fn is_group(channel: &Channel) -> bool {
+        channel.kind == ChannelKind::Direct && channel.member_ids.len() > 2
+    }
+
+    /// What stands for a group direct message where a person's picture
+    /// would for one with a single person: how many are in it.
+    fn group_mark(&self, channel: &Channel, size: f32, behind: u32) -> AnyElement {
+        div()
+            .size(px(size))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(size * 0.26))
+            .bg(rgb(if behind == SIDEBAR {
+                SIDEBAR_PRESSED
+            } else {
+                BLUE_WASH
+            }))
+            .text_size(px(size * 0.55))
+            .font_weight(FontWeight::BOLD)
+            .text_color(rgb(BLUE_DEEP))
+            .child(channel.member_ids.len().to_string())
+            .into_any_element()
     }
 
     /// The other person in a direct message.
@@ -5750,9 +5813,16 @@ impl Chat {
             .cloned()
     }
 
-    /// A channel's name, or the other person's name for a direct message.
+    /// A channel's name, or for a direct message the other person's name,
+    /// or everyone else's in a group.
     fn title(&self, channel: &Channel) -> String {
         match channel.kind {
+            ChannelKind::Direct if Self::is_group(channel) => self
+                .others_in(channel)
+                .iter()
+                .map(|id| self.name(id))
+                .collect::<Vec<_>>()
+                .join(", "),
             ChannelKind::Direct => self
                 .other_person(channel)
                 .map(|id| self.name(&id))
@@ -6074,6 +6144,9 @@ impl Chat {
                     .text_color(rgb(INK_SOFT)),
                 )
                 .into_any_element(),
+            ChannelKind::Direct if Self::is_group(channel) => {
+                self.group_mark(channel, 20., if selected { BLUE_WASH } else { SIDEBAR })
+            }
             ChannelKind::Direct => {
                 let other = self.other_person(channel).unwrap_or_default();
                 self.avatar_online(&other, 20., if selected { BLUE_WASH } else { SIDEBAR })
@@ -6863,25 +6936,36 @@ impl Chat {
             ChannelKind::Private => icon("lock", 16.)
                 .text_color(rgb(INK_SOFT))
                 .into_any_element(),
+            ChannelKind::Direct if Self::is_group(channel) => self.group_mark(channel, 24., PAPER),
             ChannelKind::Direct => {
                 let other = self.other_person(channel).unwrap_or_default();
                 self.avatar_online(&other, 24., PAPER)
             }
         };
+        let group = Self::is_group(channel);
+        // A private channel's or group's name opens the list of who's in it.
+        let listed = channel.kind == ChannelKind::Private || group;
         let private = channel.kind == ChannelKind::Private;
-        let other = (channel.kind == ChannelKind::Direct)
+        let other = (channel.kind == ChannelKind::Direct && !group)
             .then(|| self.other_person(channel))
             .flatten();
         let count = channel.member_ids.len();
         // A private channel's name opens the list of who's in it.
         let title = div()
             .id("channel-title")
+            .min_w_0()
             .flex()
             .items_center()
             .gap_2()
             .child(header_mark)
-            .child(heading_text(15.).child(self.title(channel)))
-            .when(private, |title| {
+            // A group's long list of names gives way to the buttons.
+            .child(
+                heading_text(15.)
+                    .min_w_0()
+                    .truncate()
+                    .child(self.title(channel)),
+            )
+            .when(listed, |title| {
                 title
                     .relative()
                     .ml(px(-6.))
@@ -7006,22 +7090,25 @@ impl Chat {
                         .child(icon("info", 16.).text_color(rgb(INK_SOFT))),
                 )
             });
-        let people = (private && self.people_open).then(|| self.render_people(channel, cx));
+        let people = (listed && self.people_open).then(|| self.render_people(channel, cx));
 
         let messages = match self.messages.get(&channel.id) {
             Some(messages) if messages.is_empty() => div()
                 .flex_1()
+                .px(px(24.))
                 .flex()
                 .items_center()
                 .justify_center()
+                .text_center()
                 .text_color(rgb(INK_SOFT))
-                .child(match channel.kind {
+                // Wrapping, for a group's many names.
+                .child(div().min_w_0().max_w(px(520.)).child(match channel.kind {
                     ChannelKind::Direct => format!(
                         "This is the start of your conversation with {}.",
                         self.title(channel)
                     ),
                     _ => format!("This is the very start of #{}. Say hello.", channel.name),
-                })
+                }))
                 .into_any_element(),
             Some(_) => {
                 let history = self.history.get(&channel.id).copied().unwrap_or_default();
@@ -7661,10 +7748,10 @@ impl Chat {
                     .text_size(px(12.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(INK_SOFT))
-                    .child(if count == 1 {
-                        format!("1 person in #{}", channel.name)
-                    } else {
-                        format!("{count} people in #{}", channel.name)
+                    .child(match (count, channel.kind) {
+                        (_, ChannelKind::Direct) => format!("{count} people in this conversation"),
+                        (1, _) => format!("1 person in #{}", channel.name),
+                        _ => format!("{count} people in #{}", channel.name),
                     }),
             )
             .child(
@@ -7679,45 +7766,51 @@ impl Chat {
                     .flex_col()
                     .children(rows),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .mx(px(12.))
-                    .my(px(6.))
-                    .h(px(1.))
-                    .bg(rgb(LINE)),
-            )
-            .child(
-                div()
-                    .id("people-add")
-                    .flex_none()
-                    .mx(px(6.))
-                    .h(px(34.))
-                    .px(px(6.))
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(BLUE_TINT)))
-                    .active(|style| style.bg(rgb(BLUE_WASH)))
-                    .on_click(
-                        cx.listener(|chat, _, window, cx| chat.show(Pane::AddPeople, window, cx)),
-                    )
-                    .child(
-                        div()
-                            .size(px(24.))
-                            .flex_none()
-                            .rounded(px(6.))
-                            .border_1()
-                            .border_color(rgb(LINE))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icon("plus", 14.).text_color(rgb(BLUE))),
-                    )
-                    .child(div().text_color(rgb(BLUE)).child("Add people")),
-            )
+            // A group direct message is always the same people: another
+            // group is a new one.
+            .when(channel.kind != ChannelKind::Direct, |list| {
+                list.child(
+                    div()
+                        .flex_none()
+                        .mx(px(12.))
+                        .my(px(6.))
+                        .h(px(1.))
+                        .bg(rgb(LINE)),
+                )
+                .child(
+                    div()
+                        .id("people-add")
+                        .flex_none()
+                        .mx(px(6.))
+                        .h(px(34.))
+                        .px(px(6.))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(BLUE_TINT)))
+                        .active(|style| style.bg(rgb(BLUE_WASH)))
+                        .on_click(
+                            cx.listener(|chat, _, window, cx| {
+                                chat.show(Pane::AddPeople, window, cx)
+                            }),
+                        )
+                        .child(
+                            div()
+                                .size(px(24.))
+                                .flex_none()
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(rgb(LINE))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icon("plus", 14.).text_color(rgb(BLUE))),
+                        )
+                        .child(div().text_color(rgb(BLUE)).child("Add people")),
+                )
+            })
             .into_any_element()
     }
 
@@ -9604,38 +9697,105 @@ impl Chat {
         }))
     }
 
+    /// Picking whom to message: one person, or several for a group.
     fn render_new_direct(&self, cx: &mut Context<Self>) -> AnyElement {
         let others = self.others();
         let pane = self.pane("Message someone");
-        let pane = if others.is_empty() {
-            pane.child(
-                div()
-                    .flex()
-                    .gap(px(4.))
-                    .text_color(rgb(INK_SOFT))
-                    .child("Nobody else is here yet.")
-                    .when(self.can_invite(), |note| {
-                        note.child(link_button("invite-from-direct", "Invite people").on_click(
-                            cx.listener(|chat, _, window, cx| chat.show(Pane::Invite, window, cx)),
-                        ))
-                    }),
-            )
-        } else {
-            pane.child(div().w_full().max_w(px(400.)).flex().flex_col().children(
-                others.into_iter().map(|(user_id, name)| {
-                    self.person_row(
-                        "direct",
-                        user_id.clone(),
-                        name,
-                        cx,
-                        move |chat, window, cx| chat.open_direct(user_id.clone(), window, cx),
-                    )
-                }),
-            ))
+        if others.is_empty() {
+            return pane
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(4.))
+                        .text_color(rgb(INK_SOFT))
+                        .child("Nobody else is here yet.")
+                        .when(self.can_invite(), |note| {
+                            note.child(link_button("invite-from-direct", "Invite people").on_click(
+                                cx.listener(|chat, _, window, cx| {
+                                    chat.show(Pane::Invite, window, cx)
+                                }),
+                            ))
+                        }),
+                )
+                .child(div().pt(px(6.)).child(self.cancel_button(cx)))
+                .into_any_element();
+        }
+        let picked: Vec<String> = self.direct_picks.iter().map(|id| self.name(id)).collect();
+        let full = self.direct_picks.len() + 1 >= MAX_DIRECT_PEOPLE;
+        let button = match picked.as_slice() {
+            [] => "Message".to_string(),
+            [one] => format!("Message {one}"),
+            names => format!("Message {}", and_list(names)),
         };
-        pane.child(div().pt(px(6.)).child(self.cancel_button(cx)))
-            .children(self.problem_note())
-            .into_any_element()
+        pane.child(div().text_color(rgb(INK_SOFT)).child(format!(
+            "Pick one person, or up to {} for a group.",
+            MAX_DIRECT_PEOPLE - 1
+        )))
+        .child(
+            div()
+                .w_full()
+                .max_w(px(400.))
+                .flex()
+                .flex_col()
+                .children(others.into_iter().map(|(user_id, name)| {
+                    let chosen = self.direct_picks.contains(&user_id);
+                    let toggled = user_id.clone();
+                    self.person_row("direct", user_id, name, cx, move |chat, _, cx| {
+                        if let Some(ix) = chat.direct_picks.iter().position(|id| *id == toggled) {
+                            chat.direct_picks.remove(ix);
+                        } else if chat.direct_picks.len() + 1 < MAX_DIRECT_PEOPLE {
+                            chat.direct_picks.push(toggled.clone());
+                        }
+                        cx.notify();
+                    })
+                    .when(chosen, |row| row.bg(rgb(BLUE_WASH)))
+                    .when(!chosen && full, |row| row.opacity(0.5))
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .size(px(18.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(rgb(if chosen { BLUE } else { FIELD }))
+                            .when(chosen, |circle| {
+                                circle
+                                    .bg(rgb(BLUE))
+                                    .child(icon("check", 12.).text_color(rgb(PAPER)))
+                            }),
+                    )
+                })),
+        )
+        .child(
+            div()
+                .pt(px(6.))
+                .flex()
+                .items_center()
+                .gap(px(16.))
+                .child(
+                    primary_button(
+                        "start-direct",
+                        if self.busy {
+                            "One sec…".to_string()
+                        } else {
+                            button
+                        },
+                    )
+                    .when(self.direct_picks.is_empty(), |button| button.opacity(0.5))
+                    .on_click(cx.listener(|chat, _, window, cx| {
+                        if !chat.direct_picks.is_empty() {
+                            let picks = chat.direct_picks.clone();
+                            chat.open_direct(picks, window, cx);
+                        }
+                    })),
+                )
+                .child(self.cancel_button(cx)),
+        )
+        .children(self.problem_note())
+        .into_any_element()
     }
 
     /// Someone's profile, over the window: their picture, name and bio, and
@@ -9673,7 +9833,7 @@ impl Chat {
             primary_button("profile-message", format!("Message {name}")).on_click(cx.listener(
                 move |chat, _, window, cx| {
                     chat.close_profile(window, cx);
-                    chat.open_direct(other.clone(), window, cx);
+                    chat.open_direct(vec![other.clone()], window, cx);
                 },
             ))
         };
