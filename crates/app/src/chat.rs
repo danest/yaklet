@@ -5373,6 +5373,10 @@ impl Chat {
         if removed && self.removing.as_ref() == Some(&user_id) {
             self.removing = None;
         }
+        // Nobody can start a conversation with them now.
+        if removed {
+            self.direct_picks.retain(|id| *id != user_id);
+        }
         self.people.insert(user_id.clone(), name);
         self.profiles.insert(
             user_id.clone(),
@@ -5750,11 +5754,12 @@ impl Chat {
             return None;
         }
         let others = self.others_in(channel);
-        if others.is_empty() || !others.iter().all(|id| self.is_removed(id)) {
+        if !others.iter().all(|id| self.is_removed(id)) {
             return None;
         }
         Some(match others.as_slice() {
             [one] => self.name(one),
+            // Removed, or taken out of the group as they were.
             _ => "Everyone else".to_string(),
         })
     }

@@ -211,8 +211,8 @@ opens its thread with it lit up.
 
 A green dot on someone's picture means they have yaklet open in this
 workspace, on any of their computers: in the direct messages in the sidebar,
-at the top of a direct message, in a private channel's list of people and
-when choosing people. Their profile says "Online now" or "Offline". The dot
+at the top of a direct message, in a private channel's or group's list of
+people and when choosing people. Their profile says "Online now" or "Offline". The dot
 goes once they've closed it everywhere, or signed out. A computer that goes
 to sleep or drops off the network without closing it can still show online
 for a few minutes, until its connection times out.
@@ -237,9 +237,9 @@ Click your name at the bottom of the sidebar to change your profile.
 - **About you:** a bio of up to 500 characters, shown to everyone in the
   workspace.
 
-Click anyone's picture or name on a message, in a private channel's list of
-people, or at the top of a direct message, to see their profile, with a
-button to message them. Esc or a click outside closes it.
+Click anyone's picture or name on a message, in a private channel's or
+group's list of people, or at the top of a one-to-one direct message, to see
+their profile, with a button to message them. Esc or a click outside closes it.
 
 The bio and picture belong to the workspace, as in Slack. The server keeps
 them with each person, and the picture's bytes in R2 like an image's.
@@ -254,9 +254,13 @@ make the same conversation, whoever starts it. A group is named after
 everyone else in it, shows how many people are in it where a picture would
 be, and its name in the header lists them. Like a direct message, it's
 private to those in it, counts every message as unread, and stays the same
-people: for someone else, start another group. Removing someone from the
-workspace leaves a group they were in to the rest; a direct message, or a
-group whose others have all been removed, can't be written in any more.
+people: for someone else, start another group. Until its first message, a
+group shows only for whoever started it, so nobody can fill others'
+sidebars with empty ones. Removing someone from the workspace takes them out
+of their groups, as from private channels, so the rest carry on and they
+don't find what was said meanwhile if they come back; a direct message whose
+other person has been removed, or a group with nobody else left, can't be
+written in any more.
 
 ### Channels: topics, leaving and archiving
 
@@ -298,7 +302,8 @@ workspace's page in the web app. Owners pick each person's role there;
 others see an Owner or Admin badge, which also shows on profiles.
 
 **Remove** signs someone out of the workspace at once. Their open windows
-close, they're taken out of its private channels, and the server refuses
+close, they're taken out of its private channels and group direct messages,
+and the server refuses
 anything more they ask of it, so their app says they're no longer in it.
 Their account stays, with any other workspaces they're in. What they said
 stays, under their name, and so do your direct messages with them, but
@@ -326,7 +331,8 @@ be there. The names of files sent with a message count too, so "report"
 finds report.pdf.
 - `"exact words"` finds those words together, in that order.
 - `in:#sales` (or `in:sales`) looks only in channels whose name starts with
-  that, and `in:@ana` only in your direct message with Ana.
+  that, and `in:@ana` only in your direct messages with Ana, groups
+  included.
 - `from:ana` (or `from:@ana`) looks only at messages from people with a name,
   first or last, starting with that, and `from:me` at your own.
 

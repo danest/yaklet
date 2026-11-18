@@ -1426,23 +1426,12 @@ impl Workspace {
     /// names, one or several, starting it if there isn't one: the same
     /// people always make the same one.
     fn open_direct(&self, caller: &Identity, body: OpenDirect) -> Api<Response> {
-        let mut people: Vec<&str> = std::iter::once(body.user_id.as_str())
-            .chain(body.user_ids.iter().map(String::as_str))
-            .filter(|id| !id.is_empty() && *id != caller.user_id)
-            .collect();
-        people.sort();
-        people.dedup();
-        if people.is_empty() {
-            return fail(400, "Pick someone other than yourself.");
-        }
-        if people.len() + 1 > MAX_DIRECT_PEOPLE {
-            return fail(
-                400,
-                &format!(
-                    "A direct message can have up to {MAX_DIRECT_PEOPLE} people, you included."
-                ),
-            );
-        }
+        let named =
+            std::iter::once(body.user_id.as_str()).chain(body.user_ids.iter().map(String::as_str));
+        let (people, key) = match direct_people(&caller.user_id, named) {
+            Ok(found) => found,
+            Err(problem) => return fail(400, &problem),
+        };
         for id in &people {
             if !self.is_person(id)? {
                 return fail(404, "That person isn’t in this workspace.");
@@ -1450,8 +1439,6 @@ impl Workspace {
         }
         let mut everyone = people.clone();
         everyone.push(&caller.user_id);
-        everyone.sort();
-        let key = everyone.join(":");
 
         let existing = self
             .sql
@@ -1472,7 +1459,14 @@ impl Workspace {
         }
 
         let channel = self.channel(&id)?;
-        self.send_to_channel(&channel, &ServerMsg::Channel(channel.clone()).to_json());
+        let frame = ServerMsg::Channel(channel.clone()).to_json();
+        // A group reaches the others with its first message, so groups
+        // nobody writes in don't fill their sidebars.
+        if people.len() > 1 {
+            self.send_to_person(&caller.user_id, &frame);
+        } else {
+            self.send_to_channel(&channel, &frame);
+        }
         json(&channel)
     }
 
@@ -1587,6 +1581,9 @@ impl Workspace {
         Ok(channel)
     }
 
+    /// Every channel `user_id` can see: public ones, and the private
+    /// channels and direct messages they're in, but not someone else's
+    /// group they haven't written in yet.
     fn visible_channels(&self, user_id: &str) -> Api<Vec<Channel>> {
         let rows: Vec<ChannelRow> = self
             .sql
@@ -1594,7 +1591,12 @@ impl Workspace {
                 &format!(
                     "{CHANNEL_COLUMNS}
                      WHERE c.kind = 'public'
-                        OR c.id IN (SELECT channel_id FROM channel_members WHERE user_id = ?)
+                        OR (c.id IN (SELECT channel_id FROM channel_members WHERE user_id = ?1)
+                            AND NOT (c.kind = 'direct' AND c.created_by != ?1
+                                AND (SELECT COUNT(*) FROM channel_members m
+                                     WHERE m.channel_id = c.id) > 2
+                                AND NOT EXISTS (SELECT 1 FROM messages
+                                     WHERE channel_id = c.id)))
                      ORDER BY c.created_at_ms"
                 ),
                 vec![user_id.into()],
@@ -1762,6 +1764,16 @@ impl Workspace {
                 .into_iter()
                 .filter(|person| person != user_id)
                 .collect();
+        }
+        // A group's first message brings it to the others' sidebars.
+        if channel.kind == ChannelKind::Direct
+            && channel.member_ids.len() > 2
+            && self.count(
+                "SELECT COUNT(*) AS n FROM messages WHERE channel_id = ?",
+                vec![channel.id.clone().into()],
+            )? == 1
+        {
+            self.send_to_channel(&channel, &ServerMsg::Channel(channel.clone()).to_json());
         }
         self.send_message(&channel, &message);
         if let Some(parent_id) = parent_id {
@@ -3174,6 +3186,14 @@ impl Workspace {
                 continue;
             }
             let place = match (channel.kind, row.parent_id) {
+                (ChannelKind::Direct, _) if channel.member_ids.len() > 2 => {
+                    let mut others: Vec<String> = Vec::new();
+                    for id in channel.member_ids.iter().filter(|id| *id != user_id) {
+                        others.push(self.name_of(id)?.unwrap_or_else(|| "someone".to_string()));
+                    }
+                    others.sort_by_key(|name| name.to_lowercase());
+                    format!("in a group message with {}", others.join(", "))
+                }
                 (ChannelKind::Direct, _) => "in a direct message".to_string(),
                 (_, Some(_)) => format!("in a thread in #{}", channel.name),
                 _ => format!("in #{}", channel.name),
@@ -3890,6 +3910,43 @@ impl Workspace {
             let channel = self.channel(&channel.id)?;
             self.send_to_channel(&channel, &ServerMsg::Channel(channel.clone()).to_json());
         }
+        // Out of their groups too, so that if they're invited back they
+        // don't find what was said there while they were gone. A one-to-one
+        // direct message keeps them, so it still says who it was with.
+        let groups: Vec<IdRow> = self
+            .sql
+            .exec(
+                "SELECT c.id FROM channels c JOIN channel_members m ON m.channel_id = c.id
+                 WHERE m.user_id = ? AND c.kind = 'direct'
+                   AND (SELECT COUNT(*) FROM channel_members n WHERE n.channel_id = c.id) > 2",
+                vec![user_id.into()],
+            )?
+            .to_array()?;
+        for group in &groups {
+            self.sql.exec(
+                "DELETE FROM channel_members WHERE channel_id = ? AND user_id = ?",
+                vec![group.id.clone().into(), user_id.into()],
+            )?;
+            let channel = self.channel(&group.id)?;
+            // Known now by who's left, unless they already have one.
+            let mut left: Vec<&str> = channel.member_ids.iter().map(String::as_str).collect();
+            left.sort();
+            let key = left.join(":");
+            let taken = self.count(
+                "SELECT COUNT(*) AS n FROM channels WHERE direct_key = ? AND id != ?",
+                vec![key.clone().into(), group.id.clone().into()],
+            )? > 0;
+            let key = if taken {
+                SqlStorageValue::Null
+            } else {
+                SqlStorageValue::from(key)
+            };
+            self.sql.exec(
+                "UPDATE channels SET direct_key = ? WHERE id = ?",
+                vec![key, group.id.clone().into()],
+            )?;
+            self.send_to_channel(&channel, &ServerMsg::Channel(channel.clone()).to_json());
+        }
         let sockets = self.state.get_websockets_with_tag(user_id);
         if self.trace {
             console_log!("removed: closing {} socket(s)", sockets.len());
@@ -3903,7 +3960,7 @@ impl Workspace {
 
     /// For a direct message, the name of the other person if they've been
     /// removed from the workspace, as nobody can message them then; in a
-    /// group, only once everyone else has been.
+    /// group, once everyone else has been, or taken out of it.
     fn removed_from_direct(&self, channel: &Channel, user_id: &str) -> Api<Option<String>> {
         if channel.kind != ChannelKind::Direct {
             return Ok(None);
@@ -3916,7 +3973,6 @@ impl Workspace {
             }
         }
         Ok(match gone.as_slice() {
-            [] => None,
             [one] => Some(one.clone()),
             _ => Some("Everyone else".to_string()),
         })
@@ -4095,6 +4151,31 @@ impl Workspace {
     }
 }
 
+/// Who a direct message started by `caller` with the people `named` is
+/// with, besides them, each once and in order, and the key the same people
+/// always make. Refused when that's nobody else, or more than
+/// [`MAX_DIRECT_PEOPLE`] with the caller.
+fn direct_people<'a>(
+    caller: &'a str,
+    named: impl Iterator<Item = &'a str>,
+) -> Result<(Vec<&'a str>, String), String> {
+    let mut people: Vec<&str> = named.filter(|id| !id.is_empty() && *id != caller).collect();
+    people.sort();
+    people.dedup();
+    if people.is_empty() {
+        return Err("Pick someone other than yourself.".to_string());
+    }
+    if people.len() + 1 > MAX_DIRECT_PEOPLE {
+        return Err(format!(
+            "A direct message can have up to {MAX_DIRECT_PEOPLE} people, you included."
+        ));
+    }
+    let mut everyone = people.clone();
+    everyone.push(caller);
+    everyone.sort();
+    Ok((people, everyone.join(":")))
+}
+
 /// Makes the search index if there isn't one: every message's text and the
 /// names of the files sent with it, which `post`, `edit` and `delete` keep
 /// up to date. Then adds any messages newer than the newest it has: all of
@@ -4160,6 +4241,30 @@ fn links_of(body: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_same_people_make_the_same_direct_message() {
+        let key = |caller: &str, named: &[&str]| {
+            direct_people(caller, named.iter().copied()).map(|(_, key)| key)
+        };
+        // As one-to-one direct messages always were: the pair, sorted.
+        assert_eq!(key("b2", &["a1"]), Ok("a1:b2".to_string()));
+        assert_eq!(key("a1", &["b2"]), Ok("a1:b2".to_string()));
+        // A group, whoever starts it, in any order, named twice or with
+        // themselves.
+        let group = Ok("a1:b2:c3".to_string());
+        assert_eq!(key("a1", &["c3", "b2"]), group);
+        assert_eq!(key("c3", &["b2", "a1", "a1", "c3"]), group);
+        assert_eq!(
+            direct_people("c3", ["b2", "", "a1"].into_iter()).map(|(people, _)| people),
+            Ok(vec!["a1", "b2"])
+        );
+        assert!(key("a1", &["a1", ""]).is_err());
+        let crowd: Vec<String> = (0..MAX_DIRECT_PEOPLE).map(|i| format!("p{i}")).collect();
+        let crowd: Vec<&str> = crowd.iter().map(String::as_str).collect();
+        assert!(key("me", &crowd).is_err());
+        assert!(key("me", &crowd[1..]).is_ok());
+    }
 
     #[test]
     fn searches_never_reach_fts5_as_syntax() {
