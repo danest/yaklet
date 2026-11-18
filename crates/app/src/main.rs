@@ -406,7 +406,12 @@ impl Shell {
             None => self.show(Screen::Setup, window, cx),
         }
         if let Some(left) = left {
-            self.problem = Some(format!("You’re no longer in {}.", left.name));
+            let note = format!("You’re no longer in {}.", left.name);
+            match &self.screen {
+                // In another workspace, it says so there.
+                Screen::Chat(chat) => chat.update(cx, |chat, cx| chat.tell(note, cx)),
+                _ => self.problem = Some(note),
+            }
         }
     }
 
@@ -428,14 +433,23 @@ impl Shell {
             this.sign_out(window, cx)
         })
         .detach();
-        // Most likely removed from it: the account loads again, to see.
+        // Most likely removed from it: the account loads again, to see. A
+        // moment later, so that if it was only a hiccup and the workspace
+        // opens again, it doesn't keep trying at once.
         cx.subscribe_in(
             &chat,
             window,
             move |this, _, _: &LeftWorkspace, window, cx| {
                 this.left = Some(workspace.clone());
                 this.show(Screen::Loading, window, cx);
-                this.load_account(window, cx);
+                cx.spawn_in(window, async move |this, cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(2))
+                        .await;
+                    this.update_in(cx, |this, window, cx| this.load_account(window, cx))
+                        .ok();
+                })
+                .detach();
             },
         )
         .detach();

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use worker::wasm_bindgen::JsValue;
 use worker::*;
 use yaklet_protocol::api::Role;
-use yaklet_protocol::{FileInfo, ImageInfo};
+use yaklet_protocol::{FileInfo, ImageInfo, Person};
 
 mod directory;
 mod http;
@@ -40,6 +40,30 @@ struct Identity {
     /// Their role in the workspace, which it keeps up to date with this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     role: Option<Role>,
+    /// When they joined the workspace, as the directory has it: someone
+    /// removed before then has been invited back since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    joined_at_ms: Option<i64>,
+}
+
+/// What the directory tells a workspace about someone in it: who they are
+/// and their role, and when they joined, if they've just joined.
+#[derive(Serialize, Deserialize)]
+struct PersonNews {
+    #[serde(flatten)]
+    person: Person,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    joined_at_ms: Option<i64>,
+}
+
+/// Someone the directory removed from a workspace, and when. A workspace
+/// may hear of it late, even after they've been invited back, so it goes by
+/// the times rather than the order it hears things in.
+#[derive(Serialize, Deserialize)]
+struct Removal {
+    user_id: String,
+    name: String,
+    removed_at_ms: i64,
 }
 
 /// Channels the directory asks a development workspace to start with.
@@ -217,6 +241,10 @@ async fn call_workspace(
     }
     if let Some(role) = caller.role {
         url.query_pairs_mut().append_pair("role", role.as_str());
+    }
+    if let Some(joined) = caller.joined_at_ms {
+        url.query_pairs_mut()
+            .append_pair("joined_at_ms", &joined.to_string());
     }
     let headers = Headers::new();
     let mut init = RequestInit::new();

@@ -28,7 +28,7 @@ use yaklet_protocol::{
 use crate::http::*;
 use crate::images::Kind;
 use crate::previews::previews_for;
-use crate::{DevSeed, Identity, NewFile, NewImage, UploadCheck, dev_tools};
+use crate::{DevSeed, Identity, NewFile, NewImage, PersonNews, Removal, UploadCheck, dev_tools};
 
 /// Past any message id, for asking for the most recent page: JavaScript's
 /// largest exact integer, as SQL values cross into JavaScript.
@@ -199,7 +199,7 @@ enum Page {
 
 /// Changes to tables made by earlier versions, run after [`SCHEMA`]. Each
 /// runs once: it's skipped when what it adds is already there.
-const MIGRATIONS: [(&str, &str, &str); 10] = [
+const MIGRATIONS: [(&str, &str, &str); 11] = [
     (
         "messages",
         "client_id",
@@ -258,11 +258,17 @@ const MIGRATIONS: [(&str, &str, &str); 10] = [
         "role",
         "ALTER TABLE people ADD COLUMN role TEXT NOT NULL DEFAULT 'member'",
     ),
-    // When they were removed from the workspace; null while they're in it.
+    // When they were last removed from the workspace, and last joined it,
+    // by the directory's clock. They're removed if the removal is the later.
     (
         "people",
         "removed_at_ms",
         "ALTER TABLE people ADD COLUMN removed_at_ms INTEGER",
+    ),
+    (
+        "people",
+        "joined_at_ms",
+        "ALTER TABLE people ADD COLUMN joined_at_ms INTEGER",
     ),
 ];
 
@@ -396,12 +402,6 @@ struct EndedSession {
     session: String,
 }
 
-/// Someone the directory says was removed from the workspace.
-#[derive(Deserialize)]
-struct RemovedPerson {
-    user_id: String,
-}
-
 /// The workspace's settings, as the directory says they are now.
 #[derive(Deserialize)]
 struct Settings {
@@ -444,10 +444,20 @@ struct PersonRow {
     picture: Option<String>,
     role: Option<Role>,
     removed_at_ms: Option<i64>,
+    joined_at_ms: Option<i64>,
+}
+
+impl PersonRow {
+    /// Removed, and not invited back since.
+    fn removed(&self) -> bool {
+        self.removed_at_ms
+            .is_some_and(|removed| removed > self.joined_at_ms.unwrap_or(0))
+    }
 }
 
 impl From<PersonRow> for Person {
     fn from(row: PersonRow) -> Self {
+        let removed = row.removed();
         Person {
             user_id: row.user_id,
             name: row.name,
@@ -456,12 +466,12 @@ impl From<PersonRow> for Person {
                 .picture
                 .and_then(|picture| serde_json::from_str(&picture).ok()),
             role: row.role.unwrap_or_default(),
-            removed: row.removed_at_ms.is_some(),
+            removed,
         }
     }
 }
 
-const PERSON_COLUMNS: &str = "user_id, name, bio, picture, role, removed_at_ms";
+const PERSON_COLUMNS: &str = "user_id, name, bio, picture, role, removed_at_ms, joined_at_ms";
 
 #[derive(Deserialize)]
 struct PictureRow {
@@ -801,13 +811,19 @@ impl Workspace {
         // workspace.
         match segments.as_slice() {
             ["internal", "person"] => {
-                let person: Person = body(&mut req).await?;
-                self.remember(&person.user_id, &person.name, Some(person.role), true)?;
+                let news: PersonNews = body(&mut req).await?;
+                let person = news.person;
+                self.remember(
+                    &person.user_id,
+                    &person.name,
+                    Some(person.role),
+                    news.joined_at_ms,
+                )?;
                 return no_content();
             }
             ["internal", "remove-person"] => {
-                let removed: RemovedPerson = body(&mut req).await?;
-                self.remove_person(&removed.user_id)?;
+                let removal: Removal = body(&mut req).await?;
+                self.remove_person(&removal)?;
                 return no_content();
             }
             ["internal", "settings"] => {
@@ -853,7 +869,12 @@ impl Workspace {
         let Ok(caller) = req.query::<Identity>() else {
             return fail(400, "missing caller");
         };
-        self.remember(&caller.user_id, &caller.name, caller.role, false)?;
+        self.remember(
+            &caller.user_id,
+            &caller.name,
+            caller.role,
+            caller.joined_at_ms,
+        )?;
         // Removed after the directory let this through: as if they weren't.
         if self
             .person(&caller.user_id)?
@@ -1916,8 +1937,10 @@ impl Workspace {
             return Ok(Vec::new());
         }
         let people = self.people()?;
+        // Nobody can mention someone removed.
         let named: Vec<(&str, &str)> = people
             .iter()
+            .filter(|person| !person.removed)
             .map(|person| (person.user_id.as_str(), person.name.as_str()))
             .collect();
         let mut mentioned: Vec<String> = Vec::new();
@@ -2991,33 +3014,56 @@ impl Workspace {
 
     // --- People ---
 
-    /// Records someone's current name, and their role if it's known,
-    /// telling everyone connected if anything changed. Their profile stays
-    /// as it is. `joined` is the directory saying they're in the workspace,
-    /// so if they'd been removed they're back, starting with everything
-    /// said till now read, as anyone joining does.
-    fn remember(&self, user_id: &str, name: &str, role: Option<Role>, joined: bool) -> Api<()> {
-        let known = self.person(user_id)?;
-        let back = joined && known.as_ref().is_some_and(|person| person.removed);
-        let same = known.as_ref().is_some_and(|person| {
-            person.name == name && role.is_none_or(|role| person.role == role)
+    /// Records someone's current name, their role if it's known, and when
+    /// they joined, if that's later than it knew, telling everyone
+    /// connected if anything changed. Their profile stays as it is.
+    /// Someone removed who has joined since is back, starting with
+    /// everything said till now read, as anyone joining does.
+    fn remember(
+        &self,
+        user_id: &str,
+        name: &str,
+        role: Option<Role>,
+        joined_at_ms: Option<i64>,
+    ) -> Api<()> {
+        let known = self.person_row(user_id)?;
+        let was_removed = known.as_ref().is_some_and(PersonRow::removed);
+        let newer_join = joined_at_ms.is_some_and(|joined| {
+            known
+                .as_ref()
+                .and_then(|row| row.joined_at_ms)
+                .is_none_or(|before| joined > before)
         });
-        if same && !back {
+        let same = known.as_ref().is_some_and(|row| {
+            row.name == name && role.is_none_or(|role| row.role.unwrap_or_default() == role)
+        });
+        if same && !newer_join {
             return Ok(());
         }
         let role: Option<String> = role.map(|role| role.as_str().to_string());
         // Someone new has read everything said before they joined.
         self.sql.exec(
-            "INSERT INTO people (user_id, name, role, read_since)
-             VALUES (?1, ?2, COALESCE(?3, 'member'), (SELECT COALESCE(MAX(id), 0) FROM messages))
+            "INSERT INTO people (user_id, name, role, joined_at_ms, read_since)
+             VALUES (?1, ?2, COALESCE(?3, 'member'), ?4,
+                 (SELECT COALESCE(MAX(id), 0) FROM messages))
              ON CONFLICT (user_id) DO UPDATE SET name = excluded.name,
-                 role = COALESCE(?3, people.role)",
-            vec![user_id.into(), name.into(), role.into()],
+                 role = COALESCE(?3, people.role),
+                 joined_at_ms = MAX(COALESCE(people.joined_at_ms, 0), COALESCE(?4, 0))",
+            vec![
+                user_id.into(),
+                name.into(),
+                role.into(),
+                joined_at_ms.into(),
+            ],
         )?;
+        let back = was_removed
+            && !self
+                .person_row(user_id)?
+                .as_ref()
+                .is_some_and(PersonRow::removed);
         if back {
             self.sql.exec(
-                "UPDATE people SET removed_at_ms = NULL,
-                     read_since = (SELECT COALESCE(MAX(id), 0) FROM messages)
+                "UPDATE people SET read_since = (SELECT COALESCE(MAX(id), 0) FROM messages)
                  WHERE user_id = ?",
                 vec![user_id.into()],
             )?;
@@ -3027,18 +3073,33 @@ impl Workspace {
         self.tell_about(user_id)
     }
 
-    /// Someone was removed from the workspace: they're taken out of its
-    /// private channels, whose others hear so, and their sockets close.
-    /// Their app finds out when reconnecting is refused. They stay among
-    /// its people, marked removed, so what they said keeps a name.
-    fn remove_person(&self, user_id: &str) -> Api<()> {
-        if !self.is_person(user_id)? {
+    /// The directory removed someone from the workspace. Unless they've
+    /// been invited back since, which it may tell first, they're taken out
+    /// of its private channels, whose others hear so, and their sockets
+    /// close; their app finds out when reconnecting is refused. They stay
+    /// among its people, marked removed, so what they said keeps a name.
+    fn remove_person(&self, removal: &Removal) -> Api<()> {
+        let user_id = removal.user_id.as_str();
+        // Someone it hasn't met yet is remembered, removed, so a request
+        // the directory let through just before can't bring them in.
+        self.sql.exec(
+            "INSERT INTO people (user_id, name, read_since)
+             VALUES (?, ?, (SELECT COALESCE(MAX(id), 0) FROM messages))
+             ON CONFLICT (user_id) DO NOTHING",
+            vec![user_id.into(), removal.name.clone().into()],
+        )?;
+        self.sql.exec(
+            "UPDATE people SET removed_at_ms = MAX(COALESCE(removed_at_ms, 0), ?)
+             WHERE user_id = ?",
+            vec![removal.removed_at_ms.into(), user_id.into()],
+        )?;
+        if !self
+            .person_row(user_id)?
+            .as_ref()
+            .is_some_and(PersonRow::removed)
+        {
             return Ok(());
         }
-        self.sql.exec(
-            "UPDATE people SET removed_at_ms = ? WHERE user_id = ?",
-            vec![now_ms().into(), user_id.into()],
-        )?;
         let private: Vec<IdRow> = self
             .sql
             .exec(
@@ -3138,15 +3199,18 @@ impl Workspace {
     }
 
     fn person(&self, user_id: &str) -> Api<Option<Person>> {
-        let row: Option<PersonRow> = self
+        Ok(self.person_row(user_id)?.map(Person::from))
+    }
+
+    fn person_row(&self, user_id: &str) -> Api<Option<PersonRow>> {
+        Ok(self
             .sql
             .exec(
                 &format!("SELECT {PERSON_COLUMNS} FROM people WHERE user_id = ?"),
                 vec![user_id.into()],
             )?
             .to_array()?
-            .pop();
-        Ok(row.map(Person::from))
+            .pop())
     }
 
     /// Changes what `caller` has written about themselves.
@@ -3241,7 +3305,8 @@ impl Workspace {
     /// Whether `user_id` is in the workspace, and not removed.
     fn is_person(&self, user_id: &str) -> Api<bool> {
         Ok(self.count(
-            "SELECT COUNT(*) AS n FROM people WHERE user_id = ? AND removed_at_ms IS NULL",
+            "SELECT COUNT(*) AS n FROM people WHERE user_id = ?
+                 AND (removed_at_ms IS NULL OR removed_at_ms <= COALESCE(joined_at_ms, 0))",
             vec![user_id.into()],
         )? > 0)
     }

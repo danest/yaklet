@@ -521,6 +521,15 @@ pub struct LeftWorkspace;
 
 impl EventEmitter<LeftWorkspace> for Chat {}
 
+impl Chat {
+    /// Something to tell the person as the chat opens, such as that they're
+    /// no longer in the workspace they were in.
+    pub fn tell(&mut self, note: String, cx: &mut Context<Self>) {
+        self.problem = Some(note);
+        cx.notify();
+    }
+}
+
 /// What fills the main area beside the sidebar.
 #[derive(Clone, Copy, PartialEq)]
 enum Pane {
@@ -1065,6 +1074,10 @@ impl Chat {
             NetEvent::Removed => cx.emit(LeftWorkspace),
             NetEvent::Server(ServerMsg::Settings { members_can_invite }) => {
                 self.members_can_invite = members_can_invite;
+                // Someone who may no longer invite isn't left inviting.
+                if self.pane == Pane::Invite && !self.can_invite() {
+                    self.back_to_messages(window, cx);
+                }
             }
             NetEvent::Server(ServerMsg::Error { client_id, message }) => {
                 let refused = client_id.and_then(|id| {
@@ -4965,6 +4978,22 @@ impl Chat {
                 }
             }
         }
+        // The people pane shows them as they are now, and not once removed.
+        if let Some(roster) = &mut self.roster {
+            if removed {
+                roster.members.retain(|member| member.user_id != user_id);
+            } else if let Some(member) = roster
+                .members
+                .iter_mut()
+                .find(|member| member.user_id == user_id)
+            {
+                member.role = role;
+                member.name = name.clone();
+            }
+        }
+        if removed && self.removing.as_ref() == Some(&user_id) {
+            self.removing = None;
+        }
         self.people.insert(user_id.clone(), name);
         self.profiles.insert(
             user_id.clone(),
@@ -6758,7 +6787,25 @@ impl Chat {
                                 .then(|| self.render_suggestions(cx))
                                 .flatten(),
                         )
-                        .child(composer)
+                        .child(
+                            match self
+                                .channel(&thread.channel_id)
+                                .and_then(|channel| self.removed_from(channel))
+                            {
+                                Some(gone) => div()
+                                    .px(px(12.))
+                                    .py(px(10.))
+                                    .rounded(px(8.))
+                                    .bg(rgb(SIDEBAR))
+                                    .text_color(rgb(INK_SOFT))
+                                    .child(format!(
+                                        "{gone} is no longer in {}, so you can’t reply.",
+                                        self.workspace_name
+                                    ))
+                                    .into_any_element(),
+                                None => composer.into_any_element(),
+                            },
+                        )
                         .children(self.typing_line(&thread.channel_id, Some(thread.parent_id)))
                         .children(self.reply_problem.clone().map(|problem| {
                             div()
