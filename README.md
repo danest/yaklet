@@ -1193,6 +1193,38 @@ dashboard later. To try real sending from `wrangler dev`,
 add `remote = true` to the binding and run it without `DEV_TOOLS`; with
 `script/dev`, emails always go to the development inbox.
 
+### A test deployment
+
+Besides production, `crates/server/wrangler.toml` and `web/wrangler.jsonc`
+describe **Active Test**, a deployment of its own to try things out as the
+team would: its own API Worker (`yaklet-active-test`), web app
+(`yaklet-active-test-web`), file bucket and Durable Objects, so nothing in it
+touches production. It's one team's own server (`HOSTED = "false"`): whoever
+signs in first creates its workspace, and everyone after is invited. Its
+agents get models through the `yaklet-test` AI Gateway, Workers AI's only.
+To set one up on your account:
+
+```sh
+cd crates/server
+wrangler r2 bucket create yaklet-active-test-files     # once
+wrangler deploy --env active-test
+# once, its secrets:
+openssl rand -hex 32 | wrangler secret put VAULT_KEY --env active-test
+wrangler secret put MODELS_KEY --env active-test       # a token with Workers AI Read
+wrangler secret put MODELS_ACCOUNT --env active-test   # the account's ID
+wrangler secret put APP_URL --env active-test          # the web app's address
+cd ../../web
+CLOUDFLARE_ENV=active-test npm run build && wrangler deploy
+```
+
+Keep its `VAULT_KEY` somewhere safe, as for production. What's particular to
+an account is set as secrets, not in the files. For email, onboard a domain
+(above) and add `EMAIL_FROM` and the `send_email` binding under
+`[env.active-test]`; until then its sign-in codes are in
+`wrangler tail --env active-test`. A Mac app that reaches it:
+`YAKLET_SERVER=https://yaklet-active-test.<your subdomain>.workers.dev
+crates/app/bundle-macos.sh`.
+
 ## API
 
 The routes and their JSON bodies are documented in
