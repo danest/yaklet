@@ -400,10 +400,12 @@ them. Invite them again and they're back, with everything said meanwhile
 counted as read. The primary owner can remove anyone else, owners anyone but
 owners, and admins members. Nobody can remove themselves.
 
-**Guests.** Owners and admins invite someone as a guest under **People**
-(**Invite as: Guest**) or on the web page (**Invite as a guest**), picking
-the channels they'll be in and, if they like, when their access ends: in a
-week, 30 days or 90 days.
+**Guests.** Owners and admins invite someone as a guest under **People**, or
+on the web page, as Slack does: **Invite as** Multi-channel guest or
+Single-channel guest, then under **Add to channels** search for the channels
+and pick them from the list (those picked show above it, each with an × to
+take it off), and, if they like, when their access ends: in a week, 30 days
+or 90 days.
 - **What a guest sees:** the private channels and direct messages they're
   in, as anyone does, but of the public channels only those they're added
   to. Never #general. They see only the people in their channels; in a

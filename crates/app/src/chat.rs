@@ -324,6 +324,26 @@ struct Profile {
     guest: Option<GuestAccess>,
 }
 
+/// Who an invitation is for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum InviteAs {
+    Member,
+    /// A guest in the channels picked.
+    MultiGuest,
+    /// A guest in one channel, ever.
+    SingleGuest,
+}
+
+impl InviteAs {
+    fn id(self) -> &'static str {
+        match self {
+            InviteAs::Member => "member",
+            InviteAs::MultiGuest => "multi-guest",
+            InviteAs::SingleGuest => "single-guest",
+        }
+    }
+}
+
 /// When a status you set clears itself.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ClearAfter {
@@ -647,12 +667,12 @@ pub struct Chat {
     members_can_invite: bool,
     /// Whether you're a guest here, who sees only the channels they're in.
     guest: bool,
-    /// The invitation being written: as a guest, rather than a member.
-    invite_as_guest: bool,
-    /// Its guest's channels, by id.
+    /// The invitation being written: for a member, or a guest of either
+    /// kind.
+    invite_as: InviteAs,
+    /// Its guest's channels, by id, and the box searching for them.
     guest_channels: Vec<String>,
-    /// Whether its guest is in one channel only.
-    guest_single: bool,
+    guest_search: Entity<TextInput>,
     /// How many days its guest's access lasts, if it ends.
     guest_days: Option<u32>,
     /// Whose removal from the workspace is waiting to be confirmed.
@@ -1054,6 +1074,8 @@ impl Chat {
             cx.observe(input, |_, _, cx| cx.notify()).detach();
         }
         let invite_input = cx.new(|cx| TextInput::new("name@company.com", input_colors(), cx));
+        let guest_search = cx.new(|cx| TextInput::new("Search for a channel", input_colors(), cx));
+        cx.observe(&guest_search, |_, _, cx| cx.notify()).detach();
         // The button says "Send invites" once there are several addresses.
         cx.observe(&invite_input, |_, _, cx| cx.notify()).detach();
         cx.subscribe_in(
@@ -1301,9 +1323,9 @@ impl Chat {
             role,
             members_can_invite,
             guest: guest.is_some(),
-            invite_as_guest: false,
+            invite_as: InviteAs::Member,
             guest_channels: Vec::new(),
-            guest_single: false,
+            guest_search,
             guest_days: None,
             removing: None,
             handing_over: None,
@@ -7966,13 +7988,20 @@ impl Chat {
             cx.notify();
             return;
         }
-        let guest = if self.invite_as_guest && self.role.manages_people() {
+        let guest = if self.invite_as != InviteAs::Member && self.role.manages_people() {
             if self.guest_channels.is_empty() {
-                self.problem = Some("Pick the channels they’ll be in.".to_string());
+                self.problem = Some(
+                    if self.invite_as == InviteAs::SingleGuest {
+                        "Pick the channel they’ll be in."
+                    } else {
+                        "Pick the channels they’ll be in."
+                    }
+                    .to_string(),
+                );
                 cx.notify();
                 return;
             }
-            let single = self.guest_single && self.guest_channels.len() == 1;
+            let single = self.invite_as == InviteAs::SingleGuest;
             Some(GuestInvite {
                 channel_ids: self.guest_channels.clone(),
                 single_channel: single,
@@ -9688,43 +9717,98 @@ impl Chat {
     }
 
     /// Inviting as a member or as a guest, and for a guest, where to and
-    /// for how long.
+    /// for how long: as Slack has it, the kind of invitation first, then
+    /// the channels, searched for and picked from a list.
     fn guest_choice(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let as_guest = self.invite_as_guest;
-        let mut part = div()
-            .pt(px(6.))
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .child(label("Invite as"))
-            .child(
-                div().flex().child(
-                    pills()
-                        .child(pill("invite-as-member", "Member", !as_guest).when(
-                            as_guest,
-                            |pill| {
-                                pill.on_click(cx.listener(|chat, _, _, cx| {
-                                    chat.invite_as_guest = false;
-                                    cx.notify();
-                                }))
-                            },
-                        ))
-                        .child(pill("invite-as-guest", "Guest", as_guest).when(
-                            !as_guest,
-                            |pill| {
-                                pill.on_click(cx.listener(|chat, _, _, cx| {
-                                    chat.invite_as_guest = true;
-                                    cx.notify();
-                                }))
-                            },
-                        )),
-                ),
-            );
-        if !as_guest {
-            return part;
-        }
-        // Channels a guest may be in: those you can see, but not #general,
-        // archived ones or direct messages.
+        let kinds = [
+            (InviteAs::Member, "Member"),
+            (InviteAs::MultiGuest, "Multi-channel guest"),
+            (InviteAs::SingleGuest, "Single-channel guest"),
+        ];
+        let part =
+            div()
+                .pt(px(6.))
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(label("Invite as"))
+                .child(div().flex().child(pills().children(kinds.into_iter().map(
+                    |(kind, text)| {
+                        let chosen = self.invite_as == kind;
+                        pill(
+                            ElementId::Name(format!("invite-as-{}", kind.id()).into()),
+                            text,
+                            chosen,
+                        )
+                        .when(!chosen, |pill| {
+                            pill.on_click(cx.listener(move |chat, _, _, cx| {
+                                chat.invite_as = kind;
+                                // One channel only: the first picked stays.
+                                if kind == InviteAs::SingleGuest {
+                                    chat.guest_channels.truncate(1);
+                                }
+                                cx.notify();
+                            }))
+                        })
+                    },
+                ))));
+        let single = match self.invite_as {
+            InviteAs::Member => return part,
+            InviteAs::MultiGuest => false,
+            InviteAs::SingleGuest => true,
+        };
+        let lengths: [(Option<u32>, &str); 4] = [
+            (None, "No end"),
+            (Some(7), "1 week"),
+            (Some(30), "30 days"),
+            (Some(90), "90 days"),
+        ];
+        part.child(
+            div()
+                .text_size(px(12.))
+                .text_color(rgb(INK_SOFT))
+                .child(if single {
+                    "A single-channel guest is in one channel only, and sees only the people \
+                     there. They can’t have agents or invite anyone."
+                } else {
+                    "A guest sees only the channels they’re in, and the people there. They \
+                     can’t have agents or invite anyone."
+                }),
+        )
+        .child(label(if single {
+            "Add to a channel"
+        } else {
+            "Add to channels"
+        }))
+        .child(self.guest_channel_picker(single, cx))
+        .child(label("Their access ends"))
+        .child(
+            div()
+                .flex()
+                .child(pills().children(lengths.into_iter().map(|(days, text)| {
+                    let chosen = self.guest_days == days;
+                    pill(
+                        ElementId::Name(format!("guest-days-{}", days.unwrap_or(0)).into()),
+                        text,
+                        chosen,
+                    )
+                    .when(!chosen, |pill| {
+                        pill.on_click(cx.listener(move |chat, _, _, cx| {
+                            chat.guest_days = days;
+                            cx.notify();
+                        }))
+                    })
+                }))),
+        )
+    }
+
+    /// The channels a guest is invited into: those picked, each with an ×,
+    /// then a box to search with and the channels it finds, to pick from.
+    /// Channels a guest may be in are those you can see, but not #general,
+    /// archived ones or direct messages.
+    fn guest_channel_picker(&self, single: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let typed = self.guest_search.read(cx).text().trim().to_lowercase();
+        let typed = typed.trim_start_matches('#');
         let mut channels: Vec<&Channel> = self
             .channels
             .iter()
@@ -9732,83 +9816,144 @@ impl Chat {
             .filter(|channel| !channel.archived && !channel.is_general())
             .collect();
         channels.sort_by(|a, b| a.name.cmp(&b.name));
-        part = part
-            .child(div().text_size(px(12.)).text_color(rgb(INK_SOFT)).child(
-                "A guest sees only the channels they’re in, and the people there. \
-                         They can’t have agents or invite anyone.",
-            ))
-            .child(label("Their channels"))
-            .child(
-                // Wrapping, as there may be many.
-                pills().children(channels.into_iter().map(|channel| {
-                    let id = channel.id.clone();
-                    let chosen = self.guest_channels.contains(&channel.id);
-                    pill(
-                        ElementId::Name(format!("guest-channel-{}", channel.id).into()),
-                        format!("#{}", channel.name),
-                        chosen,
-                    )
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |chat, _, _, cx| {
-                        if let Some(at) = chat.guest_channels.iter().position(|c| *c == id) {
-                            chat.guest_channels.remove(at);
-                        } else {
-                            chat.guest_channels.push(id.clone());
-                        }
-                        cx.notify();
-                    }))
-                })),
-            );
-        if self.guest_channels.len() == 1 {
-            let single = self.guest_single;
-            part = part.child(
-                div().flex().child(
-                    pills()
-                        .child(pill("guest-multi", "Multi-channel guest", !single).when(
-                            single,
-                            |pill| {
-                                pill.on_click(cx.listener(|chat, _, _, cx| {
-                                    chat.guest_single = false;
-                                    cx.notify();
-                                }))
-                            },
-                        ))
-                        .child(pill("guest-single", "Single-channel guest", single).when(
-                            !single,
-                            |pill| {
-                                pill.on_click(cx.listener(|chat, _, _, cx| {
-                                    chat.guest_single = true;
-                                    cx.notify();
-                                }))
-                            },
-                        )),
-                ),
-            );
-        }
-        let lengths: [(Option<u32>, &str); 4] = [
-            (None, "No end"),
-            (Some(7), "1 week"),
-            (Some(30), "30 days"),
-            (Some(90), "90 days"),
-        ];
-        part.child(label("Their access ends"))
-            .child(
+        let picked: Vec<&Channel> = self
+            .guest_channels
+            .iter()
+            .filter_map(|id| channels.iter().find(|channel| channel.id == *id).copied())
+            .collect();
+        let found: Vec<&Channel> = channels
+            .iter()
+            .filter(|channel| typed.is_empty() || channel.name.contains(typed))
+            .copied()
+            .collect();
+        let channel_icon = |channel: &Channel, size: f32| {
+            icon(
+                if channel.kind == ChannelKind::Private {
+                    "lock"
+                } else {
+                    "hash"
+                },
+                size,
+            )
+        };
+        let tokens = div()
+            .flex()
+            .flex_wrap()
+            .gap(px(6.))
+            .children(picked.iter().map(|channel| {
+                let id = channel.id.clone();
                 div()
+                    .id(ElementId::Name(
+                        format!("guest-picked-{}", channel.id).into(),
+                    ))
+                    .pl(px(8.))
+                    .pr(px(4.))
+                    .py(px(2.))
                     .flex()
-                    .child(pills().children(lengths.into_iter().map(|(days, text)| {
-                        let chosen = self.guest_days == days;
-                        pill(
-                            ElementId::Name(format!("guest-days-{}", days.unwrap_or(0)).into()),
-                            text,
-                            chosen,
-                        )
-                        .when(!chosen, |pill| {
-                            pill.on_click(cx.listener(move |chat, _, _, cx| {
-                                chat.guest_days = days;
+                    .items_center()
+                    .gap(px(4.))
+                    .rounded(px(6.))
+                    .bg(rgb(BLUE_WASH))
+                    .text_color(rgb(BLUE_DEEP))
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(channel_icon(channel, 12.).text_color(rgb(BLUE_DEEP)))
+                    .child(channel.name.clone())
+                    .child(
+                        div()
+                            .id(ElementId::Name(
+                                format!("guest-unpick-{}", channel.id).into(),
+                            ))
+                            .size(px(18.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(BLUE_TINT)))
+                            .tooltip(|_, cx| Tip::view("Take it off".into(), cx))
+                            .on_click(cx.listener(move |chat, _, _, cx| {
+                                chat.guest_channels.retain(|picked| *picked != id);
                                 cx.notify();
                             }))
-                        })
-                    }))),
+                            .child(icon("close", 10.).text_color(rgb(BLUE_DEEP))),
+                    )
+            }));
+        let rows = found.iter().map(|channel| {
+            let id = channel.id.clone();
+            let chosen = self.guest_channels.contains(&channel.id);
+            div()
+                .id(ElementId::Name(
+                    format!("guest-channel-{}", channel.id).into(),
+                ))
+                .h(px(32.))
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(BLUE_TINT)))
+                .when(chosen, |row| row.bg(rgb(BLUE_WASH)))
+                .on_click(cx.listener(move |chat, _, _, cx| {
+                    if single {
+                        chat.guest_channels = vec![id.clone()];
+                    } else if let Some(at) = chat.guest_channels.iter().position(|c| *c == id) {
+                        chat.guest_channels.remove(at);
+                    } else {
+                        chat.guest_channels.push(id.clone());
+                    }
+                    cx.notify();
+                }))
+                .child(channel_icon(channel, 14.).text_color(rgb(INK_SOFT)))
+                .child(
+                    div()
+                        .flex_none()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(channel.name.clone()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.))
+                        .text_color(rgb(INK_SOFT))
+                        .child(channel.topic.clone()),
+                )
+                .when(chosen, |row| {
+                    row.child(icon("check", 14.).text_color(rgb(BLUE_DEEP)))
+                })
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .when(!picked.is_empty(), |picker| picker.child(tokens))
+            .child(field(&self.guest_search))
+            .child(
+                div()
+                    .id("guest-channel-list")
+                    .max_h(px(200.))
+                    .overflow_y_scroll()
+                    .py(px(4.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .bg(rgb(PAPER))
+                    .children(rows)
+                    .when(found.is_empty(), |list| {
+                        list.child(
+                            div()
+                                .px(px(10.))
+                                .py(px(6.))
+                                .text_color(rgb(INK_SOFT))
+                                .child(if channels.is_empty() {
+                                    "There are no channels to invite a guest into yet."
+                                } else {
+                                    "No channel by that name."
+                                }),
+                        )
+                    }),
             )
     }
 

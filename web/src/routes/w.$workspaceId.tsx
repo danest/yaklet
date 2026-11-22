@@ -50,6 +50,26 @@ function guestKind(access: GuestAccess) {
   return `${kind} until ${until}`;
 }
 
+/** A channel's mark before its name: # for public, a lock for private. */
+function ChannelMark({ kind }: { kind: Channel["kind"] }) {
+  if (kind !== "private") return <span aria-hidden="true">#</span>;
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 16 16"
+      width="12"
+      height="12"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+    >
+      <rect x="3" y="7" width="10" height="7" rx="1.5" />
+      <path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2" />
+    </svg>
+  );
+}
+
 /** How long a guest's access lasts, in days, if it ends. */
 const GUEST_LENGTHS: [number | null, string][] = [
   [null, "No end"],
@@ -800,9 +820,13 @@ function InvitePeople({
 }) {
   const router = useRouter();
   const [email, setEmail] = useState("");
-  const [asGuest, setAsGuest] = useState(false);
+  const [inviteAs, setInviteAs] = useState<"member" | "multi" | "single">(
+    "member",
+  );
+  const asGuest = inviteAs !== "member";
+  const single = inviteAs === "single";
   const [guestChannels, setGuestChannels] = useState<string[]>([]);
-  const [single, setSingle] = useState(false);
+  const [search, setSearch] = useState("");
   const [days, setDays] = useState<number | null>(null);
   const guestable = channels
     .filter(
@@ -812,6 +836,22 @@ function InvitePeople({
         !(channel.kind === "public" && channel.name === "general"),
     )
     .sort((a, b) => a.name.localeCompare(b.name));
+  const typed = search.trim().toLowerCase().replace(/^#/, "");
+  const found = guestable.filter(
+    (channel) => !typed || channel.name.includes(typed),
+  );
+  const picked = guestChannels
+    .map((id) => guestable.find((channel) => channel.id === id))
+    .filter((channel) => channel !== undefined);
+  function pick(id: string) {
+    setGuestChannels((chosen) =>
+      single
+        ? [id]
+        : chosen.includes(id)
+          ? chosen.filter((one) => one !== id)
+          : [...chosen, id],
+    );
+  }
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState("");
   const [sentTo, setSentTo] = useState("");
@@ -825,12 +865,16 @@ function InvitePeople({
     setNotEmailed(false);
     if (asGuest && guestChannels.length === 0) {
       setBusy(false);
-      return setProblem("Pick the channels they’ll be in.");
+      return setProblem(
+        single
+          ? "Pick the channel they’ll be in."
+          : "Pick the channels they’ll be in.",
+      );
     }
     const guest = asGuest
       ? {
-          channel_ids: guestChannels,
-          single_channel: single && guestChannels.length === 1,
+          channel_ids: single ? guestChannels.slice(0, 1) : guestChannels,
+          single_channel: single,
           until_ms:
             days === null ? undefined : Date.now() + days * 24 * 60 * 60 * 1000,
         }
@@ -885,49 +929,111 @@ function InvitePeople({
         </Button>
         {guestable.length > 0 && (
           <fieldset className="mt-1 w-full space-y-2 text-sm">
-            <label className="flex cursor-pointer items-center gap-2">
-              <input
-                type="checkbox"
-                checked={asGuest}
-                onChange={(event) => setAsGuest(event.target.checked)}
-              />
-              Invite as a guest, who sees only the channels they’re in
+            <label className="flex items-center gap-2">
+              <span className="font-semibold">Invite as</span>
+              <select
+                className="min-h-8 cursor-pointer rounded-lg border border-field bg-paper px-2"
+                value={inviteAs}
+                onChange={(event) => {
+                  const kind = event.target.value as typeof inviteAs;
+                  setInviteAs(kind);
+                  // One channel only: the first picked stays.
+                  if (kind === "single")
+                    setGuestChannels((chosen) => chosen.slice(0, 1));
+                }}
+              >
+                <option value="member">Member</option>
+                <option value="multi">Multi-channel guest</option>
+                <option value="single">Single-channel guest</option>
+              </select>
             </label>
             {asGuest && (
-              <div className="ml-6 space-y-2">
-                <div className="flex flex-wrap gap-x-4 gap-y-1">
-                  {guestable.map((channel) => (
-                    <label
-                      key={channel.id}
-                      className="flex cursor-pointer items-center gap-1.5"
-                    >
-                      <input
-                        type="checkbox"
-                        checked={guestChannels.includes(channel.id)}
-                        onChange={(event) =>
-                          setGuestChannels((chosen) =>
-                            event.target.checked
-                              ? [...chosen, channel.id]
-                              : chosen.filter((id) => id !== channel.id),
-                          )
-                        }
-                      />
-                      #{channel.name}
-                    </label>
-                  ))}
+              <div className="space-y-2">
+                <p className="text-ink-soft">
+                  {single
+                    ? "A single-channel guest is in one channel only, and sees only the people there."
+                    : "A guest sees only the channels they’re in, and the people there."}{" "}
+                  They can’t have agents or invite anyone.
+                </p>
+                <div className="font-semibold">
+                  {single ? "Add to a channel" : "Add to channels"}
                 </div>
-                {guestChannels.length === 1 && (
-                  <label className="flex cursor-pointer items-center gap-2">
-                    <input
-                      type="checkbox"
-                      checked={single}
-                      onChange={(event) => setSingle(event.target.checked)}
-                    />
-                    Single-channel guest: never in more than this one
-                  </label>
+                {picked.length > 0 && (
+                  <ul className="flex flex-wrap gap-1.5">
+                    {picked.map((channel) => (
+                      <li
+                        key={channel.id}
+                        className="flex items-center gap-1 rounded-md bg-blue-wash py-0.5 pr-1 pl-2 font-semibold text-blue-deep"
+                      >
+                        <ChannelMark kind={channel.kind} />
+                        {channel.name}
+                        <button
+                          type="button"
+                          aria-label={`Take #${channel.name} off`}
+                          className="ml-0.5 cursor-pointer rounded px-1 hover:bg-blue-tint"
+                          onClick={() =>
+                            setGuestChannels((chosen) =>
+                              chosen.filter((id) => id !== channel.id),
+                            )
+                          }
+                        >
+                          ×
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
                 )}
+                <input
+                  type="search"
+                  aria-label="Search for a channel"
+                  placeholder="Search for a channel"
+                  className="min-h-9 w-full rounded-lg border border-field bg-paper px-3"
+                  value={search}
+                  onChange={(event) => setSearch(event.target.value)}
+                />
+                <ul
+                  role="listbox"
+                  aria-multiselectable={!single}
+                  aria-label="Channels"
+                  className="max-h-52 overflow-y-auto rounded-lg border border-line bg-paper py-1"
+                >
+                  {found.map((channel) => {
+                    const chosen = guestChannels.includes(channel.id);
+                    return (
+                      <li
+                        key={channel.id}
+                        role="option"
+                        aria-selected={chosen}
+                        tabIndex={0}
+                        className={`flex cursor-pointer items-center gap-2 px-3 py-1.5 hover:bg-blue-tint ${chosen ? "bg-blue-wash" : ""}`}
+                        onClick={() => pick(channel.id)}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter" || event.key === " ") {
+                            event.preventDefault();
+                            pick(channel.id);
+                          }
+                        }}
+                      >
+                        <span className="flex w-4 justify-center text-ink-soft">
+                          <ChannelMark kind={channel.kind} />
+                        </span>
+                        <span className="font-semibold">{channel.name}</span>
+                        {chosen && (
+                          <span className="ml-auto font-semibold text-blue-deep">
+                            ✓
+                          </span>
+                        )}
+                      </li>
+                    );
+                  })}
+                  {found.length === 0 && (
+                    <li className="px-3 py-1.5 text-ink-soft">
+                      No channel by that name.
+                    </li>
+                  )}
+                </ul>
                 <label className="flex items-center gap-2">
-                  Their access ends
+                  <span className="font-semibold">Their access ends</span>
                   <select
                     className="min-h-8 cursor-pointer rounded-lg border border-field bg-paper px-2"
                     value={days ?? ""}
