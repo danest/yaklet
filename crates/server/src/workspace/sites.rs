@@ -108,22 +108,24 @@ impl Workspace {
             else {
                 continue;
             };
-            let escaped = host
-                .replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_");
+            // A Pages deployment's own address ends with its project's, a
+            // Worker preview's with its Worker's. Compared by how it ends,
+            // not with LIKE, whose patterns a Durable Object keeps to 50
+            // bytes, less than many real addresses.
             let within = if host.ends_with(".pages.dev") {
-                format!("%.{escaped}")
+                format!(".{host}")
             } else if host.ends_with(".workers.dev") {
-                format!("%-{escaped}")
+                format!("-{host}")
             } else {
-                escaped.clone()
+                String::new()
             };
             rows.extend(
                 self.sql
                     .exec(
                         "SELECT channel_id, message_id, parent_id, agent_id, at_ms FROM site_links
-                         WHERE host = ? OR host LIKE ? ESCAPE '\\'
+                         WHERE host = ?1
+                            OR (?2 != '' AND length(host) > length(?2)
+                                AND substr(host, -length(?2)) = ?2)
                          ORDER BY at_ms DESC LIMIT 200",
                         vec![host.into(), within.into()],
                     )?
