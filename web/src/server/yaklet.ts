@@ -218,24 +218,25 @@ export const setSecret = createServerFn({ method: "POST" })
     (data: {
       workspaceId: string;
       name: string;
-      value?: string;
-      note: string;
-      agents?: string[];
+      value: string;
+      /** Adding it: its note, and never over one that's there. */
+      add?: { note: string };
     }) => ({
       workspaceId: text(data?.workspaceId),
       name: text(data?.name),
-      value: typeof data?.value === "string" ? data.value : undefined,
-      note: text(data?.note),
-      agents: Array.isArray(data?.agents)
-        ? data.agents.filter((id): id is string => typeof id === "string")
-        : undefined,
+      value: text(data?.value),
+      add: data?.add ? { note: text(data.add.note) } : undefined,
     }),
   )
+  // Replacing it changes only its value. Added here, it's for the agents of
+  // owners and admins; the desktop app can choose others.
   .handler(({ data }) =>
     api<Secret>(
       "PUT",
       `/workspaces/${encodeURIComponent(data.workspaceId)}/vault/${encodeURIComponent(data.name)}`,
-      { value: data.value, note: data.note, agents: data.agents },
+      data.add
+        ? { value: data.value, note: data.add.note, agents: "admins", only_new: true }
+        : { value: data.value },
     ),
   );
 

@@ -278,6 +278,8 @@ function Vault({
   const [replacing, setReplacing] = useState("");
   const [removing, setRemoving] = useState("");
   const [newValue, setNewValue] = useState("");
+  // The secret being replaced or removed just now.
+  const [changing, setChanging] = useState("");
 
   async function add(event: FormEvent) {
     event.preventDefault();
@@ -285,7 +287,7 @@ function Vault({
     setProblem("");
     try {
       const result = await setSecret({
-        data: { workspaceId, name: name.trim(), value, note },
+        data: { workspaceId, name: name.trim(), value, add: { note } },
       });
       if (!result.ok) return setProblem(result.error);
       setName("");
@@ -301,16 +303,11 @@ function Vault({
 
   async function replace(secret: Secret) {
     setProblem("");
+    setChanging(secret.name);
     try {
-      // Who may use it stays as it is.
+      // Its note, and who may use it, stay as they are.
       const result = await setSecret({
-        data: {
-          workspaceId,
-          name: secret.name,
-          value: newValue,
-          note: secret.note ?? "",
-          agents: secret.agents,
-        },
+        data: { workspaceId, name: secret.name, value: newValue },
       });
       if (!result.ok) return setProblem(result.error);
       setReplacing("");
@@ -318,11 +315,14 @@ function Vault({
       await router.invalidate();
     } catch {
       setProblem(SOMETHING_WRONG);
+    } finally {
+      setChanging("");
     }
   }
 
   async function remove(secretName: string) {
     setProblem("");
+    setChanging(secretName);
     try {
       const result = await removeSecret({
         data: { workspaceId, name: secretName },
@@ -332,6 +332,8 @@ function Vault({
       await router.invalidate();
     } catch {
       setProblem(SOMETHING_WRONG);
+    } finally {
+      setChanging("");
     }
   }
 
@@ -340,8 +342,10 @@ function Vault({
       <h2 className="text-[15px] font-semibold">Vault</h2>
       <p className="mt-0.5 text-sm text-ink-soft">
         Secrets your agents use, such as an API token for your company’s
-        Cloudflare account. Nobody can see a value once it’s saved: an agent
-        gets the ones it may use when it starts, on the computer that runs it.
+        Cloudflare account. Nobody sees a value here once it’s saved. As an
+        agent starts, its owner’s app gets the ones it may use, and they’re
+        hidden in whatever agents write. An agent that runs commands can use
+        them as it likes, so give each token only what it needs.
       </p>
       {secrets.length > 0 && (
         <ul className="mt-3 divide-y divide-line">
@@ -355,11 +359,19 @@ function Vault({
                   {secret.note && (
                     <span className="block text-ink-soft">{secret.note}</span>
                   )}
+                  {secret.damaged && (
+                    <span className="block text-coral">
+                      It can’t be opened, as the server’s key changed, so no
+                      agent gets it. Replace it to use it again.
+                    </span>
+                  )}
                   <span
                     className="block text-[12px] text-ink-soft"
                     suppressHydrationWarning
                   >
-                    {secret.agents ? `${secret.agents.length} agent${secret.agents.length === 1 ? "" : "s"}` : "Every agent"}
+                    {secret.agents
+                      ? `${secret.agents.length} chosen agent${secret.agents.length === 1 ? "" : "s"}`
+                      : "Owners’ and admins’ agents"}
                     {" · "}set by {names[secret.updated_by] ?? "someone"},{" "}
                     {when(secret.updated_at_ms)}
                     {secret.used_at_ms
@@ -371,6 +383,8 @@ function Vault({
                   <div className="flex shrink-0 gap-1">
                     <Button
                       variant="quiet"
+                      aria-label={`Replace ${secret.name}`}
+                      aria-expanded={replacing === secret.name}
                       onClick={() => {
                         setReplacing(replacing === secret.name ? "" : secret.name);
                         setNewValue("");
@@ -381,6 +395,8 @@ function Vault({
                     </Button>
                     <Button
                       variant="quiet"
+                      aria-label={`Remove ${secret.name}`}
+                      aria-expanded={removing === secret.name}
                       onClick={() => {
                         setRemoving(removing === secret.name ? "" : secret.name);
                         setReplacing("");
@@ -401,16 +417,22 @@ function Vault({
                 >
                   <div className="min-w-48 flex-1">
                     <Field
-                      label="New value"
+                      label={`New value for ${secret.name}`}
                       type="password"
                       name={`replace-${secret.name}`}
-                      autoComplete="off"
+                      autoComplete="new-password"
                       required
+                      minLength={8}
                       value={newValue}
                       onChange={(event) => setNewValue(event.target.value)}
                     />
                   </div>
-                  <Button type="submit">Save</Button>
+                  <Button type="submit" busy={changing === secret.name}>
+                    Save
+                  </Button>
+                  <Button variant="quiet" onClick={() => setReplacing("")}>
+                    Cancel
+                  </Button>
                 </form>
               )}
               {removing === secret.name && (
@@ -419,8 +441,14 @@ function Vault({
                     Remove {secret.name}? Agents started after this won’t
                     have it.
                   </span>
-                  <Button onClick={() => remove(secret.name)}>
+                  <Button
+                    busy={changing === secret.name}
+                    onClick={() => remove(secret.name)}
+                  >
                     Remove {secret.name}
+                  </Button>
+                  <Button variant="quiet" onClick={() => setRemoving("")}>
+                    Cancel
                   </Button>
                 </div>
               )}
@@ -448,8 +476,9 @@ function Vault({
             label="Value"
             type="password"
             name="secret-value"
-            autoComplete="off"
+            autoComplete="new-password"
             required
+            minLength={8}
             value={value}
             onChange={(event) => setValue(event.target.value)}
           />
@@ -462,10 +491,13 @@ function Vault({
               onChange={(event) => setNote(event.target.value)}
             />
           </div>
-          <div>
+          <div className="sm:col-span-2 flex flex-wrap items-center gap-3">
             <Button type="submit" busy={busy}>
               Add secret
             </Button>
+            <span className="text-[12px] text-ink-soft">
+              For owners’ and admins’ agents. Choose others in the desktop app.
+            </span>
           </div>
         </form>
       )}

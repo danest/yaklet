@@ -2070,6 +2070,52 @@ mod tests {
     }
 
     #[test]
+    fn secrets_cant_change_how_agents_run() {
+        for kept in [
+            "PATH",
+            "HOME",
+            "NODE_OPTIONS",
+            "DYLD_INSERT_LIBRARIES",
+            "LD_PRELOAD",
+            "GIT_SSH_COMMAND",
+            "BASH_ENV",
+            "HTTPS_PROXY",
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "NPM_CONFIG_REGISTRY",
+            "PYTHONPATH",
+            "SSLKEYLOGFILE",
+            "YAKLET_MCP_SOCKET",
+            "SOME_SERVICE_BASE_URL",
+        ] {
+            assert!(!api::is_secret_name(kept), "{kept}");
+            assert!(api::secret_name_problem(kept).unwrap().contains("APP_"));
+        }
+        for fine in [
+            "CLOUDFLARE_API_TOKEN",
+            "CLOUDFLARE_ACCOUNT_ID",
+            "AWS_ACCESS_KEY_ID",
+            "GITHUB_TOKEN",
+            "GOOGLE_API_KEY",
+            "SUPABASE_URL",
+            "APP_OPENAI_API_KEY",
+            "STRIPE_SECRET_KEY",
+        ] {
+            assert!(api::is_secret_name(fine), "{fine}");
+        }
+    }
+
+    #[test]
+    fn secrets_are_long_enough_to_hide() {
+        assert!(api::secret_value_problem("short").is_some());
+        assert!(api::secret_value_problem("long enough").is_none());
+        assert!(api::secret_value_problem("with a \0 in it").is_some());
+        assert!(api::secret_value_problem(&"x".repeat(api::MAX_SECRET_BYTES + 1)).is_some());
+    }
+
+    #[test]
     fn kinds_of_agent_are_named() {
         assert_eq!(runtime_name("codex"), "Codex");
         assert_eq!(runtime_name("kimi"), "kimi");

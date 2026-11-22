@@ -123,7 +123,15 @@ impl Agent {
             .args(args)
             .current_dir(folder)
             .env("PATH", path)
-            .envs(env.iter().map(|(name, value)| (name, value)))
+            // Never what changes how it or its tools run, whatever the
+            // server says.
+            .envs(
+                env.iter()
+                    .filter(|(name, value)| {
+                        yaklet_protocol::api::is_secret_name(name) && !value.contains('\0')
+                    })
+                    .map(|(name, value)| (name, value)),
+            )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

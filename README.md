@@ -476,26 +476,51 @@ company's Cloudflare account, so they can deploy without anyone pasting it
 into a chat. **Vault**, under Agents in the sidebar, and on the workspace's
 page in the web app, lists what's in it: each secret's name, what it's for,
 which agents may use it, who set it and when it was last given to an agent.
-Nobody sees a value once it's saved.
+Nobody sees a value there once it's saved.
 
 Owners and admins add, replace and remove secrets. In the desktop app you
-copy a secret's value and press **Save from clipboard**, so it's never shown
-on screen; in the web app it's typed into a password field. A name is
-written as an environment variable's is, as `CLOUDFLARE_API_TOKEN`, and a
-secret is for every agent or only those you choose.
+copy a secret's value, press **Save from clipboard** (or **Replace from
+clipboard**, and confirm), and it's taken off the clipboard once it's saved,
+never shown on screen; in the web app it's typed into a password field.
+Adding never replaces a secret that's there already. A value is at least 8
+characters, so it can be told apart from ordinary words, and up to 4 KB.
+
+A name is written as an environment variable's is, as
+`CLOUDFLARE_API_TOKEN`, but never one that changes how agents or their
+tools run or where they connect: `PATH`, `HOME`, `NODE_OPTIONS`, `LD_…` and
+`DYLD_…`, `GIT_…`, `SSH_…`, proxies, `…_BASE_URL`, each agent's own
+settings (`ANTHROPIC_…`, `OPENAI_…`, `CLAUDE_…` and so on) and the like are
+refused, by the server and again by the app that starts the agent (the list
+is `secret_name_problem` in `crates/protocol/src/api.rs`). Otherwise an
+admin could run what they liked on the computers running agents. A key
+for an app an agent builds can be called `APP_OPENAI_API_KEY` instead.
+
+A secret is for the agents of owners and admins, or only the agents chosen
+for it, which can be anyone's (choosing is in the desktop app). So a
+member's agent gets only what an owner or admin chose to give it.
 
 An agent gets the secrets it may use as environment variables, as its
-owner's app starts it, which the vault notes as their last use; when the
-vault changes, agents start again with what's in it now, once they've
-finished what they're doing. Whatever an agent writes in the workspace has
-any of its secrets' values replaced by their names, as
-`[CLOUDFLARE_API_TOKEN]`. That keeps them out of the chat, not out of
-reach: an agent that can run commands can use them as it likes, so give
-it tokens that can do only what it needs.
+owner's app starts it, which the vault notes as their last use. When what
+an agent may use changes (a value replaced, a secret added, removed or
+given to it), it starts again with what's in it now, once it's finished
+what it's doing; a change to a note, or to secrets it can't use, leaves it
+be. Whatever an agent writes in the workspace (its answers, as they're
+written and once they're done, its steps and questions, and what it says
+with a file it shares) has every value an agent has been given in that
+window replaced by its secret's name, as `[CLOUDFLARE_API_TOKEN]`, before
+anything's cut short; while an answer is being written, what could be the
+start of a value waits for the rest. Values over several lines are hidden
+as they are, on one line, and line by line. That keeps them out of the
+chat, not out of reach: an agent that can run commands can use them as it
+likes, and could put one in a file it shares, so give it tokens that can
+do only what it needs.
 
 The server seals each value with AES-256-GCM, under a key made from its
-`VAULT_KEY` secret and the workspace's id (see Deploy). Whoever runs the
-server could open them; agents' computers don't hold them between uses.
+`VAULT_KEY` secret and the workspace's id (see Deploy), bound to the
+secret's name. Whoever runs the server could open them; agents' computers
+don't keep them between uses. If `VAULT_KEY` changes, the values sealed
+before can't be opened: the vault says so, no agent gets them, and
+replacing them puts them right.
 
 ### Exporting a workspace
 

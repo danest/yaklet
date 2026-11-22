@@ -115,6 +115,7 @@ const SCHEMA: &str = "
         agents TEXT,
         updated_by TEXT NOT NULL,
         updated_at_ms INTEGER NOT NULL,
+        value_set_at_ms INTEGER,
         used_by TEXT,
         used_at_ms INTEGER
     );
@@ -285,7 +286,7 @@ enum Page {
 
 /// Changes to tables made by earlier versions, run after [`SCHEMA`]. Each
 /// runs once: it's skipped when what it adds is already there.
-const MIGRATIONS: [(&str, &str, &str); 21] = [
+const MIGRATIONS: [(&str, &str, &str); 22] = [
     (
         "messages",
         "client_id",
@@ -413,6 +414,12 @@ const MIGRATIONS: [(&str, &str, &str); 21] = [
         "messages",
         "agent_work",
         "ALTER TABLE messages ADD COLUMN agent_work TEXT",
+    ),
+    // When a secret's value last changed, as its note can change alone.
+    (
+        "vault",
+        "value_set_at_ms",
+        "ALTER TABLE vault ADD COLUMN value_set_at_ms INTEGER",
     ),
 ];
 

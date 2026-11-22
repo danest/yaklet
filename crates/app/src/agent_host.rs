@@ -20,6 +20,7 @@ use std::time::Duration;
 use async_channel::Sender;
 use gpui::{Context, EventEmitter, Task};
 use serde_json::Value;
+use yaklet_protocol::api::MIN_SECRET_CHARS;
 use yaklet_protocol::{
     ClientMsg, MAX_AGENT_BODY_CHARS, MAX_AGENT_STEPS, Message, Step, StepStatus, Work, WorkState,
     tidy_work,
@@ -85,11 +86,11 @@ struct Runner {
     closes_sessions: bool,
     /// Counts turns, to find the sessions used least lately.
     turns: u64,
-    /// The vault's secrets it was started with, by name: hidden in whatever
-    /// it writes.
-    secrets: Vec<(String, String)>,
-    /// The vault changed while it was busy: it starts again, with what's
-    /// in it now, once it isn't.
+    /// The vault's secrets it was started with: each name, and when its
+    /// value was set.
+    vault: Vault,
+    /// What it may use in the vault changed while it was busy or starting:
+    /// it starts again, with what's in it now, once it isn't.
     stale: bool,
     _events: Option<Task<()>>,
 }
@@ -105,7 +106,7 @@ impl Runner {
             conversations: HashMap::new(),
             closes_sessions: false,
             turns: 0,
-            secrets: Vec::new(),
+            vault: Vault::new(),
             stale: false,
             _events: None,
         }
@@ -202,26 +203,39 @@ impl Reply {
         }
     }
 
-    fn work(&self) -> Work {
+    /// How its work is going, with the vault's values in `hidden` hidden
+    /// before anything's cut short.
+    fn work(&self, hidden: &[(String, String)]) -> Work {
         let skip = self.steps.len().saturating_sub(MAX_AGENT_STEPS);
         tidy_work(&Work {
             state: self.state,
             steps: self.steps[skip..]
                 .iter()
-                .map(|(_, step)| step.clone())
+                .map(|(_, step)| Step {
+                    title: redact(&step.title, hidden),
+                    status: step.status,
+                })
                 .collect(),
-            asking: self.asking.front().map(|(_, asking)| asking.title.clone()),
-            note: self.note.clone(),
+            asking: self
+                .asking
+                .front()
+                .map(|(_, asking)| redact(&asking.title, hidden)),
+            note: self.note.as_deref().map(|note| redact(note, hidden)),
         })
     }
 
-    /// Its text as it can be sent: cut short if it's too long for one
-    /// message.
-    fn body(&self) -> String {
-        if self.text.chars().count() <= MAX_AGENT_BODY_CHARS {
-            return self.text.trim().to_string();
+    /// Its text as it can be sent: the vault's values in `hidden` hidden,
+    /// what could be the start of one held back while it's still being
+    /// written, and cut short if it's too long for one message.
+    fn body(&self, hidden: &[(String, String)]) -> String {
+        let mut text = redact(&self.text, hidden);
+        if self.state == WorkState::Working {
+            text.truncate(held_back(&text, hidden));
         }
-        let cut: String = self.text.chars().take(MAX_AGENT_BODY_CHARS - 60).collect();
+        if text.chars().count() <= MAX_AGENT_BODY_CHARS {
+            return text.trim().to_string();
+        }
+        let cut: String = text.chars().take(MAX_AGENT_BODY_CHARS - 60).collect();
         format!(
             "{}\n\n… (cut short: too long for one message)",
             cut.trim_end()
@@ -229,7 +243,7 @@ impl Reply {
     }
 
     /// The message that starts it, empty and working.
-    fn start(&self) -> ClientMsg {
+    fn start(&self, hidden: &[(String, String)]) -> ClientMsg {
         ClientMsg::Send {
             channel_id: self.key.0.clone(),
             body: String::new(),
@@ -238,7 +252,7 @@ impl Reply {
             client_id: Some(self.client_id.clone()),
             parent_id: self.key.1,
             agent_id: Some(self.agent_id.clone()),
-            work: Some(self.work()),
+            work: Some(self.work(hidden)),
         }
     }
 
@@ -277,7 +291,17 @@ pub struct AgentHost {
     /// The client ids of those sayings, so the server refusing one says
     /// nothing.
     declines: HashSet<String>,
+    /// Every value from the vault an agent's been given in this window,
+    /// longest first, by its secret's name: never posted, even once the
+    /// secret's changed or gone.
+    hidden: Vec<(String, String)>,
+    /// What each agent run here may use in the vault, as it last said.
+    vault: HashMap<String, Vault>,
 }
+
+/// What an agent may use in the vault: each secret's name, and when its
+/// value was set, by name.
+pub type Vault = Vec<(String, i64)>;
 
 impl EventEmitter<HeadsUp> for AgentHost {}
 
@@ -294,7 +318,26 @@ impl AgentHost {
             flushing: false,
             declined: HashSet::new(),
             declines: HashSet::new(),
+            hidden: Vec::new(),
+            vault: HashMap::new(),
         }
+    }
+
+    /// `text` with every value from the vault an agent's been given here
+    /// hidden, as `[ITS_NAME]`.
+    pub fn redact(&self, text: &str) -> String {
+        redact(text, &self.hidden)
+    }
+
+    /// Hides these values from now on.
+    fn hide(&mut self, secrets: &[(String, String)]) {
+        for (name, value) in secrets {
+            if !self.hidden.iter().any(|(_, known)| known == value) {
+                self.hidden.push((name.clone(), value.clone()));
+            }
+        }
+        self.hidden
+            .sort_by_key(|(_, value)| std::cmp::Reverse(value.len()));
     }
 
     /// Runs these agents from now on. Any other stops, and what it was
@@ -331,19 +374,24 @@ impl AgentHost {
         self.flush(cx);
     }
 
-    /// The vault changed: agents start again with what's in it now, those
-    /// working once they've finished.
-    pub fn vault_changed(&mut self) {
-        for runner in self.runners.values_mut() {
-            if runner.agent.is_none() {
+    /// The vault changed, and this is what each agent run here may use in
+    /// it now. Those whose secrets changed start again with what's in it
+    /// now, those working once they've finished.
+    pub fn vault_changed(&mut self, vault: HashMap<String, Vault>) {
+        for (id, runner) in &mut self.runners {
+            let now = vault.get(id).cloned().unwrap_or_default();
+            if runner.starting {
+                // Settled once it has started (see `started`).
+                runner.stale = true;
+            } else if runner.agent.is_none() || runner.vault == now {
                 continue;
-            }
-            if runner.busy() {
+            } else if runner.busy() {
                 runner.stale = true;
             } else {
                 runner.stop();
             }
         }
+        self.vault = vault;
     }
 
     /// Whether what agents write can be sent: the connection is up, and the
@@ -358,7 +406,7 @@ impl AgentHost {
                 // Never heard of, or lost as the connection dropped: sent
                 // again, which the server answers once.
                 None => {
-                    let _ = self.outgoing.try_send(reply.start());
+                    let _ = self.outgoing.try_send(reply.start(&self.hidden));
                 }
                 // The server may have marked it stopped meanwhile, or not
                 // heard how it ended: where it is goes again.
@@ -677,7 +725,7 @@ impl AgentHost {
         let client_id = format!("agent-{}-{}", now_ms(), self.sent);
         let reply = Reply::new(ask, client_id.clone());
         if self.online {
-            let _ = self.outgoing.try_send(reply.start());
+            let _ = self.outgoing.try_send(reply.start(&self.hidden));
         }
         self.replies.push(reply);
         cx.notify();
@@ -773,6 +821,7 @@ impl AgentHost {
     /// Tells its owner about an answer: now, if the server has it, or as
     /// soon as it does.
     fn tell(&mut self, client_id: &str, title: String, body: String, cx: &mut Context<Self>) {
+        let body = redact(&body, &self.hidden);
         let Some(reply) = self.reply_mut(client_id) else {
             return;
         };
@@ -804,6 +853,8 @@ impl AgentHost {
             return;
         };
         runner.starting = true;
+        // It gets what's in the vault now.
+        runner.stale = false;
         let setup = runner.setup.clone();
         let (api, workspace, id) = (self.api.clone(), self.workspace.clone(), agent_id.clone());
         cx.spawn(async move |this, cx| {
@@ -819,17 +870,22 @@ impl AgentHost {
                     let (program, args) = agents::command(&runtime)?;
                     // The vault's secrets it may use, as environment
                     // variables. Without a vault, it starts without them.
-                    let secrets: Vec<(String, String)> = match api.secrets_for(&workspace, &id) {
-                        Ok(given) => given
-                            .secrets
-                            .into_iter()
-                            .map(|secret| (secret.name, secret.value))
-                            .collect(),
+                    let given = match api.secrets_for(&workspace, &id) {
+                        Ok(given) => given.secrets,
                         Err(problem) => {
                             eprintln!("the vault's secrets for {id}: {problem}");
                             Vec::new()
                         }
                     };
+                    let mut vault: Vault = given
+                        .iter()
+                        .map(|secret| (secret.name.clone(), secret.set_at_ms))
+                        .collect();
+                    vault.sort();
+                    let secrets: Vec<(String, String)> = given
+                        .into_iter()
+                        .map(|secret| (secret.name, secret.value))
+                        .collect();
                     let agent = acp::Agent::start(
                         &program,
                         &args,
@@ -841,14 +897,14 @@ impl AgentHost {
                         eprintln!("starting {}: {error}", program.display());
                         "it wouldn’t start".to_string()
                     })?;
-                    Ok::<_, String>((agent, secrets))
+                    Ok::<_, String>((agent, secrets, vault))
                 })
                 .await;
             let started = match started {
-                Ok((agent, secrets)) => {
+                Ok((agent, secrets, vault)) => {
                     let agent = Rc::new(agent);
                     match agent.initialize().await {
-                        Ok(hello) => Ok((agent, hello, secrets)),
+                        Ok(hello) => Ok((agent, hello, secrets, vault)),
                         Err(failure) => {
                             agent.kill();
                             Err(failure.message)
@@ -866,7 +922,7 @@ impl AgentHost {
     fn started(&mut self, agent_id: &str, started: Started, cx: &mut Context<Self>) {
         let Some(runner) = self.runners.get_mut(agent_id) else {
             // Not run here any more: it stops.
-            if let Ok((agent, _, _)) = started {
+            if let Ok((agent, ..)) = started {
                 agent.kill();
             }
             return;
@@ -874,8 +930,12 @@ impl AgentHost {
         runner.starting = false;
         let waiting = std::mem::take(&mut runner.waiting);
         match started {
-            Ok((agent, hello, secrets)) => {
-                runner.secrets = secrets;
+            Ok((agent, hello, secrets, vault)) => {
+                // The vault changed as it started: it starts again once
+                // it's answered what's waiting, if what it may use did.
+                runner.stale =
+                    runner.stale && self.vault.get(agent_id).is_none_or(|now| *now != vault);
+                runner.vault = vault;
                 let events = agent.events.clone();
                 let id = agent_id.to_string();
                 runner._events = Some(cx.spawn(async move |this, cx| {
@@ -892,6 +952,12 @@ impl AgentHost {
                 runner.closes_sessions =
                     hello["agentCapabilities"]["sessionCapabilities"]["close"].is_object();
                 runner.agent = Some(agent);
+                // Nothing waiting: it starts again when it's next asked.
+                if runner.stale && waiting.is_empty() {
+                    runner.stop();
+                }
+                // What it's given is never posted, by any agent here.
+                self.hide(&secrets);
                 for ask in waiting {
                     self.ask(ask, cx);
                 }
@@ -983,6 +1049,8 @@ impl AgentHost {
                 // as its questions fail.
                 runner.agent = None;
                 runner._events = None;
+                // Started again, it gets what's in the vault then.
+                runner.stale = false;
                 for conversation in runner.conversations.values_mut() {
                     conversation.session = None;
                 }
@@ -1025,27 +1093,17 @@ impl AgentHost {
         if !self.online {
             return;
         }
+        // Nothing in the vault is posted.
+        let hidden = &self.hidden;
         for reply in &mut self.replies {
             let (true, Some(message_id)) = (reply.dirty, reply.message_id) else {
                 continue;
             };
-            // Nothing in the vault is posted.
-            let secrets = self
-                .runners
-                .get(&reply.agent_id)
-                .map(|runner| runner.secrets.as_slice())
-                .unwrap_or_default();
-            let mut work = reply.work();
-            for step in &mut work.steps {
-                step.title = redact(&step.title, secrets);
-            }
-            work.asking = work.asking.map(|asking| redact(&asking, secrets));
-            work.note = work.note.map(|note| redact(&note, secrets));
             let _ = self.outgoing.try_send(ClientMsg::Progress {
                 channel_id: reply.key.0.clone(),
                 message_id,
-                body: redact(&reply.body(), secrets),
-                work,
+                body: reply.body(hidden),
+                work: reply.work(hidden),
             });
             reply.dirty = false;
             reply.unconfirmed = reply.state != WorkState::Working;
@@ -1054,19 +1112,68 @@ impl AgentHost {
 }
 
 /// How an agent came to start: it, what it said as it did, and the
-/// vault's secrets it was given; or why not.
-type Started = Result<(Rc<acp::Agent>, Value, Vec<(String, String)>), String>;
+/// vault's secrets it was given, and when each was set; or why not.
+type Started = Result<(Rc<acp::Agent>, Value, Vec<(String, String)>, Vault), String>;
 
-/// `text` with each secret's value, if it's long enough to be one, as its
+/// The shortest line of a value written over several lines that's hidden
+/// on its own, as a key's lines can be shown without the rest.
+const MIN_HIDDEN_LINE: usize = 16;
+
+/// The ways a value can be written out: as it is, on one line, and each
+/// line of it that's long enough to give it away.
+fn written(value: &str) -> Vec<String> {
+    if value.chars().count() < MIN_SECRET_CHARS {
+        return Vec::new();
+    }
+    let mut forms = vec![value.to_string()];
+    if value.contains(char::is_whitespace) {
+        forms.push(value.split_whitespace().collect::<Vec<_>>().join(" "));
+        forms.extend(
+            value
+                .lines()
+                .map(str::trim)
+                .filter(|line| line.chars().count() >= MIN_HIDDEN_LINE)
+                .map(str::to_string),
+        );
+    }
+    forms
+}
+
+/// `text` with each value in `hidden` (longest first) as its secret's
 /// name in brackets: an agent can't post what's in the vault.
-fn redact(text: &str, secrets: &[(String, String)]) -> String {
+fn redact(text: &str, hidden: &[(String, String)]) -> String {
     let mut text = text.to_string();
-    for (name, value) in secrets {
-        if value.chars().count() >= 6 && text.contains(value.as_str()) {
-            text = text.replace(value.as_str(), &format!("[{name}]"));
+    for (name, value) in hidden {
+        for form in written(value) {
+            if text.contains(&form) {
+                text = text.replace(&form, &format!("[{name}]"));
+            }
         }
     }
     text
+}
+
+/// Where `text` could be ending partway through one of the values in
+/// `hidden`: what's from there on waits until more is written, as it's
+/// sent as it comes.
+fn held_back(text: &str, hidden: &[(String, String)]) -> usize {
+    let mut cut = text.len();
+    for (_, value) in hidden {
+        for form in written(value) {
+            let mut from = text.len().saturating_sub(form.len().saturating_sub(1));
+            while !text.is_char_boundary(from) {
+                from += 1;
+            }
+            // The longest end of the text that starts the value.
+            if let Some((at, _)) = text[from..]
+                .char_indices()
+                .find(|(at, _)| form.starts_with(&text[from + at..]))
+            {
+                cut = cut.min(from + at);
+            }
+        }
+    }
+    cut
 }
 
 /// What an answer says when the agent couldn't answer: never what it said
@@ -1160,15 +1267,15 @@ mod tests {
     #[test]
     fn an_answer_too_long_is_cut_short() {
         let long = reply(&"a".repeat(MAX_AGENT_BODY_CHARS + 10));
-        let body = long.body();
+        let body = long.body(&[]);
         assert!(body.chars().count() <= MAX_AGENT_BODY_CHARS);
         assert!(body.ends_with("(cut short: too long for one message)"));
-        assert_eq!(reply("  hi \n").body(), "hi");
+        assert_eq!(reply("  hi \n").body(&[]), "hi");
     }
 
     #[test]
     fn only_the_latest_steps_are_sent() {
-        let work = reply("").work();
+        let work = reply("").work(&[]);
         assert_eq!(work.steps.len(), MAX_AGENT_STEPS);
         assert_eq!(work.steps[0].title, "step 3");
     }
@@ -1205,7 +1312,7 @@ mod tests {
                 },
             ));
         }
-        assert_eq!(asking.work().asking.as_deref(), Some("Run `ls`"));
+        assert_eq!(asking.work(&[]).asking.as_deref(), Some("Run `ls`"));
     }
 
     #[test]
@@ -1225,16 +1332,84 @@ mod tests {
         assert!(!failure_note("Codex", &theirs).contains("/Users"));
     }
 
+    fn hidden(secrets: &[(&str, &str)]) -> Vec<(String, String)> {
+        let mut host_hidden: Vec<(String, String)> = secrets
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect();
+        host_hidden.sort_by_key(|(_, value)| std::cmp::Reverse(value.len()));
+        host_hidden
+    }
+
     #[test]
     fn secrets_are_hidden_in_what_an_agent_writes() {
-        let secrets = [
-            ("CF_TOKEN".to_string(), "abc123secret".to_string()),
-            ("SHORT".to_string(), "1".to_string()),
-        ];
+        let secrets = hidden(&[("CF_TOKEN", "abc123secret"), ("SHORT", "1")]);
         assert_eq!(
             redact("export CF_TOKEN=abc123secret; deploy 1 site", &secrets),
             "export CF_TOKEN=[CF_TOKEN]; deploy 1 site"
         );
+    }
+
+    #[test]
+    fn a_secret_inside_another_hides_neither() {
+        let secrets = hidden(&[("A_SHORT", "abcdef01"), ("A_LONG", "abcdef01-0123456789")]);
+        assert_eq!(redact("abcdef01-0123456789", &secrets), "[A_LONG]");
+        assert_eq!(redact("abcdef01 alone", &secrets), "[A_SHORT] alone");
+    }
+
+    #[test]
+    fn a_key_over_several_lines_is_hidden_however_its_written() {
+        let key = "-----BEGIN KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\nBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj\n-----END KEY-----";
+        let secrets = hidden(&[("PRIVATE_KEY", key)]);
+        assert_eq!(redact(key, &secrets), "[PRIVATE_KEY]");
+        // As a step's title: on one line.
+        let one_line = key.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(
+            redact(&format!("echo {one_line}"), &secrets),
+            "echo [PRIVATE_KEY]"
+        );
+        // A line of it on its own.
+        assert_eq!(
+            redact("part: BKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj", &secrets),
+            "part: [PRIVATE_KEY]"
+        );
+    }
+
+    #[test]
+    fn the_start_of_a_secret_waits_while_its_written() {
+        let secrets = hidden(&[("CF_TOKEN", "cf_live_0123456789abcdef")]);
+        let mut writing = reply("Your token is cf_live_0123");
+        writing.steps.clear();
+        assert_eq!(writing.body(&secrets), "Your token is");
+        writing.text.push_str("456789abcdef, there.");
+        assert_eq!(writing.body(&secrets), "Your token is [CF_TOKEN], there.");
+        // Ended, nothing waits: it never will be the rest.
+        let mut ended = reply("It ends with cf_live_01");
+        ended.end(WorkState::Done, None);
+        assert_eq!(ended.body(&secrets), "It ends with cf_live_01");
+        // Text that merely ends as no secret starts goes as it is.
+        assert_eq!(reply("Deployed.").body(&secrets), "Deployed.");
+    }
+
+    #[test]
+    fn a_secret_is_hidden_before_anything_is_cut_short() {
+        let token = "tok_ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        let secrets = hidden(&[("API_TOKEN", token)]);
+        // Across where a step's title is cut.
+        let mut long = reply("");
+        long.steps = vec![(
+            "t".to_string(),
+            Step {
+                title: format!("{}Bearer {token}", "x".repeat(290)),
+                status: StepStatus::Running,
+            },
+        )];
+        let title = &long.work(&secrets).steps[0].title;
+        assert!(!title.contains("tok_ABCDEFGHIJKLM"), "{title}");
+        // Across where the text is cut.
+        let mut text = reply(&format!("{}{token}", "y".repeat(MAX_AGENT_BODY_CHARS - 70)));
+        text.end(WorkState::Done, None);
+        assert!(!text.body(&secrets).contains("tok_ABC"));
     }
 
     #[test]

@@ -3,70 +3,98 @@
 //!
 //! Each value is sealed with AES-256-GCM, under a key made from the
 //! server's `VAULT_KEY` secret and the workspace's id, with a fresh nonce
-//! each time. Everyone in the workspace sees what's in the vault, never a
-//! value; its owners and admins change it; and an agent's owner gets the
-//! values their agent may use as their app starts it.
+//! each time and its name bound to it. Everyone in the workspace sees
+//! what's in the vault, never a value; its owners and admins change it.
+//! The app of an agent's owner gets the values that agent may use as it
+//! starts it: those named for it, and, for the agents of owners and
+//! admins, those for every such agent.
 
-use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use sha2::{Digest, Sha256};
 use yaklet_protocol::api::{
-    AgentSecrets, MAX_SECRET_BYTES, MAX_SECRET_NOTE_CHARS, MAX_SECRETS, Secret, SecretValue,
-    SetSecret, is_secret_name,
+    AgentSecrets, MAX_SECRET_NOTE_CHARS, MAX_SECRETS, Secret, SecretFor, SecretValue, SetSecret,
+    secret_name_problem, secret_value_problem,
 };
 
 use super::*;
 
 /// The key a development server seals with, when it has none of its own.
 const DEVELOPMENT_KEY: &str = "yaklet development vault";
+/// What a sealed value starts with: which key sealed it, so the key can
+/// change one day.
+const SEALED_WITH: &str = "v1:";
 
 #[derive(Deserialize)]
 struct SecretRow {
     name: String,
     sealed: String,
     note: String,
-    /// A JSON array of agent ids, or null for every agent.
+    /// A JSON array of agent ids, or null for the agents of owners and
+    /// admins.
     agents: Option<String>,
     updated_by: String,
     updated_at_ms: i64,
+    value_set_at_ms: Option<i64>,
     used_by: Option<String>,
     used_at_ms: Option<i64>,
 }
 
 impl SecretRow {
+    /// The agents named for it, or `None` for the agents of owners and
+    /// admins. A list that can't be read names none.
     fn agents(&self) -> Option<Vec<String>> {
         self.agents
             .as_deref()
-            .and_then(|agents| serde_json::from_str(agents).ok())
+            .map(|agents| serde_json::from_str(agents).unwrap_or_default())
     }
 
-    fn allows(&self, agent_id: &str) -> bool {
-        self.agents()
-            .is_none_or(|agents| agents.iter().any(|id| id == agent_id))
+    /// Whether `agent_id` may use it, its owner managing the workspace or
+    /// not.
+    fn allows(&self, agent_id: &str, owner_manages: bool) -> bool {
+        match self.agents() {
+            Some(agents) => agents.iter().any(|id| id == agent_id),
+            None => owner_manages,
+        }
     }
-}
 
-impl From<SecretRow> for Secret {
-    fn from(row: SecretRow) -> Self {
+    fn value_set_at_ms(&self) -> i64 {
+        self.value_set_at_ms.unwrap_or(self.updated_at_ms)
+    }
+
+    fn listed(self, damaged: bool) -> Secret {
         Secret {
-            agents: row.agents(),
-            name: row.name,
-            note: row.note,
-            updated_by: row.updated_by,
-            updated_at_ms: row.updated_at_ms,
-            used_by: row.used_by,
-            used_at_ms: row.used_at_ms,
+            agents: self.agents(),
+            value_set_at_ms: self.value_set_at_ms(),
+            name: self.name,
+            note: self.note,
+            updated_by: self.updated_by,
+            updated_at_ms: self.updated_at_ms,
+            used_by: self.used_by,
+            used_at_ms: self.used_at_ms,
+            damaged,
         }
     }
 }
 
-const SECRET_COLUMNS: &str =
-    "name, sealed, note, agents, updated_by, updated_at_ms, used_by, used_at_ms";
+const SECRET_COLUMNS: &str = "name, sealed, note, agents, updated_by, updated_at_ms, \
+     value_set_at_ms, used_by, used_at_ms";
 
 impl Workspace {
     /// What's in the vault, by name: anyone in the workspace may see.
     pub(super) fn secrets(&self) -> Api<Vec<Secret>> {
-        Ok(self.secret_rows()?.into_iter().map(Secret::from).collect())
+        // Without a key, nothing can be said to be damaged.
+        let cipher = self.vault_cipher().ok();
+        Ok(self
+            .secret_rows()?
+            .into_iter()
+            .map(|row| {
+                let damaged = cipher
+                    .as_ref()
+                    .is_some_and(|cipher| open(cipher, &row.name, &row.sealed).is_err());
+                row.listed(damaged)
+            })
+            .collect())
     }
 
     fn secret_rows(&self) -> Api<Vec<SecretRow>> {
@@ -85,16 +113,33 @@ impl Workspace {
         if !caller.role.unwrap_or_default().manages_people() {
             return fail(403, "Only owners and admins can change the vault.");
         }
-        if !is_secret_name(name) {
+        if let Some(problem) = secret_name_problem(name) {
+            return fail(400, problem);
+        }
+        let existing: Option<SecretRow> = self
+            .sql
+            .exec(
+                &format!("SELECT {SECRET_COLUMNS} FROM vault WHERE name = ?"),
+                vec![name.into()],
+            )?
+            .to_array()?
+            .pop();
+        if set.only_new && existing.is_some() {
             return fail(
-                400,
-                "A secret's name is capitals, digits and underscores, as CLOUDFLARE_API_TOKEN.",
+                409,
+                &format!("There's a secret called {name} already: replace it instead."),
             );
         }
-        let note = visible(&set.note)
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
+        let note = match set.note {
+            Some(note) => visible(&note)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" "),
+            None => existing
+                .as_ref()
+                .map(|row| row.note.clone())
+                .unwrap_or_default(),
+        };
         if note.chars().count() > MAX_SECRET_NOTE_CHARS {
             return fail(
                 400,
@@ -103,7 +148,7 @@ impl Workspace {
         }
         // Agents gone since are left out.
         let agents = match set.agents {
-            Some(wanted) => {
+            Some(SecretFor::Agents(wanted)) => {
                 let live: HashSet<String> = self
                     .people()?
                     .into_iter()
@@ -121,29 +166,21 @@ impl Workspace {
                         .map_err(|error| Failure(500, error.to_string()))?,
                 )
             }
-            None => None,
+            Some(SecretFor::Admins) => None,
+            None => existing.as_ref().and_then(|row| row.agents.clone()),
         };
-        let existing = self.count(
-            "SELECT COUNT(*) AS n FROM vault WHERE name = ?",
-            vec![name.into()],
-        )? > 0;
         let sealed = match set.value {
             Some(value) => {
-                if value.is_empty() {
-                    return fail(400, "A secret needs a value.");
+                if let Some(problem) = secret_value_problem(&value) {
+                    return fail(400, &problem);
                 }
-                if value.len() > MAX_SECRET_BYTES {
-                    return fail(
-                        400,
-                        &format!("A secret can be up to {} KB.", MAX_SECRET_BYTES / 1024),
-                    );
-                }
-                Some(self.seal(&value)?)
+                Some(self.seal(name, &value)?)
             }
-            None if existing => None,
+            None if existing.is_some() => None,
             None => return fail(400, "A new secret needs a value."),
         };
-        if !existing && self.count("SELECT COUNT(*) AS n FROM vault", vec![])? >= MAX_SECRETS as i64
+        if existing.is_none()
+            && self.count("SELECT COUNT(*) AS n FROM vault", vec![])? >= MAX_SECRETS as i64
         {
             return fail(
                 400,
@@ -152,12 +189,16 @@ impl Workspace {
         }
         let now = now_ms();
         match sealed {
+            // A new value: whoever used the old one hasn't used this.
             Some(sealed) => self.sql.exec(
-                "INSERT INTO vault (name, sealed, note, agents, updated_by, updated_at_ms)
-                 VALUES (?, ?, ?, ?, ?, ?)
+                "INSERT INTO vault (name, sealed, note, agents, updated_by, updated_at_ms,
+                     value_set_at_ms)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)
                  ON CONFLICT (name) DO UPDATE SET sealed = excluded.sealed,
                      note = excluded.note, agents = excluded.agents,
-                     updated_by = excluded.updated_by, updated_at_ms = excluded.updated_at_ms",
+                     updated_by = excluded.updated_by, updated_at_ms = excluded.updated_at_ms,
+                     value_set_at_ms = excluded.value_set_at_ms,
+                     used_by = NULL, used_at_ms = NULL",
                 vec![
                     name.into(),
                     sealed.into(),
@@ -165,10 +206,12 @@ impl Workspace {
                     agents.into(),
                     caller.user_id.clone().into(),
                     now.into(),
+                    now.into(),
                 ],
             )?,
             None => self.sql.exec(
-                "UPDATE vault SET note = ?, agents = ?, updated_by = ?, updated_at_ms = ?
+                "UPDATE vault SET note = ?, agents = ?, updated_by = ?, updated_at_ms = ?,
+                     value_set_at_ms = COALESCE(value_set_at_ms, updated_at_ms)
                  WHERE name = ?",
                 vec![
                     note.into(),
@@ -191,23 +234,41 @@ impl Workspace {
         if !caller.role.unwrap_or_default().manages_people() {
             return fail(403, "Only owners and admins can change the vault.");
         }
+        if self.count(
+            "SELECT COUNT(*) AS n FROM vault WHERE name = ?",
+            vec![name.into()],
+        )? == 0
+        {
+            return fail(404, "No such secret.");
+        }
         self.sql
             .exec("DELETE FROM vault WHERE name = ?", vec![name.into()])?;
         self.tell_vault()
     }
 
     /// The secrets an agent of `caller`'s may use, with their values, for
-    /// their app to start it with; each notes the use.
+    /// their app to start it with; each notes the use. One that can't be
+    /// opened is left out.
     pub(super) fn secrets_for(&self, caller: &Identity, agent_id: &str) -> Api<AgentSecrets> {
         self.own_agent(caller, agent_id)?;
+        let manages = caller.role.unwrap_or_default().manages_people();
+        let cipher = self.vault_cipher()?;
         let now = now_ms();
         let mut secrets = Vec::new();
         for row in self.secret_rows()? {
-            if !row.allows(agent_id) {
+            if !row.allows(agent_id, manages) {
                 continue;
             }
+            let value = match open(&cipher, &row.name, &row.sealed) {
+                Ok(value) => value,
+                Err(Failure(_, why)) => {
+                    console_error!("the vault's {}: {why}", row.name);
+                    continue;
+                }
+            };
             secrets.push(SecretValue {
-                value: self.unseal(&row.sealed)?,
+                value,
+                set_at_ms: row.value_set_at_ms(),
                 name: row.name.clone(),
             });
             self.sql.exec(
@@ -243,7 +304,10 @@ impl Workspace {
                 );
             }
         };
-        let workspace = self.state.id().name().unwrap_or_default();
+        // Never a key shared by workspaces.
+        let Some(workspace) = self.workspace_name()?.filter(|name| !name.is_empty()) else {
+            return fail(500, "This workspace can't tell its own id.");
+        };
         let key = Sha256::new()
             .chain_update(b"yaklet vault\0")
             .chain_update(secret.as_bytes())
@@ -253,36 +317,54 @@ impl Workspace {
         Aes256Gcm::new_from_slice(&key).map_err(|error| Failure(500, error.to_string()))
     }
 
-    /// `value` encrypted, as hex: a fresh nonce, then the ciphertext.
-    fn seal(&self, value: &str) -> Api<String> {
+    /// `value`, the secret `name`'s, encrypted: which key, then as hex a
+    /// fresh nonce and the ciphertext, bound to its name.
+    fn seal(&self, name: &str, value: &str) -> Api<String> {
         let mut nonce = [0u8; 12];
         getrandom::getrandom(&mut nonce).map_err(|error| Failure(500, error.to_string()))?;
         let sealed = self
             .vault_cipher()?
-            .encrypt(Nonce::from_slice(&nonce), value.as_bytes())
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: value.as_bytes(),
+                    aad: name.as_bytes(),
+                },
+            )
             .map_err(|_| Failure(500, "The secret couldn’t be sealed.".to_string()))?;
-        Ok(hex(&[nonce.as_slice(), &sealed].concat()))
+        Ok(format!(
+            "{SEALED_WITH}{}",
+            hex(&[nonce.as_slice(), &sealed].concat())
+        ))
     }
+}
 
-    fn unseal(&self, sealed: &str) -> Api<String> {
-        let bytes =
-            unhex(sealed).ok_or_else(|| Failure(500, "A secret is damaged.".to_string()))?;
-        if bytes.len() < 12 {
-            return fail(500, "A secret is damaged.");
-        }
-        let (nonce, sealed) = bytes.split_at(12);
-        let value = self
-            .vault_cipher()?
-            .decrypt(Nonce::from_slice(nonce), sealed)
-            .map_err(|_| {
-                Failure(
-                    500,
-                    "A secret can’t be opened: the server's VAULT_KEY may have changed."
-                        .to_string(),
-                )
-            })?;
-        String::from_utf8(value).map_err(|_| Failure(500, "A secret is damaged.".to_string()))
+/// The secret `name`'s value, from what [`Workspace::seal`] made of it.
+fn open(cipher: &Aes256Gcm, name: &str, sealed: &str) -> Api<String> {
+    let damaged = || Failure(500, "A secret is damaged.".to_string());
+    let bytes = sealed
+        .strip_prefix(SEALED_WITH)
+        .and_then(unhex)
+        .ok_or_else(damaged)?;
+    if bytes.len() < 12 {
+        return Err(damaged());
     }
+    let (nonce, sealed) = bytes.split_at(12);
+    let value = cipher
+        .decrypt(
+            Nonce::from_slice(nonce),
+            Payload {
+                msg: sealed,
+                aad: name.as_bytes(),
+            },
+        )
+        .map_err(|_| {
+            Failure(
+                500,
+                "A secret can’t be opened: the server's VAULT_KEY may have changed.".to_string(),
+            )
+        })?;
+    String::from_utf8(value).map_err(|_| damaged())
 }
 
 /// Bytes from hex, unless it isn't.
