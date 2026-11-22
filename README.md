@@ -1223,12 +1223,16 @@ CLOUDFLARE_ENV=active-test npm run build && wrangler deploy
 ```
 
 Keep its `VAULT_KEY` somewhere safe, as for production. What's particular to
-an account is set as secrets, not in the files. For email, onboard a domain
-(above) and add `EMAIL_FROM` and the `send_email` binding under
-`[env.active-test]`; until then its sign-in codes are in
-`wrangler tail --env active-test`. A Mac app that reaches it:
-`YAKLET_SERVER=https://yaklet-active-test.<your subdomain>.workers.dev
-crates/app/bundle-macos.sh`.
+an account is set as secrets, not in the files.
+
+It lives at **https://active-test.yaklet.app**, with its API at
+`active-test-api.yaklet.app` (and their `workers.dev` addresses), and sends
+sign-in codes and invitations from `no-reply@yaklet.app`. Those need
+yaklet.app on the account and onboarded for Email Sending
+(`wrangler email sending enable yaklet.app`); elsewhere, change the routes
+and `EMAIL_FROM` under `[env.active-test]`, or drop them and read the codes
+with `wrangler tail --env active-test`. A Mac app that reaches it:
+`YAKLET_SERVER=https://active-test-api.yaklet.app crates/app/bundle-macos.sh`.
 
 ## API
 
