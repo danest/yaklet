@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // A pretend AI gateway, for trying the workspace's models on a development
-// server without an account or a key, on http://localhost:8798. It answers
+// server without an account or a key, on http://127.0.0.1:8798. It answers
 // OpenAI-style chat completions on any path ending in /chat/completions,
 // streamed or not, with what they used, and lists two models on any path
 // ending in /models. See "Models without a gateway account" in the README.
@@ -140,4 +140,5 @@ http
       next();
     });
   })
-  .listen(PORT, () => console.log(`pretend gateway on http://localhost:${PORT}`));
+  // On this computer only: what it shows at /__requests includes keys.
+  .listen(PORT, "127.0.0.1", () => console.log(`pretend gateway on http://127.0.0.1:${PORT}`));

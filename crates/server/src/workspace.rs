@@ -137,7 +137,8 @@ const SCHEMA: &str = "
         prompt_tokens INTEGER NOT NULL,
         completion_tokens INTEGER NOT NULL,
         cost REAL NOT NULL DEFAULT 0,
-        at_ms INTEGER NOT NULL
+        at_ms INTEGER NOT NULL,
+        settled INTEGER NOT NULL DEFAULT 1
     );
     CREATE INDEX IF NOT EXISTS model_use_by_time ON model_use (at_ms);
     -- Secrets the workspace's agents use, each value sealed (see vault.rs).
@@ -331,7 +332,7 @@ enum Page {
 
 /// Changes to tables made by earlier versions, run after [`SCHEMA`]. Each
 /// runs once: it's skipped when what it adds is already there.
-const MIGRATIONS: [(&str, &str, &str); 23] = [
+const MIGRATIONS: [(&str, &str, &str); 24] = [
     (
         "messages",
         "client_id",
@@ -465,6 +466,13 @@ const MIGRATIONS: [(&str, &str, &str); 23] = [
         "people",
         "agent_model",
         "ALTER TABLE people ADD COLUMN agent_model TEXT",
+    ),
+    // Whether a model call's use is what it used, or what it might while
+    // it's under way (see models.rs).
+    (
+        "model_use",
+        "settled",
+        "ALTER TABLE model_use ADD COLUMN settled INTEGER NOT NULL DEFAULT 1",
     ),
     // When a secret's value last changed, as its note can change alone.
     (
@@ -831,6 +839,9 @@ pub struct Workspace {
     sites_fetching: Cell<bool>,
     /// Counts changes to the vault, so a list read before one isn't kept.
     sites_generation: Cell<u64>,
+    /// The gateway's list of models, as last read, with when and from
+    /// where (see models.rs).
+    models_list: RefCell<Option<(i64, String, String)>>,
     /// Log every socket message, on a development server.
     trace: bool,
 }
@@ -895,6 +906,7 @@ impl DurableObject for Workspace {
             sites_kept: RefCell::default(),
             sites_fetching: Cell::default(),
             sites_generation: Cell::default(),
+            models_list: RefCell::default(),
         };
         if workspace.ensure_general().is_err() {
             console_error!("could not create #general");

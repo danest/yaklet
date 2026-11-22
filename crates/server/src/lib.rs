@@ -10,6 +10,7 @@
 //! moves shared images and other files in and out of R2 (see [`images`]).
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use worker::wasm_bindgen::JsValue;
 use worker::*;
 use yaklet_protocol::api::Role;
@@ -226,20 +227,88 @@ async fn to_workspace(
 
 /// The most a model call's body can be: a long conversation, with what its
 /// tools said.
-const MAX_MODEL_CALL_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_MODEL_CALL_BYTES: usize = 4 * 1024 * 1024;
+
+/// What a model token starts with, so it's known for what it is if it's
+/// pasted somewhere.
+pub(crate) const MODEL_TOKEN_PREFIX: &str = "ykm_";
+
+/// The key a development server without a `VAULT_KEY` seals and signs
+/// with.
+pub(crate) const DEVELOPMENT_VAULT_KEY: &str = "yaklet development vault";
+
+/// A model token's signature, for `workspace` and its random part: the
+/// start of an HMAC-SHA256 with a key made from the server's `VAULT_KEY`.
+/// So the Worker can turn away a token that isn't one of this workspace's
+/// without bothering its object. `None` without a key.
+pub(crate) fn model_token_signature(env: &Env, workspace: &str, random: &str) -> Option<String> {
+    let secret = match env.secret("VAULT_KEY") {
+        Ok(secret) => secret.to_string(),
+        Err(_) if dev_tools(env) => DEVELOPMENT_VAULT_KEY.to_string(),
+        Err(_) => return None,
+    };
+    let key = Sha256::new()
+        .chain_update(b"yaklet model tokens\0")
+        .chain_update(secret.as_bytes())
+        .finalize();
+    let mac = hmac_sha256(&key, format!("{workspace}.{random}").as_bytes());
+    Some(http::hex(&mac[..16]))
+}
+
+/// HMAC-SHA256 (RFC 2104), for a key of at most 64 bytes.
+fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    let mut block = [0u8; 64];
+    block[..key.len().min(64)].copy_from_slice(&key[..key.len().min(64)]);
+    let inner = Sha256::new()
+        .chain_update(block.map(|byte| byte ^ 0x36))
+        .chain_update(message)
+        .finalize();
+    Sha256::new()
+        .chain_update(block.map(|byte| byte ^ 0x5c))
+        .chain_update(inner)
+        .finalize()
+        .into()
+}
+
+/// Whether two strings are the same, taking as long whatever they hold.
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .fold(0u8, |differ, (x, y)| differ | (x ^ y))
+            == 0
+}
 
 /// Hands an agent's model call, `/models/v1/{rest}`, to the workspace's
-/// object as it is, with its token, which the object checks: there's no
-/// session to ask the directory about. Its answer, streamed as it comes.
+/// object, with its token, which the object checks: there's no session to
+/// ask the directory about. A token not signed for this workspace is turned
+/// away here, before its body is read or its object woken. Its answer,
+/// streamed as it comes.
 async fn models_call(
     mut req: Request,
     env: &Env,
     workspace: &str,
     rest: &[&str],
 ) -> Result<Response> {
+    let auth = req.headers().get("Authorization")?;
+    let signed = auth
+        .as_deref()
+        .and_then(|auth| auth.strip_prefix("Bearer "))
+        .and_then(|token| token.strip_prefix(MODEL_TOKEN_PREFIX))
+        .and_then(|token| token.split_once('_'))
+        .is_some_and(|(random, signature)| {
+            model_token_signature(env, workspace, random)
+                .is_some_and(|expected| same(&expected, signature))
+        });
+    if !signed {
+        let body = serde_json::json!({
+            "error": { "message": "That model token doesn’t work here.", "type": "yaklet", "code": 401 }
+        });
+        return Ok(Response::from_json(&body)?.with_status(401));
+    }
     let url = format!("https://workspace/internal/models/{}", rest.join("/"));
     let headers = Headers::new();
-    if let Some(auth) = req.headers().get("Authorization")? {
+    if let Some(auth) = auth {
         headers.set("Authorization", &auth)?;
     }
     let mut init = RequestInit::new();

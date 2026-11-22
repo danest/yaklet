@@ -84,7 +84,10 @@ export interface Models {
   gateway_id?: string;
   key_set_at_ms?: number;
   key_set_by?: string;
+  /** The workspace's own monthly limit, if it set one. */
   monthly_tokens?: number;
+  /** The server's monthly limit for its models, if it provides them. */
+  server_monthly_tokens?: number;
   used_tokens: number;
   used_cost: number;
   usage?: { user_id: string; tokens: number; cost: number; calls: number }[];

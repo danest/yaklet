@@ -406,13 +406,17 @@ function ModelsCard({
       : models.source === "provided"
         ? `Agents here can use ${whose} models, through ${providedName}.`
         : `Agents here can use the workspace’s own ${models.gateway ? GATEWAY_NAMES[models.gateway] : "gateway"}.`;
+  // With the server's models, its limit applies too: whichever is less.
+  const limits = [
+    models.monthly_tokens,
+    models.source === "provided" ? models.server_monthly_tokens : undefined,
+  ].filter((one): one is number => one !== undefined);
+  const effective = limits.length ? Math.min(...limits) : undefined;
   const used =
     models.source === "off"
       ? ""
       : ` ${tokens(models.used_tokens)} tokens used this month${
-          models.monthly_tokens !== undefined
-            ? ` of ${tokens(models.monthly_tokens)}`
-            : ""
+          effective !== undefined ? ` of ${tokens(effective)}` : ""
         }${models.used_cost > 0 ? `, about ${dollars(models.used_cost)}` : ""}.`;
 
   async function save(event: FormEvent) {
@@ -555,11 +559,19 @@ function ModelsCard({
               label="Most tokens a month, for the whole workspace"
               inputMode="numeric"
               placeholder={
-                source === "provided" ? "This server’s limit" : "No limit"
+                source === "provided" &&
+                models.server_monthly_tokens !== undefined
+                  ? `None of its own: ${whose} limit, ${tokens(models.server_monthly_tokens)}, applies`
+                  : "No limit"
               }
               value={limit}
               onChange={(event) => setLimit(event.target.value)}
             />
+          )}
+          {models.source === "own" && source !== "own" && (
+            <p className="text-ink-soft">
+              Saving this removes the workspace’s key from the server.
+            </p>
           )}
           <div className="flex items-center gap-3">
             <Button type="submit" busy={busy}>

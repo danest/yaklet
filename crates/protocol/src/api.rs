@@ -672,10 +672,14 @@ pub struct Models {
     pub key_set_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_set_by: Option<String>,
-    /// The most tokens the workspace's agents use a month, if there's a
-    /// limit.
+    /// The most tokens the workspace's agents use a month, if it set a
+    /// limit of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub monthly_tokens: Option<u64>,
+    /// The most a workspace uses of the models this server provides, if it
+    /// provides them: with those, whichever limit is less applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_monthly_tokens: Option<u64>,
     /// Tokens used this month, since the 1st (UTC).
     #[serde(default)]
     pub used_tokens: u64,

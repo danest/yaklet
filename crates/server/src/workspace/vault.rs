@@ -20,7 +20,7 @@ use yaklet_protocol::api::{
 use super::*;
 
 /// The key a development server seals with, when it has none of its own.
-const DEVELOPMENT_KEY: &str = "yaklet development vault";
+use crate::DEVELOPMENT_VAULT_KEY as DEVELOPMENT_KEY;
 /// What a sealed value starts with: which key sealed it, so the key can
 /// change one day.
 const SEALED_WITH: &str = "v1:";

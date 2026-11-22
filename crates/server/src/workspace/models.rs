@@ -5,21 +5,25 @@
 //! - **Whose key:** the workspace's own, kept sealed with the vault's key,
 //!   or the one whoever runs the server provides ("use yaklet's" when we
 //!   host it), from its `MODELS_GATEWAY`, `MODELS_KEY`, `MODELS_ACCOUNT` and
-//!   `MODELS_GATEWAY_ID` settings.
+//!   `MODELS_GATEWAY_ID` settings, limited by `MODELS_MONTHLY_TOKENS`,
+//!   `MODELS_MONTHLY_DOLLARS` and `MODELS_ALLOWED`.
 //! - **Agents' calls:** an agent gets a model token from its owner's app,
-//!   which works only for model calls here and runs out in a day. It calls
+//!   which works only for model calls here and runs out in a day. It's
+//!   signed for this workspace, so the Worker turns away anything else
+//!   before it reaches this object. The agent calls
 //!   `/workspaces/{id}/models/v1/chat/completions` and `/models`, an
 //!   OpenAI-compatible API; this checks the token, adds the key, and passes
 //!   the call on, streaming the answer back.
-//! - **Use:** every answer's tokens, and cost where the gateway says, are
-//!   kept per person, with a monthly limit owners and admins set; with
-//!   models the server provides, its own limit applies too.
+//! - **Use:** each call is counted before it's passed on, at most what it
+//!   could use, then settled at what the gateway says it used; a call cut
+//!   off is settled at an estimate. So the monthly limit holds, however
+//!   many calls come at once and whether or not anyone reads the answers.
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::pin::Pin;
+use std::task::{Context as TaskContext, Poll};
 
-use futures_util::StreamExt;
-use serde_json::Value;
+use futures_util::Stream;
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use yaklet_protocol::api::{
     MAX_GATEWAY_KEY_BYTES, ModelGateway, ModelSource, ModelToken, ModelUse, Models, NewModelToken,
@@ -31,9 +35,9 @@ use super::*;
 /// How long a model token works.
 const MODEL_TOKEN_MS: i64 = 24 * 60 * 60 * 1000;
 
-/// What a model token starts with, so it's known for what it is if it's
-/// pasted somewhere.
-const MODEL_TOKEN_PREFIX: &str = "ykm_";
+/// The most model tokens a person has working at once: making another lets
+/// the oldest go.
+const MODEL_TOKENS_EACH: i64 = 20;
 
 /// The name the workspace's own key is sealed under, apart from the vault's
 /// secrets.
@@ -42,6 +46,17 @@ const SEALED_KEY_NAME: &str = "models:gateway-key";
 /// With models this server provides, the most tokens a workspace uses a
 /// month unless `MODELS_MONTHLY_TOKENS` says otherwise.
 const PROVIDED_MONTHLY_TOKENS: u64 = 2_000_000;
+
+/// What a call is counted at before its answer, for the answer, when it
+/// doesn't say the most it may be.
+const ANSWER_RESERVE: u64 = 8_192;
+
+/// Below this many tokens left in the month, a call that doesn't say the
+/// most its answer may be is told it may be only what's left.
+const CAP_BELOW: u64 = 32_768;
+
+/// How long the gateway's list of models is kept.
+const MODELS_LIST_MS: i64 = 10 * 60 * 1000;
 
 #[derive(Deserialize)]
 struct ModelsRow {
@@ -70,12 +85,20 @@ struct UseRow {
     calls: i64,
 }
 
+#[derive(Deserialize)]
+struct IdRow {
+    id: i64,
+}
+
 /// Where a call goes, and with what.
 struct Upstream {
     gateway: ModelGateway,
     /// The OpenAI-compatible API's address, without a trailing `/`.
     base: String,
     key: String,
+    /// Whose key: the server's, whose account and its limits aren't the
+    /// workspace's business, or the workspace's own.
+    source: ModelSource,
 }
 
 /// What a model answer said it used, gathered as it streams by.
@@ -83,10 +106,13 @@ struct Upstream {
 struct Meter {
     /// What's come of a line not yet ended.
     partial: String,
-    prompt: u64,
-    completion: u64,
+    /// What the gateway said it used, once it has.
+    usage: Option<(u64, u64)>,
     cost: f64,
     model: Option<String>,
+    /// Characters of answer seen, to estimate it by if the gateway never
+    /// says.
+    answered: u64,
 }
 
 impl Meter {
@@ -102,6 +128,11 @@ impl Meter {
                 self.read(&value);
             }
         }
+        // A line that never ends is no answer: don't keep it all.
+        if self.partial.len() > 1024 * 1024 {
+            self.answered += self.partial.len() as u64;
+            self.partial.clear();
+        }
     }
 
     /// Reads one answer, or one part of a streamed one.
@@ -109,15 +140,99 @@ impl Meter {
         if let Some(model) = value["model"].as_str() {
             self.model = Some(model.to_string());
         }
+        if let Some(choices) = value["choices"].as_array() {
+            for choice in choices {
+                for part in [&choice["delta"], &choice["message"]] {
+                    let text = part["content"].as_str().map_or(0, str::len)
+                        + part["reasoning"].as_str().map_or(0, str::len)
+                        + part["tool_calls"].as_array().map_or(0, |calls| {
+                            calls.iter().map(|call| call.to_string().len()).sum()
+                        });
+                    self.answered += text as u64;
+                }
+            }
+        }
         let usage = &value["usage"];
         if usage.is_object() {
-            self.prompt = usage["prompt_tokens"].as_u64().unwrap_or(self.prompt);
-            self.completion = usage["completion_tokens"]
-                .as_u64()
-                .unwrap_or(self.completion);
+            let prompt = usage["prompt_tokens"].as_u64().unwrap_or(0);
+            let completion = usage["completion_tokens"].as_u64().unwrap_or(0);
+            self.usage = Some((prompt, completion));
             if let Some(cost) = usage["cost"].as_f64() {
                 self.cost = cost;
             }
+        }
+    }
+
+    /// What the call used: what the gateway said, or else an estimate, a
+    /// token for each four characters asked and answered.
+    fn used(&self, asked_bytes: u64) -> (u64, u64) {
+        self.usage
+            .unwrap_or((asked_bytes / 4, self.answered.div_ceil(4)))
+    }
+}
+
+/// A call counted before it's passed on, to settle at what it used.
+struct Settle {
+    sql: SqlStorage,
+    row: i64,
+    asked_bytes: u64,
+}
+
+impl Settle {
+    fn finish(self, meter: &Meter) {
+        let (prompt, completion) = meter.used(self.asked_bytes);
+        let settled = self.sql.exec(
+            "UPDATE model_use SET prompt_tokens = ?, completion_tokens = ?, cost = ?,
+                 model = COALESCE(?, model), settled = 1
+             WHERE id = ?",
+            vec![
+                (prompt.min(i64::MAX as u64) as i64).into(),
+                (completion.min(i64::MAX as u64) as i64).into(),
+                meter.cost.into(),
+                meter.model.clone().into(),
+                self.row.into(),
+            ],
+        );
+        if let Err(error) = settled {
+            console_error!("settling a model call's use: {error}");
+        }
+    }
+}
+
+/// A streamed answer on its way back, read as it goes by and settled when
+/// it ends: when it's all gone by, when the gateway fails partway, or when
+/// whoever asked stops reading, as a "stop" button does.
+struct Metered {
+    inner: Pin<Box<ByteStream>>,
+    meter: Meter,
+    settle: Option<Settle>,
+}
+
+impl Stream for Metered {
+    type Item = Result<Vec<u8>>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
+        let polled = self.inner.as_mut().poll_next(cx);
+        match &polled {
+            Poll::Ready(Some(Ok(bytes))) => {
+                let bytes = bytes.clone();
+                self.meter.feed(&bytes);
+            }
+            Poll::Ready(Some(Err(_)) | None) => {
+                if let Some(settle) = self.settle.take() {
+                    settle.finish(&self.meter);
+                }
+            }
+            Poll::Pending => {}
+        }
+        polled
+    }
+}
+
+impl Drop for Metered {
+    fn drop(&mut self) {
+        if let Some(settle) = self.settle.take() {
+            settle.finish(&self.meter);
         }
     }
 }
@@ -145,7 +260,8 @@ impl Workspace {
             gateway_id: row.as_ref().and_then(|row| row.gateway_id.clone()),
             key_set_at_ms: row.as_ref().and_then(|row| row.key_set_at_ms),
             key_set_by: row.as_ref().and_then(|row| row.key_set_by.clone()),
-            monthly_tokens: self.monthly_limit(row.as_ref(), source),
+            monthly_tokens: own_limit(row.as_ref()),
+            server_monthly_tokens: provided.map(|_| self.server_limit()),
             used_tokens: usage.iter().map(|one| one.tokens).sum(),
             used_cost: usage.iter().map(|one| one.cost).sum(),
             usage: if manages { usage } else { Vec::new() },
@@ -153,6 +269,7 @@ impl Workspace {
     }
 
     /// Changes where the workspace's agents get models. Owners and admins.
+    /// Choosing anything but its own key forgets the key.
     pub(super) fn set_models(&self, caller: &Identity, body: SetModels) -> Api<Models> {
         if !caller.role.unwrap_or_default().manages_people() {
             return fail(
@@ -168,12 +285,12 @@ impl Workspace {
             .as_ref()
             .and_then(|row| gateway_of(row.gateway.as_deref()));
         let (gateway, account, gateway_id) = match body.source {
-            ModelSource::Off => (before, None, None),
-            ModelSource::Provided => {
-                if self.provided_gateway().is_none() {
+            ModelSource::Off | ModelSource::Provided => {
+                if body.source == ModelSource::Provided && self.provided_gateway().is_none() {
                     return fail(400, "This server doesn’t provide models.");
                 }
-                (before, None, None)
+                (sealed, set_at, set_by) = (None, None, None);
+                (None, None, None)
             }
             ModelSource::Own => {
                 let Some(gateway) = body.gateway else {
@@ -237,6 +354,7 @@ impl Workspace {
                 monthly.into(),
             ],
         )?;
+        self.models_list.replace(None);
         self.models(caller)
     }
 
@@ -248,9 +366,18 @@ impl Workspace {
         if self.upstream()?.is_none() {
             return fail(409, "This workspace hasn’t set up models yet.");
         }
-        let token = format!("{MODEL_TOKEN_PREFIX}{}", random_hex(32)?);
+        let Some(workspace) = self.workspace_name()?.filter(|name| !name.is_empty()) else {
+            return fail(500, "This workspace can't tell its own id.");
+        };
+        let random = random_hex(32)?;
+        let Some(signature) = crate::model_token_signature(&self.env, &workspace, &random) else {
+            return fail(
+                503,
+                "This server has no vault key, which model tokens are signed with.",
+            );
+        };
+        let token = format!("{}{random}_{signature}", crate::MODEL_TOKEN_PREFIX);
         let expires_at_ms = now_ms() + MODEL_TOKEN_MS;
-        // Those run out are let go as new ones are made.
         self.sql.exec(
             "DELETE FROM model_tokens WHERE expires_at_ms <= ?",
             vec![now_ms().into()],
@@ -264,9 +391,13 @@ impl Workspace {
                 expires_at_ms.into(),
             ],
         )?;
-        let Some(workspace) = self.workspace_name()?.filter(|name| !name.is_empty()) else {
-            return fail(500, "This workspace can't tell its own id.");
-        };
+        // At most so many each: the oldest go.
+        self.sql.exec(
+            "DELETE FROM model_tokens WHERE user_id = ?1 AND hash NOT IN
+                 (SELECT hash FROM model_tokens WHERE user_id = ?1
+                  ORDER BY expires_at_ms DESC LIMIT ?2)",
+            vec![caller.user_id.clone().into(), MODEL_TOKENS_EACH.into()],
+        )?;
         Ok(ModelToken {
             token,
             base_path: format!("/workspaces/{workspace}/models/v1"),
@@ -276,8 +407,16 @@ impl Workspace {
 
     /// An agent's model call, `/models/v1/{rest}`, made with a model token:
     /// passed to the gateway with the workspace's key, and its answer
-    /// streamed back, counting what it used.
-    pub(super) async fn model_call(&self, mut req: Request, rest: &[&str]) -> Api<Response> {
+    /// streamed back, counting what it used. Refusals are in the shape
+    /// OpenAI's clients read.
+    pub(super) async fn model_call(&self, req: Request, rest: &[&str]) -> Api<Response> {
+        match self.relay(req, rest).await {
+            Ok(response) => Ok(response),
+            Err(Failure(status, message)) => openai_error(status, &message),
+        }
+    }
+
+    async fn relay(&self, mut req: Request, rest: &[&str]) -> Api<Response> {
         let (user_id, agent_id) = self.model_caller(&req)?;
         let Some(upstream) = self.upstream()? else {
             return fail(409, "This workspace hasn’t set up models yet.");
@@ -285,50 +424,153 @@ impl Workspace {
         match (req.method(), rest) {
             (Method::Get, ["models"]) => self.list_models(&upstream).await,
             (Method::Post, ["chat", "completions"]) => {
-                let row = self.models_row()?;
-                let source = row.as_ref().map(source_of).unwrap_or_default();
-                if let Some(limit) = self.monthly_limit(row.as_ref(), source) {
-                    let used: u64 = self.month_use()?.iter().map(|one| one.tokens).sum();
-                    if used >= limit {
-                        return fail(
-                            429,
-                            &format!("This workspace has used its {limit} tokens this month."),
-                        );
-                    }
-                }
-                let bytes = read_body_up_to(&mut req, usize::MAX).await?;
-                let mut body: Value = serde_json::from_slice(&bytes).map_err(|_| {
-                    Failure(400, "That isn’t a chat completions request.".to_string())
-                })?;
-                if !body["model"].is_string() {
+                let bytes = read_body_up_to(&mut req, crate::MAX_MODEL_CALL_BYTES).await?;
+                let asked_bytes = bytes.len() as u64;
+                let not_chat =
+                    || Failure(400, "That isn’t a chat completions request.".to_string());
+                let mut body: Map<String, Value> = match serde_json::from_slice(&bytes) {
+                    Ok(Value::Object(body)) => body,
+                    _ => return Err(not_chat()),
+                };
+                drop(bytes);
+                let Some(model) = body
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                else {
                     return fail(400, "Say which model.");
+                };
+                if !self.allowed(&upstream, &model) {
+                    return fail(403, &format!("{model} isn’t offered here."));
                 }
-                let streaming = body["stream"].as_bool() == Some(true);
+                if body.get("n").and_then(Value::as_u64).is_some_and(|n| n > 1) {
+                    return fail(400, "One answer at a time: n can only be 1.");
+                }
+                let streaming = body.get("stream").and_then(Value::as_bool) == Some(true);
                 // Asked for what it used, to count it, and who's asking, as
-                // a hash, so the gateway can tell people apart.
+                // a hash, so the gateway can tell people apart; whatever
+                // the call said about either is replaced.
+                let who = Value::String(token_hash(&user_id)[..16].to_string());
                 if streaming {
-                    body["stream_options"]["include_usage"] = Value::Bool(true);
+                    object_at(&mut body, "stream_options")?
+                        .insert("include_usage".to_string(), Value::Bool(true));
                 }
-                if upstream.gateway == ModelGateway::OpenRouter {
-                    body["usage"]["include"] = Value::Bool(true);
+                body.insert("user".to_string(), who.clone());
+                match upstream.gateway {
+                    ModelGateway::OpenRouter => {
+                        object_at(&mut body, "usage")?
+                            .insert("include".to_string(), Value::Bool(true));
+                    }
+                    ModelGateway::Vercel => {
+                        object_at(object_at(&mut body, "providerOptions")?, "gateway")?
+                            .insert("user".to_string(), who);
+                    }
+                    ModelGateway::Cloudflare => {}
                 }
-                body["user"] = Value::String(token_hash(&user_id)[..16].to_string());
-                self.chat(&upstream, body, streaming, user_id, agent_id)
+                // With the server's account: nothing it pays for beyond the
+                // model asked for, such as fallbacks to others or web search.
+                if upstream.source == ModelSource::Provided {
+                    body.remove("models");
+                    body.remove("plugins");
+                }
+                let settle = self.count_ahead(
+                    &mut body,
+                    &upstream,
+                    asked_bytes,
+                    &user_id,
+                    agent_id.as_deref(),
+                    &model,
+                )?;
+                self.chat(&upstream, Value::Object(body), streaming, settle)
                     .await
             }
             _ => fail(404, "Not a model call this relays."),
         }
     }
 
+    /// Counts a call before it's passed on, at the most it could use, so
+    /// calls at once can't go past the month's limit together; and if it's
+    /// near the limit, tells the gateway the answer may be only what's
+    /// left. Refused if the month's tokens, or the server's dollars, are
+    /// used up.
+    fn count_ahead(
+        &self,
+        body: &mut Map<String, Value>,
+        upstream: &Upstream,
+        asked_bytes: u64,
+        user_id: &str,
+        agent_id: Option<&str>,
+        model: &str,
+    ) -> Api<Settle> {
+        let row = self.models_row()?;
+        let usage = self.month_use()?;
+        let used: u64 = usage.iter().map(|one| one.tokens).sum();
+        let asked = asked_bytes / 4;
+        let most = ["max_completion_tokens", "max_tokens"]
+            .iter()
+            .find_map(|key| body.get(*key).and_then(Value::as_u64));
+        let mut reserve = most.unwrap_or(ANSWER_RESERVE);
+        if upstream.source == ModelSource::Provided
+            && let Some(dollars) = self.server_dollars()
+        {
+            let spent: f64 = usage.iter().map(|one| one.cost).sum();
+            if spent >= dollars {
+                return fail(
+                    429,
+                    "This workspace has used its share of this server’s models this month.",
+                );
+            }
+        }
+        if let Some(limit) = self.effective_limit(row.as_ref(), upstream.source) {
+            let left = limit.saturating_sub(used);
+            if left == 0 {
+                return fail(
+                    429,
+                    &format!("This workspace has used its {limit} tokens this month."),
+                );
+            }
+            if asked >= left {
+                return fail(429, "That’s more than this workspace has left this month.");
+            }
+            let room = left - asked;
+            if most.is_some_and(|most| most > room) || (most.is_none() && room < CAP_BELOW) {
+                body.insert("max_tokens".to_string(), Value::from(room));
+                body.remove("max_completion_tokens");
+                reserve = room;
+            }
+        }
+        let row: IdRow = self
+            .sql
+            .exec(
+                "INSERT INTO model_use (user_id, agent_id, model, prompt_tokens, completion_tokens,
+                     cost, at_ms, settled)
+                 VALUES (?, ?, ?, ?, ?, 0, ?, 0) RETURNING id",
+                vec![
+                    user_id.into(),
+                    agent_id.into(),
+                    model.into(),
+                    (asked.min(i64::MAX as u64) as i64).into(),
+                    (reserve.min(i64::MAX as u64) as i64).into(),
+                    now_ms().into(),
+                ],
+            )?
+            .one()?;
+        Ok(Settle {
+            sql: self.sql.clone(),
+            row: row.id,
+            asked_bytes,
+        })
+    }
+
     /// Who a model call's token is for: a person, and their agent if it's
     /// one's. Refused if it's run out, or they're no longer here, or the
-    /// agent's no longer theirs.
+    /// agent's been removed or is no longer theirs.
     fn model_caller(&self, req: &Request) -> Api<(String, Option<String>)> {
         let token = req
             .headers()
             .get("Authorization")?
             .and_then(|auth| auth.strip_prefix("Bearer ").map(str::to_string))
-            .filter(|token| token.starts_with(MODEL_TOKEN_PREFIX));
+            .filter(|token| token.starts_with(crate::MODEL_TOKEN_PREFIX));
         let refused = || fail(401, "That model token doesn’t work here.");
         let Some(token) = token else {
             return refused();
@@ -353,41 +595,43 @@ impl Workspace {
         {
             return refused();
         }
-        if let Some(agent) = &row.agent_id
-            && self.owner_of(agent)?.as_deref() != Some(row.user_id.as_str())
-        {
-            return refused();
+        if let Some(agent) = &row.agent_id {
+            let theirs = self.person_row(agent)?.is_some_and(|agent| {
+                !agent.removed() && agent.agent_owner.as_deref() == Some(row.user_id.as_str())
+            });
+            if !theirs {
+                return refused();
+            }
         }
         Ok((row.user_id, row.agent_id))
     }
 
     /// Passes a chat completions request on, and its answer back: as it
-    /// streams, if it's asked for that way, counting what it used once
-    /// it's done.
+    /// streams, if it's asked for that way, settling what it used once it's
+    /// done or cut off.
     async fn chat(
         &self,
         upstream: &Upstream,
         body: Value,
         streaming: bool,
-        user_id: String,
-        agent_id: Option<String>,
+        settle: Settle,
     ) -> Api<Response> {
-        let asked_for = body["model"].as_str().unwrap_or_default().to_string();
-        let mut answer = send_upstream(upstream, "/chat/completions", Some(&body)).await?;
+        let sent = send_upstream(upstream, "/chat/completions", Some(&body)).await;
+        drop(body);
+        let mut answer = match sent {
+            Ok(answer) => answer,
+            Err(failure) => {
+                settle.finish(&Meter::default());
+                return Err(failure);
+            }
+        };
         let status = answer.status_code();
-        let content_type = answer
-            .headers()
-            .get("Content-Type")?
-            .unwrap_or_else(|| "application/json".to_string());
         let headers = Headers::new();
-        headers.set("Content-Type", &content_type)?;
         headers.set("Cache-Control", "no-store")?;
         if status != 200 {
-            // What the gateway said went wrong, as it said it.
             let text = answer.text().await.unwrap_or_default();
-            return Ok(Response::ok(text)?
-                .with_status(status)
-                .with_headers(headers));
+            settle.finish(&Meter::default());
+            return gateway_refused(upstream, status, &text);
         }
         if !streaming {
             let text = answer.text().await?;
@@ -395,42 +639,78 @@ impl Workspace {
             if let Ok(value) = serde_json::from_str::<Value>(&text) {
                 meter.read(&value);
             }
-            record_use(&self.sql, &meter, &user_id, agent_id.as_deref(), &asked_for);
+            settle.finish(&meter);
+            headers.set("Content-Type", "application/json")?;
             return Ok(Response::ok(text)?.with_headers(headers));
         }
-        let meter = Rc::new(RefCell::new(Meter::default()));
-        let fed = meter.clone();
-        let passing = answer.stream()?.map(move |chunk| {
-            if let Ok(bytes) = &chunk {
-                fed.borrow_mut().feed(bytes);
-            }
-            chunk
-        });
-        // Counted once it's all gone by.
-        let sql = self.sql.clone();
-        let counted = futures_util::stream::once(async move {
-            record_use(
-                &sql,
-                &meter.borrow(),
-                &user_id,
-                agent_id.as_deref(),
-                &asked_for,
-            );
-        })
-        .filter_map(|_| async { None::<Result<Vec<u8>>> });
-        Ok(Response::from_stream(passing.chain(counted))?.with_headers(headers))
+        headers.set("Content-Type", "text/event-stream")?;
+        let metered = Metered {
+            inner: Box::pin(answer.stream()?),
+            meter: Meter::default(),
+            settle: Some(settle),
+        };
+        Ok(Response::from_stream(metered)?.with_headers(headers))
     }
 
-    /// The models the gateway offers, as it lists them.
+    /// The models the gateway offers, kept a while, and with the server's
+    /// account, only those it allows.
     async fn list_models(&self, upstream: &Upstream) -> Api<Response> {
-        let mut answer = send_upstream(upstream, "/models", None).await?;
-        let status = answer.status_code();
-        let text = answer.text().await.unwrap_or_default();
+        let fresh = self
+            .models_list
+            .borrow()
+            .as_ref()
+            .filter(|(at, base, _)| now_ms() - at < MODELS_LIST_MS && *base == upstream.base)
+            .map(|(_, _, text)| text.clone());
+        let text = match fresh {
+            Some(text) => text,
+            None => {
+                let mut answer = send_upstream(upstream, "/models", None).await?;
+                let status = answer.status_code();
+                let text = answer.text().await.unwrap_or_default();
+                if status != 200 {
+                    return gateway_refused(upstream, status, &text);
+                }
+                let text = match serde_json::from_str::<Value>(&text) {
+                    Ok(mut list) => {
+                        if let Some(models) = list["data"].as_array_mut() {
+                            models.retain(|model| {
+                                model["id"]
+                                    .as_str()
+                                    .is_some_and(|id| self.allowed(upstream, id))
+                            });
+                        }
+                        list.to_string()
+                    }
+                    Err(_) => return fail(502, "The gateway’s list of models couldn’t be read."),
+                };
+                self.models_list
+                    .replace(Some((now_ms(), upstream.base.clone(), text.clone())));
+                text
+            }
+        };
         let headers = Headers::new();
         headers.set("Content-Type", "application/json")?;
-        Ok(Response::ok(text)?
-            .with_status(status)
-            .with_headers(headers))
+        Ok(Response::ok(text)?.with_headers(headers))
+    }
+
+    /// Whether `model` may be asked for: any, with the workspace's own key;
+    /// with the server's, those `MODELS_ALLOWED` lists, if it does. Each
+    /// is a model's name, or ends with `*` for every name starting so.
+    fn allowed(&self, upstream: &Upstream, model: &str) -> bool {
+        if upstream.source != ModelSource::Provided {
+            return true;
+        }
+        let Ok(allowed) = self.env.var("MODELS_ALLOWED") else {
+            return true;
+        };
+        allowed
+            .to_string()
+            .split(',')
+            .map(str::trim)
+            .any(|one| match one.strip_suffix('*') {
+                Some(start) => model.starts_with(start),
+                None => !one.is_empty() && model == one,
+            })
     }
 
     /// Where calls go now, if anywhere.
@@ -439,19 +719,20 @@ impl Workspace {
         let source = row.as_ref().map(source_of).unwrap_or_default();
         let found = match source {
             ModelSource::Off => None,
-            ModelSource::Provided => match (self.provided_gateway(), self.env.secret("MODELS_KEY"))
-            {
-                (Some(gateway), Ok(key)) => {
-                    let account = self.env.var("MODELS_ACCOUNT").ok().map(|v| v.to_string());
-                    let gateway_id = self
-                        .env
-                        .var("MODELS_GATEWAY_ID")
-                        .ok()
-                        .map(|v| v.to_string());
-                    Some((gateway, key.to_string(), account, gateway_id))
+            ModelSource::Provided => {
+                match (self.provided_gateway(), self.env.secret("MODELS_KEY")) {
+                    (Some(gateway), Ok(key)) => {
+                        let account = self.env.var("MODELS_ACCOUNT").ok().map(|v| v.to_string());
+                        let gateway_id = self
+                            .env
+                            .var("MODELS_GATEWAY_ID")
+                            .ok()
+                            .map(|v| v.to_string());
+                        Some((gateway, key.to_string(), account, gateway_id))
+                    }
+                    _ => None,
                 }
-                _ => None,
-            },
+            }
             ModelSource::Own => {
                 let row = row.as_ref();
                 match (
@@ -475,10 +756,14 @@ impl Workspace {
             ModelGateway::OpenRouter => ("https://openrouter.ai", "/api/v1".to_string()),
             ModelGateway::Vercel => ("https://ai-gateway.vercel.sh", "/v1".to_string()),
             ModelGateway::Cloudflare => match (account, gateway_id) {
-                (Some(account), Some(gateway_id)) => (
-                    "https://gateway.ai.cloudflare.com",
-                    format!("/v1/{account}/{gateway_id}/compat"),
-                ),
+                (Some(account), Some(gateway_id))
+                    if plain_id(&account) && plain_id(&gateway_id) =>
+                {
+                    (
+                        "https://gateway.ai.cloudflare.com",
+                        format!("/v1/{account}/{gateway_id}/compat"),
+                    )
+                }
                 _ => return Ok(None),
             },
         };
@@ -488,7 +773,12 @@ impl Workspace {
             Some(pretend) => format!("{pretend}{path}"),
             None => format!("{origin}{path}"),
         };
-        Ok(Some(Upstream { gateway, base, key }))
+        Ok(Some(Upstream {
+            gateway,
+            base,
+            key,
+            source,
+        }))
     }
 
     /// On a development server, a pretend gateway on this computer to call
@@ -507,19 +797,31 @@ impl Workspace {
         gateway_of(Some(&self.env.var("MODELS_GATEWAY").ok()?.to_string()))
     }
 
+    /// With models this server provides, the most tokens a workspace uses a
+    /// month: its `MODELS_MONTHLY_TOKENS`.
+    fn server_limit(&self) -> u64 {
+        self.env
+            .var("MODELS_MONTHLY_TOKENS")
+            .ok()
+            .and_then(|value| value.to_string().parse().ok())
+            .unwrap_or(PROVIDED_MONTHLY_TOKENS)
+    }
+
+    /// With models this server provides, the most a workspace's calls cost
+    /// a month, where the gateway says what they cost: its
+    /// `MODELS_MONTHLY_DOLLARS`, if set.
+    fn server_dollars(&self) -> Option<f64> {
+        self.env
+            .var("MODELS_MONTHLY_DOLLARS")
+            .ok()
+            .and_then(|value| value.to_string().parse().ok())
+    }
+
     /// The most tokens a month: the workspace's own limit, and with models
     /// this server provides, its limit too, whichever's less.
-    fn monthly_limit(&self, row: Option<&ModelsRow>, source: ModelSource) -> Option<u64> {
-        let own = row
-            .and_then(|row| row.monthly_tokens)
-            .map(|tokens| tokens.max(0) as u64);
-        let server = (source == ModelSource::Provided).then(|| {
-            self.env
-                .var("MODELS_MONTHLY_TOKENS")
-                .ok()
-                .and_then(|value| value.to_string().parse().ok())
-                .unwrap_or(PROVIDED_MONTHLY_TOKENS)
-        });
+    fn effective_limit(&self, row: Option<&ModelsRow>, source: ModelSource) -> Option<u64> {
+        let own = own_limit(row);
+        let server = (source == ModelSource::Provided).then(|| self.server_limit());
         match (own, server) {
             (Some(own), Some(server)) => Some(own.min(server)),
             (own, server) => own.or(server),
@@ -538,7 +840,8 @@ impl Workspace {
             .pop())
     }
 
-    /// Each person's use this month, most first.
+    /// Each person's use this month, most first, with calls still under
+    /// way counted at the most they could use.
     fn month_use(&self) -> Api<Vec<ModelUse>> {
         let rows: Vec<UseRow> = self
             .sql
@@ -559,6 +862,63 @@ impl Workspace {
             })
             .collect())
     }
+}
+
+/// The object at `key` in `body`, made if it's missing; refused if it's
+/// something else, rather than replacing what the call said.
+fn object_at<'a>(body: &'a mut Map<String, Value>, key: &str) -> Api<&'a mut Map<String, Value>> {
+    let value = body
+        .entry(key.to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if value.is_null() {
+        *value = Value::Object(Map::new());
+    }
+    value
+        .as_object_mut()
+        .ok_or_else(|| Failure(400, format!("{key} should be an object.")))
+}
+
+/// A refusal, as OpenAI's API words them, so agents' clients can read it.
+fn openai_error(status: u16, message: &str) -> Api<Response> {
+    let body = serde_json::json!({
+        "error": { "message": message, "type": "yaklet", "code": status }
+    });
+    Ok(Response::from_json(&body)?.with_status(status))
+}
+
+/// What to say when the gateway turns a call down. Its saying the key's no
+/// good, or out of money, isn't the agent's token failing: that's a 502.
+/// With the server's account, what the gateway said about the account
+/// isn't passed on; with the workspace's own, it is.
+fn gateway_refused(upstream: &Upstream, status: u16, text: &str) -> Api<Response> {
+    let said = serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|value| {
+            value["error"]["message"]
+                .as_str()
+                .or(value["error"].as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    let said: String = said.chars().take(300).collect();
+    let account_trouble = matches!(status, 401..=403);
+    let (status, message) = match (upstream.source, account_trouble) {
+        (ModelSource::Provided, true) => (
+            502,
+            "This server’s models aren’t available just now.".to_string(),
+        ),
+        (_, true) => (
+            502,
+            format!("The gateway turned down the workspace’s key ({status}): {said}"),
+        ),
+        (_, false) if status == 429 => (
+            429,
+            "The gateway is busy. Try again in a moment.".to_string(),
+        ),
+        (_, false) if (400..500).contains(&status) => (status, format!("The gateway said: {said}")),
+        _ => (502, format!("The gateway failed ({status}).")),
+    };
+    openai_error(status, &message)
 }
 
 /// Calls the gateway's `path`: a POST with `body`, or a GET without one.
@@ -591,41 +951,18 @@ async fn send_upstream(upstream: &Upstream, path: &str, body: Option<&Value>) ->
     Fetch::Request(request)
         .send()
         .await
-        .map_err(|error| Failure(502, format!("The gateway couldn’t be reached: {error}")))
-}
-
-/// Keeps what an answer used. A failure is logged, not passed on: the
-/// answer's gone by already.
-fn record_use(
-    sql: &SqlStorage,
-    meter: &Meter,
-    user_id: &str,
-    agent_id: Option<&str>,
-    asked_for: &str,
-) {
-    let model = meter.model.clone().unwrap_or_else(|| asked_for.to_string());
-    let kept = sql.exec(
-        "INSERT INTO model_use (user_id, agent_id, model, prompt_tokens, completion_tokens, cost,
-             at_ms)
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
-        vec![
-            user_id.into(),
-            agent_id.into(),
-            model.into(),
-            (meter.prompt.min(i64::MAX as u64) as i64).into(),
-            (meter.completion.min(i64::MAX as u64) as i64).into(),
-            meter.cost.into(),
-            now_ms().into(),
-        ],
-    );
-    if let Err(error) = kept {
-        console_error!("keeping a model call's use: {error}");
-    }
+        .map_err(|_| Failure(502, "The gateway couldn’t be reached.".to_string()))
 }
 
 /// A token as it's kept: a hash, never the token.
 fn token_hash(token: &str) -> String {
     hex(&Sha256::digest(token.as_bytes()))
+}
+
+/// The workspace's own monthly limit, if it set one.
+fn own_limit(row: Option<&ModelsRow>) -> Option<u64> {
+    row.and_then(|row| row.monthly_tokens)
+        .map(|tokens| tokens.max(0) as u64)
 }
 
 /// The start of the month `at_ms` is in, UTC, in milliseconds.
@@ -684,11 +1021,28 @@ mod tests {
     fn a_streamed_answer_says_what_it_used_at_the_end() {
         let mut meter = Meter::default();
         // Split mid-line, as a stream may be.
-        meter.feed(b"data: {\"model\":\"openai/gpt-5\",\"choices\":[]}\n\ndata: {\"cho");
+        meter.feed(b"data: {\"model\":\"openai/gpt-5\",\"choices\":[{\"delta\":{\"content\":\"Hello there\"}}]}\r\n\r\ndata: {\"cho");
         meter.feed(b"ices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":30,\"cost\":0.0012}}\n\ndata: [DONE]\n\n");
-        assert_eq!((meter.prompt, meter.completion), (120, 30));
+        assert_eq!(meter.used(0), (120, 30));
         assert!((meter.cost - 0.0012).abs() < 1e-9);
         assert_eq!(meter.model.as_deref(), Some("openai/gpt-5"));
+    }
+
+    #[test]
+    fn an_answer_cut_off_is_counted_by_its_length() {
+        let mut meter = Meter::default();
+        meter.feed(b"data: {\"choices\":[{\"delta\":{\"content\":\"twelve chars\"}}]}\n\n");
+        // No usage came: 400 bytes asked is 100 tokens, 12 characters 3.
+        assert_eq!(meter.used(400), (100, 3));
+    }
+
+    #[test]
+    fn what_the_server_adds_never_panics_on_odd_requests() {
+        let mut body: Map<String, Value> =
+            serde_json::from_str(r#"{"stream_options":5,"usage":null}"#).unwrap();
+        assert!(object_at(&mut body, "stream_options").is_err());
+        assert!(object_at(&mut body, "usage").is_ok());
+        assert!(object_at(&mut body, "providerOptions").is_ok());
     }
 
     #[test]

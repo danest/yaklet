@@ -630,20 +630,32 @@ choose under **Models for agents** on the workspace's page in the web app:
 - **The workspace's own:** an OpenRouter key, a Vercel AI Gateway key, or a
   Cloudflare AI Gateway token with its account and gateway IDs. It's kept
   sealed with the vault's key, and never shown again, even to admins;
-  pasting a new one replaces it.
+  pasting a new one replaces it, and choosing anything else removes it.
 
-Either way, the key stays on the server. An agent's app asks for a model
-token, which works only for model calls in that workspace and runs out in a
-day, and the agent calls `/workspaces/{id}/models/v1`, an OpenAI-compatible
-API (`/chat/completions`, streamed or not, and `/models`). The server checks
-the token, adds the key and passes the call on, streaming the answer back.
-It asks the gateway to say what each answer used, and keeps it per person:
-tokens, and what it cost where the gateway says (OpenRouter does). Owners
-and admins see this month's use by person, and can set the most tokens the
-workspace's agents use a month; past it, calls are refused until the 1st
-(UTC). Everyone else sees where models come from and the month's total. A
-token stops working if its person is removed, or if it was for an agent
-that's no longer theirs.
+Either way, the key stays on the server.
+- **Model tokens:** an agent's app asks for one. It works only for model
+  calls in that workspace, runs out in a day, and is signed for that
+  workspace, so the server turns away anything else before it reaches the
+  workspace. A person has at most 20 working at once. A token stops working
+  if its person is removed, or if it was for an agent that's been removed or
+  is no longer theirs.
+- **Calls:** the agent calls `/workspaces/{id}/models/v1`, an
+  OpenAI-compatible API: `/chat/completions`, streamed or not, one answer
+  at a time, and `/models`. The server checks the token, adds the key and
+  passes the call on, streaming the answer back. Refusals come in the shape
+  OpenAI's clients read. If the gateway turns down the key, the agent is
+  told so (with the server's own account, without the gateway's words).
+- **Counting:** each call is counted before it's passed on, at the most it
+  could use, then settled at what the gateway says it used: tokens, and
+  cost where the gateway says (OpenRouter does). A call cut off, by a stop
+  button or a dropped connection, is settled at an estimate: a token for
+  every four characters asked and answered. Near the month's limit, a call
+  is told its answer may be only what's left. So calls at once can't go
+  past the limit together.
+- **Who sees what:** owners and admins see this month's use by person, and
+  can set the most tokens the workspace's agents use a month; past it,
+  calls are refused until the 1st (UTC). Everyone else sees where models
+  come from and the month's total.
 
 To provide models from a server you run, set its gateway and key:
 
@@ -655,10 +667,19 @@ wrangler secret put MODELS_KEY        # the gateway's key or token
 #   MODELS_ACCOUNT = "…"               # Cloudflare only: the account ID
 #   MODELS_GATEWAY_ID = "…"            # Cloudflare only: the gateway's ID
 #   MODELS_MONTHLY_TOKENS = "2000000"  # the most a workspace uses a month
+#   MODELS_MONTHLY_DOLLARS = "20"      # and spends, where the gateway says
+#   MODELS_ALLOWED = "openai/gpt-5-mini,anthropic/*"   # which models
 ```
 
 A workspace using the server's models gets at most `MODELS_MONTHLY_TOKENS`
-a month (2,000,000 unless set), or its own limit if that's lower.
+a month (2,000,000 unless set), or its own limit if that's lower, and if
+`MODELS_MONTHLY_DOLLARS` is set, at most that much where the gateway says
+what calls cost. Tokens cost very different amounts on different models, so
+with your own account, list the models you'll pay for in `MODELS_ALLOWED`:
+each is a model's name, or ends with `*` for every name starting so. Calls
+for others are refused, and the list of models shows only those. With the
+server's account, a call can't ask for fallbacks to other models or for
+OpenRouter's paid plugins.
 
 ### Exporting a workspace
 
@@ -871,7 +892,8 @@ counts the calls it answers, at `/__count`.
 
 ### Models without a gateway account
 
-`script/fake-gateway` is a pretend AI gateway on port 8798. It answers chat
+`script/fake-gateway` is a pretend AI gateway on port 8798, on this
+computer only. It answers chat
 completions, streamed or not, with what they used, and lists two models. It
 says "You said: …" back; given tools, `[tool:NAME {"arg": 1}]` in a message
 makes it call NAME; and after a tool, it says what the tool said. To have
@@ -881,7 +903,7 @@ the development server provide models through it, put this in
 ```sh
 MODELS_GATEWAY=openrouter
 MODELS_KEY=pretend-server-key
-MODELS_BASE=http://localhost:8798
+MODELS_BASE=http://127.0.0.1:8798
 ```
 
 Then choose **Use yaklet's models** on the workspace's page. Only a
