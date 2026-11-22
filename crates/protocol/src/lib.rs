@@ -906,6 +906,8 @@ pub enum ServerMsg {
     Joined { channel_id: String, joined: bool },
     /// An owner or admin changed the workspace's settings.
     Settings { members_can_invite: bool },
+    /// An owner or admin changed the vault: what's in it now.
+    Vault { secrets: Vec<api::Secret> },
     /// Someone opened the app in this workspace, having had it closed
     /// everywhere, or closed it everywhere they had it open; or an agent
     /// started or stopped being run.
@@ -2048,6 +2050,23 @@ mod tests {
         let note = tidy.note.unwrap();
         assert_eq!(note.chars().count(), MAX_WORK_CHARS);
         assert!(note.ends_with('…'));
+    }
+
+    #[test]
+    fn secrets_are_named_as_environment_variables() {
+        assert!(api::is_secret_name("CLOUDFLARE_API_TOKEN"));
+        assert!(api::is_secret_name("A1"));
+        for odd in [
+            "",
+            "lower",
+            "_LEADING",
+            "1ST",
+            "WITH SPACE",
+            "DASH-ED",
+            &"A".repeat(65),
+        ] {
+            assert!(!api::is_secret_name(odd), "{odd:?}");
+        }
     }
 
     #[test]

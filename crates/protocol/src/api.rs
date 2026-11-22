@@ -36,6 +36,10 @@
 //! | `POST /workspaces/{id}/agents`            | [`NewAgent`]        | [`Person`]       |
 //! | `PATCH /workspaces/{id}/agents/{id}`      | [`UpdateAgent`]     | [`Person`]       |
 //! | `DELETE /workspaces/{id}/agents/{id}`     |                     | 204              |
+//! | `GET /workspaces/{id}/vault`              |                     | `Vec<`[`Secret`]`>` |
+//! | `PUT /workspaces/{id}/vault/{name}`       | [`SetSecret`]       | [`Secret`]       |
+//! | `DELETE /workspaces/{id}/vault/{name}`    |                     | 204              |
+//! | `POST /workspaces/{id}/vault/agents/{id}` |                     | [`AgentSecrets`] |
 //! | `POST /workspaces/{id}/images?…`          | image bytes         | [`ImageInfo`]    |
 //! | `GET /workspaces/{id}/images/{id}`        |                     | image bytes      |
 //! | `POST /workspaces/{id}/files?…`           | file bytes          | [`FileInfo`]     |
@@ -77,6 +81,13 @@
 //! it, and give it a picture as they would themselves, adding `agent_id`
 //! to the query of `POST` and `DELETE /workspaces/{id}/pictures`; without
 //! one, apps show the logo of its kind.
+//!
+//! A workspace's vault keeps secrets its agents use, such as an API token
+//! for the company's Cloudflare account, encrypted. Everyone in it sees
+//! each one's name, note and when it was last used, never its value. Its
+//! owners and admins add, replace and remove them; each can be for every
+//! agent or only some. An agent's owner's app gets the values it may use
+//! (`POST …/vault/agents/{id}`) as it starts the agent, which notes the use.
 //!
 //! Removing someone from a workspace (see [`Role::may_remove`]) signs them
 //! out of it at once: their sockets close, and they're taken out of its
@@ -337,6 +348,71 @@ pub struct NewAgent {
     pub name: String,
     /// What kind it is: see `crate::is_runtime_id`.
     pub runtime: String,
+}
+
+/// Most secrets a workspace's vault holds.
+pub const MAX_SECRETS: usize = 100;
+/// Longest a secret's value can be, in bytes.
+pub const MAX_SECRET_BYTES: usize = 8 * 1024;
+/// Longest a secret's note can be, in characters.
+pub const MAX_SECRET_NOTE_CHARS: usize = 200;
+
+/// Whether `name` can name a secret: as an environment variable is named,
+/// such as `CLOUDFLARE_API_TOKEN`: capitals, digits and underscores,
+/// starting with a capital, up to 64.
+pub fn is_secret_name(name: &str) -> bool {
+    name.len() <= 64
+        && name.starts_with(|c: char| c.is_ascii_uppercase())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// A secret in a workspace's vault, as everyone in it sees it: never its
+/// value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Secret {
+    pub name: String,
+    /// What it's for. Empty if nothing.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    /// The agents that may use it, by id; `None` for every agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agents: Option<Vec<String>>,
+    /// Who last set it, and when, in milliseconds since the Unix epoch.
+    pub updated_by: String,
+    pub updated_at_ms: i64,
+    /// The agent last given it, and when.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_at_ms: Option<i64>,
+}
+
+/// Adds a secret to the vault, or changes one. Owners and admins only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetSecret {
+    /// Its value, up to [`MAX_SECRET_BYTES`]; `None` keeps the one it has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default)]
+    pub note: String,
+    /// The agents that may use it; `None` for every agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agents: Option<Vec<String>>,
+}
+
+/// The secrets an agent of yours may use, with their values, to start it
+/// with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSecrets {
+    pub secrets: Vec<SecretValue>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretValue {
+    pub name: String,
+    pub value: String,
 }
 
 /// Renames an agent of yours.
