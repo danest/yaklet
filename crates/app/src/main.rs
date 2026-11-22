@@ -1,5 +1,6 @@
 mod acp;
 mod agent_host;
+mod agent_tools;
 mod agents;
 mod api;
 mod assets;
@@ -10,6 +11,7 @@ mod emoji_picker;
 mod files;
 mod format;
 mod images;
+mod mcp;
 mod mention;
 mod net;
 mod notify;
@@ -779,6 +781,11 @@ impl Shell {
 }
 
 fn main() {
+    // Started by an agent as its yaklet tools: no window, just the bridge.
+    if std::env::args().nth(1).as_deref() == Some("--mcp-bridge") {
+        mcp::bridge();
+        return;
+    }
     let server = std::env::var("YAKLET_SERVER").unwrap_or_else(|_| DEFAULT_SERVER.into());
     let server = server.trim_end_matches('/').to_string();
 

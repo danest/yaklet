@@ -25,6 +25,7 @@ tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 # with these formats, so it adds nothing to compile.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "ico"] }
 emojis = "0.9"
+getrandom = "0.3"
 
 # Set the Dock icon when running unbundled (`cargo run`) and its count of
 # unread messages, tile windows in development builds, and follow the Reduce

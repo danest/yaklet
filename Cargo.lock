@@ -6117,6 +6117,7 @@ dependencies = [
  "dirs",
  "emojis",
  "futures-util",
+ "getrandom 0.3.4",
  "gpui",
  "gpui_platform",
  "image",

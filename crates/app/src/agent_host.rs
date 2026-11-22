@@ -53,6 +53,9 @@ pub struct Ask {
     /// where it is.
     pub intro: String,
     pub text: String,
+    /// The MCP servers its session has, as ACP's `session/new` takes them:
+    /// yaklet's tools for this conversation.
+    pub tools: Vec<Value>,
 }
 
 /// Something its owner should hear about, if they aren't looking.
@@ -579,12 +582,13 @@ impl AgentHost {
             .filter(|(of, _)| *of == generation)
             .map(|(_, session)| session);
         let folder = runner.setup.folder.clone();
+        let tools = ask.tools.clone();
         let client_id = self.post(&ask, cx);
         let agent_id = ask.agent_id.clone();
         cx.spawn(async move |this, cx| {
             let (session, fresh) = match session {
                 Some(session) => (session, false),
-                None => match agent.new_session(&folder, Vec::new()).await {
+                None => match agent.new_session(&folder, tools).await {
                     Ok(session) => (session, true),
                     Err(failure) => {
                         this.update(cx, |host, cx| {
@@ -1038,6 +1042,7 @@ mod tests {
             thread: None,
             intro: String::new(),
             text: String::new(),
+            tools: Vec::new(),
         };
         let mut reply = Reply::new(&ask, "x".into());
         reply.text = text.into();

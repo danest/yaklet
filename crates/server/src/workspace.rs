@@ -964,22 +964,34 @@ impl DurableObject for Workspace {
                 before,
                 after,
                 around,
+                request,
             }) => {
+                // A refusal says which request it's about.
+                about = request.as_ref().map(|request| format!("request:{request}"));
                 let page = match (around, after, before) {
                     (Some(id), _, _) => Page::Around(id),
                     (None, Some(id), _) => Page::After(id),
                     (None, None, Some(id)) => Page::Before(id),
                     (None, None, None) => Page::Newest,
                 };
-                self.send_history(&ws, &sender.user_id, &channel_id, page)
+                self.send_history(&ws, &sender.user_id, &channel_id, page, request)
             }
-            Ok(ClientMsg::Search { query, before }) => {
-                self.search(&ws, &sender.user_id, &query, before)
+            Ok(ClientMsg::Search {
+                query,
+                before,
+                request,
+            }) => {
+                about = request.as_ref().map(|request| format!("request:{request}"));
+                self.search(&ws, &sender.user_id, &query, before, request)
             }
             Ok(ClientMsg::LoadThread {
                 channel_id,
                 parent_id,
-            }) => self.send_thread(&ws, &sender.user_id, &channel_id, parent_id),
+                request,
+            }) => {
+                about = request.as_ref().map(|request| format!("request:{request}"));
+                self.send_thread(&ws, &sender.user_id, &channel_id, parent_id, request)
+            }
             // Nobody needs to hear why typing went nowhere.
             Ok(ClientMsg::Typing {
                 channel_id,
@@ -2208,8 +2220,10 @@ impl Workspace {
             MAX_BODY_CHARS
         };
         let body: String = body.trim().chars().take(longest).collect();
-        let images = self.unsent(Kind::Image, &channel.id, user_id, image_ids)?;
-        let files = self.unsent(Kind::File, &channel.id, user_id, file_ids)?;
+        // An agent's are uploaded by its owner's app.
+        let uploader = agent.as_ref().map_or(user_id, |(_, owner)| owner.as_str());
+        let images = self.unsent(Kind::Image, &channel.id, uploader, image_ids)?;
+        let files = self.unsent(Kind::File, &channel.id, uploader, file_ids)?;
         // An agent's starts empty as it gets to work.
         if body.is_empty() && images.is_empty() && files.is_empty() && agent.is_none() {
             return Ok(None);
@@ -2427,7 +2441,14 @@ impl Workspace {
     /// Sends a page of up to [`HISTORY_LIMIT`] messages: the most recent,
     /// those just before or after a message, or those around one, half
     /// either side.
-    fn send_history(&self, ws: &WebSocket, user_id: &str, channel_id: &str, page: Page) -> Api<()> {
+    fn send_history(
+        &self,
+        ws: &WebSocket,
+        user_id: &str,
+        channel_id: &str,
+        page: Page,
+        request: Option<String>,
+    ) -> Api<()> {
         let channel = self.visible_channel(channel_id, user_id)?;
         let mut messages = match page {
             Page::Newest => self.messages_before(&channel.id, NEWEST, HISTORY_LIMIT)?,
@@ -2456,7 +2477,7 @@ impl Workspace {
             messages.first().map(|message| message.id),
             messages.last().map(|message| message.id),
         ) else {
-            return self.send_page(ws, channel.id, messages, page, false, false);
+            return self.send_page(ws, channel.id, messages, page, (false, false), request);
         };
         let more = match page {
             // A page short of full was the last.
@@ -2473,17 +2494,19 @@ impl Workspace {
                 message.client_id = None;
             }
         }
-        self.send_page(ws, channel.id, messages, page, more, newer)
+        self.send_page(ws, channel.id, messages, page, (more, newer), request)
     }
 
+    /// Sends a page of history, saying whether there are older messages and
+    /// newer ones (`more`, `newer`).
     fn send_page(
         &self,
         ws: &WebSocket,
         channel_id: String,
         messages: Vec<Message>,
         page: Page,
-        more: bool,
-        newer: bool,
+        (more, newer): (bool, bool),
+        request: Option<String>,
     ) -> Api<()> {
         let (before, after, around) = match page {
             Page::Newest => (None, None, None),
@@ -2500,6 +2523,7 @@ impl Workspace {
                 around,
                 more,
                 newer,
+                request,
             }
             .to_json(),
         )?;
@@ -2542,7 +2566,14 @@ impl Workspace {
 
     /// Sends a page of the messages `typed` finds, newest first, of those
     /// older than `before`: only from channels `user_id` can see.
-    fn search(&self, ws: &WebSocket, user_id: &str, typed: &str, before: Option<i64>) -> Api<()> {
+    fn search(
+        &self,
+        ws: &WebSocket,
+        user_id: &str,
+        typed: &str,
+        before: Option<i64>,
+        request: Option<String>,
+    ) -> Api<()> {
         let short: String = typed.chars().take(MAX_SEARCH_CHARS).collect();
         let mut query = parse_search(&short);
         query.words.truncate(MAX_SEARCH_TERMS);
@@ -2569,6 +2600,7 @@ impl Workspace {
                 before,
                 messages,
                 more,
+                request,
             }
             .to_json(),
         )?;
@@ -2865,6 +2897,7 @@ impl Workspace {
         user_id: &str,
         channel_id: &str,
         parent_id: i64,
+        request: Option<String>,
     ) -> Api<()> {
         let channel = self.visible_channel(channel_id, user_id)?;
         let parent: Option<Message> = self
@@ -2879,6 +2912,14 @@ impl Workspace {
             .to_array()?
             .pop();
         let Some(mut parent) = parent else {
+            // Asked for by a tool, it's no thread there, not something
+            // deleted: the app mustn't take it away.
+            if request.is_some() {
+                return fail(
+                    404,
+                    "That isn’t the first message of a thread in that channel.",
+                );
+            }
             let gone = ServerMsg::Deleted {
                 channel_id: channel.id,
                 message_id: parent_id,
@@ -2913,6 +2954,7 @@ impl Workspace {
                 channel_id: channel.id,
                 parent,
                 replies,
+                request,
             }
             .to_json(),
         )?;

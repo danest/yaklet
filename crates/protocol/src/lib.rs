@@ -711,7 +711,16 @@ pub enum ClientMsg {
     },
     /// Asks for a message and its replies, oldest first; answered with
     /// [`ServerMsg::Thread`], or [`ServerMsg::Deleted`] if it's gone.
-    LoadThread { channel_id: String, parent_id: i64 },
+    LoadThread {
+        channel_id: String,
+        parent_id: i64,
+        /// An id the app makes up for an answer it wants for itself, as an
+        /// agent's tools do, rather than to show: sent back on the answer,
+        /// and on a refusal as `request:<id>`. With one, a thread that isn't
+        /// there is refused, not said to be deleted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<String>,
+    },
     /// You're typing in a channel, or in a thread's reply box: sent every
     /// [`TYPING_EVERY_MS`] while you are. Passed on to the others who can
     /// see it as [`ServerMsg::Typing`]; nothing is kept.
@@ -737,6 +746,10 @@ pub enum ClientMsg {
         /// context, as when a search finds it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         around: Option<i64>,
+        /// An id the app makes up for an answer it wants for itself, as an
+        /// agent's tools do, rather than to show: sent back on the answer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<String>,
     },
     /// Looks for messages in the channels you can see; answered with
     /// [`ServerMsg::SearchResults`]. `query` is as typed: see
@@ -747,6 +760,10 @@ pub enum ClientMsg {
         /// those shown.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         before: Option<i64>,
+        /// An id the app makes up for an answer it wants for itself, as an
+        /// agent's tools do, rather than to show: sent back on the answer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<String>,
     },
     /// Adds (`on`) or takes back a reaction to a message.
     React {
@@ -921,6 +938,9 @@ pub enum ServerMsg {
         /// `after` or `around` a message.
         #[serde(default)]
         newer: bool,
+        /// The `request` of what it answers, if it had one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<String>,
     },
     /// A message and its replies, oldest first, answering
     /// [`ClientMsg::LoadThread`]. At most [`MAX_THREAD_REPLIES`], the
@@ -929,6 +949,9 @@ pub enum ServerMsg {
         channel_id: String,
         parent: Message,
         replies: Vec<Message>,
+        /// The `request` of what it answers, if it had one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<String>,
     },
     /// A message's replies after one was sent or deleted: `None` once there
     /// are none. A reply itself comes as a [`ServerMsg::Message`] first.
@@ -950,6 +973,9 @@ pub enum ServerMsg {
         /// Whether older messages match too.
         #[serde(default)]
         more: bool,
+        /// The `request` of what it answers, if it had one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<String>,
     },
     /// A message someone just posted, including the sender's own.
     Message(Message),
@@ -1440,6 +1466,7 @@ mod tests {
             around: None,
             more: true,
             newer: false,
+            request: None,
         }
         .to_json();
         assert_eq!(
@@ -1462,6 +1489,7 @@ mod tests {
                 before: Some(9),
                 after: None,
                 around: None,
+                request: None,
             }
         );
         let around = ClientMsg::LoadHistory {
@@ -1469,6 +1497,7 @@ mod tests {
             before: None,
             after: None,
             around: Some(7),
+            request: None,
         };
         assert_eq!(
             around.to_json(),
@@ -1490,7 +1519,8 @@ mod tests {
         assert_eq!(
             ClientMsg::Search {
                 query: "invoice from:ana".into(),
-                before: None
+                before: None,
+                request: None,
             }
             .to_json(),
             r#"{"type":"search","query":"invoice from:ana"}"#
@@ -1561,6 +1591,7 @@ mod tests {
             ClientMsg::LoadThread {
                 channel_id: "c1".into(),
                 parent_id: 7,
+                request: None,
             }
             .to_json(),
             r#"{"type":"load_thread","channel_id":"c1","parent_id":7}"#
@@ -1596,6 +1627,7 @@ mod tests {
                 ..message_for_tests(7, None)
             },
             replies: vec![message_for_tests(8, Some(7)), message_for_tests(9, Some(7))],
+            request: None,
         }
         .to_json();
         assert_eq!(
