@@ -3,7 +3,8 @@
 // same workspace as the desktop app, over the same live connection.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import { Chat, attentionCount, channelTitle, isGroup, statusOf, typingIn, useChat } from "#/lib/chat";
+import { attentionCount, channelTitle, chatFor, isGroup, statusOf, typingIn, useChat } from "#/lib/chat";
+import type { Chat } from "#/lib/chat";
 import type { ChatState } from "#/lib/chat";
 import { managesPeople } from "#/lib/protocol";
 import type { Channel, Message } from "#/lib/protocol";
@@ -34,7 +35,7 @@ function wide(): boolean {
 }
 
 export function ChatApp({ workspaceId, workspaceName, guest }: { workspaceId: string; workspaceName: string; guest: boolean }) {
-  const chat = useMemo(() => new Chat(workspaceId), [workspaceId]);
+  const chat = useMemo(() => chatFor(workspaceId), [workspaceId]);
   const state = useChat(chat);
   const [pane, setPane] = useState<Pane>({ kind: "none" });
   const [card, setCard] = useState<string | undefined>();
@@ -55,7 +56,28 @@ export function ChatApp({ workspaceId, workspaceName, guest }: { workspaceId: st
     // In development, to poke at from the console (and drop the connection
     // on purpose, to see what happens).
     if (import.meta.env.DEV) (window as { yakletChat?: Chat }).yakletChat = chat;
-    return () => chat.close();
+    // Leaving the tab with something on its way would lose it: the browser
+    // asks first.
+    const leaving = (event: BeforeUnloadEvent) => {
+      if (!chat.busy()) return;
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    // A file dropped anywhere but where files are taken would replace the
+    // page, and whatever's on its way with it.
+    const stray = (event: DragEvent) => {
+      if ([...(event.dataTransfer?.types ?? [])].includes("Files")) event.preventDefault();
+    };
+    window.addEventListener("beforeunload", leaving);
+    window.addEventListener("dragover", stray);
+    window.addEventListener("drop", stray);
+    return () => {
+      window.removeEventListener("beforeunload", leaving);
+      window.removeEventListener("dragover", stray);
+      window.removeEventListener("drop", stray);
+      // Closed once what's on its way has gone, as when opening Settings.
+      chat.release();
+    };
   }, [chat]);
 
   // The channel last open here, or #general, once the channels are first

@@ -62,6 +62,15 @@ export function Composer({
   const [picking, setPicking] = useState(false);
   const attachments = state.attachments[typingKey(channel.id, parentId)] ?? [];
   const [recorder, setRecorder] = useState<Recorder | undefined>();
+  const [starting, setStarting] = useState(false);
+  /** Whether the box is still there, for a recording that starts late. */
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
   const [voiceNote, setVoiceNote] = useState("");
   const [, tick] = useState(0);
   const [suggesting, setSuggesting] = useState<Suggesting | undefined>();
@@ -186,26 +195,32 @@ export function Composer({
   useEffect(() => () => recorder?.cancel(), [recorder]);
 
   async function listen() {
+    if (starting || recorder) return;
     setVoiceNote("");
+    setStarting(true);
     try {
       const started = await Recorder.start();
+      // The box went while the browser asked: the microphone goes too.
+      if (!mounted.current) return started.cancel();
       started.onFull = () => tick((n) => n + 1);
       setRecorder(started);
     } catch (error) {
-      setVoiceNote((error as Error).message);
+      if (mounted.current) setVoiceNote((error as Error).message);
+    } finally {
+      if (mounted.current) setStarting(false);
     }
   }
 
   /** Sends what's being said as a voice message, with what's in the box. */
   function sendVoice() {
     if (!recorder) return;
-    const wav = recorder.stop();
+    const recorded = recorder.stop();
     setRecorder(undefined);
-    if (!wav) {
-      setVoiceNote("Nothing was heard. Check that the browser may use the microphone.");
+    if ("problem" in recorded) {
+      setVoiceNote(recorded.problem);
       return;
     }
-    chat.sendVoice(channel.id, wav, tooLong ? "" : text, parentId);
+    chat.sendVoice(channel.id, recorded.wav, tooLong ? "" : text, parentId);
     if (!tooLong) setText("");
     box.current?.focus();
   }
@@ -406,6 +421,7 @@ export function Composer({
             type="button"
             aria-label="Record a voice message"
             title="Record a voice message"
+            disabled={starting}
             onClick={() => void listen()}
             className="flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-md text-ink-soft hover:bg-blue-tint"
           >

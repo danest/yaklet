@@ -214,7 +214,16 @@ export class Chat {
   private threadLight?: number;
   /** Stops each upload going on, by its attachment's key. */
   private uploads = new Map<number, () => void>();
+  /** What each attachment was made ready as, to upload again if it fails. */
+  private prepared = new Map<number, { channelId: string; prepared: Prepared }>();
+  /** When each upload last said how far it had got. */
+  private progressAt = new Map<number, number>();
   private nextAttachment = 1;
+  /** Messages said on this connection, by id, so each is said once. */
+  private said = new Set<string>();
+  private started = false;
+  /** Let go of by the page, to close once nothing's on its way. */
+  private released = false;
   /** What opens a channel, as a clicked notification asks. */
   onOpen?: (channelId: string) => void;
 
@@ -232,12 +241,30 @@ export class Chat {
   private set(change: Partial<ChatState>) {
     this.state = { ...this.state, ...change };
     for (const listener of this.listeners) listener();
+    if (this.released && !this.busy()) this.close();
+  }
+
+  /** Whether something's on its way: an upload, or a message not yet sent. */
+  busy(): boolean {
+    return this.uploads.size > 0 || this.state.pending.some((p) => !p.failed);
+  }
+
+  /** The page is done with the chat: it closes now, or once what's on its
+   * way has gone, so a message sent just before opening Settings isn't
+   * lost. */
+  release() {
+    this.released = true;
+    if (!this.busy()) this.close();
   }
 
   // --- The connection ---
 
   /** Opens the connection, and keeps it open until close(). */
   start() {
+    this.released = false;
+    // Still open from before, as when coming back from Settings.
+    if (this.started && !this.closed) return;
+    this.started = true;
     this.closed = false;
     this.connect();
     clearInterval(this.checkTimer);
@@ -334,6 +361,8 @@ export class Chat {
   close() {
     this.closed = true;
     this.opened = undefined;
+    for (const cancel of this.uploads.values()) cancel();
+    this.uploads.clear();
     clearTimeout(this.retryTimer);
     clearInterval(this.checkTimer);
     clearTimeout(this.litTimer);
@@ -408,9 +437,8 @@ export class Chat {
         this.readSaid = {};
         // What was sent and never heard back goes again; the server answers
         // with the one it has, if it got it.
-        for (const pending of s.pending) {
-          if (!pending.failed) this.sendPending(pending);
-        }
+        this.said.clear();
+        for (const box of new Set(s.pending.map((p) => typingKey(p.channel_id, p.parent_id)))) this.flush(box);
         if (this.opened) this.loadHistory(this.opened);
         if (s.thread) this.say({ type: "load_thread", channel_id: s.thread.channel_id, parent_id: s.thread.parent_id });
         if (this.pinsFor) this.say({ type: "load_pins", channel_id: this.pinsFor });
@@ -690,6 +718,7 @@ export class Chat {
     const id = message.channel_id;
     const confirmed = message.client_id ? s.pending.find((p) => p.client_id === message.client_id) : undefined;
     for (const attachment of confirmed?.attachments ?? []) this.letGoOf(attachment);
+    if (message.client_id) this.said.delete(message.client_id);
     const pending = confirmed ? s.pending.filter((p) => p !== confirmed) : s.pending;
     // Someone's typing ends when what they typed arrives.
     const typing = withoutTyping(s.typing, typingKey(id, message.parent_id), message.author_id);
@@ -984,17 +1013,29 @@ export class Chat {
   /** Sends a message once all it shares has uploaded, and the connection's
    * there; it goes again with the same id each time it comes back. */
   private sendPending(pending: Pending) {
-    const attachments = pending.attachments ?? [];
-    if (pending.failed || attachments.some((a) => !a.image && !a.file)) return;
-    this.say({
-      type: "send",
-      channel_id: pending.channel_id,
-      body: pending.body,
-      client_id: pending.client_id,
-      parent_id: pending.parent_id,
-      image_ids: attachments.flatMap((a) => (a.image ? [a.image.id] : [])),
-      file_ids: attachments.flatMap((a) => (a.file ? [a.file.id] : [])),
-    });
+    this.flush(typingKey(pending.channel_id, pending.parent_id));
+  }
+
+  /** Says a box's waiting messages in the order they were sent: one still
+   * uploading holds back those after it, as the app keeps it in the box. */
+  private flush(box: string) {
+    for (const pending of this.state.pending) {
+      if (typingKey(pending.channel_id, pending.parent_id) !== box || pending.failed) continue;
+      const attachments = pending.attachments ?? [];
+      if (attachments.some((a) => !a.image && !a.file)) return;
+      if (this.said.has(pending.client_id)) continue;
+      const said = this.say({
+        type: "send",
+        channel_id: pending.channel_id,
+        body: pending.body,
+        client_id: pending.client_id,
+        parent_id: pending.parent_id,
+        image_ids: attachments.flatMap((a) => (a.image ? [a.image.id] : [])),
+        file_ids: attachments.flatMap((a) => (a.file ? [a.file.id] : [])),
+      });
+      if (!said) return;
+      this.said.add(pending.client_id);
+    }
   }
 
   /** Sends a message the server refused again, as it was, without what
@@ -1002,10 +1043,26 @@ export class Chat {
   resend(clientId: string) {
     const pending = this.state.pending.find((p) => p.client_id === clientId);
     if (!pending) return;
-    const attachments = pending.attachments?.filter((a) => !a.failed);
-    if (!pending.body && !attachments?.length) return this.forget(clientId);
-    const again = { ...pending, failed: undefined, attachments: attachments?.length ? attachments : undefined };
+    // What failed to upload goes up again; what can't go at all (too many,
+    // or not readable) is left out.
+    const retry: Attachment[] = [];
+    const kept: Attachment[] = [];
+    for (const attachment of pending.attachments ?? []) {
+      if (!attachment.failed) kept.push(attachment);
+      else if (this.prepared.has(attachment.key)) {
+        const again = { ...attachment, failed: undefined, progress: 0 };
+        kept.push(again);
+        retry.push(again);
+      } else this.letGoOf(attachment);
+    }
+    if (!pending.body && !kept.length) return this.forget(clientId);
+    const again = { ...pending, failed: undefined, attachments: kept.length ? kept : undefined };
+    this.said.delete(clientId);
     this.set({ pending: this.state.pending.map((p) => (p.client_id === clientId ? again : p)) });
+    for (const attachment of retry) {
+      const ready = this.prepared.get(attachment.key);
+      if (ready) this.startUpload(attachment.key, ready.channelId, ready.prepared);
+    }
     this.sendPending(again);
   }
 
@@ -1032,13 +1089,13 @@ export class Chat {
         (prepared) => {
           // Taken out meanwhile.
           if (!this.findAttachment(attachment.key)) return;
-          const all = this.state.attachments[key] ?? [];
+          // Counted with those it goes with: still in the box, or in the
+          // message it was sent with meanwhile.
+          const all = this.listOf(attachment.key);
           const same = all.filter((a) => a.key !== attachment.key && a.kind === prepared.kind).length;
           if (prepared.kind === "image" ? same >= MAX_IMAGES_PER_MESSAGE : same >= MAX_FILES_PER_MESSAGE) {
-            this.changeAttachment(attachment.key, {
-              kind: prepared.kind,
-              failed: `A message can have up to ${MAX_IMAGES_PER_MESSAGE} images and ${MAX_FILES_PER_MESSAGE} files.`,
-            });
+            this.changeAttachment(attachment.key, { kind: prepared.kind });
+            this.failAttachment(attachment.key, `A message can have up to ${MAX_IMAGES_PER_MESSAGE} images and ${MAX_FILES_PER_MESSAGE} files.`);
             return;
           }
           this.changeAttachment(attachment.key, {
@@ -1049,13 +1106,20 @@ export class Chat {
           });
           this.startUpload(attachment.key, channelId, prepared);
         },
-        (error: Error) => this.changeAttachment(attachment.key, { failed: error.message }),
+        (error: Error) => this.failAttachment(attachment.key, error.message),
       );
     });
   }
 
   private startUpload(key: number, channelId: string, prepared: Prepared) {
-    const { done, cancel } = upload(this.workspaceId, channelId, prepared, (progress) => this.changeAttachment(key, { progress }));
+    this.prepared.set(key, { channelId, prepared });
+    // How far it's got, ten times a second at most, as the app shows it.
+    const { done, cancel } = upload(this.workspaceId, channelId, prepared, (progress) => {
+      const now = Date.now();
+      if (now - (this.progressAt.get(key) ?? 0) < 100) return;
+      this.progressAt.set(key, now);
+      this.changeAttachment(key, { progress });
+    });
     this.uploads.set(key, cancel);
     done.then(
       (info) => {
@@ -1068,12 +1132,7 @@ export class Chat {
       (error: Error) => {
         this.uploads.delete(key);
         if (error.message === "cancelled") return;
-        const failed = `Couldn't send ${prepared.name}. ${error.message}`;
-        this.changeAttachment(key, { failed });
-        // A message waiting for it says so, and waits for you.
-        this.set({
-          pending: this.state.pending.map((p) => (p.attachments?.some((a) => a.key === key) ? { ...p, failed } : p)),
-        });
+        this.failAttachment(key, error.message);
       },
     );
   }
@@ -1100,7 +1159,26 @@ export class Chat {
   private letGoOf(attachment: Attachment) {
     this.uploads.get(attachment.key)?.();
     this.uploads.delete(attachment.key);
+    this.prepared.delete(attachment.key);
+    this.progressAt.delete(attachment.key);
     if (attachment.thumbnail) URL.revokeObjectURL(attachment.thumbnail);
+  }
+
+  /** Says something added couldn't be sent; a message it went with says so
+   * too, and waits for you: to send again, or discard. */
+  private failAttachment(key: number, problem: string) {
+    const name = this.findAttachment(key)?.name ?? "it";
+    this.changeAttachment(key, { failed: problem });
+    const failed = `Couldn't send ${name}. ${problem}`;
+    this.set({
+      pending: this.state.pending.map((p) => (p.attachments?.some((a) => a.key === key) ? { ...p, failed } : p)),
+    });
+  }
+
+  /** The attachments something added goes with: its box's, or its message's. */
+  private listOf(key: number): Attachment[] {
+    for (const list of Object.values(this.state.attachments)) if (list.some((a) => a.key === key)) return list;
+    return this.state.pending.find((p) => p.attachments?.some((a) => a.key === key))?.attachments ?? [];
   }
 
   private findAttachment(key: number): Attachment | undefined {
@@ -1450,6 +1528,18 @@ export function noticeText(message: Message): string {
   }
   const chars = [...body];
   return chars.length > NOTICE_CHARS ? `${chars.slice(0, NOTICE_CHARS).join("")}…` : body;
+}
+
+let current: Chat | undefined;
+
+/** The chat for a workspace: the same one while you're in it, so coming
+ * back from Settings finds it as you left it; another workspace's closes. */
+export function chatFor(workspaceId: string): Chat {
+  if (current?.workspaceId !== workspaceId) {
+    current?.close();
+    current = new Chat(workspaceId);
+  }
+  return current;
 }
 
 /** Where a box's draft is kept in this browser: per person, so someone

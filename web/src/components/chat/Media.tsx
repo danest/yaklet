@@ -1,7 +1,7 @@
 // What a message shows besides its text, as the desktop app does: its
 // images (one fitted, several as squares, each opening full size), files
 // as cards, sounds to play, link previews, and an agent's work so far.
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { FileInfo, ImageInfo, LinkPreview, Message, Work } from "#/lib/protocol";
 import { fileBadge, fileKind, humanSize } from "#/lib/uploads";
@@ -218,17 +218,19 @@ function SoundCard({ file, workspaceId }: { file: FileInfo; workspaceId: string 
   const fraction = length ? Math.min(1, Math.max(0, at / length)) : 0;
   const time = mine && length ? `${clock(at)} / ${clock(length)}` : length ? clock(length) : mine ? clock(at) : humanSize(file.size);
   const src = filePath(workspaceId, file.id);
-  // Nothing plays that can't be seen.
+  // Nothing plays that can't be seen: this card stops what it started as
+  // it goes, not what the same sound's card elsewhere (a thread) did.
+  const owner = useRef(Symbol(file.id)).current;
   useEffect(() => () => {
-    if (player.get().fileId === file.id) player.stop();
-  }, [file.id]);
+    if (player.owner === owner) player.stop();
+  }, [owner]);
   return (
     <div className="flex w-[320px] max-w-full items-center gap-3 rounded-lg border border-line px-3 py-2">
       <button
         type="button"
         title={on ? "Pause" : "Play"}
         aria-label={on ? "Pause" : "Play"}
-        onClick={() => void player.toggle(file.id, src)}
+        onClick={() => void player.toggle(file.id, src, owner)}
         className="flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full bg-blue text-white"
       >
         {on ? (

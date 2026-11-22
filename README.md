@@ -160,8 +160,11 @@ message sent from either shows in both at once. So far it has:
   they are. As in the app, an image is told by its first bytes: PNG, JPEG,
   GIF and WebP go as they are, BMP, icons and TIFF as a PNG, and HEIC or
   AVIF photos as a JPEG when the browser can read them (Safari reads HEIC);
-  anything else goes as a file. Up to 10 images and 10 files a message,
-  images up to 25 MB and files up to 100 MB.
+  anything else goes as a file, and so does an image over 25 MB, as in the
+  app. Up to 10 images and 10 files a message; files up to 100 MB. If an
+  upload fails, the message says so, and **Send again** uploads it again.
+  Opening **Settings** with something still on its way lets it finish; closing
+  the tab, the browser asks first.
 - In a message: one image fitted, several as squares, each opening full
   size (← and → step through them, Esc closes); files as cards with the
   app's badges, downloading on a click; sounds (WAV, MP3, M4A/AAC, FLAC,

@@ -141,35 +141,41 @@ export function humanSize(bytes: number): string {
   return `${(bytes / 1024 / 1024 / 1024).toFixed(1).replace(/\.0$/, "")} GB`;
 }
 
-/** Draws an image anew, the right way up, as a PNG or JPEG. */
-async function redraw(blob: Blob, type: "image/png" | "image/jpeg"): Promise<{ blob: Blob; width: number; height: number } | undefined> {
-  let bitmap: ImageBitmap;
+/** An image decoded the right way up: an image element applies a photo's
+ * rotation (its EXIF orientation) in every current browser, so its natural
+ * size is the size it's shown, as the app's `measure` works out. */
+export async function loadImage(blob: Blob): Promise<HTMLImageElement | undefined> {
+  const url = URL.createObjectURL(blob);
   try {
-    bitmap = await createImageBitmap(blob);
+    const image = new Image();
+    image.src = url;
+    await image.decode();
+    return image.naturalWidth > 0 && image.naturalHeight > 0 ? image : undefined;
   } catch {
     return undefined;
+  } finally {
+    URL.revokeObjectURL(url);
   }
+}
+
+/** Draws an image anew, the right way up, as a PNG or JPEG. */
+async function redraw(blob: Blob, type: "image/png" | "image/jpeg"): Promise<{ blob: Blob; width: number; height: number } | undefined> {
+  const image = await loadImage(blob);
+  if (!image) return undefined;
   const canvas = document.createElement("canvas");
-  canvas.width = bitmap.width;
-  canvas.height = bitmap.height;
+  canvas.width = image.naturalWidth;
+  canvas.height = image.naturalHeight;
   const context = canvas.getContext("2d");
   if (!context) return undefined;
-  context.drawImage(bitmap, 0, 0);
-  bitmap.close();
+  context.drawImage(image, 0, 0);
   const out = await new Promise<Blob | null>((done) => canvas.toBlob(done, type, 0.85));
   return out ? { blob: out, width: canvas.width, height: canvas.height } : undefined;
 }
 
 /** Width and height, the right way up. */
 async function measure(blob: Blob): Promise<{ width: number; height: number } | undefined> {
-  try {
-    const bitmap = await createImageBitmap(blob);
-    const size = { width: bitmap.width, height: bitmap.height };
-    bitmap.close();
-    return size.width > 0 && size.height > 0 ? size : undefined;
-  } catch {
-    return undefined;
-  }
+  const image = await loadImage(blob);
+  return image && { width: image.naturalWidth, height: image.naturalHeight };
 }
 
 /** Gets a file ready to send: as an image, if it is one this browser can
@@ -193,11 +199,9 @@ export async function prepare(file: File): Promise<Prepared> {
       const drawn = await redraw(file, type);
       if (drawn) ready = { kind: "image", name: renamed(name, type === "image/jpeg" ? "jpg" : "png"), blob: drawn.blob, contentType: type, width: drawn.width, height: drawn.height };
     }
-    if (ready) {
-      if (ready.blob.size > MAX_IMAGE_BYTES) throw new Error(`${ready.name} is too big to send: images can be up to 25 MB.`);
-      return ready;
-    }
-    // Not one this browser reads: it goes as a file, as it is.
+    // Too big to show, it goes as a file, as it is, as the app sends it.
+    if (ready && ready.blob.size <= MAX_IMAGE_BYTES) return ready;
+    // Not one this browser reads either: a file, as it is.
   }
   if (file.size > MAX_FILE_BYTES) throw new Error(`${name} is too big to send: files can be up to ${humanSize(MAX_FILE_BYTES)}.`);
   return { kind: "file", name, blob: file, contentType: contentTypeOf(name) };

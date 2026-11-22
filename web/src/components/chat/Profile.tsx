@@ -6,6 +6,7 @@ import type { Chat, ChatState } from "#/lib/chat";
 import { statusOf } from "#/lib/chat";
 import { MAX_BIO_CHARS, MAX_NAME_CHARS, MAX_STATUS_CHARS, runtimeName, tidyBio, tidyStatusText, visible } from "#/lib/protocol";
 import type { Agent, Status } from "#/lib/protocol";
+import { loadImage } from "#/lib/uploads";
 import { getMe, setEmailMissed, updateName } from "#/server/yaklet";
 import { EmojiPicker } from "./EmojiPicker";
 import {
@@ -176,12 +177,10 @@ function clearUntil(clear: ClearAfter): number | undefined {
 /** The middle square of an image, at most 512 pixels a side: a PNG if any
  * of it is see-through, else a JPEG, as the app makes pictures. */
 async function squarePicture(file: File): Promise<{ blob: Blob; side: number }> {
-  let bitmap: ImageBitmap;
-  try {
-    bitmap = await createImageBitmap(file);
-  } catch {
-    throw new Error(`${file.name} isn't an image this browser can read.`);
-  }
+  // The right way up, as a phone's photo is shown.
+  const image = await loadImage(file);
+  if (!image) throw new Error(`${file.name} isn't an image this browser can read.`);
+  const bitmap = { width: image.naturalWidth, height: image.naturalHeight };
   const side = Math.min(bitmap.width, bitmap.height);
   const out = Math.min(side, 512);
   const canvas = document.createElement("canvas");
@@ -190,8 +189,7 @@ async function squarePicture(file: File): Promise<{ blob: Blob; side: number }> 
   const context = canvas.getContext("2d");
   if (!context) throw new Error("Pictures can't be made in this browser.");
   context.imageSmoothingQuality = "high";
-  context.drawImage(bitmap, (bitmap.width - side) / 2, (bitmap.height - side) / 2, side, side, 0, 0, out, out);
-  bitmap.close();
+  context.drawImage(image, (bitmap.width - side) / 2, (bitmap.height - side) / 2, side, side, 0, 0, out, out);
   const pixels = context.getImageData(0, 0, out, out).data;
   let seeThrough = false;
   for (let i = 3; i < pixels.length; i += 4) {
