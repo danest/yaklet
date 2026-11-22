@@ -938,6 +938,15 @@ pub struct Chat {
     voice_downloading: Option<Arc<AtomicU64>>,
     /// What to say under a box: something wrong, or ready to talk.
     voice_note: Option<(Writing, String)>,
+    /// The box whose voice message is being sent.
+    voice_sending: Option<Writing>,
+    voice_sends: u64,
+    /// The sound playing, or paused; sounds fetched to play, by file id;
+    /// those being fetched; and how fast they play.
+    playing: Option<voice::Playing>,
+    sounds: HashMap<String, Arc<Vec<u8>>>,
+    fetching_sounds: HashSet<String>,
+    play_speed: f32,
 
     vault_only: Option<HashSet<String>>,
     /// The secret whose removal is waiting to be confirmed.
@@ -1433,6 +1442,12 @@ impl Chat {
             voice_asking: None,
             voice_downloading: None,
             voice_note: None,
+            voice_sending: None,
+            voice_sends: 0,
+            playing: None,
+            sounds: HashMap::new(),
+            fetching_sounds: HashSet::new(),
+            play_speed: 1.0,
             vault_only: None,
             vault_removing: None,
             vault_replacing: None,
@@ -7015,6 +7030,7 @@ impl Chat {
             Talk::Start => self.start_listening(into, window, cx),
             Talk::Stop if mine => self.stop_listening(window, cx),
             Talk::Cancel if mine => self.cancel_listening(cx),
+            Talk::Send if mine => self.send_voice_message(window, cx),
             _ => {}
         }
     }
@@ -7032,7 +7048,8 @@ impl Chat {
     /// Starts recording what's said for `into`, once the speech model's
     /// here; until then, asks to download it.
     fn start_listening(&mut self, into: Writing, window: &mut Window, cx: &mut Context<Self>) {
-        if self.listening.is_some() || self.voice_writing.is_some() {
+        if self.listening.is_some() || self.voice_writing.is_some() || self.voice_sending.is_some()
+        {
             return;
         }
         let Some(said) = self.said_in(into) else {
@@ -7196,6 +7213,328 @@ impl Chat {
         }
     }
 
+    /// Stops recording, and sends it as it is: a voice message, where it was
+    /// said, with what Whisper wrote down as its text.
+    fn send_voice_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((into, said, recording)) = self.listening.take() else {
+            return;
+        };
+        let heard = recording.finish();
+        self.voice_sending = Some(into);
+        self.voice_sends += 1;
+        let (channel_id, parent_id) = match &said {
+            Said::Channel(channel_id) => (channel_id.clone(), None),
+            Said::Thread {
+                channel_id,
+                parent_id,
+            } => (channel_id.clone(), Some(*parent_id)),
+        };
+        let (api, workspace) = (self.api.clone(), self.workspace_id.clone());
+        let wav = std::env::temp_dir().join(format!(
+            "yaklet-voice-{}-{}.wav",
+            std::process::id(),
+            self.voice_sends
+        ));
+        let upload_channel = channel_id.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let sent = cx
+                .background_executor()
+                .spawn(async move {
+                    let text = voice::transcriber()?.transcribe(&heard)?;
+                    if text.is_empty() {
+                        return Err("Nothing was heard, so nothing was sent.".to_string());
+                    }
+                    voice::write_wav(&heard, &wav)?;
+                    let uploaded = api.upload_file(
+                        &workspace,
+                        &upload_channel,
+                        api::FileUpload {
+                            path: &wav,
+                            name: voice::VOICE_FILE,
+                            content_type: "audio/wav",
+                            preview_id: None,
+                        },
+                        api::Progress::default(),
+                    );
+                    let _ = std::fs::remove_file(&wav);
+                    Ok((text, uploaded?))
+                })
+                .await;
+            this.update(cx, |chat, cx| {
+                chat.voice_sending = None;
+                match sent {
+                    Ok((text, file)) => {
+                        chat.sends += 1;
+                        let client_id = format!("voice-{}-{}", now_ms(), chat.sends);
+                        let _ = chat.outgoing.try_send(ClientMsg::Send {
+                            channel_id,
+                            body: text,
+                            image_ids: Vec::new(),
+                            file_ids: vec![file.id],
+                            client_id: Some(client_id),
+                            parent_id,
+                            agent_id: None,
+                            work: None,
+                        });
+                    }
+                    Err(problem) => chat.voice_note = Some((into, problem)),
+                }
+                chat.keep_transcriber_a_while(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    // --- Playing sounds ---
+
+    /// Plays a sound file in a message, or pauses it if it's playing:
+    /// fetched first, the first time.
+    fn toggle_sound(&mut self, file: &FileInfo, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(playing) = &self.playing
+            && playing.file_id == file.id
+            && !playing.finished()
+        {
+            playing.toggle();
+            cx.notify();
+            return;
+        }
+        self.playing = None;
+        if let Some(bytes) = self.sounds.get(&file.id).cloned() {
+            self.play_sound(&file.id, bytes, window, cx);
+            return;
+        }
+        if !self.fetching_sounds.insert(file.id.clone()) {
+            return;
+        }
+        let (api, workspace, id) = (self.api.clone(), self.workspace_id.clone(), file.id.clone());
+        cx.spawn_in(window, async move |this, cx| {
+            let fetch_id = id.clone();
+            let fetched = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut bytes = Vec::new();
+                    api.download_file(&workspace, &fetch_id, &mut bytes)
+                        .map(|_| bytes)
+                })
+                .await;
+            this.update_in(cx, |chat, window, cx| {
+                chat.fetching_sounds.remove(&id);
+                match fetched {
+                    Ok(bytes) => {
+                        let bytes = Arc::new(bytes);
+                        // A few kept, for playing again.
+                        if chat.sounds.len() >= SOUNDS_KEPT {
+                            chat.sounds.clear();
+                        }
+                        chat.sounds.insert(id.clone(), bytes.clone());
+                        chat.play_sound(&id, bytes, window, cx);
+                    }
+                    Err(problem) => chat.problem = Some(problem),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Plays a fetched sound from the start, showing how far it's got.
+    fn play_sound(
+        &mut self,
+        id: &str,
+        bytes: Arc<Vec<u8>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match voice::Playing::start(id, bytes.as_ref().clone(), self.play_speed) {
+            Ok(playing) => self.playing = Some(playing),
+            Err(problem) => {
+                self.problem = Some(problem);
+                cx.notify();
+                return;
+            }
+        }
+        let id = id.to_string();
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let going = this
+                    .update(cx, |chat, cx| {
+                        let Some(playing) = &chat.playing else {
+                            return false;
+                        };
+                        if playing.file_id != id {
+                            return false;
+                        }
+                        // Played to the end: back to the start, stopped.
+                        if playing.finished() {
+                            chat.playing = None;
+                            cx.notify();
+                            return false;
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !going {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Plays sounds faster, round from 1× to 1.5× to 2×.
+    fn next_speed(&mut self, cx: &mut Context<Self>) {
+        self.play_speed = match self.play_speed {
+            speed if speed < 1.25 => 1.5,
+            speed if speed < 1.75 => 2.0,
+            _ => 1.0,
+        };
+        if let Some(playing) = &self.playing {
+            playing.set_speed(self.play_speed);
+        }
+        cx.notify();
+    }
+
+    /// A sound in a message: play or pause, how far it's got, how long it
+    /// is, how fast, and saving it.
+    fn sound_card(&self, file: &FileInfo, selected: bool, cx: &mut Context<Self>) -> AnyElement {
+        let playing = self
+            .playing
+            .as_ref()
+            .filter(|playing| playing.file_id == file.id);
+        let on = playing.is_some_and(|playing| !playing.paused());
+        let fetching = self.fetching_sounds.contains(&file.id);
+        let length = playing
+            .and_then(voice::Playing::length)
+            .or_else(|| voice::voice_length(&file.name, &file.content_type, file.size));
+        let at = playing.map(voice::Playing::position).unwrap_or_default();
+        let fraction = length
+            .filter(|length| !length.is_zero())
+            .map(|length| (at.as_secs_f32() / length.as_secs_f32()).clamp(0.0, 1.0))
+            .unwrap_or(0.0);
+        let clock = |time: Duration| {
+            let seconds = time.as_secs();
+            format!("{}:{:02}", seconds / 60, seconds % 60)
+        };
+        let time = match (playing, length) {
+            (Some(_), Some(length)) => format!("{} / {}", clock(at), clock(length)),
+            (None, Some(length)) => clock(length),
+            (Some(_), None) => clock(at),
+            (None, None) => human_size(file.size),
+        };
+        let voice_message = file.name == voice::VOICE_FILE;
+        let (toggle, save) = (file.clone(), file.clone());
+        div()
+            .id(ElementId::Name(format!("sound-{}", file.id).into()))
+            .w(px(320.))
+            .max_w_full()
+            .px(px(10.))
+            .py(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(PAPER))
+            .when(selected, |card| card.bg(rgba(SELECTION)))
+            .child(
+                div()
+                    .id(ElementId::Name(format!("play-{}", file.id).into()))
+                    .size(px(32.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .bg(rgb(BLUE))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(BLUE_DEEP)))
+                    .on_click(cx.listener(move |chat, _, window, cx| {
+                        chat.toggle_sound(&toggle, window, cx)
+                    }))
+                    .child(icon(if on { "pause" } else { "play" }, 14.).text_color(rgb(PAPER))),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(
+                        if voice_message {
+                            "Voice message".to_string()
+                        } else {
+                            file.name.clone()
+                        },
+                    ))
+                    .child(
+                        div().h(px(4.)).rounded(px(2.)).bg(rgb(LINE)).child(
+                            div()
+                                .h_full()
+                                .rounded(px(2.))
+                                .bg(rgb(BLUE))
+                                .w(relative(fraction)),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(INK_SOFT))
+                            .child(if fetching {
+                                "Fetching…".to_string()
+                            } else {
+                                time
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .id(ElementId::Name(format!("speed-{}", file.id).into()))
+                    .flex_none()
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded(px(6.))
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(INK_SOFT))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(BLUE_TINT)))
+                    .tooltip(|_, cx| Tip::view("How fast sounds play".into(), cx))
+                    .on_click(cx.listener(|chat, _, _, cx| chat.next_speed(cx)))
+                    .child(match self.play_speed {
+                        speed if speed < 1.25 => "1×",
+                        speed if speed < 1.75 => "1.5×",
+                        _ => "2×",
+                    }),
+            )
+            .child(
+                div()
+                    .id(ElementId::Name(format!("save-sound-{}", file.id).into()))
+                    .size(px(28.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.))
+                    .hover(|style| style.bg(rgb(BLUE_TINT)))
+                    .tooltip(|_, cx| Tip::view("Save to Downloads".into(), cx))
+                    .on_click(cx.listener(move |chat, _, _, cx| chat.save_file(&save, cx)))
+                    .child(icon("download", 16.).text_color(rgb(INK_SOFT))),
+            )
+            .into_any_element()
+    }
+
     fn cancel_listening(&mut self, cx: &mut Context<Self>) {
         if self.listening.take().is_some() {
             self.keep_transcriber_a_while(cx);
@@ -7333,16 +7672,26 @@ impl Chat {
                                     .w(px(60. * level)),
                             ),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_color(rgb(INK_SOFT))
-                            .child("Let go of Space, or press the mic, to stop. Esc cancels."),
-                    )
+                    .child(div().flex_1().text_color(rgb(INK_SOFT)).child(
+                        "Let go of Space, or press the mic, to write it down; Return, \
+                             to send it as a voice message. Esc cancels.",
+                    ))
+                    .child(link_button("voice-send", "Send as voice message").on_click(
+                        cx.listener(|chat, _, window, cx| chat.send_voice_message(window, cx)),
+                    ))
                     .child(
                         link_button("voice-cancel", "Cancel")
                             .on_click(cx.listener(|chat, _, _, cx| chat.cancel_listening(cx))),
                     )
+                    .into_any_element(),
+            );
+        }
+        if self.voice_sending == Some(into) {
+            return Some(
+                strip()
+                    .bg(rgb(SIDEBAR))
+                    .text_color(rgb(INK_SOFT))
+                    .child("Sending your voice message…")
                     .into_any_element(),
             );
         }
@@ -11650,6 +11999,9 @@ impl Chat {
             .flex_col()
             .gap(px(6.))
             .children(message.files.iter().map(|file| {
+                if voice::playable(&file.content_type) {
+                    return self.sound_card(file, selected, cx);
+                }
                 let busy = self.fetching_files.get(&file.id).copied();
                 let detail = busy.map(str::to_string).unwrap_or_else(|| {
                     format!("{} · {}", files::kind(&file.name), human_size(file.size))
@@ -11742,6 +12094,7 @@ impl Chat {
                                     .child(icon("download", 16.).text_color(rgb(INK_SOFT))),
                             ),
                     )
+                    .into_any_element()
             }))
     }
 
@@ -15985,6 +16338,9 @@ fn skips_asking(value: &str) -> bool {
         .iter()
         .any(|word| value.contains(word))
 }
+
+/// Most fetched sounds kept for playing again.
+const SOUNDS_KEPT: usize = 20;
 
 /// How long Whisper stays loaded after it was last used: loading it takes
 /// a few seconds, and it holds most of a gigabyte while it's loaded.

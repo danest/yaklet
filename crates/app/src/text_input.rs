@@ -96,6 +96,8 @@ pub enum Talk {
     Stop,
     /// Escape, while it's held.
     Cancel,
+    /// Return, while it's held: what was said goes as a voice message.
+    Send,
 }
 
 impl EventEmitter<Talk> for TextInput {}
@@ -463,6 +465,13 @@ impl TextInput {
     }
 
     fn enter(&mut self, _: &Enter, _: &mut Window, cx: &mut Context<Self>) {
+        // Talking, Return sends what's said as it is.
+        if self.talking {
+            self.talking = false;
+            self.space_down = false;
+            cx.emit(Talk::Send);
+            return;
+        }
         cx.emit(Submitted);
     }
 

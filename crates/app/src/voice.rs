@@ -8,6 +8,10 @@
 //! (Metal) on a Mac. The download is checked against its known size and
 //! SHA-256, so a damaged or different file is never used.
 //!
+//! What's said can also be sent as it is: a voice message, the recording as
+//! a WAV file (16 kHz, one channel, as Whisper hears it), with what Whisper
+//! wrote down as the message's text. [`Playing`] plays one back.
+//!
 //! For trying it without a microphone, `YAKLET_FAKE_MIC` names a WAV file a
 //! development build hears instead (see "Talking without a microphone" in
 //! the README).
@@ -48,6 +52,111 @@ const KEY_CLICK: usize = SAMPLE_RATE as usize * 6 / 100;
 
 /// One download of the model at a time, from any window.
 static DOWNLOADING: AtomicBool = AtomicBool::new(false);
+
+/// What a voice message's file is called.
+pub const VOICE_FILE: &str = "Voice message.wav";
+/// The bytes before a WAV file's sound, as `hound` writes them.
+const WAV_HEADER: u64 = 44;
+
+/// Writes `samples` (16,000 a second) to `path` as a WAV file, 16 bits a
+/// sample: a voice message.
+pub fn write_wav(samples: &[f32], path: &Path) -> Result<(), String> {
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: SAMPLE_RATE,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = hound::WavWriter::create(path, spec).map_err(|error| error.to_string())?;
+    for sample in samples {
+        let scaled = (sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+        writer
+            .write_sample(scaled)
+            .map_err(|error| error.to_string())?;
+    }
+    writer.finalize().map_err(|error| error.to_string())
+}
+
+/// Whether a file can be played here: any sound.
+pub fn playable(content_type: &str) -> bool {
+    content_type.starts_with("audio/")
+}
+
+/// How long a voice message is, from its size alone, before it's fetched:
+/// only for one this app made, whose sound is a known size a second.
+pub fn voice_length(name: &str, content_type: &str, size: u64) -> Option<Duration> {
+    (name == VOICE_FILE && content_type == "audio/wav").then(|| {
+        Duration::from_secs_f64(size.saturating_sub(WAV_HEADER) as f64 / (SAMPLE_RATE as f64 * 2.0))
+    })
+}
+
+/// A sound playing, or paused: dropped, it stops.
+pub struct Playing {
+    /// The file it is.
+    pub file_id: String,
+    _sink: rodio::MixerDeviceSink,
+    player: rodio::Player,
+    length: Option<Duration>,
+}
+
+impl Playing {
+    /// Plays `bytes`, a sound file, at `speed`, on this computer's speakers.
+    pub fn start(file_id: &str, bytes: Vec<u8>, speed: f32) -> Result<Playing, String> {
+        use rodio::Source;
+        let mut sink = rodio::DeviceSinkBuilder::open_default_sink()
+            .map_err(|error| format!("Nothing can play sound just now: {error}"))?;
+        sink.log_on_drop(false);
+        let decoder = rodio::Decoder::new(std::io::Cursor::new(bytes))
+            .map_err(|error| format!("It can’t be played: {error}"))?;
+        let length = decoder.total_duration();
+        let player = rodio::Player::connect_new(sink.mixer());
+        player.set_speed(speed);
+        // Tried in development without making a sound.
+        if cfg!(debug_assertions) && std::env::var_os("YAKLET_SILENT_PLAYBACK").is_some() {
+            player.set_volume(0.0);
+        }
+        player.append(decoder);
+        player.play();
+        Ok(Playing {
+            file_id: file_id.to_string(),
+            _sink: sink,
+            player,
+            length,
+        })
+    }
+
+    /// How far it's got, in the sound's own time.
+    pub fn position(&self) -> Duration {
+        self.player.get_pos()
+    }
+
+    /// How long it is, if that's known.
+    pub fn length(&self) -> Option<Duration> {
+        self.length
+    }
+
+    pub fn paused(&self) -> bool {
+        self.player.is_paused()
+    }
+
+    /// Pauses it, or plays it on from where it was.
+    pub fn toggle(&self) {
+        if self.player.is_paused() {
+            self.player.play();
+        } else {
+            self.player.pause();
+        }
+    }
+
+    /// Whether it's played to the end.
+    pub fn finished(&self) -> bool {
+        self.player.empty()
+    }
+
+    pub fn set_speed(&self, speed: f32) {
+        self.player.set_speed(speed);
+    }
+}
 
 /// Where the model is kept.
 pub fn model_path() -> Option<PathBuf> {
@@ -537,6 +646,28 @@ pub fn tidy(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_voice_message_is_written_and_known_by_its_length() {
+        let folder = std::env::temp_dir().join(format!("yaklet-wav-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join(VOICE_FILE);
+        // Two seconds of a tone.
+        let tone: Vec<f32> = (0..SAMPLE_RATE * 2)
+            .map(|n| 0.3 * ((n as f32) * 0.06).sin())
+            .collect();
+        write_wav(&tone, &path).unwrap();
+        let size = std::fs::metadata(&path).unwrap().len();
+        let length = voice_length(VOICE_FILE, "audio/wav", size).unwrap();
+        assert!((length.as_secs_f64() - 2.0).abs() < 0.01, "{length:?}");
+        // Read back, it's the same sound.
+        let back = Recording::pretend(path.to_str().unwrap()).unwrap().finish();
+        assert_eq!(back.len(), tone.len());
+        assert!((back[100] - tone[100]).abs() < 0.001);
+        assert!(voice_length("song.wav", "audio/wav", size).is_none());
+        assert!(playable("audio/mpeg") && !playable("video/mp4"));
+        let _ = std::fs::remove_dir_all(&folder);
+    }
 
     #[test]
     fn going_down_to_whisper_rate_averages() {
