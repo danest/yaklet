@@ -1,0 +1,655 @@
+// The chat in the browser: channels and direct messages down the side, the
+// open one's messages, its thread beside it, and a box to write in. The
+// same workspace as the desktop app, over the same live connection.
+import { useRouter } from "@tanstack/react-router";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { ReactNode } from "react";
+import { attentionCount, channelTitle, chatFor, isGroup, statusOf, typingIn, useChat } from "#/lib/chat";
+import type { Chat } from "#/lib/chat";
+import type { ChatState } from "#/lib/chat";
+import { managesPeople } from "#/lib/protocol";
+import type { Channel, Message } from "#/lib/protocol";
+import { Composer, DropZone } from "./Composer";
+import { MessageList } from "./Messages";
+import type { Editing, RowContext } from "./Messages";
+import { AddPeople, Browse, ChannelDetails, NewChannel, NewDirect, Pins, Saved, SearchResults } from "./Panes";
+import { ProfileCard, ProfilePane } from "./Profile";
+import { Sidebar } from "./Sidebar";
+import { ThreadPanel } from "./Thread";
+import { Empty, Gone, Icon, LockMark, PersonPicture, Pill, StatusMark, composing, isTouch } from "./shared";
+
+export type Pane =
+  | { kind: "channel"; id: string; view?: "details" | "pins" | "add-people" }
+  | { kind: "browse" }
+  | { kind: "new-channel" }
+  | { kind: "new-direct" }
+  | { kind: "search" }
+  | { kind: "saved" }
+  | { kind: "profile" }
+  | { kind: "none" };
+
+/** How long typing in the search box pauses before it searches (SEARCH_AFTER). */
+const SEARCH_AFTER_MS = 200;
+
+function wide(): boolean {
+  return window.matchMedia("(min-width: 768px)").matches;
+}
+
+export function ChatApp({ userId, workspaceId, workspaceName, guest }: { userId: string; workspaceId: string; workspaceName: string; guest: boolean }) {
+  const chat = useMemo(() => chatFor(workspaceId, userId), [workspaceId, userId]);
+  const router = useRouter();
+  const state = useChat(chat);
+  const [pane, setPane] = useState<Pane>({ kind: "none" });
+  const [card, setCard] = useState<string | undefined>();
+  /** The channel last open, to go back to from other panes. */
+  const lastChannel = useRef<string | undefined>(undefined);
+  /** Where the search was started from, to go back to. */
+  const beforeSearch = useRef<Pane>({ kind: "none" });
+  const [searchText, setSearchText] = useState("");
+  const [chosenResult, setChosenResult] = useState(0);
+  const searchTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  /** The search box over the results, on a phone, where the sidebar's is
+   * hidden once the results show: typing goes on there. */
+  const phoneSearch = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (pane.kind !== "search" || wide()) return;
+    const box = phoneSearch.current;
+    if (!box || document.activeElement === box) return;
+    box.focus();
+    box.setSelectionRange(box.value.length, box.value.length);
+  }, [pane.kind]);
+
+  useEffect(() => {
+    chat.start();
+    chat.onOpen = (id) => {
+      setCard(undefined);
+      setPane({ kind: "channel", id });
+    };
+    // In development, to poke at from the console (and drop the connection
+    // on purpose, to see what happens).
+    if (import.meta.env.DEV) (window as { yakletChat?: Chat }).yakletChat = chat;
+    // Leaving the tab with something on its way, the browser asks first:
+    // that's the store's, for every workspace's chat (chatFor).
+    // A file dropped anywhere but where files are taken would replace the
+    // page, and whatever's on its way with it.
+    const stray = (event: DragEvent) => {
+      if ([...(event.dataTransfer?.types ?? [])].includes("Files")) event.preventDefault();
+    };
+    window.addEventListener("dragover", stray);
+    window.addEventListener("drop", stray);
+    return () => {
+      window.removeEventListener("dragover", stray);
+      window.removeEventListener("drop", stray);
+      // A notification from it while it finishes in the background opens
+      // its workspace, at that channel.
+      chat.onOpen = (id) => {
+        remember(workspaceId, id);
+        void router.navigate({ to: "/w/$workspaceId", params: { workspaceId } });
+      };
+      // Closed once what's on its way has gone, as when opening Settings.
+      chat.release();
+    };
+  }, [chat, router, workspaceId]);
+
+  // The channel last open here, or #general, once the channels are first
+  // known. Not on a phone, where the list comes first, as in the app.
+  const started = useRef(false);
+  useEffect(() => {
+    if (started.current || !state.channels.length) return;
+    started.current = true;
+    if (!wide()) return;
+    const remembered = remember(workspaceId);
+    const open =
+      state.channels.find((c) => c.id === remembered && !c.archived) ?? state.channels.find((c) => c.kind === "public" && c.name === "general");
+    if (open) setPane({ kind: "channel", id: open.id });
+  }, [state.channels, workspaceId]);
+
+  // The messages on screen: a channel's, unless one of its other views is.
+  const openId = pane.kind === "channel" && !pane.view ? pane.id : undefined;
+  const channelId = pane.kind === "channel" ? pane.id : undefined;
+  useEffect(() => {
+    chat.open(openId);
+    if (openId) remember(workspaceId, openId);
+  }, [chat, openId, workspaceId]);
+  useEffect(() => {
+    if (channelId) lastChannel.current = channelId;
+    // A thread goes with its channel.
+    const thread = chat.get().thread;
+    if (thread && thread.channel_id !== channelId) chat.closeThread();
+  }, [chat, channelId]);
+
+  // What wants your attention, in the tab's title.
+  const count = attentionCount(state);
+  useEffect(() => {
+    const was = document.title;
+    document.title = `${count ? `(${count > 99 ? "99+" : count}) ` : ""}${workspaceName} · yaklet`;
+    return () => {
+      document.title = was;
+    };
+  }, [count, workspaceName]);
+
+  const show = useCallback(
+    (next: Pane) => {
+      // Going somewhere from the sidebar leaves the search, and a channel
+      // chosen again goes back to its newest messages.
+      if (next.kind === "channel" && !next.view && pane.kind === "channel" && pane.id === next.id && chat.get().newer[next.id]) {
+        chat.jumpToPresent(next.id);
+      }
+      if (next.kind !== "search") {
+        setSearchText("");
+        chat.clearSearch();
+      }
+      setPane(next);
+    },
+    [chat, pane],
+  );
+
+  /** Back from a pane: to the channel it was opened over, on a wide screen,
+   * or to the list on a phone. */
+  const back = useCallback(() => {
+    const last = lastChannel.current;
+    setPane(wide() && last && chat.get().channels.some((c) => c.id === last) ? { kind: "channel", id: last } : { kind: "none" });
+  }, [chat]);
+
+  /** Opens a message where it was said, lit up: a reply in its thread,
+   * beside what it replies to. */
+  const goTo = useCallback(
+    (message: Message) => {
+      // Its channel gone since, or left: nothing to open.
+      if (!chat.get().channels.some((c) => c.id === message.channel_id)) return;
+      setCard(undefined);
+      chat.jumpTo(message.channel_id, message.parent_id ?? message.id);
+      // A reply opens in its thread; anything else isn't hidden behind one.
+      if (message.parent_id) chat.openThread(message.channel_id, message.parent_id, message.id);
+      else chat.closeThread();
+      setPane({ kind: "channel", id: message.channel_id });
+    },
+    [chat],
+  );
+
+  function searchChanged(text: string) {
+    setSearchText(text);
+    clearTimeout(searchTimer.current);
+    if (!text.trim()) {
+      chat.clearSearch();
+      // On a phone the box is over the results: emptied, it stays there, to
+      // type again, and ‹ goes back.
+      if (pane.kind === "search" && wide()) setPane(beforeSearch.current);
+      return;
+    }
+    if (pane.kind !== "search") {
+      beforeSearch.current = pane;
+      setPane({ kind: "search" });
+    }
+    searchTimer.current = setTimeout(() => {
+      chat.search(text);
+      setChosenResult(0);
+    }, SEARCH_AFTER_MS);
+  }
+
+  function leaveSearch() {
+    clearTimeout(searchTimer.current);
+    setSearchText("");
+    chat.clearSearch();
+    if (pane.kind === "search") setPane(beforeSearch.current);
+  }
+
+  if (state.connection === "signed-out") {
+    return <Gone title="You're signed out" body="Sign in again to keep chatting." link={{ to: "/signin", label: "Sign in" }} />;
+  }
+  if (state.connection === "switched") {
+    return (
+      <Gone
+        title="You're signed in as someone else"
+        body="Another tab signed in to yaklet as someone else. Reload to carry on as them."
+        link={{ to: `/w/${workspaceId}`, label: "Reload" }}
+      />
+    );
+  }
+  if (state.connection === "removed") {
+    return <Gone title={`You're no longer in ${workspaceName}`} body="Ask someone there to invite you again." link={{ to: "/", label: "Your workspaces" }} />;
+  }
+
+  const channel = channelId ? state.channels.find((c) => c.id === channelId) : undefined;
+  const results = state.search?.query === searchText ? state.search.results : [];
+
+  const searchField = (ref?: React.RefObject<HTMLInputElement | null>) => (
+    <div className="px-3 pb-2">
+      <label className="flex min-h-9 items-center gap-2 rounded-lg border border-field bg-paper px-2.5 text-ink-soft focus-within:border-blue focus-within:ring-1 focus-within:ring-blue">
+        <Icon name="search" size={14} />
+        <input
+          ref={ref}
+          type="search"
+          value={searchText}
+          placeholder="Search"
+          aria-label="Search messages"
+          onChange={(event) => searchChanged(event.target.value)}
+          onFocus={() => {
+            // Back in the box with something in it: what it finds now.
+            if (searchText.trim() && pane.kind !== "search") {
+              beforeSearch.current = pane;
+              setPane({ kind: "search" });
+              chat.search(searchText);
+            }
+          }}
+          onKeyDown={(event) => {
+            if (composing(event)) return;
+            if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+              event.preventDefault();
+              const step = event.key === "ArrowDown" ? 1 : -1;
+              setChosenResult(Math.max(0, Math.min(results.length - 1, chosenResult + step)));
+            } else if (event.key === "Enter") {
+              event.preventDefault();
+              // The chosen result, or the search right away if the results
+              // aren't for what's typed yet.
+              const found = results[chosenResult];
+              if (found && !state.search?.loading) goTo(found);
+              else if (searchText.trim()) {
+                clearTimeout(searchTimer.current);
+                chat.search(searchText);
+              }
+            } else if (event.key === "Escape") {
+              event.preventDefault();
+              leaveSearch();
+              event.currentTarget.blur();
+            }
+          }}
+          className="min-w-0 flex-1 border-0 bg-transparent text-base text-ink md:text-[14px]"
+          style={{ outline: "none" }}
+        />
+      </label>
+    </div>
+  );
+  const searchBox = state.searches && searchField();
+
+  return (
+    <div className="flex h-[calc(100dvh-2.75rem)] min-h-0 bg-paper">
+      <aside className={`${pane.kind === "none" ? "flex" : "hidden"} w-full shrink-0 flex-col border-r border-line bg-[#f5f7fb] md:flex md:w-60`}>
+        <Sidebar chat={chat} state={state} workspaceId={workspaceId} workspaceName={workspaceName} guest={guest} pane={pane} show={show} searchBox={searchBox} />
+      </aside>
+      <section className={`${pane.kind === "none" ? "hidden" : "flex"} min-w-0 flex-1 flex-col md:flex`}>
+        {state.connection !== "open" && (
+          <p className="bg-[#fdf0c4] px-4 py-1 text-center text-[13px] text-[#7a5300]">{state.connection === "connecting" ? "Connecting…" : "Reconnecting…"}</p>
+        )}
+        {state.notice && (
+          <p role="alert" className="flex items-center justify-between gap-3 bg-coral-wash px-4 py-1.5 text-[13px] text-coral">
+            {state.notice}
+            <button type="button" className="cursor-pointer font-semibold" onClick={() => chat.clearNotice()}>
+              Dismiss
+            </button>
+          </p>
+        )}
+        {pane.kind === "channel" && channel && (
+          <ChannelPane
+            key={channel.id}
+            chat={chat}
+            state={state}
+            channel={channel}
+            view={pane.view}
+            show={show}
+            setPane={setPane}
+            toList={() => setPane({ kind: "none" })}
+            workspaceId={workspaceId}
+            workspaceName={workspaceName}
+            guest={guest}
+            showProfile={setCard}
+            goTo={goTo}
+          />
+        )}
+        {pane.kind === "channel" && !channel && state.connection === "open" && (
+          <Empty back={() => setPane({ kind: "none" })}>That channel is gone, or you're no longer in it.</Empty>
+        )}
+        {pane.kind === "none" && <p className="flex flex-1 items-center justify-center p-6 text-ink-soft">Pick a channel, or someone to talk to.</p>}
+        {pane.kind === "browse" && <Browse chat={chat} state={state} show={show} back={back} />}
+        {pane.kind === "new-channel" && <NewChannel chat={chat} show={show} back={back} />}
+        {pane.kind === "new-direct" && <NewDirect chat={chat} state={state} show={show} back={back} />}
+        {pane.kind === "saved" && <Saved chat={chat} state={state} back={back} open={goTo} />}
+        {pane.kind === "profile" && <ProfilePane chat={chat} state={state} workspaceName={workspaceName} back={back} />}
+        {pane.kind === "search" && (
+          <SearchResults
+            chat={chat}
+            state={state}
+            chosen={chosenResult}
+            setChosen={setChosenResult}
+            open={goTo}
+            back={leaveSearch}
+            box={<div className="pt-2 md:hidden">{searchField(phoneSearch)}</div>}
+          />
+        )}
+      </section>
+      {card && (
+        <ProfileCard
+          chat={chat}
+          state={state}
+          userId={card}
+          workspaceName={workspaceName}
+          close={() => setCard(undefined)}
+          editProfile={() => {
+            setCard(undefined);
+            show({ kind: "profile" });
+          }}
+          message={(userId) => {
+            setCard(undefined);
+            void chat
+              .openDirect([userId])
+              .then((direct) => show({ kind: "channel", id: direct.id }))
+              .catch((error: Error) => chat.showNotice(error.message));
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+/** Remembers, or says, the channel last open in a workspace on this browser. */
+function remember(workspaceId: string, channelId?: string): string | undefined {
+  const key = `yaklet:open:${workspaceId}`;
+  try {
+    if (channelId) localStorage.setItem(key, channelId);
+    else return localStorage.getItem(key) ?? undefined;
+  } catch {
+    // Storage isn't available here: nothing's remembered.
+  }
+  return undefined;
+}
+
+function typingLine(names: string[]): string {
+  if (names.length === 1) return `${names[0]} is typing…`;
+  if (names.length === 2) return `${names[0]} and ${names[1]} are typing…`;
+  return "Several people are typing…";
+}
+
+/** A channel, with its messages and thread, or one of its other views. */
+function ChannelPane({
+  chat,
+  state,
+  channel,
+  view,
+  show,
+  setPane,
+  toList,
+  workspaceId,
+  workspaceName,
+  guest,
+  showProfile,
+  goTo,
+}: {
+  chat: Chat;
+  state: ChatState;
+  channel: Channel;
+  view?: "details" | "pins" | "add-people";
+  show: (pane: Pane) => void;
+  setPane: (pane: Pane) => void;
+  toList: () => void;
+  workspaceId: string;
+  workspaceName: string;
+  guest: boolean;
+  showProfile: (userId: string) => void;
+  goTo: (message: Message) => void;
+}) {
+  const [editing, setEditing] = useState<Editing | undefined>();
+  const toMessages = () => setPane({ kind: "channel", id: channel.id });
+  const people = useMemo(() => Object.values(state.people).filter((p) => !p.removed).map((p) => ({ id: p.user_id, name: p.name })), [state.people]);
+  // The same from one change to the next, so rows draw again only when what
+  // they show does.
+  const context: RowContext = useMemo(
+    () => ({
+      chat,
+      channel,
+      people,
+      workspaceId,
+      setEditing,
+      showProfile,
+      openThread: (parentId: number) => chat.openThread(channel.id, parentId),
+    }),
+    [chat, channel, people, workspaceId, showProfile],
+  );
+
+  if (view === "details") return <ChannelDetails chat={chat} state={state} channel={channel} show={show} back={toMessages} guest={guest} />;
+  if (view === "add-people") return <AddPeople chat={chat} state={state} channel={channel} back={toMessages} />;
+  if (view === "pins") return <Pins chat={chat} state={state} channel={channel} back={toMessages} open={goTo} />;
+
+  const thread = state.thread?.channel_id === channel.id ? state.thread : undefined;
+  // Nobody can message someone who's been removed: in a group, once
+  // everyone else has been (as the server decides, removed_from_direct).
+  const others = channel.member_ids.filter((id) => id !== state.me);
+  const gone = channel.kind === "direct" && others.every((id) => state.people[id]?.removed);
+  const goneName = others.length === 1 ? state.people[others[0]]?.name : undefined;
+  const threadBlocked = channel.archived
+    ? `#${channel.name} is archived, so nobody can reply.`
+    : gone
+      ? `${goneName ?? "Everyone else"} ${goneName ? "is" : "are"} no longer in ${workspaceName}, so you can't reply.`
+      : undefined;
+
+  // Files dropped on the channel go in its box, if anything can be said
+  // in it; on the thread, in the thread's.
+  const writable = !channel.archived && !gone && !(channel.kind === "public" && state.left.has(channel.id));
+  const place = channel.kind === "direct" ? channelTitle(state, channel) : `#${channel.name}`;
+  return (
+    <div className="flex min-h-0 min-w-0 flex-1">
+      <DropZone
+        className={`${thread ? "hidden lg:flex" : "flex"} min-h-0 min-w-0 flex-1 flex-col`}
+        label={`Drop to add to ${place}`}
+        onFiles={writable ? (files) => chat.attach(channel.id, files) : undefined}
+      >
+        <ChannelMessages chat={chat} state={state} editing={editing} channel={channel} context={context} show={show} toList={toList} guest={guest} showProfile={showProfile} gone={gone} goneName={goneName} />
+      </DropZone>
+      {thread && (
+        <DropZone
+          className="flex min-h-0 w-full flex-col border-line lg:w-[42%] lg:max-w-[460px] lg:min-w-[300px] lg:border-l"
+          label="Drop to add to the reply"
+          onFiles={threadBlocked ? undefined : (files) => chat.attach(channel.id, files, thread.parent_id)}
+        >
+          <ThreadPanel context={context} state={state} editing={editing} thread={thread} typingLine={typingLine} blocked={threadBlocked} />
+        </DropZone>
+      )}
+    </div>
+  );
+}
+
+function ChannelMessages({
+  chat,
+  state,
+  editing,
+  channel,
+  context,
+  show,
+  toList,
+  guest,
+  showProfile,
+  gone,
+  goneName,
+}: {
+  chat: Chat;
+  state: ChatState;
+  editing?: Editing;
+  channel: Channel;
+  context: RowContext;
+  show: (pane: Pane) => void;
+  toList: () => void;
+  guest: boolean;
+  showProfile: (userId: string) => void;
+  gone: boolean;
+  goneName?: string;
+}) {
+  const [peopleOpen, setPeopleOpen] = useState(false);
+  const messages = state.messages[channel.id];
+  const pending = state.pending.filter((p) => p.channel_id === channel.id && p.parent_id === undefined);
+  const typing = typingIn(state, channel.id);
+  const left = channel.kind === "public" && state.left.has(channel.id);
+  const title = channelTitle(state, channel);
+  const lastMine = [...(messages ?? [])].reverse().find((m) => m.author_id === state.me && !m.work);
+  const group = isGroup(channel);
+  // A private channel's or group's name opens the list of who's in it; a
+  // direct message's, the other person's card.
+  const listed = channel.kind === "private" || group;
+  const other = channel.kind === "direct" && !group ? (channel.member_ids.find((id) => id !== state.me) ?? state.me) : undefined;
+  const role = state.me ? state.people[state.me]?.role : undefined;
+  const hasGuests = Object.values(state.people).some((p) => p.guest && !p.removed);
+  const muted = state.muted.has(channel.id);
+  const count = channel.member_ids.length;
+
+  const headerButton = (label: string, icon: Parameters<typeof Icon>[0]["name"], onClick: () => void, on = false) => (
+    <button
+      type="button"
+      title={label}
+      aria-label={label}
+      onClick={onClick}
+      className={`flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-md hover:bg-blue-tint ${on ? "text-blue" : "text-ink-soft"}`}
+    >
+      <Icon name={icon} />
+    </button>
+  );
+
+  return (
+    <>
+      <header className="relative flex min-h-12 items-center gap-1.5 border-b border-line px-2 md:px-3">
+        <button type="button" onClick={toList} className="cursor-pointer px-1 text-[18px] text-ink-soft md:hidden" aria-label="Back">
+          ‹
+        </button>
+        <button
+          type="button"
+          disabled={!listed && !other}
+          onClick={() => (listed ? setPeopleOpen(!peopleOpen) : other && showProfile(other))}
+          className={`flex min-w-0 shrink items-center gap-1.5 rounded-md px-1.5 py-1 enabled:cursor-pointer enabled:hover:bg-blue-tint ${peopleOpen ? "bg-blue-wash" : ""}`}
+        >
+          <span className="flex shrink-0 items-center text-ink-soft">{channel.kind === "public" ? "#" : channel.kind === "private" ? <LockMark /> : null}</span>
+          <h2 className="truncate text-[16px] font-bold">{title}</h2>
+          {other && other !== state.me && <StatusMark status={statusOf(state, other)} />}
+          {listed && (
+            <>
+              <span className="shrink-0 text-[13px] text-ink-soft">· {count === 1 ? "1 person" : `${count} people`}</span>
+              <span className="text-ink-soft">
+                <Icon name="chevron-down" size={12} />
+              </span>
+            </>
+          )}
+        </button>
+        {channel.archived && <Pill>Archived</Pill>}
+        <span className="hidden min-w-0 flex-1 truncate text-[13px] text-ink-soft sm:block">{channel.topic}</span>
+        <span className="flex-1 sm:hidden" />
+        {channel.kind === "private" && !channel.archived && !guest && (
+          <button type="button" className="hidden shrink-0 cursor-pointer px-1 text-[13px] font-semibold text-blue hover:underline sm:block" onClick={() => show({ kind: "channel", id: channel.id, view: "add-people" })}>
+            Add people
+          </button>
+        )}
+        {channel.kind === "public" && !channel.archived && !(channel.name === "general") && managesPeople(role) && hasGuests && (
+          <button type="button" className="hidden shrink-0 cursor-pointer px-1 text-[13px] font-semibold text-blue hover:underline sm:block" onClick={() => show({ kind: "channel", id: channel.id, view: "add-people" })}>
+            Add guests
+          </button>
+        )}
+        {headerButton("Pinned messages", "pin", () => show({ kind: "channel", id: channel.id, view: "pins" }))}
+        {headerButton(muted ? "Muted · click to be notified again" : "Mute: no notifications from here", muted ? "bell-off" : "bell", () => chat.mute(channel.id, !muted), muted)}
+        {channel.kind !== "direct" && headerButton("Topic, name and more", "info", () => show({ kind: "channel", id: channel.id, view: "details" }))}
+        {peopleOpen && listed && (
+          <PeopleList
+            state={state}
+            channel={channel}
+            workspaceId={context.workspaceId}
+            close={() => setPeopleOpen(false)}
+            open={(id) => {
+              setPeopleOpen(false);
+              showProfile(id);
+            }}
+            add={
+              channel.kind === "private" && !channel.archived && !guest
+                ? () => {
+                    setPeopleOpen(false);
+                    show({ kind: "channel", id: channel.id, view: "add-people" });
+                  }
+                : undefined
+            }
+          />
+        )}
+      </header>
+      <MessageList context={context} state={state} editing={editing} messages={messages} pending={pending} />
+      <div className="min-h-5 px-4 text-[12px] text-ink-soft">{typing.length > 0 && typingLine(typing.map((id) => state.people[id]?.name ?? "Someone"))}</div>
+      {channel.archived ? (
+        <p className="border-t border-line px-4 py-3 text-center text-[14px] text-ink-soft">#{channel.name} is archived: nothing in it can change.</p>
+      ) : gone ? (
+        <p className="border-t border-line px-4 py-3 text-center text-[14px] text-ink-soft">
+          {goneName ? `${goneName} is no longer in this workspace.` : "Everyone else has left this conversation."}
+        </p>
+      ) : left ? (
+        <div className="flex items-center justify-center gap-3 border-t border-line px-4 py-3 text-[14px]">
+          You left #{channel.name}.
+          <button type="button" className="cursor-pointer font-semibold text-blue" onClick={() => void chat.join(channel.id).catch(() => {})}>
+            Join again
+          </button>
+        </div>
+      ) : (
+        <Composer
+          key={channel.id}
+          chat={chat}
+          state={state}
+          channel={channel}
+          placeholder={channel.kind === "direct" ? `Message ${title}` : `Message #${channel.name}`}
+          editLast={() => lastMine && context.setEditing({ id: lastMine.id, place: "channel" })}
+        />
+      )}
+    </>
+  );
+}
+
+/** Who's in a private channel or group, under its name: each opens their
+ * card, and more can be added. */
+function PeopleList({
+  state,
+  channel,
+  workspaceId,
+  close,
+  open,
+  add,
+}: {
+  state: ChatState;
+  channel: Channel;
+  workspaceId: string;
+  close: () => void;
+  open: (userId: string) => void;
+  add?: () => void;
+}) {
+  const list = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const press = (event: PointerEvent) => {
+      const target = event.target as HTMLElement;
+      if (!list.current?.contains(target) && !target.closest("header button")) close();
+    };
+    const key = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.stopPropagation();
+      close();
+    };
+    document.addEventListener("pointerdown", press);
+    document.addEventListener("keydown", key, true);
+    return () => {
+      document.removeEventListener("pointerdown", press);
+      document.removeEventListener("keydown", key, true);
+    };
+  }, [close]);
+  const members = [...channel.member_ids].sort((a, b) => (state.people[a]?.name ?? "").toLowerCase().localeCompare((state.people[b]?.name ?? "").toLowerCase()));
+  const rows: ReactNode[] = members.map((id) => (
+    <li key={id}>
+      <button type="button" onClick={() => open(id)} className="flex w-full cursor-pointer items-center gap-2.5 rounded-md px-2 py-1.5 text-left hover:bg-blue-tint">
+        <PersonPicture person={state.people[id]} workspaceId={workspaceId} size={24} online={state.online.has(id)} />
+        <span className="min-w-0 flex-1 truncate font-semibold">{state.people[id]?.name ?? "Someone"}</span>
+        <StatusMark status={statusOf(state, id)} />
+        {id === state.me && <span className="text-[12px] text-ink-soft">you</span>}
+      </button>
+    </li>
+  ));
+  return (
+    <div ref={list} className="absolute top-full left-2 z-30 mt-1 w-72 max-w-[calc(100vw-1rem)] rounded-lg border border-line bg-paper p-1 shadow-lg">
+      <ul className="max-h-80 overflow-y-auto">{rows}</ul>
+      {add && (
+        <button type="button" onClick={add} className="mt-1 w-full cursor-pointer rounded-md px-2 py-1.5 text-left text-[14px] font-semibold text-blue hover:bg-blue-tint">
+          Add people
+        </button>
+      )}
+      {isTouch() && (
+        <button type="button" onClick={close} className="w-full cursor-pointer rounded-md px-2 py-1.5 text-left text-[14px] text-ink-soft">
+          Close
+        </button>
+      )}
+    </div>
+  );
+}

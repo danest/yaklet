@@ -2,6 +2,7 @@ import { createFileRoute, redirect, useRouter } from "@tanstack/react-router";
 import { useState } from "react";
 import type { FormEvent } from "react";
 import { Button, Card, Field, Page, Problem } from "#/components/ui";
+import { forgetChats, forgetDrafts } from "#/lib/chat";
 import { SOMETHING_WRONG } from "#/lib/messages";
 import {
   getServerInfo,
@@ -63,6 +64,9 @@ function SignOutFirst({
     setProblem("");
     try {
       await signOut();
+      // Nothing of theirs stays in this tab for whoever signs in next.
+      forgetDrafts();
+      forgetChats();
       // Nobody is signed in now, so this page shows the sign-in form with
       // the invited address filled in.
       await router.invalidate();
