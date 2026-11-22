@@ -615,7 +615,11 @@ function ModelsCard({
                 </select>
               </label>
               <Field
-                label={gateway === "cloudflare" ? "API token" : "API key"}
+                label={
+                  gateway === "cloudflare"
+                    ? "API token, with Workers AI Read"
+                    : "API key"
+                }
                 type="password"
                 autoComplete="off"
                 placeholder={

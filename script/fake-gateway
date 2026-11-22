@@ -68,6 +68,7 @@ http
         headers: {
           authorization: req.headers.authorization,
           "cf-aig-authorization": req.headers["cf-aig-authorization"],
+          "cf-aig-gateway-id": req.headers["cf-aig-gateway-id"],
           "http-referer": req.headers["http-referer"],
           "x-title": req.headers["x-title"],
         },
@@ -76,6 +77,16 @@ http
       if (seen.length > 50) seen.shift();
       if (!auth || auth === "Bearer bad-key") return send(res, 401, { error: { message: "No such key." } });
 
+      // Cloudflare's model search, in its own shape.
+      if (req.method === "GET" && url.pathname.endsWith("/ai/models/search")) {
+        return send(res, 200, {
+          success: true,
+          result: [
+            { name: "@cf/pretend/fast", description: "A pretend Workers AI model" },
+            { name: "@cf/pretend/smart", description: "Another" },
+          ],
+        });
+      }
       if (req.method === "GET" && url.pathname.endsWith("/models")) {
         return send(res, 200, {
           object: "list",

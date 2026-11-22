@@ -95,11 +95,19 @@ struct Upstream {
     gateway: ModelGateway,
     /// The OpenAI-compatible API's address, without a trailing `/`.
     base: String,
+    /// Where its models are listed: `{base}/models`, or for Cloudflare,
+    /// its model search, in its own shape.
+    models_url: String,
     key: String,
+    /// For Cloudflare, the gateway calls go through.
+    gateway_id: Option<String>,
     /// Whose key: the server's, whose account and its limits aren't the
     /// workspace's business, or the workspace's own.
     source: ModelSource,
 }
+
+/// What Workers AI charges for a neuron, in US dollars: $0.011 per 1,000.
+const DOLLARS_PER_NEURON: f64 = 0.011 / 1000.0;
 
 /// What a model answer said it used, gathered as it streams by.
 #[derive(Default)]
@@ -152,22 +160,35 @@ impl Meter {
                 }
             }
         }
+        // Most gateways say what an answer used once, at the end; Workers AI
+        // says so in every part, the last with the whole: the most said is
+        // the whole.
         let usage = &value["usage"];
         if usage.is_object() {
             let prompt = usage["prompt_tokens"].as_u64().unwrap_or(0);
             let completion = usage["completion_tokens"].as_u64().unwrap_or(0);
-            self.usage = Some((prompt, completion));
+            let (seen_prompt, seen_completion) = self.usage.unwrap_or((0, 0));
+            self.usage = Some((seen_prompt.max(prompt), seen_completion.max(completion)));
             if let Some(cost) = usage["cost"].as_f64() {
-                self.cost = cost;
+                self.cost = self.cost.max(cost);
+            }
+            if let Some(neurons) = usage["neurons"].as_f64() {
+                self.cost = self.cost.max(neurons * DOLLARS_PER_NEURON);
             }
         }
     }
 
     /// What the call used: what the gateway said, or else an estimate, a
-    /// token for each four characters asked and answered.
-    fn used(&self, asked_bytes: u64) -> (u64, u64) {
-        self.usage
-            .unwrap_or((asked_bytes / 4, self.answered.div_ceil(4)))
+    /// token for each four characters asked and answered. For an answer cut
+    /// off, whichever is more, as what the gateway said so far may be only
+    /// part of it.
+    fn used(&self, asked_bytes: u64, whole: bool) -> (u64, u64) {
+        let estimate = (asked_bytes / 4, self.answered.div_ceil(4));
+        match self.usage {
+            Some(said) if whole => said,
+            Some((prompt, completion)) => (prompt.max(estimate.0), completion.max(estimate.1)),
+            None => estimate,
+        }
     }
 }
 
@@ -179,8 +200,10 @@ struct Settle {
 }
 
 impl Settle {
-    fn finish(self, meter: &Meter) {
-        let (prompt, completion) = meter.used(self.asked_bytes);
+    /// Settles the call at what it used; `whole` if its answer came to its
+    /// end.
+    fn finish(self, meter: &Meter, whole: bool) {
+        let (prompt, completion) = meter.used(self.asked_bytes, whole);
         let settled = self.sql.exec(
             "UPDATE model_use SET prompt_tokens = ?, completion_tokens = ?, cost = ?,
                  model = COALESCE(?, model), settled = 1
@@ -195,6 +218,17 @@ impl Settle {
         );
         if let Err(error) = settled {
             console_error!("settling a model call's use: {error}");
+        }
+    }
+
+    /// Forgets a call the gateway never answered, or turned down: it used
+    /// nothing.
+    fn void(self) {
+        if let Err(error) = self
+            .sql
+            .exec("DELETE FROM model_use WHERE id = ?", vec![self.row.into()])
+        {
+            console_error!("forgetting a model call: {error}");
         }
     }
 }
@@ -218,9 +252,14 @@ impl Stream for Metered {
                 let bytes = bytes.clone();
                 self.meter.feed(&bytes);
             }
-            Poll::Ready(Some(Err(_)) | None) => {
+            Poll::Ready(None) => {
                 if let Some(settle) = self.settle.take() {
-                    settle.finish(&self.meter);
+                    settle.finish(&self.meter, true);
+                }
+            }
+            Poll::Ready(Some(Err(_))) => {
+                if let Some(settle) = self.settle.take() {
+                    settle.finish(&self.meter, false);
                 }
             }
             Poll::Pending => {}
@@ -232,7 +271,7 @@ impl Stream for Metered {
 impl Drop for Metered {
     fn drop(&mut self) {
         if let Some(settle) = self.settle.take() {
-            settle.finish(&self.meter);
+            settle.finish(&self.meter, false);
         }
     }
 }
@@ -623,7 +662,7 @@ impl Workspace {
         let mut answer = match sent {
             Ok(answer) => answer,
             Err(failure) => {
-                settle.finish(&Meter::default());
+                settle.void();
                 return Err(failure);
             }
         };
@@ -632,7 +671,7 @@ impl Workspace {
         headers.set("Cache-Control", "no-store")?;
         if status != 200 {
             let text = answer.text().await.unwrap_or_default();
-            settle.finish(&Meter::default());
+            settle.void();
             return gateway_refused(upstream, status, &text);
         }
         if !streaming {
@@ -641,7 +680,7 @@ impl Workspace {
             if let Ok(value) = serde_json::from_str::<Value>(&text) {
                 meter.read(&value);
             }
-            settle.finish(&meter);
+            settle.finish(&meter, true);
             headers.set("Content-Type", "application/json")?;
             return Ok(Response::ok(text)?.with_headers(headers));
         }
@@ -666,13 +705,34 @@ impl Workspace {
         let text = match fresh {
             Some(text) => text,
             None => {
-                let mut answer = send_upstream(upstream, "/models", None).await?;
+                let mut answer = send_to(upstream, &upstream.models_url, None).await?;
                 let status = answer.status_code();
                 let text = answer.text().await.unwrap_or_default();
                 if status != 200 {
                     return gateway_refused(upstream, status, &text);
                 }
-                let text = match serde_json::from_str::<Value>(&text) {
+                let read = serde_json::from_str::<Value>(&text).map(|list| {
+                    // Cloudflare's model search, in OpenAI's shape.
+                    if upstream.gateway == ModelGateway::Cloudflare {
+                        let models: Vec<Value> = list["result"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|model| {
+                                let id = model["name"].as_str()?;
+                                Some(serde_json::json!({
+                                    "id": id,
+                                    "object": "model",
+                                    "description": model["description"],
+                                }))
+                            })
+                            .collect();
+                        serde_json::json!({ "object": "list", "data": models })
+                    } else {
+                        list
+                    }
+                });
+                let text = match read {
                     Ok(mut list) => {
                         if let Some(models) = list["data"].as_array_mut() {
                             models.retain(|model| {
@@ -754,31 +814,42 @@ impl Workspace {
         let Some((gateway, key, account, gateway_id)) = found else {
             return Ok(None);
         };
-        let (origin, path) = match gateway {
-            ModelGateway::OpenRouter => ("https://openrouter.ai", "/api/v1".to_string()),
-            ModelGateway::Vercel => ("https://ai-gateway.vercel.sh", "/v1".to_string()),
-            ModelGateway::Cloudflare => match (account, gateway_id) {
-                (Some(account), Some(gateway_id))
-                    if plain_id(&account) && plain_id(&gateway_id) =>
-                {
-                    (
-                        "https://gateway.ai.cloudflare.com",
-                        format!("/v1/{account}/{gateway_id}/compat"),
-                    )
-                }
+        // Cloudflare's REST API, with the gateway named in a header; its
+        // models are found by its model search.
+        let (origin, path, models_path) = match gateway {
+            ModelGateway::OpenRouter => (
+                "https://openrouter.ai",
+                "/api/v1".to_string(),
+                "/api/v1/models".to_string(),
+            ),
+            ModelGateway::Vercel => (
+                "https://ai-gateway.vercel.sh",
+                "/v1".to_string(),
+                "/v1/models".to_string(),
+            ),
+            ModelGateway::Cloudflare => match (&account, &gateway_id) {
+                (Some(account), Some(gateway_id)) if plain_id(account) && plain_id(gateway_id) => (
+                    "https://api.cloudflare.com",
+                    format!("/client/v4/accounts/{account}/ai/v1"),
+                    format!(
+                        "/client/v4/accounts/{account}/ai/models/search\
+                             ?task=Text%20Generation&per_page=100"
+                    ),
+                ),
                 _ => return Ok(None),
             },
         };
         // On a development server, the pretend gateway's address, with the
         // real one's path, so it can tell which it is.
-        let base = match self.models_base() {
-            Some(pretend) => format!("{pretend}{path}"),
-            None => format!("{origin}{path}"),
-        };
+        let origin = self.models_base().unwrap_or_else(|| origin.to_string());
         Ok(Some(Upstream {
             gateway,
-            base,
+            base: format!("{origin}{path}"),
+            models_url: format!("{origin}{models_path}"),
             key,
+            gateway_id: (gateway == ModelGateway::Cloudflare)
+                .then_some(gateway_id)
+                .flatten(),
             source,
         }))
     }
@@ -896,12 +967,15 @@ fn gateway_refused(upstream: &Upstream, status: u16, text: &str) -> Api<Response
     let said = serde_json::from_str::<Value>(text)
         .ok()
         .and_then(|value| {
+            // OpenAI's shape, a plain message, or Cloudflare's list.
             value["error"]["message"]
                 .as_str()
                 .or(value["error"].as_str())
+                .or(value["errors"][0]["message"].as_str())
+                .or(value["message"].as_str())
                 .map(str::to_string)
         })
-        .unwrap_or_default();
+        .unwrap_or_else(|| text.chars().take(200).collect());
     let said: String = said.chars().take(300).collect();
     let account_trouble = matches!(status, 401..=403);
     let (status, message) = match (upstream.source, account_trouble) {
@@ -925,13 +999,15 @@ fn gateway_refused(upstream: &Upstream, status: u16, text: &str) -> Api<Response
 
 /// Calls the gateway's `path`: a POST with `body`, or a GET without one.
 async fn send_upstream(upstream: &Upstream, path: &str, body: Option<&Value>) -> Api<Response> {
+    send_to(upstream, &format!("{}{path}", upstream.base), body).await
+}
+
+/// Calls `url` at the gateway, with its key.
+async fn send_to(upstream: &Upstream, url: &str, body: Option<&Value>) -> Api<Response> {
     let headers = Headers::new();
-    match upstream.gateway {
-        // Its own token, not the providers' keys it keeps for you.
-        ModelGateway::Cloudflare => {
-            headers.set("cf-aig-authorization", &format!("Bearer {}", upstream.key))?
-        }
-        _ => headers.set("Authorization", &format!("Bearer {}", upstream.key))?,
+    headers.set("Authorization", &format!("Bearer {}", upstream.key))?;
+    if let Some(gateway_id) = &upstream.gateway_id {
+        headers.set("cf-aig-gateway-id", gateway_id)?;
     }
     if upstream.gateway == ModelGateway::OpenRouter {
         headers.set("HTTP-Referer", "https://yaklet.app")?;
@@ -949,7 +1025,7 @@ async fn send_upstream(upstream: &Upstream, path: &str, body: Option<&Value>) ->
         }
     }
     init.with_headers(headers);
-    let request = Request::new_with_init(&format!("{}{path}", upstream.base), &init)?;
+    let request = Request::new_with_init(url, &init)?;
     Fetch::Request(request)
         .send()
         .await
@@ -1025,7 +1101,7 @@ mod tests {
         // Split mid-line, as a stream may be.
         meter.feed(b"data: {\"model\":\"openai/gpt-5\",\"choices\":[{\"delta\":{\"content\":\"Hello there\"}}]}\r\n\r\ndata: {\"cho");
         meter.feed(b"ices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":30,\"cost\":0.0012}}\n\ndata: [DONE]\n\n");
-        assert_eq!(meter.used(0), (120, 30));
+        assert_eq!(meter.used(0, true), (120, 30));
         assert!((meter.cost - 0.0012).abs() < 1e-9);
         assert_eq!(meter.model.as_deref(), Some("openai/gpt-5"));
     }
@@ -1035,7 +1111,20 @@ mod tests {
         let mut meter = Meter::default();
         meter.feed(b"data: {\"choices\":[{\"delta\":{\"content\":\"twelve chars\"}}]}\n\n");
         // No usage came: 400 bytes asked is 100 tokens, 12 characters 3.
-        assert_eq!(meter.used(400), (100, 3));
+        assert_eq!(meter.used(400, false), (100, 3));
+    }
+
+    #[test]
+    fn workers_ai_says_what_each_part_used_and_the_whole_at_the_end() {
+        let mut meter = Meter::default();
+        meter.feed(b"data: {\"choices\":[{\"delta\":{\"content\":\"\"}}],\"usage\":{\"prompt_tokens\":39,\"completion_tokens\":0,\"neurons\":1.04}}\n\n");
+        meter.feed(b"data: {\"choices\":[{\"delta\":{\"content\":\" 2,\"}}],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":3,\"neurons\":0.61}}\n\n");
+        // Cut off here: what's been said is only part, so no less than the
+        // estimate, 400 bytes asked being 100 tokens.
+        assert_eq!(meter.used(400, false), (100, 3));
+        meter.feed(b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":39,\"completion_tokens\":9,\"neurons\":2.88}}\n\ndata: [DONE]\n\n");
+        assert_eq!(meter.used(400, true), (39, 9));
+        assert!((meter.cost - 2.88 * DOLLARS_PER_NEURON).abs() < 1e-12);
     }
 
     #[test]

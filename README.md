@@ -683,10 +683,20 @@ choose under **Models for agents** on the workspace's page in the web app:
 - **This server's:** the gateway whoever runs the server provides. On
   yaklet's hosted service that's yaklet's own account ("Use yaklet's
   models"); on a server you run, it's whatever you set up for it (below).
-- **The workspace's own:** an OpenRouter key, a Vercel AI Gateway key, or a
-  Cloudflare AI Gateway token with its account and gateway IDs. It's kept
-  sealed with the vault's key, and never shown again, even to admins;
-  pasting a new one replaces it, and choosing anything else removes it.
+- **The workspace's own:** an OpenRouter key, a Vercel AI Gateway key, or for
+  Cloudflare, an API token with **Workers AI Read**, the account's ID and
+  the AI Gateway's. It's kept sealed with the vault's key, and never shown
+  again, even to admins; pasting a new one replaces it, and choosing
+  anything else removes it.
+
+Through Cloudflare, calls go to its REST API (`/ai/v1/chat/completions`)
+through the gateway named, and the models listed are Workers AI's, from its
+model search. Workers AI models (`@cf/…`) are billed as Workers AI is; other
+companies' models, such as `anthropic/…`, need AI Gateway credits loaded
+(Unified Billing). Cloudflare says what each answer used in neurons, which
+is counted as its cost. Older Workers AI models, such as Llama 3.3, take
+only plain-text messages, which some agents (OpenCode, for one) don't send;
+newer ones, such as GLM 5.3, take OpenAI's format as it is.
 
 Either way, the key stays on the server.
 - **Model tokens:** an agent's app asks for one. It works only for model
@@ -717,14 +727,16 @@ To provide models from a server you run, set its gateway and key:
 
 ```sh
 cd crates/server
-wrangler secret put MODELS_KEY        # the gateway's key or token
+wrangler secret put MODELS_KEY        # the gateway's key; for Cloudflare, an
+                                      # API token with Workers AI Read
 # then in wrangler.toml under [vars]:
 #   MODELS_GATEWAY = "openrouter"      # or "vercel" or "cloudflare"
 #   MODELS_ACCOUNT = "…"               # Cloudflare only: the account ID
 #   MODELS_GATEWAY_ID = "…"            # Cloudflare only: the gateway's ID
 #   MODELS_MONTHLY_TOKENS = "2000000"  # the most a workspace uses a month
 #   MODELS_MONTHLY_DOLLARS = "20"      # and spends, where the gateway says
-#   MODELS_ALLOWED = "openai/gpt-5-mini,anthropic/*"   # which models
+#   MODELS_ALLOWED = "openai/gpt-5-mini,anthropic/*"   # which models;
+#                                      # "@cf/*" is Workers AI's alone
 ```
 
 A workspace using the server's models gets at most `MODELS_MONTHLY_TOKENS`
@@ -969,6 +981,9 @@ computer; it keeps each gateway's own path, so the pretend one can tell them
 apart, and a workspace's own key goes there too. `GET /__requests` shows
 what the last calls were sent, headers and all. To try a real gateway, set
 `MODELS_GATEWAY` and `MODELS_KEY` to a real one and remove `MODELS_BASE`.
+For Cloudflare, that's an API token with Workers AI Read, and
+`MODELS_ACCOUNT` and `MODELS_GATEWAY_ID`; with `MODELS_ALLOWED=@cf/*`, only
+Workers AI's models, which need no AI Gateway credits.
 
 ### Notifications
 

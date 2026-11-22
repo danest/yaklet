@@ -2863,16 +2863,20 @@ impl Workspace {
             bindings.push(before.into());
             bindings.push(user_id.into());
         }
-        // A word of someone's name starting with what was typed.
-        let named = |typed: &str| format!("% {}%", like_escaped(typed));
+        // Compared with plain string functions, not LIKE, whose patterns a
+        // Durable Object keeps to 50 bytes, less than a long name. A
+        // channel's name starting with what was typed, in any case:
         if let Some(channel) = &query.channel {
             sql.push_str(
                 " AND m.channel_id IN (
-                     SELECT id FROM channels WHERE kind != 'direct' AND name LIKE ? ESCAPE '\\'
+                     SELECT id FROM channels WHERE kind != 'direct'
+                         AND lower(substr(name, 1, length(?))) = lower(?)
                  )",
             );
-            bindings.push(format!("{}%", like_escaped(channel)).into());
+            bindings.push(channel.clone().into());
+            bindings.push(channel.clone().into());
         }
+        // and a word of someone's name starting with what was typed.
         if let Some(with) = &query.with {
             sql.push_str(
                 " AND m.channel_id IN (
@@ -2880,11 +2884,11 @@ impl Workspace {
                      JOIN channel_members cm ON cm.channel_id = c.id
                      JOIN people p ON p.user_id = cm.user_id
                      WHERE c.kind = 'direct' AND cm.user_id != ?
-                         AND (' ' || p.name) LIKE ? ESCAPE '\\'
+                         AND instr(lower(' ' || p.name), lower(' ' || ?)) > 0
                  )",
             );
             bindings.push(user_id.into());
-            bindings.push(named(with).into());
+            bindings.push(with.clone().into());
         }
         match &query.from {
             Some(from) if from.eq_ignore_ascii_case("me") => {
@@ -2894,10 +2898,11 @@ impl Workspace {
             Some(from) => {
                 sql.push_str(
                     " AND m.author_id IN (
-                         SELECT user_id FROM people WHERE (' ' || name) LIKE ? ESCAPE '\\'
+                         SELECT user_id FROM people
+                         WHERE instr(lower(' ' || name), lower(' ' || ?)) > 0
                      )",
                 );
-                bindings.push(named(from).into());
+                bindings.push(from.clone().into());
             }
             None => {}
         }
@@ -5737,14 +5742,6 @@ fn match_expression(query: &SearchQuery) -> Option<String> {
     (!terms.is_empty()).then(|| terms.join(" "))
 }
 
-/// `text` for a LIKE with `ESCAPE '\'`, so `%` and `_` in it are only
-/// themselves.
-fn like_escaped(text: &str) -> String {
-    text.replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_")
-}
-
 /// The addresses of the links in `body`, to tell whether an edit changed
 /// them.
 fn links_of(body: &str) -> Vec<String> {
@@ -5817,11 +5814,5 @@ mod tests {
         assert!(broadcast_lookalike("everyone", "everyone"));
         assert!(!broadcast_lookalike("Here Bot", "here"));
         assert!(!broadcast_lookalike("Hereford", "here"));
-    }
-
-    #[test]
-    fn like_patterns_match_only_what_was_typed() {
-        assert_eq!(like_escaped("50%_off\\"), "50\\%\\_off\\\\");
-        assert_eq!(like_escaped("ana"), "ana");
     }
 }
