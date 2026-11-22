@@ -8,7 +8,8 @@
 // it says that environment variable's value, a few characters at a time,
 // and its process id, to see the vault's secrets arrive and stay hidden,
 // and whether it started again. It offers three pretend models, and
-// "which model" says the one it's using. It exits when yaklet does. See "Agents without a
+// "which model" says the one it's using; a .goose-model file in its folder
+// sets the one a session starts with. It exits when yaklet does. See "Agents without a
 // model" in the README.
 const readline = require("node:readline");
 const send = (m) => process.stdout.write(JSON.stringify(m) + "\n");
@@ -33,7 +34,11 @@ lines.on("line", async (line) => {
   if (m.method === "initialize") return send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: {} } });
   if (m.method === "session/new") {
     const sessionId = `fake-${++sessions}`;
-    models.set(sessionId, "goose-quick");
+    // Its default is Goose Quick, unless the folder's .goose-model says
+    // otherwise, as a project's settings can.
+    let start = "goose-quick";
+    try { start = require("node:fs").readFileSync(require("node:path").join(m.params.cwd, ".goose-model"), "utf8").trim() || start; } catch {}
+    models.set(sessionId, start);
     return send({ jsonrpc: "2.0", id: m.id, result: { sessionId, configOptions: options(sessionId) } });
   }
   if (m.method === "session/set_config_option") {

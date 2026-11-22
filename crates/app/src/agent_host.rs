@@ -104,9 +104,13 @@ struct Runner {
     stale: bool,
     /// The models it offers, as its latest session said.
     models: Option<acp::Models>,
-    /// The model it uses unless told otherwise, as its first session said:
-    /// what choosing its default goes back to.
+    /// The model a new session of it starts with, as its latest new
+    /// session said: shown as its default.
     default_model: Option<String>,
+    /// The model its latest question was answered with, as the agent said.
+    in_use: Option<String>,
+    /// Its models are to be found out once it's started.
+    looking: bool,
     _events: Option<Task<()>>,
 }
 
@@ -125,6 +129,8 @@ impl Runner {
             stale: false,
             models: None,
             default_model: None,
+            in_use: None,
+            looking: false,
             _events: None,
         }
     }
@@ -173,6 +179,9 @@ struct Conversation {
     used: u64,
     /// The model its session uses, if known.
     model: Option<String>,
+    /// The model its session started with: what it goes back to when
+    /// nothing's chosen, or what's chosen isn't offered.
+    started_with: Option<String>,
 }
 
 /// An answer being written.
@@ -318,6 +327,36 @@ pub struct AgentHost {
     vault: HashMap<String, Vault>,
     /// The agents whose models are being found out.
     finding: HashSet<String>,
+    /// Why finding an agent's models didn't work, the last time.
+    find_problems: HashMap<String, String>,
+}
+
+/// The model a session uses, and, for a new one, the model it started
+/// with.
+struct SessionModel {
+    in_use: Option<String>,
+    started_with: Option<String>,
+}
+
+/// Longest an agent is waited for as it starts.
+const START_WAIT: Duration = Duration::from_secs(90);
+/// Longest an agent is waited for to start a session to say its models,
+/// or to switch a session's model.
+const MODEL_WAIT: Duration = Duration::from_secs(45);
+
+/// What `asked` answers, unless it takes longer than `wait`.
+async fn within<T>(
+    cx: &gpui::AsyncApp,
+    wait: Duration,
+    asked: impl std::future::Future<Output = Result<T, acp::Failure>>,
+) -> Result<T, acp::Failure> {
+    let late = cx.background_executor().timer(wait);
+    match futures_util::future::select(std::pin::pin!(asked), std::pin::pin!(late)).await {
+        futures_util::future::Either::Left((answer, _)) => answer,
+        futures_util::future::Either::Right(_) => {
+            Err(acp::Failure::local("It took too long to answer."))
+        }
+    }
 }
 
 /// What an agent may use in the vault: each secret's name, and when its
@@ -343,6 +382,7 @@ impl AgentHost {
             hidden: Vec::new(),
             vault: HashMap::new(),
             finding: HashSet::new(),
+            find_problems: HashMap::new(),
         }
     }
 
@@ -361,11 +401,22 @@ impl AgentHost {
         self.finding.contains(agent_id)
     }
 
+    /// Why finding its models didn't work, the last time, if it didn't.
+    pub fn find_problem(&self, agent_id: &str) -> Option<&str> {
+        self.find_problems.get(agent_id).map(String::as_str)
+    }
+
+    /// The model it last answered with, as the agent said.
+    pub fn model_in_use(&self, agent_id: &str) -> Option<String> {
+        self.runners.get(agent_id)?.in_use.clone()
+    }
+
     /// Finds out the models an agent offers, without asking it anything:
-    /// another of its processes starts a session, says them, and stops.
-    /// That costs no tokens, as nothing goes to a model.
+    /// it starts (as it would to answer, with the vault's secrets) and
+    /// starts a session, which says them, then closes it. That costs no
+    /// tokens, as nothing goes to a model.
     pub fn find_models(&mut self, agent_id: &str, cx: &mut Context<Self>) {
-        let Some(runner) = self.runners.get(agent_id) else {
+        let Some(runner) = self.runners.get_mut(agent_id) else {
             return;
         };
         if let Some(models) = runner.models.clone() {
@@ -378,54 +429,84 @@ impl AgentHost {
         if !self.finding.insert(agent_id.to_string()) {
             return;
         }
-        let setup = runner.setup.clone();
-        let id = agent_id.to_string();
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let folder = setup.folder.clone();
-            let started = cx
-                .background_executor()
-                .spawn(async move {
-                    std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
-                    let (program, args) = agents::command(&setup.runtime)?;
-                    acp::Agent::start(&program, &args, &folder, &agents::path_variable(), &[])
-                })
-                .await;
-            let found = match started {
-                Ok(agent) => {
-                    let found = match agent.initialize().await {
-                        Ok(_) => agent
-                            .new_session(&setup.folder, Vec::new())
-                            .await
-                            .map(|(_, models)| models)
-                            .map_err(|failure| failure.message),
-                        Err(failure) => Err(failure.message),
-                    };
-                    agent.kill();
-                    found
+        self.find_problems.remove(agent_id);
+        let running = runner.agent.clone().filter(|agent| !agent.stopped());
+        match running {
+            Some(agent) => self.look_up_models(agent_id, agent, cx),
+            None => {
+                runner.looking = true;
+                if !runner.starting {
+                    self.start(agent_id.to_string(), cx);
                 }
-                Err(problem) => Err(problem),
-            };
+            }
+        }
+        cx.notify();
+    }
+
+    /// Has `agent` start a session in its folder, to say which models it
+    /// offers, and closes it.
+    fn look_up_models(&mut self, agent_id: &str, agent: Rc<acp::Agent>, cx: &mut Context<Self>) {
+        let Some(runner) = self.runners.get(agent_id) else {
+            return;
+        };
+        let (folder, closes) = (runner.setup.folder.clone(), runner.closes_sessions);
+        let id = agent_id.to_string();
+        cx.spawn(async move |this, cx| {
+            let found = within(cx, MODEL_WAIT, agent.new_session(&folder, Vec::new())).await;
+            if let Ok((session, _)) = &found
+                && closes
+            {
+                agent.close(session);
+            }
             this.update(cx, |host, cx| {
                 host.finding.remove(&id);
                 match found {
-                    Ok(Some(models)) => {
-                        // What a new session uses is its default.
-                        if let Some(runner) = host.runners.get_mut(&id)
-                            && runner.default_model.is_none()
-                        {
+                    Ok((_, Some(models))) => {
+                        if let Some(runner) = host.runners.get_mut(&id) {
                             runner.default_model = Some(models.current.clone());
                         }
-                        host.learned(&id, models, cx)
+                        host.learned(&id, models, cx);
                     }
-                    Ok(None) => eprintln!("{} doesn't say which models it offers", setup.name),
-                    Err(problem) => eprintln!("finding {}'s models: {problem}", setup.name),
+                    Ok((_, None)) => {
+                        host.find_problems.insert(
+                            id.clone(),
+                            "It doesn’t say which models it offers.".to_string(),
+                        );
+                    }
+                    Err(failure) => {
+                        eprintln!("finding {id}'s models: {}", failure.message);
+                        host.find_problems.insert(
+                            id.clone(),
+                            format!("Its models couldn’t be found: {}", failure.message),
+                        );
+                    }
                 }
                 cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    /// An agent says one of its sessions uses another model now.
+    fn model_changed(
+        &mut self,
+        agent_id: &str,
+        session: &str,
+        models: acp::Models,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(runner) = self.runners.get_mut(agent_id) else {
+            return;
+        };
+        let generation = runner.generation;
+        if let Some(conversation) = runner.conversations.values_mut().find(|conversation| {
+            conversation.session.as_ref() == Some(&(generation, session.to_string()))
+        }) {
+            conversation.model = Some(models.current.clone());
+        }
+        runner.in_use = Some(models.current.clone());
+        self.learned(agent_id, models, cx);
     }
 
     /// Knows the models an agent offers now, and says so if that's news.
@@ -801,23 +882,20 @@ impl AgentHost {
             .filter(|(of, _)| *of == generation)
             .map(|(_, session)| session);
         let in_use = conversation.model.clone();
+        let started_with = conversation.started_with.clone();
         let folder = runner.setup.folder.clone();
-        let wanted = runner
-            .setup
-            .model
-            .clone()
-            .or_else(|| runner.default_model.clone());
+        let chosen = runner.setup.model.clone();
         let known = runner.models.clone();
         let tools = ask.tools.clone();
         let client_id = self.post(&ask, cx);
         let agent_id = ask.agent_id.clone();
         cx.spawn(async move |this, cx| {
-            let (session, fresh, mut models, mut in_use) = match session {
-                Some(session) => (session, false, known, in_use),
+            let (session, fresh, mut models, mut in_use, started_with) = match session {
+                Some(session) => (session, false, known, in_use, started_with),
                 None => match agent.new_session(&folder, tools).await {
                     Ok((session, models)) => {
                         let in_use = models.as_ref().map(|models| models.current.clone());
-                        (session, true, models, in_use)
+                        (session, true, models, in_use.clone(), in_use)
                     }
                     Err(failure) => {
                         this.update(cx, |host, cx| {
@@ -828,35 +906,77 @@ impl AgentHost {
                     }
                 },
             };
-            let default = if fresh { in_use.clone() } else { None };
-            // The model its owner chose, if it isn't using it already and
-            // still offers it; otherwise its default.
-            if let (Some(wanted), Some(offered)) = (&wanted, &models)
-                && in_use.as_ref() != Some(wanted)
-                && offered.offers(wanted)
+            // The model its owner chose, if it's offered; otherwise the one
+            // the session started with, its default.
+            let target = match (&chosen, &models) {
+                (Some(chosen), Some(offered)) if offered.offers(chosen) => Some(chosen.clone()),
+                _ => started_with.clone(),
+            };
+            // What the agent's said just now, rather than lately.
+            let mut said_now = fresh;
+            let mut not_switched = None;
+            if let (Some(target), Some(offered)) = (&target, &models)
+                && in_use.as_ref() != Some(target)
+                && offered.offers(target)
             {
-                match agent.set_model(&session, offered, wanted).await {
+                match within(cx, MODEL_WAIT, agent.set_model(&session, offered, target)).await {
                     Ok(now) => {
-                        in_use = Some(wanted.clone());
+                        in_use = Some(target.clone());
                         if let Some(now) = now {
                             in_use = Some(now.current.clone());
                             models = Some(now);
+                            said_now = true;
                         }
                     }
-                    Err(failure) => eprintln!("choosing the model {wanted}: {}", failure.message),
+                    Err(failure) => {
+                        eprintln!("switching to the model {target}: {}", failure.message);
+                        not_switched = Some(offered.name_of(target).unwrap_or(target).to_string());
+                    }
                 }
             }
             let go = this
                 .update(cx, |host, cx| {
-                    if let Some(runner) = host.runners.get_mut(&agent_id)
-                        && runner.default_model.is_none()
+                    let mut switched = None;
+                    if let Some(runner) = host.runners.get_mut(&agent_id) {
+                        if fresh {
+                            runner.default_model = started_with.clone();
+                        }
+                        if runner.in_use != in_use {
+                            switched = runner.models.clone();
+                        }
+                        runner.in_use = in_use.clone();
+                    }
+                    match (said_now, models) {
+                        (true, Some(models)) => host.learned(&agent_id, models, cx),
+                        // What it uses changed without a new list (as with
+                        // `session/set_model`): the window tells everyone.
+                        _ => {
+                            if let Some(models) = switched {
+                                cx.emit(ModelsKnown {
+                                    agent_id: agent_id.clone(),
+                                    models,
+                                });
+                            }
+                        }
+                    }
+                    // Its answer says so, as its owner chose otherwise.
+                    if let Some(name) = not_switched
+                        && let Some(reply) = host.reply_mut(&client_id)
                     {
-                        runner.default_model = default;
+                        reply.steps.push((
+                            "model".to_string(),
+                            Step {
+                                title: format!("Couldn’t switch to {name}"),
+                                status: StepStatus::Failed,
+                            },
+                        ));
+                        reply.dirty = true;
                     }
-                    if let Some(models) = models {
-                        host.learned(&agent_id, models, cx);
-                    }
-                    host.began(&client_id, &agent_id, &key, generation, &session, in_use)
+                    let model = SessionModel {
+                        in_use,
+                        started_with: if fresh { started_with } else { None },
+                    };
+                    host.began(&client_id, &agent_id, &key, generation, &session, model)
                 })
                 .unwrap_or(false);
             let result = if go {
@@ -901,7 +1021,7 @@ impl AgentHost {
         key: &Key,
         generation: u64,
         session: &str,
-        model: Option<String>,
+        model: SessionModel,
     ) -> bool {
         if let Some(runner) = self.runners.get_mut(agent_id)
             && runner.generation == generation
@@ -909,7 +1029,10 @@ impl AgentHost {
             && let Some(conversation) = runner.conversations.get_mut(key)
         {
             conversation.session = Some((generation, session.to_string()));
-            conversation.model = model;
+            conversation.model = model.in_use;
+            if model.started_with.is_some() {
+                conversation.started_with = model.started_with;
+            }
         }
         let Some(reply) = self.reply_mut(client_id) else {
             return false;
@@ -1064,7 +1187,7 @@ impl AgentHost {
             let started = match started {
                 Ok((agent, secrets, vault)) => {
                     let agent = Rc::new(agent);
-                    match agent.initialize().await {
+                    match within(cx, START_WAIT, agent.initialize()).await {
                         Ok(hello) => Ok((agent, hello, secrets, vault)),
                         Err(failure) => {
                             agent.kill();
@@ -1112,19 +1235,28 @@ impl AgentHost {
                 runner.generation += 1;
                 runner.closes_sessions =
                     hello["agentCapabilities"]["sessionCapabilities"]["close"].is_object();
-                runner.agent = Some(agent);
+                runner.agent = Some(agent.clone());
+                let look = std::mem::take(&mut runner.looking);
                 // Nothing waiting: it starts again when it's next asked.
-                if runner.stale && waiting.is_empty() {
+                if runner.stale && waiting.is_empty() && !look {
                     runner.stop();
                 }
                 // What it's given is never posted, by any agent here.
                 self.hide(&secrets);
+                if look {
+                    self.look_up_models(agent_id, agent, cx);
+                }
                 for ask in waiting {
                     self.ask(ask, cx);
                 }
             }
             Err(problem) => {
                 let note = format!("Couldn’t start {}: {problem}", runner.name());
+                if std::mem::take(&mut runner.looking) {
+                    self.finding.remove(agent_id);
+                    self.find_problems
+                        .insert(agent_id.to_string(), note.clone());
+                }
                 for ask in waiting {
                     let client_id = self.post(&ask, cx);
                     if let Some(reply) = self.reply_mut(&client_id) {
@@ -1143,6 +1275,14 @@ impl AgentHost {
     fn on_event(&mut self, agent_id: &str, event: acp::Event, cx: &mut Context<Self>) {
         match event {
             acp::Event::Update { session, update } => {
+                // It changed a session's model itself, as when it falls
+                // back on a rate limit.
+                if update["sessionUpdate"] == "config_option_update" {
+                    if let Some(models) = acp::read_models(&update) {
+                        self.model_changed(agent_id, &session, models, cx);
+                    }
+                    return;
+                }
                 let Some(reply) = self.answering(agent_id, &session) else {
                     return;
                 };

@@ -84,7 +84,7 @@ impl Failure {
         self.code == LOCAL
     }
 
-    fn local(message: impl Into<String>) -> Self {
+    pub fn local(message: impl Into<String>) -> Self {
         Failure {
             code: LOCAL,
             message: message.into(),
@@ -603,7 +603,10 @@ pub fn read_models(answer: &Value) -> Option<Models> {
         listed.truncate(MAX_MODELS);
         return Some(Models {
             config_id: Some(chooser["id"].as_str()?.to_string()),
-            current: chooser["currentValue"].as_str()?.to_string(),
+            current: chooser["currentValue"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
             options: listed,
         });
     }

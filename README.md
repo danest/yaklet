@@ -432,22 +432,28 @@ where it is, how yaklet shows what it writes, and how the thread began.
 
 ### Choosing an agent's model
 
-Under **Model**, when editing an agent of yours, you choose which of the
-models it offers it uses: whatever its harness has for you on this
-computer, as Opus or Sonnet for Claude Code, or every provider's for
-OpenCode (a long list has a box to find one by name). It's chosen at once,
-kept on this computer with the agent, and used from its next question, in
-conversations already going too. **Its default** goes back to whatever the
-agent uses unless told. Everyone sees the model's name on the agent, as
-"Claude Code · Opus".
+Under **Model**, when editing an agent of yours in the window that runs
+it, you choose which of the models it offers it uses: whatever its harness
+has for you on this computer, as Opus or Sonnet for Claude Code, or every
+provider's for OpenCode (a long list has a box to find one by name, and
+shows 60 at a time, the one chosen first). It's chosen at once, kept on
+this computer with the agent, and used from its next question, in
+conversations already going too. **Its default** leaves each new
+conversation on the model it starts with, as the agent or its folder's
+settings choose, and takes one already going back to the model it started
+with. Everyone sees the name of the model it last answered with on the
+agent, as "Claude Code · Opus".
 
 The app learns the models from the agent itself: each session says which
 it offers (ACP's session config options, with `category: "model"`, or the
 older `models`), and the app switches with `session/set_config_option` (or
-`session/set_model`). Until the agent has been asked something, **Find its
-models** starts another of its processes, which starts a session, says
-them, and stops: nothing goes to a model, so it costs nothing. A model
-chosen that the agent no longer offers is left for its default.
+`session/set_model`), following the agent when it switches on its own
+(`config_option_update`). Until the agent has been asked something, **Find
+its models** starts it, as it would to answer, and has it start a session,
+which says them, and close it: nothing goes to a model, so it costs
+nothing. A switch that fails, or takes over 45 seconds, is shown as a step
+in the answer, which goes on with the model it has; a model chosen that
+the agent no longer offers is left for its default.
 
 ### An agent's yaklet tools
 
