@@ -137,6 +137,14 @@ impl Logger {
     pub fn sent(&self, msg: &ClientMsg) {
         let summary = match msg {
             ClientMsg::Send {
+                agent_id: Some(_),
+                body,
+                ..
+            } => format!("send as an agent {}", quote(body)),
+            ClientMsg::Progress {
+                message_id, work, ..
+            } => format!("agent's progress on message {message_id}: {:?}", work.state),
+            ClientMsg::Send {
                 body,
                 image_ids,
                 parent_id: Some(parent_id),

@@ -1,3 +1,5 @@
+mod acp;
+mod agent_host;
 mod agents;
 mod api;
 mod assets;

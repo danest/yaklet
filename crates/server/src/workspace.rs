@@ -29,7 +29,10 @@ use yaklet_protocol::{
     find_mentions, image_name, is_broadcast, is_reaction, link_url, parse_search, tidy_bio,
     tidy_status, tidy_topic,
 };
-use yaklet_protocol::{MAX_AGENTS_EACH, MAX_NAME_CHARS, is_broadcast_name, is_runtime_id, visible};
+use yaklet_protocol::{
+    MAX_AGENT_BODY_CHARS, MAX_AGENTS_EACH, MAX_NAME_CHARS, Work, is_broadcast_name, is_runtime_id,
+    tidy_work, visible,
+};
 
 use crate::http::*;
 use crate::images::Kind;
@@ -254,6 +257,8 @@ struct Posting<'a> {
     file_ids: &'a [String],
     client_id: Option<String>,
     parent_id: Option<i64>,
+    /// For an agent's message, its work on it so far, and its owner.
+    agent: Option<(Work, String)>,
 }
 
 /// Which page of a channel's history to send.
@@ -267,7 +272,7 @@ enum Page {
 
 /// Changes to tables made by earlier versions, run after [`SCHEMA`]. Each
 /// runs once: it's skipped when what it adds is already there.
-const MIGRATIONS: [(&str, &str, &str); 20] = [
+const MIGRATIONS: [(&str, &str, &str); 21] = [
     (
         "messages",
         "client_id",
@@ -389,6 +394,12 @@ const MIGRATIONS: [(&str, &str, &str); 20] = [
         "people",
         "agent_runtime",
         "ALTER TABLE people ADD COLUMN agent_runtime TEXT",
+    ),
+    // For an agent's message, how its work on it is going: a Work, as JSON.
+    (
+        "messages",
+        "agent_work",
+        "ALTER TABLE messages ADD COLUMN agent_work TEXT",
     ),
 ];
 
@@ -858,8 +869,27 @@ impl DurableObject for Workspace {
                 file_ids,
                 client_id,
                 parent_id,
-            }) => {
+                agent_id,
+                work,
+            }) => 'send: {
                 about = client_id.clone();
+                // As an agent of theirs this socket runs, or as themselves.
+                let author = match &agent_id {
+                    Some(agent) => match self.speaking_for(&sender, agent) {
+                        Ok(()) => agent.as_str(),
+                        Err(failure) => break 'send Err(failure),
+                    },
+                    None => sender.user_id.as_str(),
+                };
+                let agent = agent_id.as_ref().map(|_| {
+                    let work = work.unwrap_or(Work {
+                        state: yaklet_protocol::WorkState::Done,
+                        steps: Vec::new(),
+                        asking: None,
+                        note: None,
+                    });
+                    (tidy_work(&work), sender.user_id.clone())
+                });
                 let posting = Posting {
                     channel_id: &channel_id,
                     body: &body,
@@ -867,8 +897,9 @@ impl DurableObject for Workspace {
                     file_ids: &file_ids,
                     client_id,
                     parent_id,
+                    agent,
                 };
-                match self.post(&ws, &sender.user_id, posting) {
+                match self.post(&ws, author, posting) {
                     Ok(Some((channel, message))) => {
                         if let Err(Failure(_, error)) = self.plan_emails(&channel, &message).await {
                             console_error!("planning emails about a message: {error}");
@@ -914,6 +945,12 @@ impl DurableObject for Workspace {
             }
             Ok(ClientMsg::Pause { until_ms }) => self.pause(&sender.user_id, until_ms).await,
             Ok(ClientMsg::Host { agent_ids }) => self.host(&ws, &sender, agent_ids),
+            Ok(ClientMsg::Progress {
+                channel_id,
+                message_id,
+                body,
+                work,
+            }) => self.progress(&sender, &channel_id, message_id, &body, &work),
             Ok(ClientMsg::LoadHistory {
                 channel_id,
                 before,
@@ -2113,6 +2150,7 @@ impl Workspace {
             file_ids,
             client_id,
             parent_id,
+            agent,
         } = posting;
         let channel = self.writable_channel(channel_id, user_id)?;
         if let Some(gone) = self.removed_from_direct(&channel, user_id)? {
@@ -2156,12 +2194,23 @@ impl Workspace {
                 return fail(404, "The message you’re replying to is gone.");
             }
         }
-        let body: String = body.trim().chars().take(MAX_BODY_CHARS).collect();
+        let longest = if agent.is_some() {
+            MAX_AGENT_BODY_CHARS
+        } else {
+            MAX_BODY_CHARS
+        };
+        let body: String = body.trim().chars().take(longest).collect();
         let images = self.unsent(Kind::Image, &channel.id, user_id, image_ids)?;
         let files = self.unsent(Kind::File, &channel.id, user_id, file_ids)?;
-        if body.is_empty() && images.is_empty() && files.is_empty() {
+        // An agent's starts empty as it gets to work.
+        if body.is_empty() && images.is_empty() && files.is_empty() && agent.is_none() {
             return Ok(None);
         }
+        let work_json = agent
+            .as_ref()
+            .map(|(work, _)| serde_json::to_string(work))
+            .transpose()
+            .map_err(|error| Failure(500, error.to_string()))?;
         let author = self
             .name_of(user_id)?
             .unwrap_or_else(|| "someone".to_string());
@@ -2170,8 +2219,9 @@ impl Workspace {
             .exec(
                 &format!(
                     "INSERT INTO messages
-                         (channel_id, author_id, author, body, sent_at_ms, client_id, parent_id)
-                     VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING {MESSAGE_COLUMNS}"
+                         (channel_id, author_id, author, body, sent_at_ms, client_id, parent_id,
+                          agent_work)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING {MESSAGE_COLUMNS}"
                 ),
                 vec![
                     channel.id.clone().into(),
@@ -2181,9 +2231,11 @@ impl Workspace {
                     now_ms().into(),
                     client_id.into(),
                     parent_id.into(),
+                    work_json.into(),
                 ],
             )?
             .one()?;
+        message.work = agent.as_ref().map(|(work, _)| work.clone());
         for attached in [&images, &files] {
             for (position, row) in attached.iter().enumerate() {
                 self.sql.exec(
@@ -2236,8 +2288,11 @@ impl Workspace {
         if let Err(error) = indexed {
             console_error!("adding a message to the search index: {error}");
         }
-        message.mentions =
-            self.mentioned(&channel, user_id, &message.body, message.parent_id, None)?;
+        // An agent can't call on anyone.
+        if agent.is_none() {
+            message.mentions =
+                self.mentioned(&channel, user_id, &message.body, message.parent_id, None)?;
+        }
         for mentioned in &message.mentions {
             self.sql.exec(
                 "INSERT OR IGNORE INTO mentions (message_id, channel_id, user_id) VALUES (?, ?, ?)",
@@ -2265,7 +2320,8 @@ impl Workspace {
         {
             self.send_to_channel(&channel, &ServerMsg::Channel(channel.clone()).to_json());
         }
-        self.send_message(&channel, &message);
+        let owner = agent.as_ref().map(|(_, owner)| owner.as_str());
+        self.send_message(&channel, &message, owner);
         if let Some(parent_id) = parent_id {
             self.tell_replies(&channel, parent_id);
         }
@@ -2276,7 +2332,7 @@ impl Workspace {
         // here mustn't tell the app it didn't. Not so a reply, which can be
         // written in a thread opened from a search, well short of the
         // channel's newest; your own replies are never unread to you anyway.
-        if parent_id.is_none() {
+        if parent_id.is_none() && agent.is_none() {
             match self.save_read(user_id, &channel.id, message.id) {
                 Ok(()) => self.tell_read(user_id, &channel.id, message.id, None),
                 Err(Failure(_, error)) => console_error!("marking a channel read: {error}"),
@@ -2598,6 +2654,28 @@ impl Workspace {
             )?
             .to_array()?;
         attach_files(rows, messages);
+
+        // Agents' messages say how their work went.
+        #[derive(Deserialize)]
+        struct WorkRow {
+            id: i64,
+            agent_work: String,
+        }
+        let rows: Vec<WorkRow> = self
+            .sql
+            .exec(
+                "SELECT id, agent_work FROM messages
+                     WHERE channel_id = ? AND id BETWEEN ? AND ? AND agent_work IS NOT NULL",
+                vec![channel_id.into(), oldest.into(), newest.into()],
+            )?
+            .to_array()?;
+        let mut works: HashMap<i64, Work> = rows
+            .into_iter()
+            .filter_map(|row| Some((row.id, serde_json::from_str(&row.agent_work).ok()?)))
+            .collect();
+        for message in messages.iter_mut() {
+            message.work = works.remove(&message.id);
+        }
 
         let rows: Vec<PreviewRow> = self
             .sql
@@ -3165,6 +3243,18 @@ impl Workspace {
         }
     }
 
+    /// `message_id`, if it's in `channel`.
+    fn message_in(&self, channel: &Channel, message_id: i64) -> Api<Message> {
+        self.sql
+            .exec(
+                &format!("SELECT {MESSAGE_COLUMNS} FROM messages WHERE id = ? AND channel_id = ?"),
+                vec![message_id.into(), channel.id.clone().into()],
+            )?
+            .to_array::<Message>()?
+            .pop()
+            .map_or_else(|| fail(404, "That message is gone."), Ok)
+    }
+
     /// Changes the text of `user_id`'s message and tells the channel,
     /// finding its mentions again. Returns it when its links changed, so
     /// they're previewed again; their old previews go.
@@ -3263,12 +3353,21 @@ impl Workspace {
             .collect())
     }
 
-    /// Deletes `user_id`'s message for everyone, with its images, previews,
-    /// reactions and mentions, and its replies if it has any, and tells the
-    /// channel.
+    /// Deletes `user_id`'s message for everyone, or one of their agent's,
+    /// with its images, previews, reactions and mentions, and its replies if
+    /// it has any, and tells the channel.
     async fn delete(&self, user_id: &str, channel_id: &str, message_id: i64) -> Api<()> {
         let channel = self.writable_channel(channel_id, user_id)?;
-        let message = self.own_message(&channel, message_id, user_id, "delete")?;
+        let message = match self.own_message(&channel, message_id, user_id, "delete") {
+            Err(Failure(403, refusal)) => {
+                let message = self.message_in(&channel, message_id)?;
+                if self.owner_of(&message.author_id)?.as_deref() != Some(user_id) {
+                    return fail(403, &refusal);
+                }
+                message
+            }
+            found => found?,
+        };
         // Its replies go with it, first.
         let replies: Vec<i64> = match message.parent_id {
             Some(_) => Vec::new(),
@@ -4159,9 +4258,10 @@ impl Workspace {
     }
 
     /// Sends a new message to everyone who can see its channel. Only the
-    /// sender's own sockets get its `client_id`: to anyone else it would
-    /// show how many messages they've sent elsewhere.
-    fn send_message(&self, channel: &Channel, message: &Message) {
+    /// sender's own sockets get its `client_id`, and for an agent's message
+    /// its owner's: to anyone else it would show how many messages they've
+    /// sent elsewhere.
+    fn send_message(&self, channel: &Channel, message: &Message, owner: Option<&str>) {
         let mine = ServerMsg::Message(message.clone()).to_json();
         let theirs = ServerMsg::Message(Message {
             client_id: None,
@@ -4177,7 +4277,9 @@ impl Workspace {
             console_log!("socket ⇣ to [{}]: {mine}", names.join(", "));
         }
         for (socket, identity) in sockets {
-            let sender = identity.is_some_and(|identity| identity.user_id == message.author_id);
+            let sender = identity.is_some_and(|identity| {
+                identity.user_id == message.author_id || Some(identity.user_id.as_str()) == owner
+            });
             let _ = socket.send_with_str(if sender { &mine } else { &theirs });
         }
     }
@@ -4228,7 +4330,7 @@ impl Workspace {
         }
         for agent in &identity.hosting {
             if !self.hosted(&identity.user_id, agent, Some(ws)) {
-                self.tell_presence(agent, false);
+                self.agent_offline(agent);
             }
         }
     }
@@ -4259,7 +4361,7 @@ impl Workspace {
             }
             for agent in identity.hosting {
                 if !told.contains(&agent) && !self.hosted(&user_id, &agent, None) {
-                    self.tell_presence(&agent, false);
+                    self.agent_offline(&agent);
                     told.push(agent);
                 }
             }
@@ -4880,7 +4982,7 @@ impl Workspace {
         if let Some(owner) = &agent.agent_owner
             && self.stop_hosting(owner, &agent.user_id)
         {
-            self.tell_presence(&agent.user_id, false);
+            self.agent_offline(&agent.user_id);
         }
         self.remove_person(&Removal {
             user_id: agent.user_id.clone(),
@@ -4967,7 +5069,7 @@ impl Workspace {
         }
         for id in stopped {
             if !self.hosted(&sender.user_id, &id, None) {
-                self.tell_presence(&id, false);
+                self.agent_offline(&id);
             }
         }
         Ok(())
@@ -4986,6 +5088,109 @@ impl Workspace {
             }
         }
         stopped
+    }
+
+    /// Whether `sender`'s socket may speak for `agent_id`: an agent of
+    /// theirs, still here, that this socket runs.
+    fn speaking_for(&self, sender: &Identity, agent_id: &str) -> Api<()> {
+        let theirs = self.agents_of(&sender.user_id)?;
+        if !theirs.iter().any(|agent| agent.user_id == agent_id) {
+            return fail(403, "That isn’t an agent of yours.");
+        }
+        if !sender.hosting.iter().any(|id| id == agent_id) {
+            return fail(409, "This app doesn’t run that agent now.");
+        }
+        Ok(())
+    }
+
+    /// Changes a message of an agent `sender`'s socket runs as it works on
+    /// it, and tells the channel. Not marked edited: it's still being
+    /// written. Its text and work replace what it had.
+    fn progress(
+        &self,
+        sender: &Identity,
+        channel_id: &str,
+        message_id: i64,
+        body: &str,
+        work: &Work,
+    ) -> Api<()> {
+        let channel = self.writable_channel(channel_id, &sender.user_id)?;
+        let mut message = self.message_in(&channel, message_id)?;
+        self.speaking_for(sender, &message.author_id)?;
+        if !channel.visible_to(&message.author_id) {
+            return fail(404, "No such channel.");
+        }
+        let body: String = body.trim().chars().take(MAX_AGENT_BODY_CHARS).collect();
+        let work = tidy_work(work);
+        let work_json =
+            serde_json::to_string(&work).map_err(|error| Failure(500, error.to_string()))?;
+        self.sql.exec(
+            "UPDATE messages SET body = ?, agent_work = ? WHERE id = ?",
+            vec![body.clone().into(), work_json.into(), message_id.into()],
+        )?;
+        if body != message.body {
+            let indexed = self.sql.exec(
+                "UPDATE message_search SET body = ? WHERE rowid = ?",
+                vec![body.clone().into(), message_id.into()],
+            );
+            if let Err(error) = indexed {
+                console_error!("changing a message in the search index: {error}");
+            }
+        }
+        message.body = body;
+        message.client_id = None;
+        self.attach_extras(&channel.id, std::slice::from_mut(&mut message))?;
+        message.work = Some(work);
+        self.send_to_channel(&channel, &ServerMsg::Edited(message).to_json());
+        Ok(())
+    }
+
+    /// Nothing runs `agent_id` now: everyone hears it's offline, and what
+    /// it was writing stops where it got to, as nothing will finish it.
+    fn agent_offline(&self, agent_id: &str) {
+        self.tell_presence(agent_id, false);
+        if let Err(Failure(_, error)) = self.stop_work(agent_id) {
+            console_error!("stopping an agent's work: {error}");
+        }
+    }
+
+    /// Marks what `agent_id` was writing stopped, and tells each channel.
+    fn stop_work(&self, agent_id: &str) -> Api<()> {
+        #[derive(Deserialize)]
+        struct WorkingRow {
+            id: i64,
+            channel_id: String,
+            agent_work: String,
+        }
+        let working: Vec<WorkingRow> = self
+            .sql
+            .exec(
+                "SELECT id, channel_id, agent_work FROM messages
+                 WHERE author_id = ? AND json_extract(agent_work, '$.state') = 'working'",
+                vec![agent_id.into()],
+            )?
+            .to_array()?;
+        for row in working {
+            let Ok(mut work) = serde_json::from_str::<Work>(&row.agent_work) else {
+                continue;
+            };
+            work.state = yaklet_protocol::WorkState::Stopped;
+            work.asking = None;
+            work.note = Some("yaklet closed on the computer running it.".to_string());
+            let json =
+                serde_json::to_string(&work).map_err(|error| Failure(500, error.to_string()))?;
+            self.sql.exec(
+                "UPDATE messages SET agent_work = ? WHERE id = ?",
+                vec![json.into(), row.id.into()],
+            )?;
+            let Ok(channel) = self.channel(&row.channel_id) else {
+                continue;
+            };
+            let mut message = self.message_in(&channel, row.id)?;
+            self.attach_extras(&channel.id, std::slice::from_mut(&mut message))?;
+            self.send_to_channel(&channel, &ServerMsg::Edited(message).to_json());
+        }
+        Ok(())
     }
 
     /// `owner_id`'s agents, not those removed.

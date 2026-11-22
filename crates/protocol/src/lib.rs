@@ -32,6 +32,14 @@ pub const MAX_PAUSE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 pub const MAX_STATUS_MS: i64 = 366 * 24 * 60 * 60 * 1000;
 /// Most agents one person can have in a workspace at once.
 pub const MAX_AGENTS_EACH: usize = 5;
+/// Longest an agent's message can be, in characters: an answer with code
+/// in it runs longer than most people write.
+pub const MAX_AGENT_BODY_CHARS: usize = 20_000;
+/// Most steps an agent's message keeps: its latest.
+pub const MAX_AGENT_STEPS: usize = 50;
+/// Longest a step, a question or a note on an agent's message can be, in
+/// characters.
+pub const MAX_WORK_CHARS: usize = 300;
 
 /// The kinds of agent the app knows how to run, as (id, name). An agent
 /// of another kind still shows, under its id.
@@ -359,6 +367,89 @@ pub struct Message {
     /// Who pinned it to its channel, if it's pinned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_by: Option<String>,
+    /// For an agent's message: how its work on it is going.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<Work>,
+}
+
+/// How an agent's work on a message is going: while it's working, its
+/// message grows as it writes (see [`ClientMsg::Progress`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Work {
+    pub state: WorkState,
+    /// What it's done along the way, oldest first: at most
+    /// [`MAX_AGENT_STEPS`], the latest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<Step>,
+    /// What it's waiting for its owner to allow, such as "Run `npm test`".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asking: Option<String>,
+    /// Why it stopped short, if it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkState {
+    Working,
+    Done,
+    /// Its owner stopped it.
+    Stopped,
+    /// It couldn't go on: see the note.
+    Failed,
+}
+
+/// Something an agent did: read a file, ran a command, searched.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Step {
+    /// As the agent put it, such as "Read src/main.rs".
+    pub title: String,
+    pub status: StepStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepStatus {
+    Running,
+    Done,
+    Failed,
+}
+
+/// `work` as the server keeps it: each step, question and note on one line
+/// of at most [`MAX_WORK_CHARS`], without control or invisible characters,
+/// and only the latest [`MAX_AGENT_STEPS`] steps.
+pub fn tidy_work(work: &Work) -> Work {
+    let line = |text: &str| -> String {
+        let one = visible(text);
+        let one = one.split_whitespace().collect::<Vec<_>>().join(" ");
+        if one.chars().count() <= MAX_WORK_CHARS {
+            return one;
+        }
+        let cut: String = one.chars().take(MAX_WORK_CHARS - 1).collect();
+        format!("{}…", cut.trim_end())
+    };
+    let skip = work.steps.len().saturating_sub(MAX_AGENT_STEPS);
+    Work {
+        state: work.state,
+        steps: work.steps[skip..]
+            .iter()
+            .map(|step| Step {
+                title: line(&step.title),
+                status: step.status,
+            })
+            .collect(),
+        asking: work
+            .asking
+            .as_deref()
+            .map(line)
+            .filter(|text| !text.is_empty()),
+        note: work
+            .note
+            .as_deref()
+            .map(line)
+            .filter(|text| !text.is_empty()),
+    }
 }
 
 /// The replies to a message, as shown under it.
@@ -598,6 +689,25 @@ pub enum ClientMsg {
         /// channel and not a reply itself.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         parent_id: Option<i64>,
+        /// Sends it as this agent of yours, which this socket runs (see
+        /// [`ClientMsg::Host`]), where it can see. Its `body` can then be
+        /// empty while it starts work, and up to [`MAX_AGENT_BODY_CHARS`];
+        /// it mentions nobody. The `client_id` comes back to your sockets.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_id: Option<String>,
+        /// An agent's work on it, so far.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        work: Option<Work>,
+    },
+    /// Changes a message of an agent this socket runs as it works: its text
+    /// so far and how its work is going. Answered with
+    /// [`ServerMsg::Edited`], to everyone who can see it, without marking
+    /// it edited.
+    Progress {
+        channel_id: String,
+        message_id: i64,
+        body: String,
+        work: Work,
     },
     /// Asks for a message and its replies, oldest first; answered with
     /// [`ServerMsg::Thread`], or [`ServerMsg::Deleted`] if it's gone.
@@ -1281,6 +1391,8 @@ mod tests {
                 file_ids: vec![],
                 client_id: None,
                 parent_id: None,
+                agent_id: None,
+                work: None,
             }
             .to_json(),
             r#"{"type":"send","channel_id":"c1","body":"hi"}"#
@@ -1303,6 +1415,7 @@ mod tests {
             replies: None,
             thread_people: vec![],
             pinned_by: None,
+            work: None,
         };
         assert_eq!(
             ServerMsg::Message(msg.clone()).to_json(),
@@ -1512,6 +1625,7 @@ mod tests {
             replies: None,
             thread_people: vec![],
             pinned_by: None,
+            work: None,
         }
     }
 
@@ -1582,6 +1696,8 @@ mod tests {
             file_ids: vec![],
             client_id: None,
             parent_id: None,
+            agent_id: None,
+            work: None,
         };
         assert_eq!(
             send.to_json(),
@@ -1613,6 +1729,7 @@ mod tests {
             replies: None,
             thread_people: vec![],
             pinned_by: None,
+            work: None,
         });
         let json = message.to_json();
         assert!(json.ends_with(
@@ -1843,6 +1960,62 @@ mod tests {
         let ana: Person = serde_json::from_str(r#"{"user_id":"u1","name":"Ana"}"#).unwrap();
         assert_eq!(ana.agent, None);
         assert!(!serde_json::to_string(&ana).unwrap().contains("agent"));
+    }
+
+    #[test]
+    fn agents_work_on_the_wire() {
+        let progress = ClientMsg::Progress {
+            channel_id: "c1".into(),
+            message_id: 7,
+            body: "Done.".into(),
+            work: Work {
+                state: WorkState::Working,
+                steps: vec![Step {
+                    title: "Run tests".into(),
+                    status: StepStatus::Running,
+                }],
+                asking: None,
+                note: None,
+            },
+        };
+        assert_eq!(
+            progress.to_json(),
+            r#"{"type":"progress","channel_id":"c1","message_id":7,"body":"Done.","work":{"state":"working","steps":[{"title":"Run tests","status":"running"}]}}"#
+        );
+        // A person's message says nothing of work, as servers before agents.
+        let send: ClientMsg =
+            serde_json::from_str(r#"{"type":"send","channel_id":"c1","body":"hi"}"#).unwrap();
+        assert!(matches!(
+            send,
+            ClientMsg::Send {
+                agent_id: None,
+                work: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn work_is_tidied() {
+        let long = "x".repeat(MAX_WORK_CHARS + 10);
+        let work = Work {
+            state: WorkState::Failed,
+            steps: (0..MAX_AGENT_STEPS + 5)
+                .map(|n| Step {
+                    title: format!("step\n{n}\u{202E}"),
+                    status: StepStatus::Done,
+                })
+                .collect(),
+            asking: Some(" ".into()),
+            note: Some(long),
+        };
+        let tidy = tidy_work(&work);
+        assert_eq!(tidy.steps.len(), MAX_AGENT_STEPS);
+        assert_eq!(tidy.steps[0].title, "step 5");
+        assert_eq!(tidy.asking, None);
+        let note = tidy.note.unwrap();
+        assert_eq!(note.chars().count(), MAX_WORK_CHARS);
+        assert!(note.ends_with('…'));
     }
 
     #[test]
