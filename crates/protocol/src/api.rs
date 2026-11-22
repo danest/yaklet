@@ -40,6 +40,8 @@
 //! | `PUT /workspaces/{id}/vault/{name}`       | [`SetSecret`]       | [`Secret`]       |
 //! | `DELETE /workspaces/{id}/vault/{name}`    |                     | 204              |
 //! | `POST /workspaces/{id}/vault/agents/{id}` |                     | [`AgentSecrets`] |
+//! | `GET /workspaces/{id}/sites`              |                     | [`Sites`]        |
+//! | `GET /workspaces/{id}/sites/fresh`        |                     | [`Sites`]        |
 //! | `POST /workspaces/{id}/images?…`          | image bytes         | [`ImageInfo`]    |
 //! | `GET /workspaces/{id}/images/{id}`        |                     | image bytes      |
 //! | `POST /workspaces/{id}/files?…`           | file bytes          | [`FileInfo`]     |
@@ -88,6 +90,13 @@
 //! owners and admins add, replace and remove them; each can be for every
 //! agent or only some. An agent's owner's app gets the values it may use
 //! (`POST …/vault/agents/{id}`) as it starts the agent, which notes the use.
+//!
+//! The workspace's sites are what's deployed in the company's Cloudflare
+//! account, its Workers and Pages projects, which the server reads with
+//! the vault's `CLOUDFLARE_API_TOKEN` (and `CLOUDFLARE_ACCOUNT_ID`, if the
+//! token reaches more than one account), at most once a minute unless
+//! asked for `fresh`, or the vault changes. An agent's finished answer that
+//! links to one is remembered with it, for those who can see that answer.
 //!
 //! Removing someone from a workspace (see [`Role::may_remove`]) signs them
 //! out of it at once: their sockets close, and they're taken out of its
@@ -580,6 +589,51 @@ pub struct SecretValue {
     /// As [`Secret::value_set_at_ms`].
     #[serde(default)]
     pub set_at_ms: i64,
+}
+
+/// What's deployed in the company's Cloudflare account, as everyone in the
+/// workspace sees it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sites {
+    /// The account's name, once it's been reached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// Most recently changed first.
+    #[serde(default)]
+    pub sites: Vec<Site>,
+    /// Why they couldn't be listed, such as the vault having no token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+/// A Worker or Pages project in the company's Cloudflare account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Site {
+    pub name: String,
+    /// "worker" or "pages".
+    pub kind: String,
+    /// Where it's served: its custom domains, then its workers.dev or
+    /// pages.dev address.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub urls: Vec<String>,
+    /// When it was last deployed, in milliseconds since the Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at_ms: Option<i64>,
+    /// The agent's answer that last linked to it, if it's one you can see.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<SiteFrom>,
+}
+
+/// Where a site came up in the workspace: an agent's answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiteFrom {
+    pub channel_id: String,
+    pub message_id: i64,
+    /// The thread it's in, if it's a reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<i64>,
+    pub agent_id: String,
+    pub at_ms: i64,
 }
 
 /// Renames an agent of yours.

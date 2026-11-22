@@ -58,6 +58,23 @@ export interface Secret {
   used_at_ms?: number;
 }
 
+/** What's deployed in the company's Cloudflare account. */
+export interface Sites {
+  account?: string;
+  sites: Site[];
+  /** Why they couldn't be listed, such as the vault having no token. */
+  problem?: string;
+}
+
+export interface Site {
+  name: string;
+  kind: "worker" | "pages";
+  urls?: string[];
+  updated_at_ms?: number;
+  /** The agent's answer that last linked to it, if you can see it. */
+  from?: { channel_id: string; message_id: number; agent_id: string; at_ms: number };
+}
+
 export interface Me {
   user: User;
   workspaces: Workspace[];

@@ -34,6 +34,7 @@ use yaklet_protocol::{
     tidy_work, visible,
 };
 
+mod sites;
 mod vault;
 
 use crate::http::*;
@@ -119,6 +120,18 @@ const SCHEMA: &str = "
         used_by TEXT,
         used_at_ms INTEGER
     );
+    -- The addresses agents' answers linked to, by host, so a site deployed
+    -- there can say where it came from (see sites.rs).
+    CREATE TABLE IF NOT EXISTS site_links (
+        host TEXT NOT NULL,
+        message_id INTEGER NOT NULL,
+        channel_id TEXT NOT NULL,
+        parent_id INTEGER,
+        agent_id TEXT NOT NULL,
+        at_ms INTEGER NOT NULL,
+        PRIMARY KEY (host, message_id)
+    );
+    CREATE INDEX IF NOT EXISTS site_links_by_message ON site_links (message_id);
     -- Messages people saved for later, each for themselves.
     CREATE TABLE IF NOT EXISTS saved (
         user_id TEXT NOT NULL,
@@ -770,6 +783,12 @@ pub struct Workspace {
     /// Likewise, when ten seconds began in which they last changed which
     /// agents their apps run, and how many times in them.
     hosts_passed: RefCell<HashMap<String, (i64, u32)>>,
+    /// The company's sites, as last read from Cloudflare, and when.
+    sites_kept: RefCell<Option<(i64, yaklet_protocol::api::Sites)>>,
+    /// Cloudflare's being asked for them just now.
+    sites_fetching: Cell<bool>,
+    /// Counts changes to the vault, so a list read before one isn't kept.
+    sites_generation: Cell<u64>,
     /// Log every socket message, on a development server.
     trace: bool,
 }
@@ -831,6 +850,9 @@ impl DurableObject for Workspace {
             ended_sessions: RefCell::default(),
             typing_passed: RefCell::default(),
             hosts_passed: RefCell::default(),
+            sites_kept: RefCell::default(),
+            sites_fetching: Cell::default(),
+            sites_generation: Cell::default(),
         };
         if workspace.ensure_general().is_err() {
             console_error!("could not create #general");
@@ -1205,6 +1227,9 @@ impl Workspace {
                 no_content()
             }
             (Method::Get, ["vault"]) => json(&self.secrets()?),
+            (Method::Get, ["sites"]) => json(&self.sites(&caller, false).await?),
+            // Asks Cloudflare again now, rather than for what it said lately.
+            (Method::Get, ["sites", "fresh"]) => json(&self.sites(&caller, true).await?),
             (Method::Post, ["vault", "agents", agent]) => json(&self.secrets_for(&caller, agent)?),
             (Method::Put, ["vault", name]) => {
                 let body: SetSecret = body(&mut req).await?;
@@ -2373,6 +2398,15 @@ impl Workspace {
             self.send_to_channel(&channel, &ServerMsg::Channel(channel.clone()).to_json());
         }
         let owner = agent.as_ref().map(|(_, owner)| owner.as_str());
+        // An agent's message that's written already: the sites it links to
+        // remember it.
+        if agent
+            .as_ref()
+            .is_some_and(|(work, _)| work.state != yaklet_protocol::WorkState::Working)
+            && let Err(Failure(_, error)) = self.remember_site_links(&message)
+        {
+            console_error!("remembering an answer's links: {error}");
+        }
         self.send_message(&channel, &message, owner);
         if let Some(parent_id) = parent_id {
             self.tell_replies(&channel, parent_id);
@@ -3500,7 +3534,7 @@ impl Workspace {
             vec![message_id.into()],
         )?;
         self.forget_previews(message_id)?;
-        for table in ["reactions", "mentions", "pins", "saved"] {
+        for table in ["reactions", "mentions", "pins", "saved", "site_links"] {
             self.sql.exec(
                 &format!("DELETE FROM {table} WHERE message_id = ?"),
                 vec![message_id.into()],
@@ -5220,6 +5254,12 @@ impl Workspace {
         message.body = body;
         message.client_id = None;
         self.attach_extras(&channel.id, std::slice::from_mut(&mut message))?;
+        // Written: the sites it links to remember it.
+        if work.state != yaklet_protocol::WorkState::Working
+            && let Err(Failure(_, error)) = self.remember_site_links(&message)
+        {
+            console_error!("remembering an answer's links: {error}");
+        }
         message.work = Some(work);
         self.send_to_channel(&channel, &ServerMsg::Edited(message).to_json());
         Ok(())

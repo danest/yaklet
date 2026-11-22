@@ -279,8 +279,26 @@ impl Workspace {
         Ok(AgentSecrets { secrets })
     }
 
-    /// Tells everyone connected what's in the vault now.
+    /// A secret's value, for the server's own use, if the vault has it.
+    pub(super) fn secret_value(&self, name: &str) -> Api<Option<String>> {
+        let row: Option<SecretRow> = self
+            .sql
+            .exec(
+                &format!("SELECT {SECRET_COLUMNS} FROM vault WHERE name = ?"),
+                vec![name.into()],
+            )?
+            .to_array()?
+            .pop();
+        match row {
+            Some(row) => Ok(Some(open(&self.vault_cipher()?, &row.name, &row.sealed)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Tells everyone connected what's in the vault now. The sites are read
+    /// again next time, as the token may have changed.
     fn tell_vault(&self) -> Api<()> {
+        self.forget_sites();
         let frame = ServerMsg::Vault {
             secrets: self.secrets()?,
         }

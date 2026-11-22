@@ -393,6 +393,17 @@ impl Api {
         )?)
     }
 
+    /// What's deployed in the company's Cloudflare account: what the
+    /// server read lately, or with `fresh`, what it reads now.
+    pub fn sites(&self, workspace: &str, fresh: bool) -> Result<yaklet_protocol::api::Sites> {
+        let path = if fresh {
+            format!("/workspaces/{workspace}/sites/fresh")
+        } else {
+            format!("/workspaces/{workspace}/sites")
+        };
+        json(self.send("GET", &path, None::<&()>)?)
+    }
+
     /// What's in `workspace`'s vault: never a value.
     pub fn vault(&self, workspace: &str) -> Result<Vec<Secret>> {
         json(self.send(

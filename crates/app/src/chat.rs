@@ -24,7 +24,7 @@ use gpui::{
     ease_out_quint, img, list, point, prelude::*, px, relative, rgb, rgba,
 };
 use yaklet_protocol::api::{
-    Invite, Member, Role, Secret, SecretFor, SetSecret, UpdateChannel, Workspace,
+    Invite, Member, Role, Secret, SecretFor, SetSecret, SiteFrom, Sites, UpdateChannel, Workspace,
 };
 use yaklet_protocol::{
     AGENT_RUNTIMES, Agent, BROADCASTS, Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo,
@@ -606,6 +606,8 @@ enum Pane {
     EditAgent,
     /// The secrets the workspace's agents use.
     Vault,
+    /// What's deployed in the company's Cloudflare account.
+    Sites,
 }
 
 /// What a message's hover bar offers, from what's true of the message.
@@ -916,6 +918,10 @@ pub struct Chat {
     /// The secret whose new value, from the clipboard, is waiting to be
     /// confirmed.
     vault_replacing: Option<String>,
+    /// What's deployed, once it's been fetched, and whether it's being
+    /// fetched again.
+    sites: Option<Sites>,
+    sites_loading: bool,
 }
 
 /// One of an agent's conversations, as its tools know it.
@@ -1345,6 +1351,8 @@ impl Chat {
             vault_only: None,
             vault_removing: None,
             vault_replacing: None,
+            sites: None,
+            sites_loading: false,
         }
     }
 
@@ -2101,6 +2109,10 @@ impl Chat {
                 self.vault = Some(secrets);
                 self.agent_host
                     .update(cx, |host, _| host.vault_changed(vault));
+                // The token may have changed: the server reads them again.
+                if self.pane == Pane::Sites {
+                    self.load_sites(false, cx);
+                }
             }
         }
         cx.notify();
@@ -6642,6 +6654,207 @@ impl Chat {
             )
     }
 
+    // --- Sites ---
+
+    /// Fetches what's deployed: what the server read lately, or with
+    /// `fresh`, what it reads now.
+    fn load_sites(&mut self, fresh: bool, cx: &mut Context<Self>) {
+        self.sites_loading = true;
+        let (api, workspace) = (self.api.clone(), self.workspace_id.clone());
+        cx.spawn(async move |this, cx| {
+            let fetched = cx
+                .background_executor()
+                .spawn(async move { api.sites(&workspace, fresh) })
+                .await;
+            this.update(cx, |chat, cx| {
+                chat.sites_loading = false;
+                match fetched {
+                    Ok(sites) => chat.sites = Some(sites),
+                    Err(problem) => chat.problem = Some(problem),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Opens the agent's answer a site came from.
+    fn open_site_from(&mut self, from: SiteFrom, window: &mut Window, cx: &mut Context<Self>) {
+        if self.channel(&from.channel_id).is_none() {
+            return;
+        }
+        self.show(Pane::Messages, window, cx);
+        match from.parent_id {
+            Some(parent_id) => {
+                self.jump_to(from.channel_id, parent_id, window, cx);
+                self.open_thread_panel(parent_id, Some(from.message_id), window, cx);
+            }
+            None => self.jump_to(from.channel_id, from.message_id, window, cx),
+        }
+    }
+
+    /// What's deployed in the company's Cloudflare account, each with where
+    /// it's served and the answer it came from.
+    fn render_sites(&self, cx: &mut Context<Self>) -> AnyElement {
+        let when = |ms: i64| local(ms).format("%b %-d, %-I:%M %p").to_string();
+        let mut pane = self.pane("Sites").child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(14.))
+                .text_color(rgb(INK_SOFT))
+                .child(
+                    match self.sites.as_ref().and_then(|sites| sites.account.clone()) {
+                        Some(account) => {
+                            format!(
+                                "What’s deployed in your company’s Cloudflare account, {account}."
+                            )
+                        }
+                        None => "What’s deployed in your company’s Cloudflare account.".to_string(),
+                    },
+                )
+                .child(
+                    link_button(
+                        "refresh-sites",
+                        if self.sites_loading {
+                            "Looking…"
+                        } else {
+                            "Look again"
+                        },
+                    )
+                    .on_click(cx.listener(|chat, _, _, cx| {
+                        if !chat.sites_loading {
+                            chat.load_sites(true, cx);
+                            cx.notify();
+                        }
+                    })),
+                ),
+        );
+        let Some(sites) = &self.sites else {
+            return pane
+                .child(div().text_color(rgb(INK_SOFT)).child("Asking Cloudflare…"))
+                .children(self.problem_note())
+                .into_any_element();
+        };
+        if let Some(problem) = &sites.problem {
+            pane = pane.child(
+                div()
+                    .max_w(px(560.))
+                    .px(px(12.))
+                    .py(px(10.))
+                    .rounded(px(8.))
+                    .bg(rgb(SIDEBAR))
+                    .child(problem.clone()),
+            );
+        }
+        if sites.sites.is_empty() && sites.problem.is_none() {
+            pane = pane.child(
+                div()
+                    .text_color(rgb(INK_SOFT))
+                    .child("Nothing’s deployed yet."),
+            );
+        }
+        let rows = sites.sites.iter().enumerate().map(|(n, site)| {
+            let kind = if site.kind == "pages" {
+                "Pages"
+            } else {
+                "Worker"
+            };
+            let links = site.urls.iter().enumerate().map(|(u, url)| {
+                let open = url.clone();
+                link_button(
+                    ElementId::Name(format!("site-{n}-{u}").into()),
+                    url.trim_start_matches("https://").to_string(),
+                )
+                .on_click(move |_, _, cx| cx.open_url(&open))
+            });
+            // Only where this app can open it.
+            let from = site.from.clone().and_then(|from| {
+                let place = self.channel(&from.channel_id).map(|channel| {
+                    if channel.kind == ChannelKind::Direct {
+                        "a direct message".to_string()
+                    } else {
+                        format!("#{}", channel.name)
+                    }
+                })?;
+                Some(
+                    link_button(
+                        ElementId::Name(format!("site-from-{n}").into()),
+                        format!("from {}’s answer in {place}", self.name(&from.agent_id)),
+                    )
+                    .on_click(cx.listener(move |chat, _, window, cx| {
+                        chat.open_site_from(from.clone(), window, cx)
+                    })),
+                )
+            });
+            div()
+                .py(px(9.))
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .border_b_1()
+                .border_color(rgb(LINE))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(site.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .px(px(6.))
+                                .rounded(px(4.))
+                                .bg(rgb(SIDEBAR_PRESSED))
+                                .text_size(px(11.))
+                                .text_color(rgb(INK_SOFT))
+                                .child(kind),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(12.))
+                        .children(links)
+                        .when(site.urls.is_empty(), |row| {
+                            row.text_color(rgb(INK_SOFT)).child("No address of its own")
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_size(px(12.))
+                        .text_color(rgb(INK_SOFT))
+                        .children(
+                            site.updated_at_ms
+                                .map(|at| div().child(format!("Deployed {}", when(at)))),
+                        )
+                        .when_some(from, |line, from| line.child("·").child(from)),
+                )
+        });
+        pane = pane.child(
+            div()
+                .w_full()
+                .max_w(px(620.))
+                .flex()
+                .flex_col()
+                .children(rows),
+        );
+        pane.children(self.problem_note())
+            .id("sites-pane")
+            .min_h_0()
+            .overflow_y_scroll()
+            .into_any_element()
+    }
+
     // --- The vault ---
 
     /// What each agent of yours may use in the vault: each secret, and when
@@ -7516,6 +7729,9 @@ impl Chat {
             self.vault_replacing = None;
             self.load_vault(cx);
         }
+        if pane == Pane::Sites && self.pane != Pane::Sites && !self.sites_loading {
+            self.load_sites(false, cx);
+        }
         if pane == Pane::Invite && self.pane != Pane::Invite {
             window.focus(&self.invite_input.focus_handle(cx), cx);
             self.invited.clear();
@@ -8253,6 +8469,7 @@ impl Chat {
                     .children(agents.iter().map(|agent| self.agent_row(agent, cx)))
                     .when(agents.is_empty(), |list| list.child(self.add_agent_row(cx)))
                     .child(self.vault_row(cx))
+                    .child(self.sites_row(cx))
                     .when(self.can_invite(), |list| list.child(self.invite_row(cx))),
             )
             .when(!me.is_empty(), |sidebar| {
@@ -8657,6 +8874,35 @@ impl Chat {
                     .child(icon("lock", 14.).text_color(rgb(INK_SOFT))),
             )
             .child("Vault")
+    }
+
+    /// "Sites", under Agents: what's deployed.
+    fn sites_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let chosen = self.pane == Pane::Sites;
+        div()
+            .id("sites-row")
+            .mx(px(8.))
+            .h(px(26.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .text_color(rgb(if chosen { BLUE_DEEP } else { INK_SOFT }))
+            .when(chosen, |row| row.bg(rgb(BLUE_WASH)))
+            .hover(|style| style.bg(rgb(SIDEBAR_HOVER)))
+            .active(|style| style.bg(rgb(SIDEBAR_PRESSED)))
+            .on_click(cx.listener(|chat, _, window, cx| chat.show(Pane::Sites, window, cx)))
+            .child(
+                div()
+                    .w(px(20.))
+                    .flex_none()
+                    .flex()
+                    .justify_center()
+                    .child(icon("globe", 14.).text_color(rgb(INK_SOFT))),
+            )
+            .child("Sites")
     }
 
     /// "Add an agent", under Agents while you have none.
@@ -9222,6 +9468,7 @@ impl Chat {
             Pane::NewAgent => self.render_new_agent(cx),
             Pane::EditAgent => self.render_edit_agent(cx),
             Pane::Vault => self.render_vault(cx),
+            Pane::Sites => self.render_sites(cx),
         }
     }
 

@@ -1,0 +1,47 @@
+#!/usr/bin/env node
+// A pretend Cloudflare API, for trying Sites on a development server
+// without an account, on http://localhost:8799: a Worker on a custom
+// domain, one on a route, one on workers.dev, one that only runs on a
+// schedule, and a Pages project. Put CLOUDFLARE_API_TOKEN (any value) and
+// CLOUDFLARE_API_BASE=http://localhost:8799 in the vault. GET /__count
+// says how many calls it has answered. See "Sites without a Cloudflare
+// account" in the README.
+const http = require("node:http");
+const day = 24 * 60 * 60 * 1000;
+const ago = (days) => new Date(Date.now() - days * day).toISOString();
+const projects = [
+  { name: "landing", subdomain: "landing-4cu.pages.dev", domains: ["landing-4cu.pages.dev", "www.devco.example"], latest_deployment: { created_on: ago(2) } },
+];
+const answers = {
+  "/accounts": [{ id: "acc1", name: "Dev Co" }],
+  "/accounts/acc1": { id: "acc1", name: "Dev Co" },
+  "/accounts/acc1/workers/subdomain": { subdomain: "devco" },
+  "/accounts/acc1/workers/domains": [{ hostname: "stats.devco.example", service: "stats-dashboard" }],
+  "/accounts/acc1/workers/scripts": [
+    { id: "stats-dashboard", modified_on: ago(0.1), handlers: ["fetch"], routes: [] },
+    { id: "api-gateway", modified_on: ago(3), handlers: ["fetch"], routes: [{ pattern: "api.devco.example/*" }, { pattern: "*.devco.example/v1/*" }] },
+    { id: "orders-api", modified_on: ago(6), handlers: ["fetch"] },
+    { id: "nightly-report", modified_on: ago(9), handlers: ["scheduled"] },
+  ],
+};
+let count = 0;
+http
+  .createServer((req, res) => {
+    const url = new URL(req.url, "http://localhost");
+    res.setHeader("Content-Type", "application/json");
+    if (url.pathname === "/__count") return res.end(JSON.stringify({ count }));
+    count++;
+    let result = answers[url.pathname];
+    let result_info;
+    // Ten at a time, as Cloudflare pages them.
+    if (url.pathname === "/accounts/acc1/pages/projects") {
+      const per = Number(url.searchParams.get("per_page") ?? 10);
+      const page = Number(url.searchParams.get("page") ?? 1);
+      result = projects.slice((page - 1) * per, page * per);
+      result_info = { page, per_page: per, total_count: projects.length, total_pages: Math.max(1, Math.ceil(projects.length / per)) };
+    }
+    const ok = Boolean(req.headers.authorization) && result !== undefined;
+    res.writeHead(ok ? 200 : 404);
+    res.end(JSON.stringify(ok ? { success: true, errors: [], result, result_info } : { success: false, errors: [{ message: "No such thing here." }], result: null }));
+  })
+  .listen(8799, () => console.log("pretend Cloudflare API on http://localhost:8799"));
