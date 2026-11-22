@@ -46,6 +46,8 @@ const ALLOWED: [RegExp, string[], string[]?][] = [
   // Your picture: choosing one, and going back to the default figure. Not
   // an agent's (?agent_id=), which the chat doesn't change.
   [/^\/workspaces\/[A-Za-z0-9_-]+\/pictures$/, ["POST", "DELETE"], ["width", "height"]],
+  // Sharing an image or a file in a message.
+  [/^\/workspaces\/[A-Za-z0-9_-]+\/(images|files)$/, ["POST"], ["channel_id", "name", "width", "height", "preview_id"]],
   // Images, files and profile pictures.
   [/^\/workspaces\/[A-Za-z0-9_-]+\/(images|files|pictures)\/[A-Za-z0-9_-]+$/, ["GET", "HEAD"]],
 ];

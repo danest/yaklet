@@ -154,11 +154,35 @@ message sent from either shows in both at once. So far it has:
 - Making channels (**+** beside Channels), joining public ones (**Browse
   channels**), and starting a direct message or group (**+** beside Direct
   messages).
-- Images and files, shown; an agent's progress and answers, read.
+- Images and files: the paperclip beside the box, pasting, or dropping them
+  on a channel or thread. They start uploading as soon as they're added,
+  with how far each has got, and a message sent before they're up goes once
+  they are. As in the app, an image is told by its first bytes: PNG, JPEG,
+  GIF and WebP go as they are, BMP, icons and TIFF as a PNG, and HEIC or
+  AVIF photos as a JPEG when the browser can read them (Safari reads HEIC);
+  anything else goes as a file, and so does an image over 25 MB, as in the
+  app. Up to 10 images and 10 files a message; files up to 100 MB. If an
+  upload fails, the message says so, and **Send again** uploads it again.
+  Opening **Settings** with something still on its way lets it finish; closing
+  the tab, the browser asks first.
+- In a message: one image fitted, several as squares, each opening full
+  size (← and → step through them, Esc closes); files as cards with the
+  app's badges, downloading on a click; sounds (WAV, MP3, M4A/AAC, FLAC,
+  AIFF) to play, with how far they've got, their length, and how fast every
+  sound plays (1×, 1.5×, 2×); and link previews, a link straight to a
+  picture shown as the picture.
+- Voice messages: the microphone beside the box records, and Return (or
+  **Send as voice message**) sends it, as the app's are: a WAV file, 16 kHz,
+  one channel, so the app plays it too. Whatever's in the box goes as its
+  text; the browser doesn't write down what you said, which the app does on
+  your computer. Recording stops at 5 minutes; nothing's sent if nothing was
+  heard.
+- An agent's work, as the app shows it: what it's doing, its steps (click
+  to unfold), what it's asking its owner, and how it ended. Your agents are
+  listed in the sidebar, to message.
 
-Sending files and voice messages, link previews and agents are still the
-desktop app's. Running an agent and talking instead of typing stay there
-for good: they need your computer.
+Adding agents and running them, answering what they ask, and talking
+instead of typing stay in the desktop app: they need your computer.
 
 On a phone the list of channels comes first, and a channel or thread fills
 the screen, with ‹ (or ✕) to go back. Tap a message to see what you can do
@@ -179,12 +203,12 @@ The page can't sign in to the API itself: the session cookie is
 the web app's Worker passes `/api/workspaces/{id}/…` on to the API, adding
 the signed-in person's token. Only what the chat uses goes through (the
 live connection, channels and their members, direct messages, your profile,
-status and picture, and images, files and pictures), each route with only
-its own methods and query; the vault, models, sites, agents and export
-don't, which **Settings** reaches through the web app's own server
-functions instead. Anything that changes something or opens the live
-connection must come from the web app's own pages (its `Origin`), so
-another site can't use your session.
+status and picture, sharing images and files, and fetching images, files and
+pictures), each route with only its own methods and query; the vault,
+models, sites, agents and export don't, which **Settings** reaches through
+the web app's own server functions instead. Anything that changes something
+or opens the live connection must come from the web app's own pages (its
+`Origin`), so another site can't use your session.
 
 ### Images and files
 

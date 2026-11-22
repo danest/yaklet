@@ -47,7 +47,7 @@ export function ThreadPanel({ context, thread, typingLine, blocked }: { context:
   }
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <aside aria-label="Thread" className="flex min-h-0 flex-1 flex-col">
       <header className="flex min-h-12 items-center gap-2 border-b border-line pr-2 pl-4">
         <h2 className="text-[15px] font-bold">Thread</h2>
         <span className="min-w-0 flex-1 truncate text-[13px] text-ink-soft">{place}</span>
@@ -101,6 +101,6 @@ export function ThreadPanel({ context, thread, typingLine, blocked }: { context:
       <div className="-mt-2 min-h-5 px-4 pb-1 text-[12px] text-ink-soft">
         {typing.length > 0 && typingLine(typing.map((id) => state.people[id]?.name ?? "Someone"))}
       </div>
-    </div>
+    </aside>
   );
 }
