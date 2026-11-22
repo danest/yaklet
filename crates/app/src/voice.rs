@@ -8,6 +8,10 @@
 //! (Metal) on a Mac. The download is checked against its known size and
 //! SHA-256, so a damaged or different file is never used.
 //!
+//! What's said can also be sent as it is: a voice message, the recording as
+//! a WAV file (16 kHz, one channel, as Whisper hears it), with what Whisper
+//! wrote down as the message's text. [`Playing`] plays one back.
+//!
 //! For trying it without a microphone, `YAKLET_FAKE_MIC` names a WAV file a
 //! development build hears instead (see "Talking without a microphone" in
 //! the README).
@@ -48,6 +52,254 @@ const KEY_CLICK: usize = SAMPLE_RATE as usize * 6 / 100;
 
 /// One download of the model at a time, from any window.
 static DOWNLOADING: AtomicBool = AtomicBool::new(false);
+
+/// What a voice message's file is called.
+pub const VOICE_FILE: &str = "Voice message.wav";
+/// The bytes before a WAV file's sound, as `hound` writes them.
+const WAV_HEADER: u64 = 44;
+
+/// Writes `samples` (16,000 a second) to `path` as a WAV file, 16 bits a
+/// sample: a voice message.
+pub fn write_wav(samples: &[f32], path: &Path) -> Result<(), String> {
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: SAMPLE_RATE,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = hound::WavWriter::create(path, spec).map_err(|error| error.to_string())?;
+    for sample in samples {
+        let scaled = (sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+        writer
+            .write_sample(scaled)
+            .map_err(|error| error.to_string())?;
+    }
+    writer.finalize().map_err(|error| error.to_string())
+}
+
+/// Whether a file can be played here: any sound.
+pub fn playable(content_type: &str) -> bool {
+    // What symphonia decodes; not Opus or WebM, as phones and browsers
+    // record, which show as files.
+    const PLAYABLE: [&str; 13] = [
+        "audio/wav",
+        "audio/x-wav",
+        "audio/wave",
+        "audio/vnd.wave",
+        "audio/mpeg",
+        "audio/mp3",
+        "audio/mp4",
+        "audio/x-m4a",
+        "audio/m4a",
+        "audio/aac",
+        "audio/flac",
+        "audio/x-flac",
+        "audio/aiff",
+    ];
+    let kind = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    PLAYABLE.contains(&kind.as_str())
+}
+
+/// Longest a sound's length is counted to when its file doesn't say.
+const MAX_COUNTED: Duration = Duration::from_secs(3 * 60 * 60);
+
+/// A sound file's bytes, shared rather than copied, to read as a file.
+struct Shared(Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for Shared {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+type SoundDecoder = rodio::Decoder<std::io::Cursor<Shared>>;
+
+/// A sound file, read and ready to play. Read off the main thread, as
+/// anyone can share one and the decoder can panic on a damaged file.
+pub struct Sound {
+    decoder: Guarded,
+    length: Option<Duration>,
+}
+
+/// Reads a sound file, and how long it is: from the file, or else by
+/// counting it through. Any panic while reading is a sound that can't be
+/// played.
+pub fn read_sound(bytes: Arc<Vec<u8>>) -> Result<Sound, String> {
+    use rodio::Source;
+    let cant = || "It can’t be played.".to_string();
+    let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let decoder =
+            rodio::Decoder::new(std::io::Cursor::new(Shared(bytes.clone()))).map_err(|_| cant())?;
+        let length = match decoder.total_duration() {
+            Some(length) => Some(length),
+            None => {
+                let counting =
+                    rodio::Decoder::new(std::io::Cursor::new(Shared(bytes))).map_err(|_| cant())?;
+                let per_second =
+                    u64::from(counting.sample_rate().get()) * u64::from(counting.channels().get());
+                let most = MAX_COUNTED.as_secs() * per_second;
+                let mut samples: u64 = 0;
+                for _ in counting {
+                    samples += 1;
+                    if samples > most {
+                        break;
+                    }
+                }
+                (samples <= most && per_second > 0)
+                    .then(|| Duration::from_secs_f64(samples as f64 / per_second as f64))
+            }
+        };
+        Ok(Sound {
+            decoder: Guarded {
+                inner: decoder,
+                broken: false,
+            },
+            length,
+        })
+    }));
+    read.unwrap_or_else(|_| Err(cant()))
+}
+
+/// A decoder that ends where it would panic, rather than taking the
+/// panic into the speakers' thread, which would end the app.
+struct Guarded {
+    inner: SoundDecoder,
+    broken: bool,
+}
+
+impl Iterator for Guarded {
+    type Item = rodio::Sample;
+
+    fn next(&mut self) -> Option<rodio::Sample> {
+        if self.broken {
+            return None;
+        }
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.inner.next())) {
+            Ok(sample) => sample,
+            Err(_) => {
+                self.broken = true;
+                None
+            }
+        }
+    }
+}
+
+impl rodio::Source for Guarded {
+    fn current_span_len(&self) -> Option<usize> {
+        if self.broken {
+            Some(0)
+        } else {
+            self.inner.current_span_len()
+        }
+    }
+
+    fn channels(&self) -> rodio::ChannelCount {
+        self.inner.channels()
+    }
+
+    fn sample_rate(&self) -> rodio::SampleRate {
+        self.inner.sample_rate()
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        self.inner.total_duration()
+    }
+}
+
+/// How long a voice message is, from its size alone, before it's fetched:
+/// only for one this app made, whose sound is a known size a second.
+pub fn voice_length(name: &str, content_type: &str, size: u64) -> Option<Duration> {
+    (name == VOICE_FILE && content_type == "audio/wav").then(|| {
+        Duration::from_secs_f64(size.saturating_sub(WAV_HEADER) as f64 / (SAMPLE_RATE as f64 * 2.0))
+    })
+}
+
+/// A sound playing, or paused: dropped, it stops.
+pub struct Playing {
+    /// The file it is.
+    pub file_id: String,
+    _sink: rodio::MixerDeviceSink,
+    player: rodio::Player,
+    length: Option<Duration>,
+    /// How fast it plays; the player's position when last asked, which is
+    /// time passed rather than the sound's; and how far into the sound
+    /// that came to.
+    speed: std::cell::Cell<f32>,
+    last_pos: std::cell::Cell<Duration>,
+    sound_pos: std::cell::Cell<Duration>,
+}
+
+impl Playing {
+    /// Plays `sound` at `speed` on this computer's speakers.
+    pub fn start(file_id: &str, sound: Sound, speed: f32) -> Result<Playing, String> {
+        let mut sink = rodio::DeviceSinkBuilder::open_default_sink()
+            .map_err(|error| format!("Nothing can play sound just now: {error}"))?;
+        sink.log_on_drop(false);
+        let player = rodio::Player::connect_new(sink.mixer());
+        player.set_speed(speed);
+        // Tried in development without making a sound.
+        if cfg!(debug_assertions) && std::env::var_os("YAKLET_SILENT_PLAYBACK").is_some() {
+            player.set_volume(0.0);
+        }
+        player.append(sound.decoder);
+        player.play();
+        Ok(Playing {
+            file_id: file_id.to_string(),
+            _sink: sink,
+            player,
+            length: sound.length,
+            speed: std::cell::Cell::new(speed),
+            last_pos: std::cell::Cell::new(Duration::ZERO),
+            sound_pos: std::cell::Cell::new(Duration::ZERO),
+        })
+    }
+
+    /// How far it's got, in the sound's own time: at 2× a second passing
+    /// is two of the sound.
+    pub fn position(&self) -> Duration {
+        let now = self.player.get_pos();
+        let passed = now.saturating_sub(self.last_pos.get());
+        self.last_pos.set(now);
+        let at = self.sound_pos.get() + passed.mul_f32(self.speed.get());
+        self.sound_pos.set(at);
+        self.length.map_or(at, |length| at.min(length))
+    }
+
+    /// How long it is, if that's known.
+    pub fn length(&self) -> Option<Duration> {
+        self.length
+    }
+
+    pub fn paused(&self) -> bool {
+        self.player.is_paused()
+    }
+
+    /// Pauses it, or plays it on from where it was.
+    pub fn toggle(&self) {
+        if self.player.is_paused() {
+            self.player.play();
+        } else {
+            self.player.pause();
+        }
+    }
+
+    /// Whether it's played to the end.
+    pub fn finished(&self) -> bool {
+        self.player.empty()
+    }
+
+    pub fn set_speed(&self, speed: f32) {
+        // Counted at the old speed up to now.
+        self.position();
+        self.speed.set(speed);
+        self.player.set_speed(speed);
+    }
+}
 
 /// Where the model is kept.
 pub fn model_path() -> Option<PathBuf> {
@@ -537,6 +789,54 @@ pub fn tidy(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_voice_message_is_written_and_known_by_its_length() {
+        let folder = std::env::temp_dir().join(format!("yaklet-wav-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join(VOICE_FILE);
+        // Two seconds of a tone.
+        let tone: Vec<f32> = (0..SAMPLE_RATE * 2)
+            .map(|n| 0.3 * ((n as f32) * 0.06).sin())
+            .collect();
+        write_wav(&tone, &path).unwrap();
+        let size = std::fs::metadata(&path).unwrap().len();
+        let length = voice_length(VOICE_FILE, "audio/wav", size).unwrap();
+        assert!((length.as_secs_f64() - 2.0).abs() < 0.01, "{length:?}");
+        // Read back, it's the same sound.
+        let back = Recording::pretend(path.to_str().unwrap()).unwrap().finish();
+        assert_eq!(back.len(), tone.len());
+        assert!((back[100] - tone[100]).abs() < 0.001);
+        assert!(voice_length("song.wav", "audio/wav", size).is_none());
+        assert!(playable("audio/mpeg") && !playable("video/mp4"));
+        assert!(!playable("audio/ogg") && !playable("audio/webm") && playable("audio/WAV"));
+        // Read to play, it's as long as it is.
+        let sound = read_sound(Arc::new(std::fs::read(&path).unwrap())).unwrap();
+        let length = sound.length.unwrap();
+        assert!((length.as_secs_f64() - 2.0).abs() < 0.01, "{length:?}");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_damaged_sound_is_refused_rather_than_ending_the_app() {
+        // A WAV header that says it's sampled zero times a second, which
+        // makes the decoder panic.
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&36u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // one channel
+        wav.extend_from_slice(&0u32.to_le_bytes()); // zero a second
+        wav.extend_from_slice(&0u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&0u32.to_le_bytes());
+        assert!(read_sound(Arc::new(wav)).is_err());
+        assert!(read_sound(Arc::new(b"not a sound at all".to_vec())).is_err());
+    }
 
     #[test]
     fn going_down_to_whisper_rate_averages() {

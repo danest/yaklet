@@ -162,6 +162,20 @@ for the whole app, and let go after 10 minutes unused, as it holds most of
 a gigabyte. macOS asks once for the microphone; if it hears pure silence,
 it says to check the microphone's permission. Talking stops at 5 minutes.
 
+**Voice messages.** While it's listening, however it started, press Return
+(or **Send as voice message** in the strip above the box) to send what
+you're saying as it is:
+the recording goes in the channel or thread as a voice message, a WAV file
+(16 kHz, one channel, about 2 MB a minute), with what Whisper wrote down as
+the message's text, so it can be read, searched, and read by agents. Anyone
+plays it in the message: play and pause, how far it's got, how long it is,
+and how fast (1×, 1.5×, 2×, for every sound), or saves it. Other sound files
+shared play the same way: WAV, MP3, M4A/AAC, FLAC and AIFF. Others, such as
+Opus or WebM recordings from phones and browsers, show as files, and so does
+any file that turns out not to play. One sound plays at a time, and stops
+when you open another channel. Nothing's sent if nothing was heard; if a
+voice message can't be sent, what you said goes in the box as text.
+
 With a Japanese, Chinese or Korean input method on, the input method takes
 Space first, so use the mic button. Holding Space has been checked on macOS;
 on Windows and Linux, the mic button is the sure way until it's tried there.
@@ -811,7 +825,8 @@ YAKLET_FAKE_MIC=/tmp/said.wav script/app
 ```
 
 `cargo test -p yaklet whisper_hears -- --ignored` checks Whisper on words
-`say` speaks, once the model's downloaded.
+`say` speaks, once the model's downloaded. `YAKLET_SILENT_PLAYBACK=1` plays
+voice messages at no volume, so trying them makes no sound.
 
 ### Sites without a Cloudflare account
 
@@ -971,6 +986,7 @@ The next sign-in as Ana, Bob or Cara creates them and Dev Team again.
 | Finding installed agents, and which this computer runs | `crates/app/src/agents.rs` |
 | Running agents and their answers | `crates/app/src/agent_host.rs`, speaking `crates/app/src/acp.rs` |
 | Talking instead of typing | `crates/app/src/voice.rs` (the microphone, Whisper and the model); holding Space in `text_input.rs`; the mic button and strip in `chat.rs` |
+| Voice messages | `send_voice_message`, `post_voice_message`, `sound_card`, `toggle_sound` and `play_sound` in `chat.rs`; `write_wav`, `read_sound` (off the main thread, panics caught) and `Playing` (rodio) in `voice.rs` |
 | Choosing an agent's model, mode and effort | `read_settings` and `set_setting` in `acp.rs`; `find_settings` in `agent_host.rs`; `settings_picker` in `chat.rs`; the model's name in `update_agent` in `crates/server/src/workspace.rs` |
 | Sites                    | `crates/server/src/workspace/sites.rs`; the **Sites** pane in `chat.rs`; `SitesCard` in `web/src/routes/w.$workspaceId.tsx`; `script/fake-cloudflare` |
 | The vault                | `crates/server/src/workspace/vault.rs`; the **Vault** pane in `chat.rs`; `Vault` in `web/src/routes/w.$workspaceId.tsx` |

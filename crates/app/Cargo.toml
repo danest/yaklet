@@ -27,10 +27,12 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 emojis = "0.9"
 getrandom = "0.3"
 cpal = "0.18.2"
+tempfile = "3.27"
 hound = "3.5.1"
 sha2 = "0.11.1"
 # Speech to text on this computer (see voice.rs): Metal on Macs.
 whisper-rs = "0.16.0"
+rodio = { version = "0.23.0", default-features = false, features = ["playback", "wav", "mp3", "symphonia-all"] }
 
 # Set the Dock icon when running unbundled (`cargo run`) and its count of
 # unread messages, tile windows in development builds, and follow the Reduce
