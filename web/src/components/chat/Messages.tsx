@@ -1,11 +1,11 @@
 // Messages: the open channel's, and each message's row, in the channel or
 // its thread, with what can be done to it.
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { ReactNode } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
+import type { ReactNode, RefObject } from "react";
 import type { Chat, ChatState, Pending } from "#/lib/chat";
-import { channelTitle, statusOf } from "#/lib/chat";
+import { channelTitle } from "#/lib/chat";
 import { formatBody, onlyEmoji } from "#/lib/format";
-import type { Channel, Message, Replies } from "#/lib/protocol";
+import type { Channel, Message, Person, Replies } from "#/lib/protocol";
 import { AttachmentTile, EditBox } from "./Composer";
 import { EmojiPicker } from "./EmojiPicker";
 import { Files, Images, Previews, WorkView } from "./Media";
@@ -16,17 +16,52 @@ const GROUP_MS = 5 * 60 * 1000;
 
 export type Place = "channel" | "thread";
 
-/** What a message row needs to know beyond the message. */
+/** A message being edited, and where: the same message shows in its
+ * channel and in its thread, and only one of them edits it. */
+export interface Editing {
+  id: number;
+  place: Place;
+}
+
+/** What every row of a list shares, unchanging while the list is shown,
+ * so a row draws again only when what it shows changes. */
 export interface RowContext {
   chat: Chat;
-  state: ChatState;
   channel: Channel;
   people: { id: string; name: string }[];
   workspaceId: string;
-  editing?: number;
-  setEditing: (id?: number) => void;
+  setEditing: (editing?: Editing) => void;
   showProfile: (userId: string) => void;
   openThread: (parentId: number) => void;
+}
+
+/** What a row shows that changes, as values a row can be compared by. */
+export function rowState(state: ChatState, message: Message, place: Place, editing: Editing | undefined) {
+  return {
+    me: state.me,
+    peopleById: state.people,
+    saved: state.saved.has(message.id),
+    lit: state.lit === message.id,
+    freshAfter: state.freshAfter,
+    editing: editing?.id === message.id && editing.place === place,
+    threadOpen: state.thread?.channel_id === message.channel_id && state.thread.parent_id === message.id,
+  };
+}
+
+/** Keeps a list at its end as what's at the end grows (an agent's answer
+ * writing itself, a link's preview arriving), if it was at the end. */
+export function useStayAtEnd(box: RefObject<HTMLDivElement | null>, content: RefObject<HTMLDivElement | null>, atEnd: RefObject<boolean>, hold: () => boolean, moved?: () => void) {
+  useEffect(() => {
+    const el = box.current;
+    const inner = content.current;
+    if (!el || !inner || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      if (atEnd.current && !hold()) el.scrollTop = el.scrollHeight;
+      moved?.();
+    });
+    observer.observe(inner);
+    return () => observer.disconnect();
+  }, [box, content, atEnd, hold, moved]);
 }
 
 /** Whether `message` follows on from `previous`, under the same name. */
@@ -41,10 +76,13 @@ export function groupedWith(previous: Message | undefined, message: Message): bo
   );
 }
 
-export function MessageList({ context, messages, pending }: { context: RowContext; messages?: Message[]; pending: Pending[] }) {
-  const { chat, state, channel } = context;
+export function MessageList({ context, state, editing, messages, pending }: { context: RowContext; state: ChatState; editing?: Editing; messages?: Message[]; pending: Pending[] }) {
+  const { chat, channel } = context;
   const box = useRef<HTMLDivElement>(null);
+  const content = useRef<HTMLDivElement>(null);
   const atBottom = useRef(true);
+  const lit = useRef(state.lit);
+  lit.current = state.lit;
   /** How far the top of what's shown is from the bottom of the list. */
   const fromBottom = useRef(0);
   const shownFirst = useRef<number | undefined>(undefined);
@@ -67,6 +105,13 @@ export function MessageList({ context, messages, pending }: { context: RowContex
     shownFirst.current = firstId;
     fromBottom.current = el.scrollHeight - el.scrollTop;
   }, [count, firstId, pending.length, state.lit]);
+
+  const [holdAtEnd] = useState(() => () => lit.current !== undefined);
+  const [measure] = useState(() => () => {
+    const el = box.current;
+    if (el) fromBottom.current = el.scrollHeight - el.scrollTop;
+  });
+  useStayAtEnd(box, content, atBottom, holdAtEnd, measure);
 
   // A message gone to, as from a search, is scrolled to.
   useLayoutEffect(() => {
@@ -101,13 +146,16 @@ export function MessageList({ context, messages, pending }: { context: RowContex
         </div>,
       );
     }
-    items.push(<MessageItem key={message.id} context={context} message={message} grouped={groupedWith(previous, message)} place="channel" />);
+    items.push(
+      <MessageItem key={message.id} context={context} message={message} grouped={groupedWith(previous, message)} place="channel" {...rowState(state, message, "channel", editing)} />,
+    );
     previous = message;
   }
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
       <div ref={box} onScroll={scrolled} className="min-h-0 flex-1 overflow-y-auto py-2 [overflow-anchor:none]">
+        <div ref={content}>
         {!messages && <p className="px-4 py-6 text-center text-[14px] text-ink-soft">Loading…</p>}
         {messages && !state.older[channel.id] && (
           <p className="px-4 pt-4 pb-2 text-[14px] text-ink-soft">
@@ -119,7 +167,8 @@ export function MessageList({ context, messages, pending }: { context: RowContex
         {state.loading[channel.id] && messages && <p className="py-2 text-center text-[13px] text-ink-soft">Loading earlier messages…</p>}
         {items}
         {state.loadingNewer[channel.id] && <p className="py-2 text-center text-[13px] text-ink-soft">Loading later messages…</p>}
-        {!short && pending.map((p) => <PendingRow key={p.client_id} chat={chat} state={state} pending={p} />)}
+        {!short && pending.map((p) => <PendingRow key={p.client_id} chat={chat} connected={state.connection === "open"} pending={p} />)}
+        </div>
       </div>
       {short && (
         <div className="pointer-events-none absolute inset-x-0 bottom-3 flex justify-center">
@@ -137,7 +186,7 @@ export function MessageList({ context, messages, pending }: { context: RowContex
 }
 
 /** A message sent and not yet back, or refused. */
-export function PendingRow({ chat, state, pending }: { chat: Chat; state: ChatState; pending: Pending }) {
+export function PendingRow({ chat, connected, pending }: { chat: Chat; connected: boolean; pending: Pending }) {
   return (
     <div className="px-4 py-0.5 pl-[60px] md:pl-[62px]">
       {pending.body && <div className={`break-words whitespace-pre-wrap ${pending.failed ? "text-coral" : "text-ink-soft"}`}>{pending.body}</div>}
@@ -148,7 +197,7 @@ export function PendingRow({ chat, state, pending }: { chat: Chat; state: ChatSt
           ))}
         </ul>
       )}
-      {(pending.failed || state.connection !== "open") && (
+      {(pending.failed || !connected) && (
         <div className="flex flex-wrap gap-x-3 text-[12px]">
           <span className={pending.failed ? "text-coral" : "text-ink-soft"}>{pending.failed ?? "It goes once you're connected again."}</span>
           {pending.failed && (
@@ -165,25 +214,38 @@ export function PendingRow({ chat, state, pending }: { chat: Chat; state: ChatSt
   );
 }
 
-export function MessageItem({ context, message, grouped, place }: { context: RowContext; message: Message; grouped: boolean; place: Place }) {
-  const { chat, state, channel, people, workspaceId, editing, setEditing, showProfile, openThread } = context;
-  const author = state.people[message.author_id];
-  const me = state.me;
+export const MessageItem = memo(function MessageItem({
+  context,
+  message,
+  grouped,
+  place,
+  me,
+  peopleById,
+  saved,
+  lit,
+  freshAfter,
+  editing: isEditing,
+  threadOpen,
+}: {
+  context: RowContext;
+  message: Message;
+  grouped: boolean;
+  place: Place;
+} & ReturnType<typeof rowState>) {
+  const { chat, channel, people, workspaceId, setEditing, showProfile, openThread } = context;
+  const author = peopleById[message.author_id];
   const mine = message.author_id === me;
   const myAgents = !!author?.agent && author.agent.owner_id === me;
-  const saved = state.saved.has(message.id);
   const pinned = !!message.pinned_by;
   const threadable = place === "channel" && !message.parent_id;
-  const isEditing = editing === message.id;
   const [confirming, setConfirming] = useState(false);
   const [chosen, setChosen] = useState(false);
   const [picker, setPicker] = useState<HTMLElement | null>(null);
   const mentionsMe = !!me && !!message.mentions?.includes(me);
   // New to you since you last read the channel, and someone else's.
-  const freshMention = mentionsMe && !mine && state.freshAfter !== undefined && message.id > state.freshAfter;
-  const lit = state.lit === message.id;
+  const freshMention = mentionsMe && !mine && freshAfter !== undefined && message.id > freshAfter;
   const big = onlyEmoji(message.body);
-  const status = statusOf(state, message.author_id);
+  const status = author?.status && (author.status.until_ms === undefined || author.status.until_ms > Date.now()) ? author.status : undefined;
   const showBar = !isEditing;
 
   // Tapped elsewhere on a phone: the buttons go.
@@ -218,11 +280,14 @@ export function MessageItem({ context, message, grouped, place }: { context: Row
   return (
     <div
       data-message={message.id}
+      // Reachable with Tab, so what can be done to it shows for the keyboard
+      // too, even on a message with nothing else to focus.
+      tabIndex={0}
       onClick={(event) => {
         if (!showBar || !isTouch() || (event.target as HTMLElement).closest("a, button, textarea, input")) return;
         setChosen((was) => !was);
       }}
-      className={`group relative flex gap-2.5 px-4 transition-colors duration-700 hover:bg-[#f7f9fc] ${grouped ? "py-0.5" : "pt-2 pb-0.5"} ${lit ? "bg-[#fff3c4]" : freshMention ? "bg-[#fffaeb]" : ""} ${chosen ? "bg-[#f7f9fc]" : ""}`}
+      className={`group relative flex gap-2.5 px-4 transition-colors duration-700 hover:bg-[#f7f9fc] focus-visible:bg-[#f7f9fc] focus-visible:outline-none ${grouped ? "py-0.5" : "pt-2 pb-0.5"} ${lit ? "bg-[#fff3c4]" : freshMention ? "bg-[#fffaeb]" : ""} ${chosen ? "bg-[#f7f9fc]" : ""}`}
     >
       <div className="w-9 shrink-0">
         {!grouped && <PersonPicture person={author} workspaceId={workspaceId} size={36} onClick={() => showProfile(message.author_id)} />}
@@ -245,7 +310,7 @@ export function MessageItem({ context, message, grouped, place }: { context: Row
             {pinned && (
               <>
                 <Icon name="pin" size={12} />
-                Pinned by {message.pinned_by === me ? "you" : (state.people[message.pinned_by!]?.name ?? "someone")}
+                Pinned by {message.pinned_by === me ? "you" : (peopleById[message.pinned_by!]?.name ?? "someone")}
               </>
             )}
             {pinned && saved && <span>·</span>}
@@ -268,7 +333,7 @@ export function MessageItem({ context, message, grouped, place }: { context: Row
           />
         ) : (
           <div className={big ? "text-[32px] leading-tight" : ""}>
-            {message.body && formatBody(message.body, { people, me })}
+            {message.body && formatBody(message.body, { people, me, onMention: showProfile })}
             {message.edited_at_ms && <span className="text-[12px] text-ink-soft"> (edited)</span>}
           </div>
         )}
@@ -277,7 +342,7 @@ export function MessageItem({ context, message, grouped, place }: { context: Row
             message={message}
             work={message.work}
             agentName={author?.name ?? message.author}
-            ownerName={author?.agent ? (author.agent.owner_id === me ? "you" : (state.people[author.agent.owner_id]?.name ?? "its owner")) : "its owner"}
+            ownerName={author?.agent ? (author.agent.owner_id === me ? "you" : (peopleById[author.agent.owner_id]?.name ?? "its owner")) : "its owner"}
           />
         )}
         {message.images && <Images images={message.images} workspaceId={workspaceId} />}
@@ -291,7 +356,7 @@ export function MessageItem({ context, message, grouped, place }: { context: Row
                 <button
                   key={r.emoji}
                   type="button"
-                  title={reactedWith(state, r.user_ids, r.emoji)}
+                  title={reactedWith(me, peopleById, r.user_ids, r.emoji)}
                   disabled={channel.archived}
                   onClick={() => chat.react(message.channel_id, message.id, r.emoji, !yours)}
                   className={`flex h-6 cursor-pointer items-center gap-1 rounded-full border px-2 text-[14px] disabled:cursor-default ${yours ? "border-blue bg-blue-wash" : "border-line bg-paper hover:border-field"}`}
@@ -314,7 +379,9 @@ export function MessageItem({ context, message, grouped, place }: { context: Row
             )}
           </div>
         )}
-        {threadable && message.replies && <RepliesLink context={context} message={message} replies={message.replies} />}
+        {threadable && message.replies && (
+          <RepliesLink context={context} message={message} replies={message.replies} me={me ?? ""} peopleById={peopleById} open={threadOpen} freshAfter={freshAfter} />
+        )}
         {confirming && (
           <div className="mt-1 flex flex-wrap items-center gap-3 rounded-md bg-coral-wash px-3 py-1.5 text-[13px]">
             Delete this message? It can't be undone.
@@ -329,7 +396,7 @@ export function MessageItem({ context, message, grouped, place }: { context: Row
       </div>
       {showBar && (
         <div
-          className={`absolute top-0 right-4 z-10 -translate-y-1/3 gap-0.5 rounded-lg border border-line bg-paper p-0.5 shadow-sm group-hover:flex ${chosen || picker ? "flex" : "hidden"}`}
+          className={`absolute top-0 right-4 z-10 -translate-y-1/3 gap-0.5 rounded-lg border border-line bg-paper p-0.5 shadow-sm group-focus-within:flex group-hover:flex ${chosen || picker ? "flex" : "hidden"}`}
         >
           {!channel.archived && threadable && button("Reply in thread", "thread", () => openThread(message.id))}
           {!channel.archived &&
@@ -338,7 +405,7 @@ export function MessageItem({ context, message, grouped, place }: { context: Row
           {!channel.archived && mine && !message.work &&
             button("Edit", "pencil", () => {
               setChosen(false);
-              setEditing(message.id);
+              setEditing({ id: message.id, place });
             })}
           {!channel.archived && (mine || myAgents) &&
             button("Delete", "trash", () => {
@@ -351,22 +418,36 @@ export function MessageItem({ context, message, grouped, place }: { context: Row
       {picker && <EmojiPicker anchor={picker} onPick={react} onClose={() => setPicker(null)} />}
     </div>
   );
-}
+});
 
 /** Who reacted with an emoji, for pointing at it. */
-function reactedWith(state: ChatState, userIds: string[], emoji: string): string {
-  const names = userIds.map((id) => (id === state.me ? "You" : (state.people[id]?.name ?? "Someone")));
+function reactedWith(me: string | undefined, people: Record<string, Person>, userIds: string[], emoji: string): string {
+  const names = userIds.map((id) => (id === me ? "You" : (people[id]?.name ?? "Someone")));
   const list = names.length <= 2 ? names.join(" and ") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
   return `${list} reacted with ${emoji}`;
 }
 
 /** Under a message with replies: who replied, how many, and when last. */
-function RepliesLink({ context, message, replies }: { context: RowContext; message: Message; replies: Replies }) {
-  const { state, workspaceId, openThread } = context;
-  const me = state.me ?? "";
-  const open = state.thread?.channel_id === message.channel_id && state.thread.parent_id === message.id;
+function RepliesLink({
+  context,
+  message,
+  replies,
+  me,
+  peopleById,
+  open,
+  freshAfter,
+}: {
+  context: RowContext;
+  message: Message;
+  replies: Replies;
+  me: string;
+  peopleById: Record<string, Person>;
+  open: boolean;
+  freshAfter?: number;
+}) {
+  const { workspaceId, openThread } = context;
   const yours = message.author_id === me || replies.user_ids.includes(me);
-  const fresh = yours && replies.user_ids[0] !== undefined && replies.user_ids[0] !== me && state.freshAfter !== undefined && replies.newest_id > state.freshAfter;
+  const fresh = yours && replies.user_ids[0] !== undefined && replies.user_ids[0] !== me && freshAfter !== undefined && replies.newest_id > freshAfter;
   const day = dayLabel(replies.newest_at_ms);
   const when = day === "Today" || day === "Yesterday" ? day.toLowerCase() : day;
   return (
@@ -377,7 +458,7 @@ function RepliesLink({ context, message, replies }: { context: RowContext; messa
     >
       <span className="flex gap-0.5">
         {replies.user_ids.slice(0, 3).map((id) => (
-          <PersonPicture key={id} person={state.people[id]} workspaceId={workspaceId} size={20} />
+          <PersonPicture key={id} person={peopleById[id]} workspaceId={workspaceId} size={20} />
         ))}
       </span>
       <span className="shrink-0 text-[13px] font-semibold text-blue">{replies.count === 1 ? "1 reply" : `${replies.count} replies`}</span>

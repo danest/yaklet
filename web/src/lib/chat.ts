@@ -86,6 +86,8 @@ export interface Search {
   more: boolean;
   /** Asked, and not yet answered. */
   loading: boolean;
+  /** For older results than this, when that's what's asked. */
+  before?: number;
 }
 
 export interface ChatState {
@@ -254,6 +256,8 @@ export class Chat {
    * lost. */
   release() {
     this.released = true;
+    // Nothing's on screen any more: nothing's read as it comes.
+    this.opened = undefined;
     if (!this.busy()) this.close();
   }
 
@@ -277,6 +281,14 @@ export class Chat {
   private connect() {
     if (this.closed) return;
     clearTimeout(this.retryTimer);
+    // Never two at once: one already there (a wake and a retry both
+    // connecting) is let go of first.
+    const old = this.socket;
+    if (old) {
+      old.onclose = null;
+      old.onmessage = null;
+      old.close();
+    }
     const scheme = location.protocol === "https:" ? "wss" : "ws";
     const socket = new WebSocket(
       `${scheme}://${location.host}/api/workspaces/${encodeURIComponent(this.workspaceId)}/ws`,
@@ -380,12 +392,18 @@ export class Chat {
     try {
       const answer = await fetch(`/api/workspaces/${encodeURIComponent(this.workspaceId)}/channels`);
       if (this.closed) return;
-      if (answer.status === 401) return this.set({ connection: "signed-out" });
+      // Signed out: closed for good, so signing in again starts afresh.
+      if (answer.status === 401) {
+        this.set({ connection: "signed-out" });
+        this.close();
+        return;
+      }
       if (answer.status === 404) return this.set({ connection: "removed" });
     } catch {
       // Offline: try again later.
     }
-    if (this.closed) return;
+    // Closed, or connected meanwhile (back online, or back to the tab).
+    if (this.closed || this.socket) return;
     clearTimeout(this.retryTimer);
     this.retryTimer = setTimeout(() => this.connect(), this.retryMs);
     this.retryMs = Math.min(this.retryMs * 2, RETRY_MOST_MS);
@@ -404,6 +422,9 @@ export class Chat {
     switch (msg.type) {
       case "hello": {
         this.retryMs = RETRY_FIRST_MS;
+        // Someone else, on a chat that was another person's: nothing of
+        // theirs carries over, to show, to send again or to do.
+        if (s.me && s.me !== msg.user_id) this.forgetPerson();
         const people: Record<string, Person> = {};
         for (const person of msg.people) people[person.user_id] = person;
         // Nothing counts unread in a channel you've left or that's archived.
@@ -432,19 +453,20 @@ export class Chat {
           loading: {},
           loadingNewer: {},
           jump: undefined,
-          thread: s.thread ? { ...s.thread, loaded: false } : undefined,
+          thread: this.state.thread ? { ...this.state.thread, loaded: false } : undefined,
         });
         this.readSaid = {};
         // What was sent and never heard back goes again; the server answers
         // with the one it has, if it got it.
         this.said.clear();
-        for (const box of new Set(s.pending.map((p) => typingKey(p.channel_id, p.parent_id)))) this.flush(box);
+        for (const box of new Set(this.state.pending.map((p) => typingKey(p.channel_id, p.parent_id)))) this.flush(box);
         if (this.opened) this.loadHistory(this.opened);
-        if (s.thread) this.say({ type: "load_thread", channel_id: s.thread.channel_id, parent_id: s.thread.parent_id });
+        const thread = this.state.thread;
+        if (thread) this.say({ type: "load_thread", channel_id: thread.channel_id, parent_id: thread.parent_id });
         if (this.pinsFor) this.say({ type: "load_pins", channel_id: this.pinsFor });
         if (this.savedWanted) this.say({ type: "load_saved" });
         // A search on its way, or never sent, goes now.
-        if (s.search?.loading) this.say({ type: "search", query: s.search.query });
+        if (this.state.search?.loading) this.say({ type: "search", query: this.state.search.query, before: this.state.search.before });
         // And what was done meanwhile.
         const outbox = this.outbox;
         this.outbox = [];
@@ -861,6 +883,35 @@ export class Chat {
     });
   }
 
+  /** Forgets everything of the person this chat was for: what they were
+   * sending, did offline, added, opened and looked for. */
+  private forgetPerson() {
+    for (const pending of this.state.pending) for (const attachment of pending.attachments ?? []) this.letGoOf(attachment);
+    for (const list of Object.values(this.state.attachments)) for (const attachment of list) this.letGoOf(attachment);
+    this.outbox = [];
+    this.said.clear();
+    this.readSaid = {};
+    this.newestHeard = {};
+    this.typingSaid = {};
+    this.pinsFor = undefined;
+    this.savedWanted = false;
+    this.threadLight = undefined;
+    this.state = {
+      ...this.state,
+      pending: [],
+      attachments: {},
+      typing: {},
+      thread: undefined,
+      search: undefined,
+      pins: undefined,
+      savedMessages: undefined,
+      jump: undefined,
+      lit: undefined,
+      freshAfter: undefined,
+      notice: undefined,
+    };
+  }
+
   /** Forgets what's open in a channel you've left, or, `gone`, can no
    * longer see at all, with what's unread in it. */
   private letGo(channelId: string, gone = false) {
@@ -977,6 +1028,7 @@ export class Chat {
     if (!text && !attachments.length) return false;
     // What didn't upload is taken out first.
     if (attachments.some((a) => a.failed)) return false;
+    this.toPresent(channelId, parentId);
     const client_id = `web-${crypto.randomUUID()}`;
     const pending: Pending = {
       client_id,
@@ -993,9 +1045,16 @@ export class Chat {
     return true;
   }
 
+  /** From among older messages, as a search result leaves a channel, back
+   * to the newest, which what's sent there joins (as the app does). */
+  private toPresent(channelId: string, parentId?: number) {
+    if (parentId === undefined && this.state.newer[channelId]) this.jumpToPresent(channelId);
+  }
+
   /** Sends a voice message: the recording, as the app's, with what's in
    * the box as its text. */
   sendVoice(channelId: string, wav: Blob, body: string, parentId?: number) {
+    this.toPresent(channelId, parentId);
     const attachment: Attachment = { key: this.nextAttachment++, name: VOICE_FILE, kind: "file", size: wav.size, progress: 0 };
     const pending: Pending = {
       client_id: `web-voice-${crypto.randomUUID()}`,
@@ -1306,7 +1365,11 @@ export class Chat {
       // New to you: what's unread, or else nothing loaded so far.
       const unread = channelId ? s.unread[channelId] : undefined;
       const loaded = channelId ? s.messages[channelId] : undefined;
-      this.set({ freshAfter: unread ? unread.after : loaded ? (loaded.at(-1)?.id ?? 0) : undefined });
+      // A message lit up elsewhere doesn't hold this one off its newest.
+      const here = !!channelId && (s.jump?.channel_id === channelId || !!s.messages[channelId]?.some((m) => m.id === s.lit));
+      const lit = here ? s.lit : undefined;
+      if (lit === undefined) clearTimeout(this.litTimer);
+      this.set({ freshAfter: unread ? unread.after : loaded ? (loaded.at(-1)?.id ?? 0) : undefined, lit });
     }
     this.opened = channelId;
     if (!channelId) return;
@@ -1350,7 +1413,7 @@ export class Chat {
     const was = this.state.search;
     // Not connected, it stays asked for, and goes once the connection's back.
     this.set({
-      search: { query, parsed, results: was?.results ?? [], more: was?.more ?? false, loading: true },
+      search: { query, parsed, results: was?.results ?? [], more: was?.more ?? false, loading: true, before },
     });
     this.say({ type: "search", query, before });
   }
@@ -1530,16 +1593,30 @@ export function noticeText(message: Message): string {
   return chars.length > NOTICE_CHARS ? `${chars.slice(0, NOTICE_CHARS).join("")}…` : body;
 }
 
-let current: Chat | undefined;
+/** The chats opened in this tab, by person and workspace. */
+const chats = new Map<string, Chat>();
+let chatsFor: string | undefined;
 
-/** The chat for a workspace: the same one while you're in it, so coming
- * back from Settings finds it as you left it; another workspace's closes. */
-export function chatFor(workspaceId: string): Chat {
-  if (current?.workspaceId !== workspaceId) {
-    current?.close();
-    current = new Chat(workspaceId);
+/** A person's chat for a workspace: the same one while they're in it, so
+ * coming back from Settings, or from another workspace, finds it as they
+ * left it, with what was on its way sent meanwhile. Another person's are
+ * closed and forgotten first. */
+export function chatFor(workspaceId: string, userId: string): Chat {
+  if (chatsFor !== userId) forgetChats();
+  chatsFor = userId;
+  let chat = chats.get(workspaceId);
+  if (!chat) {
+    chat = new Chat(workspaceId);
+    chats.set(workspaceId, chat);
   }
-  return current;
+  return chat;
+}
+
+/** Closes and forgets every chat in this tab, as signing out does. */
+export function forgetChats() {
+  for (const chat of chats.values()) chat.close();
+  chats.clear();
+  chatsFor = undefined;
 }
 
 /** Where a box's draft is kept in this browser: per person, so someone

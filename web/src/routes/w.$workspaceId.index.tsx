@@ -15,11 +15,12 @@ export const Route = createFileRoute("/w/$workspaceId/")({
 });
 
 function Workspace() {
-  const { workspace } = Route.useRouteContext();
+  const { workspace, me } = Route.useRouteContext();
   return (
     <ChatApp
-      // A new chat for each workspace: nothing carries over between them.
-      key={workspace.id}
+      // A new chat for each person and workspace: nothing carries over between them.
+      key={`${me.user.id}/${workspace.id}`}
+      userId={me.user.id}
       workspaceId={workspace.id}
       workspaceName={workspace.name}
       guest={!!workspace.guest}

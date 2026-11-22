@@ -454,18 +454,22 @@ function SummaryRow({ state, message, open, action, workspaceId }: { state: Chat
     <li className="flex gap-2.5 rounded-lg border border-line p-3">
       <PersonPicture person={state.people[message.author_id]} workspaceId={workspaceId} size={32} />
       <div className="min-w-0 flex-1">
-        <button type="button" onClick={open} className="block w-full cursor-pointer text-left">
-          <span className="block truncate text-[13px]">
-            <span className="font-semibold">{state.people[message.author_id]?.name ?? message.author}</span>
-            <span className="text-ink-soft">
-              {" "}
-              · {placeOf(state, message)} · {whenSaid(message.sent_at_ms)}
-            </span>
-          </span>
-          <span className="line-clamp-3 block text-[14px] break-words">
-            {message.body ? formatBody(message.body, { people, me: state.me }) : <span className="text-ink-soft">{attachments(message)}</span>}
+        <button type="button" onClick={open} className="block w-full cursor-pointer truncate text-left text-[13px]">
+          <span className="font-semibold">{state.people[message.author_id]?.name ?? message.author}</span>
+          <span className="text-ink-soft">
+            {" "}
+            · {placeOf(state, message)} · {whenSaid(message.sent_at_ms)}
           </span>
         </button>
+        {/* The text opens it too, but a link in it is just a link. */}
+        <div
+          className="line-clamp-3 cursor-pointer text-[14px] break-words"
+          onClick={(event) => {
+            if (!(event.target as HTMLElement).closest("a, button")) open();
+          }}
+        >
+          {message.body ? formatBody(message.body, { people, me: state.me }) : <span className="text-ink-soft">{attachments(message)}</span>}
+        </div>
         {action && <div className="mt-1">{action}</div>}
       </div>
     </li>
@@ -595,6 +599,7 @@ export function SearchResults({
   setChosen,
   open,
   back,
+  box,
 }: {
   chat: Chat;
   state: ChatState;
@@ -602,6 +607,8 @@ export function SearchResults({
   setChosen: (index: number) => void;
   open: (message: Message) => void;
   back: () => void;
+  /** The search box, on a phone, where the sidebar's is out of sight. */
+  box?: ReactNode;
 }) {
   const search = state.search;
   const parsed: SearchQuery | undefined = search?.parsed;
@@ -671,6 +678,7 @@ export function SearchResults({
       back={back}
       wide
     >
+      {box && <div className="-mx-4 -mt-4 mb-1">{box}</div>}
       <p className="mb-3 text-[13px] text-ink-soft">Narrow it with in:#channel, from:name, or "exact words"</p>
       {body}
     </PaneFrame>

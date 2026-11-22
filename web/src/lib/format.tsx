@@ -436,15 +436,19 @@ function mentions(text: string, options: Options, key: string): ReactNode[] {
         plain = "";
         const length = found ? found.name.length : (broadcast as RegExpExecArray)[0].length;
         const you = !!found && found.id === me;
+        const look = `rounded px-0.5 font-semibold ${you ? "bg-[#fdf0c4] text-[#7a5300]" : "bg-blue-wash text-blue-deep"}`;
+        // A button only where clicking it does something: a person, where
+        // their card can open.
         out.push(
-          <button
-            key={`${key}-m${n++}`}
-            type="button"
-            onClick={() => found && onMention?.(found.id)}
-            className={`cursor-pointer rounded px-0.5 font-semibold ${you ? "bg-[#fdf0c4] text-[#7a5300]" : "bg-blue-wash text-blue-deep"}`}
-          >
-            {text.slice(i, i + 1 + length)}
-          </button>,
+          found && onMention ? (
+            <button key={`${key}-m${n++}`} type="button" onClick={() => onMention(found.id)} className={`cursor-pointer ${look}`}>
+              {text.slice(i, i + 1 + length)}
+            </button>
+          ) : (
+            <span key={`${key}-m${n++}`} className={look}>
+              {text.slice(i, i + 1 + length)}
+            </span>
+          ),
         );
         i += 1 + length;
         continue;

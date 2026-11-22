@@ -240,6 +240,13 @@ export function Composer({
 
   function keyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
     if (composing(event)) return;
+    // Esc while recording stops the recording, and nothing else.
+    if (event.key === "Escape" && recorder) {
+      event.preventDefault();
+      recorder.cancel();
+      setRecorder(undefined);
+      return;
+    }
     if (suggesting) {
       const count = suggesting.items.length;
       if (event.key === "ArrowDown") {
@@ -534,6 +541,9 @@ export function EditBox({ initial, save, cancel }: { initial: string; save: (bod
             event.preventDefault();
             save(text);
           } else if (event.key === "Escape" && !composing(event)) {
+            // Only the edit: not the thread it's in, whose Esc listens
+            // where React does, on the document.
+            event.preventDefault();
             event.stopPropagation();
             cancel();
           }
