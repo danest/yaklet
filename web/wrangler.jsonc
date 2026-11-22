@@ -3,7 +3,9 @@
 	"name": "yaklet-web",
 	"compatibility_date": "2026-09-01",
 	"compatibility_flags": ["nodejs_compat"],
-	"main": "@tanstack/react-start/server-entry",
+	// Passes the chat's /api requests on to the API, and the rest to
+	// TanStack Start (src/worker.ts).
+	"main": "./src/worker.ts",
 	"observability": { "enabled": true },
 	"upload_source_maps": true,
 	// The web app has no data of its own. Its server functions call the
