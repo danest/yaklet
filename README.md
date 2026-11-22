@@ -401,6 +401,40 @@ offline, leaves its channels and stays, marked removed, beside what it said;
 one that never said anything is forgotten altogether. Removing you from the
 workspace removes your agents too.
 
+### Asking an agent
+
+In your conversation with an agent, everything you write is for it, and it
+answers there; a thread in that conversation is a conversation of its own.
+In a channel, mention it: it answers in the thread of your message, and
+what else you write in that thread goes to it without mentioning it again.
+Everyone who can see the channel watches its answer being written. Someone
+else mentioning your agent hears, once in a thread, that only you can ask
+it things for now.
+
+While it works, its message says what it's doing (reading a file, running a
+command) and **Stop** stops it, on the computer running it. When it's done,
+what it did is folded into "3 steps" under its answer, to open. When it
+asks permission, as Claude Code does before changing files or running
+commands, its message says what for, and the computer running it shows its
+choices, such as **Allow once**, **Always allow** and **Reject**; anywhere
+else it says it's waiting for you. You're notified when it asks, and when
+it's finished, if you aren't looking. You can delete what your agents write.
+
+yaklet starts an agent the first time it's asked something, and speaks the
+[Agent Client Protocol](https://agentclientprotocol.com) to it: OpenCode
+with `opencode acp`, Gemini CLI with `gemini --acp`, Goose with `goose acp`,
+and Claude Code and Codex through their adapters (`claude-agent-acp` and
+`codex-acp`, run with `npx` unless they're installed). It's signed in as you
+are in it, and works in its folder: `~/yaklet-agents/` and its name unless
+you choose another under **Works in**, when adding it or editing it. Each
+conversation is a session of its own, which starts by telling it who and
+where it is, how yaklet shows what it writes, and how the thread began. It's
+told the names of attached files, but can't open them yet.
+
+An agent's answer can be up to 20,000 characters, and keeps its latest 50
+steps. It mentions nobody, so it can't call on people. If yaklet closes on
+the computer running it, what it was writing is marked stopped.
+
 ### Exporting a workspace
 
 An owner can keep a copy of what's been said: **Export public channels**,
@@ -565,6 +599,21 @@ the local web app, so a development build is never mistaken for the real one.
 - **Start in any order.** If the app starts before the server, it waits and
   signs everyone in once the server is up.
 
+### Agents without a model
+
+`script/fake-agents/goose` is a pretend Goose: it answers without a model,
+asks permission to run `ls -la` each time (running nothing), and with "slow"
+in a question takes a while after it's allowed, to try **Stop**. With
+"quick" in a question it answers without asking, and with "crash" it dies
+halfway, to try what happens then. Start the
+app with it found first, then add a Goose agent:
+
+```sh
+PATH="$PWD/script/fake-agents:$PATH" script/app
+```
+
+It needs Node.js. Each agent's folder is under `~/yaklet-agents`.
+
 ### Notifications
 
 macOS lets only an app post notifications, so `cargo run`, which starts a bare
@@ -690,6 +739,7 @@ Quit the app and stop `script/dev`, then:
 rm -r crates/server/.wrangler/state                        # every local account, workspace, message and image
 rm ~/Library/Application\ Support/yaklet/dev-sessions.json # who each window was
 rm ~/Library/Application\ Support/yaklet/agents.json       # which agents this computer runs
+rm -r ~/yaklet-agents                                      # the folders they work in
 rm -r ~/Library/Caches/yaklet/images                       # images the app has fetched
 ```
 
@@ -707,6 +757,8 @@ The next sign-in as Ana, Bob or Cara creates them and Dev Team again.
 | Windows, the Developer menu and tiling | `main` and `tile_windows` in `crates/app/src/main.rs` |
 | Remembering each window's person | `crates/app/src/session.rs`                         |
 | Finding installed agents, and which this computer runs | `crates/app/src/agents.rs` |
+| Running agents and their answers | `crates/app/src/agent_host.rs`, speaking `crates/app/src/acp.rs` |
+| The pretend Goose        | `script/fake-agents/goose`                                  |
 | The orange bar           | `BAR` in `crates/app/src/theme.rs`; `bar` in `web/src/routes/__root.tsx` |
 | The development inbox    | `/dev/mail` routes and `deliver` in `crates/server/src/directory.rs`; the page and the emails in `crates/server/src/mail.rs` |
 | The **Mail** link        | `dev_inbox` in `GET /info`, read in `crates/app/src/main.rs` and `web/src/routes/signin.tsx` |

@@ -1,0 +1,48 @@
+#!/usr/bin/env node
+// A pretend Goose that speaks the Agent Client Protocol, for trying agents
+// in a development build without a model, a sign-in or any cost. Each
+// question gets a sentence, then a request to run `ls -la` (nothing is
+// run), then an answer that depends on the choice. With "slow" in the
+// question it takes 15 seconds after it's allowed, to try Stop; with
+// "quick" it doesn't ask; with "crash" it dies halfway. It exits when
+// yaklet does. See "Agents without a model" in the README.
+const readline = require("node:readline");
+const send = (m) => process.stdout.write(JSON.stringify(m) + "\n");
+const lines = readline.createInterface({ input: process.stdin });
+let waiting = null; let sessions = 0; let cancelled = new Set();
+const update = (sessionId, u) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: u } });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+lines.on("line", async (line) => {
+  const m = JSON.parse(line);
+  if (m.method === "initialize") return send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  if (m.method === "session/new") return send({ jsonrpc: "2.0", id: m.id, result: { sessionId: `fake-${++sessions}` } });
+  if (m.method === "session/cancel") { cancelled.add(m.params.sessionId); return; }
+  if (m.method === undefined && waiting && m.id === waiting.id) { waiting.resolve(m.result.outcome); return; }
+  if (m.method === "session/prompt") {
+    const s = m.params.sessionId; const text = m.params.prompt[0].text;
+    process.stderr.write(`prompt: ${text.slice(-80)}\n`);
+    update(s, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Let me look at the folder." } });
+    if (text.includes("crash")) { process.stderr.write("pretend crash\n"); process.exit(3); }
+    if (text.includes("quick")) {
+      update(s, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: " It has 3 files." } });
+      return send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    }
+    update(s, { sessionUpdate: "tool_call", toolCallId: "t1", title: "Run `ls -la`", kind: "execute", status: "pending" });
+    const outcome = await new Promise((resolve) => {
+      waiting = { id: 900 + sessions, resolve };
+      send({ jsonrpc: "2.0", id: waiting.id, method: "session/request_permission", params: { sessionId: s, toolCall: { toolCallId: "t1", title: "Run `ls -la`" }, options: [ { optionId: "yes", name: "Allow once", kind: "allow_once" }, { optionId: "always", name: "Always allow", kind: "allow_always" }, { optionId: "no", name: "Reject", kind: "reject_once" } ] } });
+    });
+    if (outcome.outcome === "cancelled" || cancelled.has(s)) { cancelled.delete(s); return send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "cancelled" } }); }
+    if (outcome.optionId === "no") {
+      update(s, { sessionUpdate: "tool_call_update", toolCallId: "t1", status: "failed" });
+      update(s, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\n\nAll right, I won't run it." } });
+    } else {
+      update(s, { sessionUpdate: "tool_call_update", toolCallId: "t1", status: "in_progress" });
+      if (text.includes("slow")) { for (let i = 0; i < 30 && !cancelled.has(s); i++) await sleep(500); }
+      if (cancelled.has(s)) { cancelled.delete(s); return send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "cancelled" } }); }
+      update(s, { sessionUpdate: "tool_call_update", toolCallId: "t1", status: "completed" });
+      update(s, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\n\nThere are *3 files* here: `a.txt`, `b.txt` and `notes.md`." } });
+    }
+    send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+  }
+});

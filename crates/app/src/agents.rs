@@ -68,6 +68,92 @@ pub fn runtime(id: &str) -> Option<&'static Runtime> {
     RUNTIMES.iter().find(|runtime| runtime.id == id)
 }
 
+/// The adapters that let Claude Code and Codex speak the Agent Client
+/// Protocol, from npm, run with npx unless they're installed. Their
+/// versions are pinned, so an update reaches people with the app's.
+const CLAUDE_ADAPTER: (&str, &str) = (
+    "claude-agent-acp",
+    "@agentclientprotocol/claude-agent-acp@0.109.1",
+);
+const CODEX_ADAPTER: (&str, &str) = ("codex-acp", "@agentclientprotocol/codex-acp@2.9.0");
+
+/// How to start a kind of agent speaking the Agent Client Protocol: the
+/// program, and what to give it. Or why it can't be.
+pub fn command(runtime_id: &str) -> Result<(PathBuf, Vec<String>), String> {
+    let Some(runtime) = runtime(runtime_id) else {
+        return Err(format!("yaklet doesn’t know how to run {runtime_id}."));
+    };
+    if find(runtime.program).is_none() {
+        return Err(format!(
+            "{} isn’t installed on this computer. It’s at {}.",
+            yaklet_protocol::runtime_name(runtime.id),
+            runtime.install
+        ));
+    }
+    let own = |program: &str, args: &[&str]| -> Result<(PathBuf, Vec<String>), String> {
+        let path = find(program).ok_or_else(|| format!("{program} isn’t installed."))?;
+        Ok((path, args.iter().map(|arg| arg.to_string()).collect()))
+    };
+    let adapter = |(program, package): (&str, &str)| match find(program) {
+        Some(path) => Ok((path, Vec::new())),
+        None => match find("npx") {
+            Some(npx) => Ok((npx, vec!["-y".to_string(), package.to_string()])),
+            None => Err(format!(
+                "{} runs through Node.js, which isn’t installed: get it at nodejs.org.",
+                yaklet_protocol::runtime_name(runtime.id)
+            )),
+        },
+    };
+    match runtime.id {
+        "claude-code" => adapter(CLAUDE_ADAPTER),
+        "codex" => adapter(CODEX_ADAPTER),
+        "opencode" => own("opencode", &["acp"]),
+        "gemini" => own("gemini", &["--acp"]),
+        "goose" => own("goose", &["acp"]),
+        other => Err(format!("yaklet doesn’t know how to run {other}.")),
+    }
+}
+
+/// [`search_path`] as a `PATH`, for an agent to find what it runs.
+pub fn path_variable() -> std::ffi::OsString {
+    std::env::join_paths(search_path()).unwrap_or_default()
+}
+
+/// Where a new agent called `name` works unless told otherwise: a folder
+/// of its own under `~/yaklet-agents`, in one for its workspace, so agents
+/// of the same name in two workspaces don't share one.
+pub fn default_folder(workspace: &str, name: &str) -> PathBuf {
+    let slug: String = name
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '-' })
+        .collect();
+    let slug = slug
+        .split('-')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    let slug = if slug.is_empty() {
+        "agent".to_string()
+    } else {
+        slug
+    };
+    dirs::home_dir()
+        .unwrap_or_default()
+        .join("yaklet-agents")
+        .join(workspace)
+        .join(slug)
+}
+
+/// `path` with the home folder as `~`, to show.
+pub fn shown_path(path: &Path) -> String {
+    match dirs::home_dir().and_then(|home| path.strip_prefix(home).ok().map(Path::to_path_buf)) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".to_string(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
+}
+
 /// Which kinds of agent are installed here, in the order of [`RUNTIMES`].
 /// Slow the first time, as it asks the login shell where programs are.
 pub fn installed() -> Vec<(&'static str, bool)> {
@@ -213,6 +299,10 @@ pub struct Hosted {
     pub workspace: String,
     pub agent_id: String,
     pub runtime: String,
+    /// The folder it works in. Agents from before folders have none, and
+    /// work in [`default_folder`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<PathBuf>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -265,6 +355,29 @@ pub fn remember(hosted: Hosted) {
         .retain(|known| !(known.server == hosted.server && known.agent_id == hosted.agent_id));
     saved.agents.push(hosted);
     save(&saved);
+}
+
+/// Changes the folder an agent this computer runs works in.
+pub fn set_folder(server: &str, agent_id: &str, folder: PathBuf) {
+    let Some(mut saved) = load() else { return };
+    let Some(hosted) = saved
+        .agents
+        .iter_mut()
+        .find(|known| known.server == server && known.agent_id == agent_id)
+    else {
+        return;
+    };
+    hosted.folder = Some(folder);
+    save(&saved);
+}
+
+impl Hosted {
+    /// The folder it works in.
+    pub fn folder_or_default(&self, name: &str) -> PathBuf {
+        self.folder
+            .clone()
+            .unwrap_or_else(|| default_folder(&self.workspace, name))
+    }
 }
 
 /// Forgets an agent this computer ran, as it's been removed.
@@ -363,6 +476,24 @@ mod tests {
             marked_path(endless, "__YAKLET_PATH__").as_deref(),
             Some("/bin")
         );
+    }
+
+    #[test]
+    fn folders_are_named_after_their_agents() {
+        let home = dirs::home_dir().unwrap_or_default();
+        assert_eq!(
+            default_folder("dev-team", "Ana’s Claude!"),
+            home.join("yaklet-agents/dev-team/ana-s-claude")
+        );
+        assert_eq!(
+            default_folder("dev-team", "✨"),
+            home.join("yaklet-agents/dev-team/agent")
+        );
+        assert_eq!(
+            shown_path(&home.join("yaklet-agents/x")),
+            "~/yaklet-agents/x"
+        );
+        assert_eq!(shown_path(Path::new("/tmp/x")), "/tmp/x");
     }
 
     #[test]

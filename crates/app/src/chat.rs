@@ -32,6 +32,7 @@ use yaklet_protocol::{
     find_links, find_mentions, is_broadcast, link_url, parse_search, search_matches, tidy_bio,
     tidy_status, tidy_topic, visible,
 };
+use yaklet_protocol::{StepStatus, Work, WorkState};
 
 actions!(
     chat,
@@ -42,6 +43,7 @@ actions!(
 );
 
 use crate::ToggleNetwork;
+use crate::agent_host::{AgentHost, Ask, HeadsUp, Setup};
 use crate::agents;
 use crate::api::{self, Api};
 use crate::devtools;
@@ -605,6 +607,8 @@ enum Pane {
 struct Marks {
     /// You sent it, so can edit and delete it.
     mine: bool,
+    /// One of your agents sent it, so you can delete it.
+    my_agents: bool,
     pinned: bool,
     /// You've saved it for later.
     saved: bool,
@@ -875,6 +879,12 @@ pub struct Chat {
     removing_agent: Option<String>,
     /// The agent of yours being renamed, in its own pane.
     editing_agent: Option<String>,
+    /// The folder chosen for the agent being added or edited, if one was.
+    agent_folder: Option<PathBuf>,
+    /// Runs the agents this window runs.
+    agent_host: Entity<AgentHost>,
+    /// Agents' messages whose steps are showing.
+    expanded_work: HashSet<i64>,
 }
 
 impl Chat {
@@ -1092,6 +1102,13 @@ impl Chat {
         .detach();
 
         let connection = net::connect(url, token, api.log().cloned());
+        let agent_host = cx.new(|_| AgentHost::new(connection.outgoing.clone()));
+        // What it's doing shows under its messages.
+        cx.observe(&agent_host, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(&agent_host, |chat, _, heads_up: &HeadsUp, _| {
+            chat.agent_heads_up(heads_up)
+        })
+        .detach();
         let events = connection.events;
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(event) = events.recv().await {
@@ -1233,6 +1250,9 @@ impl Chat {
             local_agents: HashSet::new(),
             removing_agent: None,
             editing_agent: None,
+            agent_folder: None,
+            agent_host,
+            expanded_work: HashSet::new(),
         }
     }
 
@@ -1248,6 +1268,10 @@ impl Chat {
             }
             NetEvent::Disconnected => {
                 self.connected = false;
+                // What the agents write waits for the server to hear again
+                // what this window runs.
+                self.agent_host
+                    .update(cx, |host, cx| host.set_online(false, cx));
                 // Not known again until the hello.
                 self.online.clear();
                 self.typing.clear();
@@ -1269,6 +1293,21 @@ impl Chat {
                 // Someone who may no longer invite isn't left inviting.
                 if self.pane == Pane::Invite && !self.can_invite() {
                     self.back_to_messages(window, cx);
+                }
+            }
+            // An agent's answer refused, or what it's writing: it stops,
+            // and says nothing.
+            NetEvent::Server(ServerMsg::Error {
+                client_id: Some(id),
+                ..
+            }) if id.starts_with("progress:")
+                || self.agent_host.update(cx, |host, cx| host.refused(&id, cx)) =>
+            {
+                if let Some(message_id) =
+                    id.strip_prefix("progress:").and_then(|id| id.parse().ok())
+                {
+                    self.agent_host
+                        .update(cx, |host, cx| host.gone(message_id, cx));
                 }
             }
             NetEvent::Server(ServerMsg::Error { client_id, message }) => {
@@ -1349,6 +1388,8 @@ impl Chat {
                 // one's socket was told otherwise before it dropped.
                 let anything_here = !self.local_agents.is_empty();
                 self.tell_hosting(anything_here, cx);
+                self.agent_host
+                    .update(cx, |host, cx| host.set_online(true, cx));
                 // Anything could have been said while disconnected: reload.
                 self.messages.clear();
                 self.history.clear();
@@ -1564,10 +1605,12 @@ impl Chat {
             }
             NetEvent::Server(ServerMsg::Message(message)) if message.parent_id.is_some() => {
                 self.stopped_typing(&message);
+                self.consider_agents(&message, cx);
                 self.reply_arrived(message, window)
             }
             NetEvent::Server(ServerMsg::Message(message)) => {
                 self.stopped_typing(&message);
+                self.consider_agents(&message, cx);
                 let showing = self.selected.as_deref() == Some(message.channel_id.as_str());
                 let mine = self.me.as_deref() == Some(message.author_id.as_str());
                 let seen = self.looking_at(&message.channel_id);
@@ -1638,6 +1681,9 @@ impl Chat {
                 }
             }
             NetEvent::Server(ServerMsg::Edited(mut message)) => {
+                if message.work.is_some() {
+                    self.agent_host.update(cx, |host, _| host.edited(&message));
+                }
                 let showing = self.selected.as_deref() == Some(message.channel_id.as_str());
                 // The pins and saved messages showing say what it says now.
                 let pins = self.pins.as_mut().map(|(_, pins)| pins);
@@ -1678,7 +1724,12 @@ impl Chat {
             NetEvent::Server(ServerMsg::Deleted {
                 channel_id,
                 message_id,
-            }) => self.remove_message(&channel_id, message_id, window, cx),
+            }) => {
+                // An agent's answer being written stops.
+                self.agent_host
+                    .update(cx, |host, cx| host.gone(message_id, cx));
+                self.remove_message(&channel_id, message_id, window, cx)
+            }
             NetEvent::Server(ServerMsg::Previews {
                 channel_id,
                 message_id,
@@ -2342,8 +2393,15 @@ impl Chat {
         }
         unseen.newest = message.id;
         self.update_badge();
-        // Counted, but quiet.
-        if self.muted.contains(&message.channel_id) || self.paused() {
+        // Counted, but quiet; and an agent's answer is told of when it's
+        // written, not as it starts.
+        if self.muted.contains(&message.channel_id)
+            || self.paused()
+            || message
+                .work
+                .as_ref()
+                .is_some_and(|work| work.state == WorkState::Working)
+        {
             return;
         }
 
@@ -2493,6 +2551,8 @@ impl Chat {
             file_ids,
             client_id: Some(client_id),
             parent_id: None,
+            agent_id: None,
+            work: None,
         });
         cx.notify();
     }
@@ -3014,6 +3074,8 @@ impl Chat {
             file_ids: Vec::new(),
             client_id: Some(client_id),
             parent_id: Some(parent_id),
+            agent_id: None,
+            work: None,
         });
         self.reply_problem = None;
         cx.notify();
@@ -4680,6 +4742,7 @@ impl Chat {
     ) -> impl IntoElement {
         let Marks {
             mine,
+            my_agents,
             pinned,
             saved,
             archived,
@@ -4759,7 +4822,9 @@ impl Chat {
             bar.child(button("edit-message", "pencil", "Edit").on_click(
                 cx.listener(move |chat, _, window, cx| chat.start_editing(message_id, window, cx)),
             ))
-            .child(button("delete-message", "trash", "Delete").on_click(
+        })
+        .when(mine || my_agents, |bar| {
+            bar.child(button("delete-message", "trash", "Delete").on_click(
                 cx.listener(move |chat, _, window, cx| chat.confirm_delete(message_id, window, cx)),
             ))
         })
@@ -5433,12 +5498,201 @@ impl Chat {
         let _ = self
             .outgoing
             .try_send(ClientMsg::Host { agent_ids: claimed });
+        self.run_agents(cx);
+    }
+
+    /// Has the host run the agents this window runs, as set up here.
+    fn run_agents(&mut self, cx: &mut Context<Self>) {
+        let local = agents::hosted_in(self.api.base(), &self.workspace_id);
+        let setups: HashMap<String, Setup> = self
+            .hosting
+            .iter()
+            .filter_map(|id| {
+                let hosted = local.iter().find(|hosted| hosted.agent_id == *id)?;
+                let name = self.name(id);
+                Some((
+                    id.clone(),
+                    Setup {
+                        folder: hosted.folder_or_default(&name),
+                        runtime: hosted.runtime.clone(),
+                        name,
+                    },
+                ))
+            })
+            .collect();
+        self.agent_host.update(cx, |host, cx| host.run(setups, cx));
+    }
+
+    /// The folder an agent this computer runs works in.
+    fn folder_of(&self, agent_id: &str) -> PathBuf {
+        let name = self.name(agent_id);
+        agents::hosted_in(self.api.base(), &self.workspace_id)
+            .into_iter()
+            .find(|hosted| hosted.agent_id == agent_id)
+            .map_or_else(
+                || agents::default_folder(&self.workspace_id, &name),
+                |hosted| hosted.folder_or_default(&name),
+            )
+    }
+
+    /// Hands a message to the agents this window runs that should answer
+    /// it: one of yours, in your conversation with it, mentioning it, or in
+    /// a thread it's answering in. Someone else mentioning it hears that
+    /// only you can ask it things, for now. Its own answers, coming back
+    /// from the server, are matched to what it's writing.
+    fn consider_agents(&mut self, message: &Message, cx: &mut Context<Self>) {
+        if self.hosting.is_empty() {
+            return;
+        }
+        if self.hosting.contains(&message.author_id) {
+            self.agent_host
+                .update(cx, |host, cx| host.heard(message, cx));
+            return;
+        }
+        // Agents don't set each other off.
+        if self.is_agent(&message.author_id) {
+            return;
+        }
+        let (Some(me), Some(channel)) =
+            (self.me.clone(), self.channel(&message.channel_id).cloned())
+        else {
+            return;
+        };
+        if channel.archived {
+            return;
+        }
+        for agent_id in self.hosting.clone() {
+            if !channel.visible_to(&agent_id) {
+                continue;
+            }
+            let name = self.name(&agent_id);
+            let direct = channel.kind == ChannelKind::Direct && !Self::is_group(&channel);
+            let named = find_mentions(&message.body, &[(agent_id.as_str(), name.as_str())])
+                .iter()
+                .any(|(_, ids)| !ids.is_empty());
+            let thread = message.parent_id.unwrap_or(message.id);
+            let following = message.parent_id.is_some_and(|parent| {
+                self.agent_host
+                    .read(cx)
+                    .following(&agent_id, &channel.id, parent)
+            });
+            if !(direct || named || following) {
+                continue;
+            }
+            if message.author_id != me {
+                if named && !direct {
+                    let owner = self.name(&me);
+                    self.agent_host.update(cx, |host, cx| {
+                        host.decline(&agent_id, &channel.id, thread, &owner, cx)
+                    });
+                }
+                continue;
+            }
+            // In your conversation with it, as you write; elsewhere, in the
+            // thread of what you said.
+            let conversation = if direct {
+                message.parent_id
+            } else {
+                Some(thread)
+            };
+            let ask = Ask {
+                agent_id: agent_id.clone(),
+                channel_id: channel.id.clone(),
+                thread: conversation,
+                intro: self.agent_intro(&agent_id, &channel, conversation, message),
+                text: asked(message),
+            };
+            self.agent_host.update(cx, |host, cx| host.ask(ask, cx));
+        }
+    }
+
+    /// What an agent is told as a conversation starts: who and where it is,
+    /// how yaklet shows what it writes, and how the thread began.
+    fn agent_intro(
+        &self,
+        agent_id: &str,
+        channel: &Channel,
+        thread: Option<i64>,
+        asking: &Message,
+    ) -> String {
+        let owner = self
+            .me
+            .as_deref()
+            .map(|me| self.name(me))
+            .unwrap_or_default();
+        let agent = self.name(agent_id);
+        let workspace = &self.workspace_name;
+        let folder = self.folder_of(agent_id);
+        let place = match channel.kind {
+            ChannelKind::Direct if Self::is_group(channel) => format!(
+                "This is a group conversation: {} all see what you write.",
+                and_list(
+                    &channel
+                        .member_ids
+                        .iter()
+                        .map(|id| self.name(id))
+                        .collect::<Vec<_>>()
+                )
+            ),
+            ChannelKind::Direct => {
+                format!("This is your direct conversation with {owner}: only they see it.")
+            }
+            ChannelKind::Public => format!(
+                "This is a thread in #{}, a public channel: everyone in {workspace} can read \
+                 what you write.",
+                channel.name
+            ),
+            ChannelKind::Private => format!(
+                "This is a thread in #{}, a private channel: its {} members can read what you \
+                 write.",
+                channel.name,
+                channel.member_ids.len()
+            ),
+        };
+        let mut intro = format!(
+            "You’re {agent}, an AI agent {owner} runs on their computer, taking part in yaklet, \
+             their team’s chat app, in the {workspace} workspace. You work in {}. Only {owner} \
+             can ask you things for now.\n{place}\nWrite as you would in a chat: briefly, in \
+             plain sentences. yaklet shows *bold*, _italic_, `code`, ```code blocks```, > quotes \
+             and - lists, but not headings or tables.",
+            folder.display()
+        );
+        if let Some(start) = thread
+            .filter(|root| *root != asking.id)
+            .and_then(|root| self.find_loaded(root))
+        {
+            let said: String = start.body.chars().take(1000).collect();
+            intro.push_str(&format!(
+                "\nThe thread started with {}: “{said}”",
+                self.author_of(start)
+            ));
+        }
+        intro.push_str(&format!("\n\n{owner} says:"));
+        intro
+    }
+
+    /// Tells its owner what one of their agents did, if they aren't
+    /// looking at it: finished, or asking permission.
+    fn agent_heads_up(&mut self, heads_up: &HeadsUp) {
+        if self.looking_at(&heads_up.channel_id) || self.paused() {
+            return;
+        }
+        let Some(thread) = self.thread(&heads_up.channel_id) else {
+            return;
+        };
+        notify::show(Notice {
+            to: &thread,
+            message_id: heads_up.message_id,
+            title: heads_up.title.clone(),
+            body: heads_up.body.clone(),
+        });
     }
 
     /// Starts the form for adding an agent afresh, and looks for which
     /// kinds are installed, choosing the first.
     fn start_adding_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.agent_runtime = None;
+        self.agent_folder = None;
         self.installed = None;
         self.agent_name_input.update(cx, |input, cx| {
             input.take_text(window, cx);
@@ -5539,11 +5793,16 @@ impl Chat {
             cx,
             move |api, workspace| api.create_agent(&workspace, &name, runtime),
             move |chat, agent, window, cx| {
+                let folder = chat
+                    .agent_folder
+                    .take()
+                    .unwrap_or_else(|| agents::default_folder(&chat.workspace_id, &agent.name));
                 agents::remember(agents::Hosted {
                     server: chat.api.base().to_string(),
                     workspace: chat.workspace_id.clone(),
                     agent_id: agent.user_id.clone(),
                     runtime: runtime.to_string(),
+                    folder: Some(folder),
                 });
                 chat.local_agents.insert(agent.user_id.clone());
                 let id = agent.user_id.clone();
@@ -5607,6 +5866,7 @@ impl Chat {
         self.close_profile(window, cx);
         let name = self.name(&agent_id);
         self.want_large(&agent_id, window, cx);
+        self.agent_folder = None;
         self.editing_agent = Some(agent_id);
         self.show(Pane::EditAgent, window, cx);
         self.agent_name_input
@@ -5630,6 +5890,11 @@ impl Chat {
             cx.notify();
             return;
         }
+        // A new folder is for its next conversation.
+        if let Some(folder) = self.agent_folder.take() {
+            agents::set_folder(self.api.base(), &agent_id, folder);
+            self.run_agents(cx);
+        }
         if name == self.name(&agent_id) {
             self.open_agent(agent_id, window, cx);
             return;
@@ -5646,6 +5911,60 @@ impl Chat {
                 chat.open_agent(agent_id, window, cx);
             },
         );
+    }
+
+    /// Asks for the folder the agent being added or edited works in.
+    fn choose_agent_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = picked.await
+                && let Some(folder) = paths.into_iter().next()
+            {
+                this.update(cx, |chat, cx| {
+                    chat.agent_folder = Some(folder);
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Where an agent works, and a way to change it, on the forms.
+    fn folder_field(&self, folder: &std::path::Path, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(label("Works in"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_family("Menlo")
+                            .text_size(px(13.))
+                            .child(agents::shown_path(folder)),
+                    )
+                    .child(link_button("agent-folder", "Change…").on_click(
+                        cx.listener(|chat, _, window, cx| chat.choose_agent_folder(window, cx)),
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(INK_SOFT))
+                    .child("The folder it reads and changes files in, on this computer."),
+            )
     }
 
     // --- Inviting people ---
@@ -10285,6 +10604,9 @@ impl Chat {
                             )
                         },
                     )
+                    .when_some(message.work.as_ref(), |column, work| {
+                        column.child(self.render_work(message, work, cx))
+                    })
                     .when(!message.images.is_empty(), |column| {
                         column.child(self.render_images(message, images_selected, cx))
                     })
@@ -10321,6 +10643,7 @@ impl Chat {
                     let threadable = !in_thread && message.parent_id.is_none();
                     let marks = Marks {
                         mine,
+                        my_agents: here && self.is_my_agent(&message.author_id),
                         pinned: message.pinned_by.is_some(),
                         saved,
                         archived,
@@ -10330,6 +10653,206 @@ impl Chat {
                 },
             );
         (row, top_selected)
+    }
+
+    /// How an agent's work on a message is going, under its text: what
+    /// it's doing, the steps it took, what it's asking permission for, and
+    /// how it ended if not well. Where it's being written, its owner can
+    /// stop it and answer what it asks.
+    fn render_work(&self, message: &Message, work: &Work, cx: &mut Context<Self>) -> AnyElement {
+        let id = message.id;
+        let host = self.agent_host.read(cx);
+        let here = host.working_on(id);
+        let choices = host.asking(id).map(|asking| asking.choices.clone());
+        let agent = self.name(&message.author_id);
+        let owner = self.agent_of(&message.author_id).map_or_else(
+            || "its owner".to_string(),
+            |agent| self.name_or_you(&agent.owner_id),
+        );
+        let expanded = self.expanded_work.contains(&id);
+        let mut column = div().flex().flex_col().gap(px(4.)).pt(px(2.));
+        if work.state == WorkState::Working {
+            let doing = work
+                .steps
+                .iter()
+                .rev()
+                .find(|step| step.status == StepStatus::Running)
+                .map(|step| step.title.clone())
+                .unwrap_or_else(|| {
+                    if message.body.is_empty() {
+                        "Thinking…".to_string()
+                    } else {
+                        "Writing…".to_string()
+                    }
+                });
+            column = column.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .text_size(px(13.))
+                    .text_color(rgb(INK_SOFT))
+                    .child(
+                        div()
+                            .size(px(7.))
+                            .flex_none()
+                            .rounded_full()
+                            .bg(rgb(BLUE))
+                            .with_animation(
+                                ElementId::NamedInteger("working".into(), id as u64),
+                                Animation::new(Duration::from_millis(1200)).repeat(),
+                                |dot, t| dot.opacity(0.3 + 0.7 * (1. - (2. * t - 1.).abs())),
+                            ),
+                    )
+                    .child(div().min_w_0().truncate().child(doing))
+                    .when(here, |line| {
+                        line.child(
+                            link_button(
+                                ElementId::NamedInteger("stop-agent".into(), id as u64),
+                                "Stop",
+                            )
+                            .on_click(cx.listener(
+                                move |chat, _, _, cx| {
+                                    chat.agent_host.update(cx, |host, cx| host.stop(id, cx))
+                                },
+                            )),
+                        )
+                    }),
+            );
+        }
+        if !work.steps.is_empty() {
+            let count = work.steps.len();
+            column = column.child(
+                div()
+                    .id(ElementId::NamedInteger("steps".into(), id as u64))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .text_size(px(12.))
+                    .text_color(rgb(INK_SOFT))
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(rgb(INK)))
+                    .on_click(cx.listener(move |chat, _, _, cx| {
+                        if !chat.expanded_work.remove(&id) {
+                            chat.expanded_work.insert(id);
+                        }
+                        chat.remeasure_message(id);
+                        cx.notify();
+                    }))
+                    .child(if expanded { "▾" } else { "▸" })
+                    .child(format!("{count} step{}", if count == 1 { "" } else { "s" })),
+            );
+            if expanded {
+                column = column.child(div().pl(px(14.)).flex().flex_col().gap(px(2.)).children(
+                    work.steps.iter().map(|step| {
+                        let (mark, color) = match step.status {
+                            StepStatus::Running => ("…", INK_SOFT),
+                            StepStatus::Done => ("✓", ONLINE),
+                            StepStatus::Failed => ("✗", CORAL),
+                        };
+                        div()
+                            .flex()
+                            .gap(px(6.))
+                            .text_size(px(12.5))
+                            .child(
+                                div()
+                                    .w(px(12.))
+                                    .flex_none()
+                                    .text_color(rgb(color))
+                                    .child(mark),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_color(rgb(INK_SOFT))
+                                    .child(step.title.clone()),
+                            )
+                    }),
+                ));
+            }
+        }
+        if let Some(question) = &work.asking {
+            let answer: AnyElement = match choices {
+                Some(choices) => div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .children(choices.into_iter().enumerate().map(|(n, choice)| {
+                        let allows = choice.allows();
+                        div()
+                            .id(ElementId::Name(format!("choice-{id}-{n}").into()))
+                            .h(px(28.))
+                            .px(px(10.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(7.))
+                            .cursor_pointer()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(13.))
+                            .map(|button| {
+                                if allows {
+                                    button
+                                        .bg(rgb(BLUE))
+                                        .text_color(rgb(PAPER))
+                                        .hover(|style| style.bg(rgb(BLUE_DEEP)))
+                                } else {
+                                    button
+                                        .border_1()
+                                        .border_color(rgb(FIELD))
+                                        .bg(rgb(PAPER))
+                                        .hover(|style| style.bg(rgb(SIDEBAR)))
+                                }
+                            })
+                            .on_click(cx.listener(move |chat, _, _, cx| {
+                                let choice = choice.id.clone();
+                                chat.agent_host
+                                    .update(cx, |host, cx| host.choose(id, &choice, cx))
+                            }))
+                            .child(choice.name.clone())
+                    }))
+                    .into_any_element(),
+                None => div()
+                    .text_size(px(12.))
+                    .text_color(rgb(INK_SOFT))
+                    .child(format!(
+                        "Waiting for {owner} to answer, on the computer that runs it."
+                    ))
+                    .into_any_element(),
+            };
+            column = column.child(
+                div()
+                    .mt(px(2.))
+                    .px(px(12.))
+                    .py(px(10.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(BLUE_WASH))
+                    .bg(rgb(BLUE_TINT))
+                    .child(format!("{agent} asks to: {question}"))
+                    .child(answer),
+            );
+        }
+        let ending = match (work.state, &work.note) {
+            (WorkState::Failed, note) => Some((
+                note.clone()
+                    .unwrap_or_else(|| "Something went wrong.".to_string()),
+                CORAL,
+            )),
+            (WorkState::Stopped, Some(note)) => Some((format!("Stopped. {note}"), INK_SOFT)),
+            (WorkState::Stopped, None) => Some(("Stopped.".to_string(), INK_SOFT)),
+            (WorkState::Done, Some(note)) => Some((note.clone(), INK_SOFT)),
+            (WorkState::Done, None) if message.body.is_empty() && work.steps.is_empty() => {
+                Some(("It had nothing to say.".to_string(), INK_SOFT))
+            }
+            _ => None,
+        };
+        if let Some((text, color)) = ending {
+            column = column.child(div().text_size(px(13.)).text_color(rgb(color)).child(text));
+        }
+        column.into_any_element()
     }
 
     /// The box a message of yours is changed in, in place of its text.
@@ -11115,6 +11638,16 @@ impl Chat {
                             .text_color(rgb(INK_SOFT))
                             .child("What people mention it by."),
                     )
+                    .child(div().h(px(6.)))
+                    .child(self.folder_field(
+                        &self.agent_folder.clone().unwrap_or_else(|| {
+                            agents::default_folder(
+                                &self.workspace_id,
+                                self.agent_name_input.read(cx).text(),
+                            )
+                        }),
+                        cx,
+                    ))
                     .child(div().h(px(4.)))
                     .child(
                         div()
@@ -11204,6 +11737,16 @@ impl Chat {
                             .text_size(px(12.))
                             .text_color(rgb(INK_SOFT))
                             .child("What people mention it by. Its messages show the new name."),
+                    )
+                    .child(div().h(px(6.)))
+                    .child(
+                        self.folder_field(
+                            &self
+                                .agent_folder
+                                .clone()
+                                .unwrap_or_else(|| self.folder_of(&agent_id)),
+                            cx,
+                        ),
                     )
                     .child(div().h(px(4.)))
                     .child(
@@ -12562,6 +13105,25 @@ fn notice_text(message: &Message) -> String {
 }
 
 /// A file's badge: its extension, such as "PDF", in a color for its kind.
+/// What's asked of an agent in a message: its text, and what's attached,
+/// by name.
+fn asked(message: &Message) -> String {
+    let mut text = message.body.clone();
+    let attached: Vec<&str> = message
+        .images
+        .iter()
+        .map(|image| image.name.as_str())
+        .chain(message.files.iter().map(|file| file.name.as_str()))
+        .collect();
+    if !attached.is_empty() {
+        text.push_str(&format!(
+            "\n\n(Attached: {}. You can’t open attachments yet.)",
+            attached.join(", ")
+        ));
+    }
+    text
+}
+
 fn file_badge(name: &str) -> impl IntoElement {
     let (label, tint) = files::badge(name);
     let (strong, pale) = match tint {
@@ -13238,6 +13800,7 @@ mod tests {
             replies: None,
             thread_people: vec![],
             pinned_by: None,
+            work: None,
         }
     }
 
