@@ -9,7 +9,8 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Datelike, Local, TimeZone};
@@ -64,9 +65,10 @@ use crate::pdf;
 use crate::selectable_text::{At, Painted, SelectableText, Spot, TextColors, word_at};
 use crate::text_input::{
     Cancelled, Copy, PastedFiles, SelectAll, Submitted, SuggestionAccept, SuggestionDismiss,
-    SuggestionDown, SuggestionUp, TextInput, TextInputColors, Typed, UpWhenEmpty,
+    SuggestionDown, SuggestionUp, Talk, TextInput, TextInputColors, Typed, UpWhenEmpty,
 };
 use crate::theme::*;
+use crate::voice;
 
 /// How close to the oldest loaded message scrolling gets before the page
 /// before it is loaded, in messages.
@@ -922,6 +924,21 @@ pub struct Chat {
     vault_note_input: Entity<TextInput>,
     /// Narrows a long list of models to those whose names have it.
     model_filter_input: Entity<TextInput>,
+    /// Talking instead of typing (see voice.rs): what's being recorded,
+    /// and for which box.
+    listening: Option<(Writing, voice::Recording)>,
+    /// The box whose words are being written down.
+    voice_writing: Option<Writing>,
+    /// Asked to download the speech model, for this box.
+    voice_asking: Option<Writing>,
+    /// How much of the speech model has downloaded, while it does.
+    voice_downloading: Option<Arc<AtomicU64>>,
+    /// What to say under a box: something wrong, or ready to talk.
+    voice_note: Option<(Writing, String)>,
+    /// Whisper, once loaded: kept a while after it's used, and let go
+    /// after [`TRANSCRIBER_KEPT`] of not being used.
+    transcriber: Arc<Mutex<Option<Arc<voice::Transcriber>>>>,
+    transcriber_used: u64,
     vault_only: Option<HashSet<String>>,
     /// The secret whose removal is waiting to be confirmed.
     vault_removing: Option<String>,
@@ -972,7 +989,12 @@ impl Chat {
             TextInput::new("", input_colors(), cx)
                 .accept_files()
                 .multiline(10)
+                .talks()
         });
+        cx.subscribe_in(&composer, window, |chat, _, talk: &Talk, window, cx| {
+            chat.talk(Writing::Message, talk, window, cx)
+        })
+        .detach();
         cx.subscribe_in(&composer, window, Self::send).detach();
         // `:tada:` becomes 🎉, and `:ta` suggests names.
         cx.observe_in(&composer, window, |chat, _, window, cx| {
@@ -1119,7 +1141,12 @@ impl Chat {
             TextInput::new("Reply…", input_colors(), cx)
                 .multiline(10)
                 .cancellable()
+                .talks()
         });
+        cx.subscribe_in(&reply_input, window, |chat, _, talk: &Talk, window, cx| {
+            chat.talk(Writing::Reply, talk, window, cx)
+        })
+        .detach();
         cx.subscribe_in(
             &reply_input,
             window,
@@ -1369,6 +1396,13 @@ impl Chat {
             vault_name_input,
             vault_note_input,
             model_filter_input,
+            listening: None,
+            voice_writing: None,
+            voice_asking: None,
+            voice_downloading: None,
+            voice_note: None,
+            transcriber: Arc::default(),
+            transcriber_used: 0,
             vault_only: None,
             vault_removing: None,
             vault_replacing: None,
@@ -6901,6 +6935,352 @@ impl Chat {
             .into_any_element()
     }
 
+    // --- Talking instead of typing ---
+
+    /// The box a [`Writing`] is.
+    fn input_for(&self, into: Writing) -> &Entity<TextInput> {
+        match into {
+            Writing::Message => &self.composer,
+            Writing::Reply => &self.reply_input,
+        }
+    }
+
+    fn talk(&mut self, into: Writing, talk: &Talk, window: &mut Window, cx: &mut Context<Self>) {
+        match talk {
+            Talk::Start => self.start_listening(into, window, cx),
+            Talk::Stop => self.stop_listening(window, cx),
+            Talk::Cancel => self.cancel_listening(cx),
+        }
+    }
+
+    /// The mic button: talking until it's pressed again.
+    fn toggle_listening(&mut self, into: Writing, window: &mut Window, cx: &mut Context<Self>) {
+        if self.listening.is_some() {
+            self.stop_listening(window, cx);
+        } else {
+            self.start_listening(into, window, cx);
+        }
+    }
+
+    /// Starts recording what's said for `into`, once the speech model's
+    /// here; until then, asks to download it.
+    fn start_listening(&mut self, into: Writing, window: &mut Window, cx: &mut Context<Self>) {
+        if self.listening.is_some() || self.voice_writing.is_some() {
+            return;
+        }
+        self.voice_note = None;
+        if self.voice_downloading.is_some() {
+            return;
+        }
+        if !voice::model_ready() {
+            self.voice_asking = Some(into);
+            cx.notify();
+            return;
+        }
+        match voice::Recording::start() {
+            Ok(recording) => {
+                self.listening = Some((into, recording));
+                // Loaded while it's being talked to, it's ready when it's let go.
+                let transcriber = self.transcriber.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        let _ = loaded_transcriber(&transcriber);
+                    })
+                    .detach();
+                // How loud and how long, as it goes; and it stops at the most.
+                cx.spawn_in(window, async move |this, cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(100))
+                            .await;
+                        let going = this
+                            .update_in(cx, |chat, window, cx| {
+                                let seconds = match &chat.listening {
+                                    Some((_, recording)) => recording.seconds(),
+                                    None => return false,
+                                };
+                                if seconds >= voice::MAX_SECONDS {
+                                    chat.stop_listening(window, cx);
+                                    return false;
+                                }
+                                cx.notify();
+                                true
+                            })
+                            .unwrap_or(false);
+                        if !going {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            }
+            Err(problem) => self.voice_note = Some((into, problem)),
+        }
+        cx.notify();
+    }
+
+    /// Stops recording, and puts what was said in its box, written down by
+    /// Whisper on this computer.
+    fn stop_listening(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((into, recording)) = self.listening.take() else {
+            return;
+        };
+        let heard = recording.finish();
+        self.voice_writing = Some(into);
+        let transcriber = self.transcriber.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let written = cx
+                .background_executor()
+                .spawn(async move { loaded_transcriber(&transcriber)?.transcribe(&heard) })
+                .await;
+            this.update_in(cx, |chat, window, cx| {
+                chat.voice_writing = None;
+                match written {
+                    Ok(text) if text.is_empty() => {
+                        chat.voice_note = Some((into, "Nothing was heard.".to_string()));
+                    }
+                    Ok(text) => {
+                        let input = chat.input_for(into).clone();
+                        input.update(cx, |input, cx| input.insert_spaced(&text, window, cx));
+                        window.focus(&input.focus_handle(cx), cx);
+                    }
+                    Err(problem) => chat.voice_note = Some((into, problem)),
+                }
+                chat.keep_transcriber_a_while(window, cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn cancel_listening(&mut self, cx: &mut Context<Self>) {
+        self.listening = None;
+        cx.notify();
+    }
+
+    /// Lets Whisper go, and the memory it holds, once it's gone unused for
+    /// a while.
+    fn keep_transcriber_a_while(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.transcriber_used += 1;
+        let used = self.transcriber_used;
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(TRANSCRIBER_KEPT).await;
+            this.update(cx, |chat, _| {
+                if chat.transcriber_used == used && chat.listening.is_none() {
+                    *chat.transcriber.lock().expect("transcriber") = None;
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Downloads the speech model, showing how far it's got.
+    fn download_speech_model(
+        &mut self,
+        into: Writing,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.voice_asking = None;
+        let got = Arc::new(AtomicU64::new(0));
+        self.voice_downloading = Some(got.clone());
+        let counted = got.clone();
+        let download = cx.background_executor().spawn(async move {
+            voice::download_model(|so_far| counted.store(so_far, Ordering::Relaxed))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let mut download = std::pin::pin!(download);
+            let result = loop {
+                let tick = cx.background_executor().timer(Duration::from_millis(250));
+                match futures_util::future::select(download.as_mut(), std::pin::pin!(tick)).await {
+                    futures_util::future::Either::Left((result, _)) => break result,
+                    futures_util::future::Either::Right(_) => {
+                        if this.update(cx, |_, cx| cx.notify()).is_err() {
+                            return;
+                        }
+                    }
+                }
+            };
+            this.update(cx, |chat, cx| {
+                chat.voice_downloading = None;
+                chat.voice_note = Some((
+                    into,
+                    match result {
+                        Ok(()) => "Ready: hold Space in an empty box, or press the mic, and talk."
+                            .to_string(),
+                        Err(problem) => problem,
+                    },
+                ));
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The mic button beside a box: on while it's listening.
+    fn mic_button(&self, into: Writing, cx: &mut Context<Self>) -> impl IntoElement {
+        let on = self
+            .listening
+            .as_ref()
+            .is_some_and(|(listening, _)| *listening == into);
+        let id = match into {
+            Writing::Message => "talk",
+            Writing::Reply => "reply-talk",
+        };
+        composer_button(id, "mic")
+            .when(on, |button| button.bg(rgb(CORAL_WASH)))
+            .tooltip(move |_, cx| {
+                Tip::view(
+                    if on {
+                        "Stop, and write down what was said"
+                    } else {
+                        "Talk instead of typing, or hold Space in an empty box"
+                    }
+                    .into(),
+                    cx,
+                )
+            })
+            .on_click(
+                cx.listener(move |chat, _, window, cx| chat.toggle_listening(into, window, cx)),
+            )
+    }
+
+    /// A box, with what talking into it is doing above it, if anything.
+    fn with_voice(&self, into: Writing, composer: Div, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .children(self.voice_strip(into, cx))
+            .child(composer)
+            .into_any_element()
+    }
+
+    /// What talking into a box is doing: listening, writing it down,
+    /// downloading what it needs, or what went wrong.
+    fn voice_strip(&self, into: Writing, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let strip = || {
+            div()
+                .px(px(10.))
+                .py(px(6.))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(10.))
+                .rounded(px(8.))
+                .text_size(px(13.))
+        };
+        if let Some((listening, recording)) = &self.listening
+            && *listening == into
+        {
+            let seconds = recording.seconds() as u32;
+            let level = recording.level().sqrt().clamp(0.05, 1.0);
+            return Some(
+                strip()
+                    .bg(rgb(CORAL_WASH))
+                    .child(div().size(px(8.)).rounded_full().bg(rgb(CORAL)))
+                    .child(format!("Listening… {}:{:02}", seconds / 60, seconds % 60))
+                    .child(
+                        div()
+                            .w(px(60.))
+                            .h(px(4.))
+                            .rounded(px(2.))
+                            .bg(rgb(LINE))
+                            .child(
+                                div()
+                                    .h_full()
+                                    .rounded(px(2.))
+                                    .bg(rgb(CORAL))
+                                    .w(px(60. * level)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_color(rgb(INK_SOFT))
+                            .child("Let go of Space, or press the mic, to stop. Esc cancels."),
+                    )
+                    .child(
+                        link_button("voice-cancel", "Cancel")
+                            .on_click(cx.listener(|chat, _, _, cx| chat.cancel_listening(cx))),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if self.voice_writing == Some(into) {
+            return Some(
+                strip()
+                    .bg(rgb(SIDEBAR))
+                    .text_color(rgb(INK_SOFT))
+                    .child("Writing down what you said, on this computer…")
+                    .into_any_element(),
+            );
+        }
+        if let Some(got) = &self.voice_downloading {
+            let got = got.load(Ordering::Relaxed);
+            let percent = got * 100 / voice::MODEL_BYTES.max(1);
+            return Some(
+                strip()
+                    .bg(rgb(SIDEBAR))
+                    .text_color(rgb(INK_SOFT))
+                    .child(format!(
+                        "Downloading the speech model… {percent}% of {} MB",
+                        voice::MODEL_BYTES / 1_000_000
+                    ))
+                    .into_any_element(),
+            );
+        }
+        if self.voice_asking == Some(into) {
+            return Some(
+                strip()
+                    .bg(rgb(BLUE_WASH))
+                    .child(div().flex_1().min_w_0().child(format!(
+                        "To write down what you say right here on this computer, yaklet needs \
+                         a speech model: {} MB, downloaded once. Nothing you say leaves this \
+                         computer.",
+                        voice::MODEL_BYTES / 1_000_000
+                    )))
+                    .child(
+                        link_button("voice-download", "Download it").on_click(cx.listener(
+                            move |chat, _, window, cx| chat.download_speech_model(into, window, cx),
+                        )),
+                    )
+                    .child(
+                        link_button("voice-not-now", "Not now").on_click(cx.listener(
+                            |chat, _, _, cx| {
+                                chat.voice_asking = None;
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if let Some((noted, note)) = &self.voice_note
+            && *noted == into
+        {
+            return Some(
+                strip()
+                    .bg(rgb(SIDEBAR))
+                    .text_color(rgb(INK_SOFT))
+                    .child(div().flex_1().min_w_0().child(note.clone()))
+                    .child(link_button("voice-note-close", "OK").on_click(cx.listener(
+                        |chat, _, _, cx| {
+                            chat.voice_note = None;
+                            cx.notify();
+                        },
+                    )))
+                    .into_any_element(),
+            );
+        }
+        None
+    }
+
     // --- The vault ---
 
     /// What each agent of yours may use in the vault: each secret, and when
@@ -10112,6 +10492,7 @@ impl Chat {
                                 .py(px(4.))
                                 .child(self.composer.clone()),
                         )
+                        .child(self.mic_button(Writing::Message, cx))
                         .child(
                             composer_button("emoji", "smile")
                                 .relative()
@@ -10199,7 +10580,7 @@ impl Chat {
                                 )
                                 .into_any_element()
                         }
-                        None => composer.into_any_element(),
+                        None => self.with_voice(Writing::Message, composer, cx),
                     })
                     .children(self.typing_line(&channel.id, None))
                     .when(waiting, |area| {
@@ -10391,6 +10772,7 @@ impl Chat {
                     .pl(px(6.))
                     .child(self.reply_input.clone()),
             )
+            .child(self.mic_button(Writing::Reply, cx))
             .child(
                 composer_button("reply-emoji", "smile")
                     .relative()
@@ -10450,9 +10832,9 @@ impl Chat {
                                     self.workspace_name
                                 ))
                                 .into_any_element(),
-                                None => composer.into_any_element(),
+                                None => self.with_voice(Writing::Reply, composer, cx),
                             },
-                            None => composer.into_any_element(),
+                            None => self.with_voice(Writing::Reply, composer, cx),
                         })
                         .children(self.typing_line(&thread.channel_id, Some(thread.parent_id)))
                         .children(self.reply_problem.clone().map(|problem| {
@@ -15339,6 +15721,24 @@ fn skips_asking(value: &str) -> bool {
     ["bypass", "dontask", "yolo", "neverask"]
         .iter()
         .any(|word| value.contains(word))
+}
+
+/// How long Whisper stays loaded after it was last used: loading it takes
+/// a few seconds, and it holds most of a gigabyte while it's loaded.
+const TRANSCRIBER_KEPT: Duration = Duration::from_secs(10 * 60);
+
+/// Whisper, loaded now if it isn't already: by whichever asks first, while
+/// any others wait for it.
+fn loaded_transcriber(
+    kept: &Mutex<Option<Arc<voice::Transcriber>>>,
+) -> Result<Arc<voice::Transcriber>, String> {
+    let mut kept = kept.lock().map_err(|_| "Whisper stopped.".to_string())?;
+    if let Some(transcriber) = kept.as_ref() {
+        return Ok(transcriber.clone());
+    }
+    let transcriber = Arc::new(voice::Transcriber::load()?);
+    *kept = Some(transcriber.clone());
+    Ok(transcriber)
 }
 
 /// Most models listed whole, without a way to narrow them.

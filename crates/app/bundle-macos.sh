@@ -71,6 +71,8 @@ cat > "$app/Contents/Info.plist" <<EOF
   <string>public.app-category.business</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>To write down what you say when you talk instead of typing. It's written down on this computer, and the sound never leaves it.</string>
 </dict>
 </plist>
 EOF
