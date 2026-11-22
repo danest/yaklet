@@ -20,6 +20,7 @@ mod selectable_text;
 mod session;
 mod text_input;
 mod theme;
+mod voice;
 
 use std::cell::Cell;
 use std::rc::Rc;

@@ -26,6 +26,11 @@ tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "ico"] }
 emojis = "0.9"
 getrandom = "0.3"
+cpal = "0.18.2"
+hound = "3.5.1"
+sha2 = "0.11.1"
+# Speech to text on this computer (see voice.rs): Metal on Macs.
+whisper-rs = "0.16.0"
 
 # Set the Dock icon when running unbundled (`cargo run`) and its count of
 # unread messages, tile windows in development builds, and follow the Reduce
@@ -41,3 +46,5 @@ objc2-core-graphics = { version = "0.3", features = ["CGAffineTransform", "CGBit
 # Notifications for direct messages and mentions.
 block2 = "0.6"
 objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "bitflags", "block2", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSound", "UNNotificationTrigger", "UNUserNotificationCenter"] }
+# Whisper on the GPU, through Metal (see voice.rs).
+whisper-rs = { version = "0.16.0", features = ["metal"] }

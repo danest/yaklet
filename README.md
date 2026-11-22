@@ -139,6 +139,33 @@ later is deleted. The app keeps fetched images in `~/Library/Caches/yaklet/image
 deleting those not shown for a month, and those shown longest ago past 1 GB,
 as it starts. Signing out deletes them all.
 
+### Talking instead of typing
+
+Hold Space in an empty message box (or reply box), talk, and let go: what
+you said is written into the box, to fix or send. A quick tap still types a
+space, and Esc while it's held cancels. The mic button beside the box does
+the same, from one press to the next. If the box loses focus or the window
+goes to the back while Space is held, that counts as letting go. What you
+said goes where you said it: if you've moved to another channel or thread
+while it's written down, it waits in that one's draft. Silence and the
+room's hum write nothing.
+
+It's written down on this computer, by Whisper (whisper.cpp, with Metal on a
+Mac), and the sound never leaves it: it costs nothing, and works offline. The
+first time, the app downloads the speech model it needs once, about 574 MB,
+the multilingual large-v3-turbo, from a pinned version on Hugging Face to
+`~/Library/Application Support/yaklet/models`; it's checked against its
+known size and SHA-256 before it's kept, and if it ever won't load and no
+longer matches, it's removed and offered again. One window downloads it at
+a time. It's loaded as you start talking, so it's ready as you let go, once
+for the whole app, and let go after 10 minutes unused, as it holds most of
+a gigabyte. macOS asks once for the microphone; if it hears pure silence,
+it says to check the microphone's permission. Talking stops at 5 minutes.
+
+With a Japanese, Chinese or Korean input method on, the input method takes
+Space first, so use the mic button. Holding Space has been checked on macOS;
+on Windows and Linux, the mic button is the sure way until it's tried there.
+
 ### Formatting
 
 Type the marks people use in Slack, and they're hidden when the message is
@@ -767,6 +794,19 @@ PATH="$PWD/script/fake-agents:$PATH" script/app
 
 It needs Node.js. Each agent's folder is under `~/yaklet-agents`.
 
+### Talking without a microphone
+
+A development build hears a WAV file instead of the microphone when
+`YAKLET_FAKE_MIC` names one, so talking can be tried without speaking:
+
+```sh
+say -o /tmp/said.wav --data-format=LEI16@48000 "Deploy the stats dashboard"
+YAKLET_FAKE_MIC=/tmp/said.wav script/app
+```
+
+`cargo test -p yaklet whisper_hears -- --ignored` checks Whisper on words
+`say` speaks, once the model's downloaded.
+
 ### Sites without a Cloudflare account
 
 `script/fake-cloudflare` is a pretend Cloudflare API on port 8799, with a
@@ -924,6 +964,7 @@ The next sign-in as Ana, Bob or Cara creates them and Dev Team again.
 | Remembering each window's person | `crates/app/src/session.rs`                         |
 | Finding installed agents, and which this computer runs | `crates/app/src/agents.rs` |
 | Running agents and their answers | `crates/app/src/agent_host.rs`, speaking `crates/app/src/acp.rs` |
+| Talking instead of typing | `crates/app/src/voice.rs` (the microphone, Whisper and the model); holding Space in `text_input.rs`; the mic button and strip in `chat.rs` |
 | Choosing an agent's model, mode and effort | `read_settings` and `set_setting` in `acp.rs`; `find_settings` in `agent_host.rs`; `settings_picker` in `chat.rs`; the model's name in `update_agent` in `crates/server/src/workspace.rs` |
 | Sites                    | `crates/server/src/workspace/sites.rs`; the **Sites** pane in `chat.rs`; `SitesCard` in `web/src/routes/w.$workspaceId.tsx`; `script/fake-cloudflare` |
 | The vault                | `crates/server/src/workspace/vault.rs`; the **Vault** pane in `chat.rs`; `Vault` in `web/src/routes/w.$workspaceId.tsx` |

@@ -12,10 +12,10 @@ use std::path::PathBuf;
 use gpui::{
     App, AvailableSpace, Bounds, ClipboardEntry, ClipboardItem, ContentMask, Context, CursorStyle,
     ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
-    Focusable, GlobalElementId, Hsla, KeyBinding, KeyContext, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ScrollEvent,
-    SharedString, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine,
-    actions, div, fill, point, prelude::*, px, relative, size,
+    Focusable, GlobalElementId, Hsla, KeyBinding, KeyContext, KeyDownEvent, KeyUpEvent, LayoutId,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
+    ScrollEvent, SharedString, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
+    WrappedLine, actions, div, fill, point, prelude::*, px, relative, size,
 };
 use unicode_segmentation::*;
 
@@ -88,6 +88,22 @@ pub struct UpWhenEmpty;
 
 impl EventEmitter<UpWhenEmpty> for TextInput {}
 
+/// What holding Space in an empty input that [talks](TextInput::talks)
+/// does: it starts talking once it's been held a moment, and stops as it's
+/// let go. Let go before, it was a space.
+pub enum Talk {
+    Start,
+    Stop,
+    /// Escape, while it's held.
+    Cancel,
+}
+
+impl EventEmitter<Talk> for TextInput {}
+
+/// How long Space is held, in an empty input that talks, before it starts
+/// talking.
+const HOLD_TO_TALK: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// Emitted instead of pasting text when the clipboard holds images or files
 /// and the input [accepts files](TextInput::accept_files).
 pub enum PastedFiles {
@@ -135,6 +151,15 @@ pub struct TextInput {
     /// Whether Escape emits [`Cancelled`]. Otherwise it's left to whatever
     /// holds the input, such as the emoji picker, which closes.
     cancellable: bool,
+    /// Whether holding Space with nothing typed emits [`Talk`].
+    talks: bool,
+    /// Space is down, with nothing typed, and whether it's been held long
+    /// enough to be talking.
+    space_down: bool,
+    talking: bool,
+    /// Counts presses of Space, so a press's wait only starts talking for
+    /// that press.
+    presses: u64,
 }
 
 impl TextInput {
@@ -161,6 +186,109 @@ impl TextInput {
             goal_x: None,
             suggesting: false,
             cancellable: false,
+            talks: false,
+            space_down: false,
+            talking: false,
+            presses: 0,
+        }
+    }
+
+    /// Lets go of Space as if it were released, as when the box loses
+    /// focus or the window isn't active, where its release never comes:
+    /// talking stops.
+    pub fn release_space(&mut self, cx: &mut Context<Self>) {
+        if !self.space_down && !self.talking {
+            return;
+        }
+        self.space_down = false;
+        if self.talking {
+            self.talking = false;
+            cx.emit(Talk::Stop);
+        }
+    }
+
+    /// Holding Space with nothing typed emits [`Talk`].
+    pub fn talks(mut self) -> Self {
+        self.talks = true;
+        self
+    }
+
+    /// Puts `text` where the cursor is, as if it were typed, with a space
+    /// before it if it would run into what's there.
+    pub fn insert_spaced(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let before = &self.content[..self.clamp(self.selected_range.start)];
+        let spaced = if before.is_empty() || before.ends_with(char::is_whitespace) {
+            text.to_string()
+        } else {
+            format!(" {text}")
+        };
+        self.replace_text_in_range(None, &spaced, window, cx);
+    }
+
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.talks {
+            return;
+        }
+        let space = event.keystroke.key == "space" && !event.keystroke.modifiers.modified();
+        // Something else typed before Space is let go: it was a space,
+        // which goes first.
+        if self.space_down && !self.talking && !space {
+            self.space_down = false;
+            self.replace_text_in_range(None, " ", window, cx);
+        }
+        if self.talking {
+            if event.keystroke.key == "escape" {
+                self.talking = false;
+                self.space_down = false;
+                cx.emit(Talk::Cancel);
+                cx.stop_propagation();
+            } else if space && self.space_down {
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if !space || !self.content.is_empty() || self.marked_range.is_some() {
+            return;
+        }
+        // Not typed yet: a space if it's let go soon, talking if it isn't.
+        cx.stop_propagation();
+        if event.is_held || self.space_down {
+            return;
+        }
+        self.space_down = true;
+        self.presses += 1;
+        let press = self.presses;
+        cx.spawn_in(window, async move |input, cx| {
+            cx.background_executor().timer(HOLD_TO_TALK).await;
+            input
+                .update_in(cx, |input, window, cx| {
+                    // Still this press, held, in an empty box with focus.
+                    if input.presses == press
+                        && input.space_down
+                        && !input.talking
+                        && input.content.is_empty()
+                        && input.focus_handle.is_focused(window)
+                    {
+                        input.talking = true;
+                        cx.emit(Talk::Start);
+                    }
+                })
+                .ok();
+        })
+        .detach();
+    }
+
+    fn key_up(&mut self, event: &KeyUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.talks || event.keystroke.key != "space" || !self.space_down {
+            return;
+        }
+        self.space_down = false;
+        cx.stop_propagation();
+        if self.talking {
+            self.talking = false;
+            cx.emit(Talk::Stop);
+        } else {
+            self.replace_text_in_range(None, " ", window, cx);
         }
     }
 
@@ -339,6 +467,13 @@ impl TextInput {
     }
 
     fn cancel(&mut self, _: &Cancel, _: &mut Window, cx: &mut Context<Self>) {
+        // Talking, Escape stops that rather than whatever it'd do.
+        if self.talking {
+            self.talking = false;
+            self.space_down = false;
+            cx.emit(Talk::Cancel);
+            return;
+        }
         cx.emit(Cancelled);
     }
 
@@ -1309,6 +1444,8 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::enter))
             .on_action(cx.listener(Self::newline))
             .on_action(cx.listener(Self::cancel))
+            .on_key_down(cx.listener(Self::key_down))
+            .on_key_up(cx.listener(Self::key_up))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))

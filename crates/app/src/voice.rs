@@ -1,0 +1,626 @@
+//! Talking instead of typing: the microphone is recorded while Space is
+//! held in an empty message box (or the mic button is on), and Whisper,
+//! running on this computer, writes down what was said. Nothing leaves the
+//! computer, so it costs nothing, and works offline.
+//!
+//! Whisper needs a model, downloaded once to the app's folder: the
+//! multilingual large-v3-turbo, quantized to about 550 MB, run on the GPU
+//! (Metal) on a Mac. The download is checked against its known size and
+//! SHA-256, so a damaged or different file is never used.
+//!
+//! For trying it without a microphone, `YAKLET_FAKE_MIC` names a WAV file a
+//! development build hears instead (see "Talking without a microphone" in
+//! the README).
+
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{FromSample, Sample, SizedSample};
+use sha2::{Digest, Sha256};
+use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
+
+/// The model Whisper uses, and where it comes from.
+pub const MODEL_FILE: &str = "ggml-large-v3-turbo-q5_0.bin";
+/// Pinned to the repository as it was, so the file can't change under it.
+const MODEL_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/\
+     5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3-turbo-q5_0.bin";
+/// What the model is, to know it when it's downloaded.
+pub const MODEL_BYTES: u64 = 574_041_195;
+const MODEL_SHA256: &str = "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2";
+
+/// What Whisper hears: one channel, 16,000 samples a second.
+pub const SAMPLE_RATE: u32 = 16_000;
+/// Longest anything's recorded, in seconds: past that it stops.
+pub const MAX_SECONDS: f32 = 300.0;
+/// How long a stretch of sound is weighed at once, in samples (30 ms).
+const FRAME: usize = SAMPLE_RATE as usize * 3 / 100;
+/// Louder than this, a stretch could be speech...
+const SPEECH_LEVEL: f32 = 0.01;
+/// ...and this many such stretches (300 ms) is speech.
+const SPEECH_FRAMES: usize = 10;
+/// How much of the end is left out (60 ms): the click of letting go of the
+/// key, not the end of what was said.
+const KEY_CLICK: usize = SAMPLE_RATE as usize * 6 / 100;
+
+/// One download of the model at a time, from any window.
+static DOWNLOADING: AtomicBool = AtomicBool::new(false);
+
+/// Where the model is kept.
+pub fn model_path() -> Option<PathBuf> {
+    Some(
+        dirs::config_dir()?
+            .join("yaklet")
+            .join("models")
+            .join(MODEL_FILE),
+    )
+}
+
+/// Whether the model is here, whole.
+pub fn model_ready() -> bool {
+    model_path()
+        .and_then(|path| std::fs::metadata(path).ok())
+        .is_some_and(|meta| meta.len() == MODEL_BYTES)
+}
+
+/// Downloads the model, saying how much of it has come with `progress`, and
+/// checks it's the one expected before keeping it. One at a time: another
+/// while one's going is refused.
+pub fn download_model(progress: impl Fn(u64)) -> Result<(), String> {
+    if DOWNLOADING.swap(true, Ordering::SeqCst) {
+        return Err("The speech model is downloading already.".to_string());
+    }
+    let path = model_path().ok_or_else(|| "There’s nowhere to keep it.".to_string());
+    let result = path.and_then(|path| {
+        // A name of its own, so nothing else writes to it.
+        let partial = path.with_extension(format!("{}.part", std::process::id()));
+        let downloaded = fetch_model(&path, &partial, &progress);
+        if downloaded.is_err() {
+            let _ = std::fs::remove_file(&partial);
+        }
+        downloaded
+    });
+    DOWNLOADING.store(false, Ordering::SeqCst);
+    result
+}
+
+fn fetch_model(path: &Path, partial: &Path, progress: &impl Fn(u64)) -> Result<(), String> {
+    let folder = path.parent().ok_or("There’s nowhere to keep it.")?;
+    std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
+    // However slow, it takes as long as it takes, unless it stalls.
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(30))
+        .timeout_read(Duration::from_secs(60))
+        .build();
+    let response = agent
+        .get(MODEL_URL)
+        .call()
+        .map_err(|error| format!("It couldn’t be downloaded: {error}"))?;
+    let mut body = response.into_reader();
+    let mut file = std::fs::File::create(partial).map_err(|error| error.to_string())?;
+    let mut hash = Sha256::new();
+    let mut got: u64 = 0;
+    let mut buffer = vec![0u8; 1 << 16];
+    loop {
+        let read = body
+            .read(&mut buffer)
+            .map_err(|error| format!("The download stopped: {error}"))?;
+        if read == 0 {
+            break;
+        }
+        file.write_all(&buffer[..read])
+            .map_err(|error| format!("It couldn’t be saved: {error}"))?;
+        hash.update(&buffer[..read]);
+        got += read as u64;
+        if got > MODEL_BYTES {
+            break;
+        }
+        progress(got);
+    }
+    file.sync_all().map_err(|error| error.to_string())?;
+    drop(file);
+    if got != MODEL_BYTES || hex(&hash.finalize()) != MODEL_SHA256 {
+        return Err("What was downloaded isn’t the model expected, so it wasn’t kept.".to_string());
+    }
+    std::fs::rename(partial, path).map_err(|error| error.to_string())
+}
+
+/// Whether the model at `path` is the one expected, byte for byte.
+fn model_whole(path: &Path) -> bool {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0u8; 1 << 20];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => hash.update(&buffer[..read]),
+            Err(_) => return false,
+        }
+    }
+    hex(&hash.finalize()) == MODEL_SHA256
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The microphone being recorded: dropped, it stops.
+pub struct Recording {
+    /// The stream from the microphone, or `None` for a pretend one.
+    _stream: Option<cpal::Stream>,
+    samples: Arc<Mutex<Vec<f32>>>,
+    rate: u32,
+    /// How loud it is just now, from 0 to 1, as `f32` bits.
+    level: Arc<AtomicU32>,
+    started: Instant,
+    /// What went wrong with the microphone, if it did, as it went.
+    failed: Arc<Mutex<Option<String>>>,
+}
+
+impl Recording {
+    /// Starts recording the microphone this computer uses by default.
+    pub fn start() -> Result<Recording, String> {
+        if cfg!(debug_assertions)
+            && let Ok(path) = std::env::var("YAKLET_FAKE_MIC")
+        {
+            return Self::pretend(&path);
+        }
+        let device = cpal::default_host()
+            .default_input_device()
+            .ok_or("There’s no microphone.")?;
+        let config = device
+            .default_input_config()
+            .map_err(|error| format!("The microphone can’t be used: {error}"))?;
+        let samples = Arc::new(Mutex::new(Vec::new()));
+        let level = Arc::new(AtomicU32::new(0));
+        let failed = Arc::new(Mutex::new(None));
+        let channels = config.channels() as usize;
+        let rate = config.sample_rate();
+        let into = Into {
+            samples: &samples,
+            level: &level,
+            failed: &failed,
+        };
+        let stream = match config.sample_format() {
+            cpal::SampleFormat::F32 => listen::<f32>(&device, &config.config(), channels, into),
+            cpal::SampleFormat::I16 => listen::<i16>(&device, &config.config(), channels, into),
+            cpal::SampleFormat::I32 => listen::<i32>(&device, &config.config(), channels, into),
+            cpal::SampleFormat::U16 => listen::<u16>(&device, &config.config(), channels, into),
+            other => return Err(format!("The microphone’s sound ({other}) can’t be read.")),
+        }?;
+        stream
+            .play()
+            .map_err(|error| format!("The microphone can’t be used: {error}"))?;
+        Ok(Recording {
+            _stream: Some(stream),
+            samples,
+            rate,
+            level,
+            started: Instant::now(),
+            failed,
+        })
+    }
+
+    /// A pretend microphone, which heard what's in a WAV file.
+    fn pretend(path: &str) -> Result<Recording, String> {
+        let mut reader = hound::WavReader::open(path).map_err(|error| error.to_string())?;
+        let spec = reader.spec();
+        let channels = spec.channels as usize;
+        let interleaved: Vec<f32> = match spec.sample_format {
+            hound::SampleFormat::Float => reader.samples::<f32>().filter_map(Result::ok).collect(),
+            hound::SampleFormat::Int => {
+                let scale = (1i64 << (spec.bits_per_sample - 1)) as f32;
+                reader
+                    .samples::<i32>()
+                    .filter_map(Result::ok)
+                    .map(|sample| sample as f32 / scale)
+                    .collect()
+            }
+        };
+        let mono = interleaved
+            .chunks(channels.max(1))
+            .map(|frame| frame.iter().sum::<f32>() / frame.len() as f32)
+            .collect();
+        Ok(Recording {
+            _stream: None,
+            samples: Arc::new(Mutex::new(mono)),
+            rate: spec.sample_rate,
+            level: Arc::new(AtomicU32::new(0.3f32.to_bits())),
+            started: Instant::now(),
+            failed: Arc::default(),
+        })
+    }
+
+    /// What went wrong with the microphone as it was recorded, if anything.
+    pub fn failure(&self) -> Option<String> {
+        self.failed.lock().ok()?.clone()
+    }
+
+    /// How loud it is just now, from 0 to 1.
+    pub fn level(&self) -> f32 {
+        f32::from_bits(self.level.load(Ordering::Relaxed))
+    }
+
+    /// How long it's been recording.
+    pub fn seconds(&self) -> f32 {
+        self.started.elapsed().as_secs_f32()
+    }
+
+    /// Stops it: what it heard, as Whisper hears it.
+    pub fn finish(self) -> Vec<f32> {
+        let samples = std::mem::take(&mut *self.samples.lock().expect("samples"));
+        to_whisper_rate(&samples, self.rate)
+    }
+}
+
+/// Where what's heard goes.
+struct Into<'a> {
+    samples: &'a Arc<Mutex<Vec<f32>>>,
+    level: &'a Arc<AtomicU32>,
+    failed: &'a Arc<Mutex<Option<String>>>,
+}
+
+/// Listens to `device`, keeping what it hears as one channel, how loud, and
+/// what goes wrong.
+fn listen<T>(
+    device: &cpal::Device,
+    config: &cpal::StreamConfig,
+    channels: usize,
+    into: Into,
+) -> Result<cpal::Stream, String>
+where
+    T: SizedSample,
+    f32: FromSample<T>,
+{
+    let (samples, level, failed) = (
+        into.samples.clone(),
+        into.level.clone(),
+        into.failed.clone(),
+    );
+    let most = (MAX_SECONDS * config.sample_rate as f32) as usize;
+    device
+        .build_input_stream(
+            *config,
+            move |data: &[T], _: &cpal::InputCallbackInfo| {
+                let mut kept = samples.lock().expect("samples");
+                let mut loudness = 0.0f32;
+                for frame in data.chunks(channels.max(1)) {
+                    let mono = frame
+                        .iter()
+                        .map(|sample| f32::from_sample(*sample))
+                        .sum::<f32>()
+                        / frame.len() as f32;
+                    loudness = loudness.max(mono.abs());
+                    if kept.len() < most {
+                        kept.push(mono);
+                    }
+                }
+                level.store(loudness.min(1.0).to_bits(), Ordering::Relaxed);
+            },
+            move |error| {
+                eprintln!("the microphone: {error}");
+                if let Ok(mut failed) = failed.lock() {
+                    failed.get_or_insert_with(|| format!("The microphone stopped: {error}"));
+                }
+            },
+            None,
+        )
+        .map_err(|error| match error.to_string() {
+            ref said if said.to_lowercase().contains("permission") => {
+                "yaklet isn’t allowed to use the microphone: allow it in System Settings, \
+                 under Privacy & Security, then Microphone."
+                    .to_string()
+            }
+            said => format!("The microphone can’t be used: {said}"),
+        })
+}
+
+/// `samples`, at `rate` a second, as Whisper hears them: 16,000 a second.
+/// Going down, each is the average of those it stands for, which keeps
+/// what's too high to be kept from folding back as noise.
+pub fn to_whisper_rate(samples: &[f32], rate: u32) -> Vec<f32> {
+    if rate == SAMPLE_RATE || samples.is_empty() || rate == 0 {
+        return samples.to_vec();
+    }
+    let ratio = rate as f64 / SAMPLE_RATE as f64;
+    let count = (samples.len() as f64 / ratio).floor() as usize;
+    (0..count)
+        .map(|at| {
+            let start = at as f64 * ratio;
+            if ratio >= 1.0 {
+                let from = start as usize;
+                let to = ((start + ratio) as usize).clamp(from + 1, samples.len());
+                samples[from..to].iter().sum::<f32>() / (to - from) as f32
+            } else {
+                let from = start.floor() as usize;
+                let next = (from + 1).min(samples.len() - 1);
+                let part = (start - from as f64) as f32;
+                samples[from] * (1.0 - part) + samples[next] * part
+            }
+        })
+        .collect()
+}
+
+/// Whisper, with its model loaded: loading takes a moment, so it's kept
+/// while it's being used, one for the whole app.
+pub struct Transcriber {
+    context: WhisperContext,
+}
+
+/// The Whisper every window uses, once loaded.
+static LOADED: Mutex<Option<Arc<Transcriber>>> = Mutex::new(None);
+/// Counts uses, so it's let go only after none for a while.
+static USES: AtomicU64 = AtomicU64::new(0);
+
+/// Whisper, loaded now if it isn't already: by whichever asks first, while
+/// any others wait for it.
+pub fn transcriber() -> Result<Arc<Transcriber>, String> {
+    let mut loaded = LOADED.lock().map_err(|_| "Whisper stopped.".to_string())?;
+    if let Some(transcriber) = loaded.as_ref() {
+        return Ok(transcriber.clone());
+    }
+    let transcriber = Arc::new(Transcriber::load()?);
+    *loaded = Some(transcriber.clone());
+    Ok(transcriber)
+}
+
+/// Notes a use: what [`let_go_unless_used`] is given, to know if there's
+/// been another since.
+pub fn used() -> u64 {
+    USES.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+/// Lets Whisper go, and the memory it holds, unless it's been used since
+/// `use_`, or is being loaded just now.
+pub fn let_go_unless_used(use_: u64) {
+    if USES.load(Ordering::SeqCst) == use_
+        && let Ok(mut loaded) = LOADED.try_lock()
+    {
+        *loaded = None;
+    }
+}
+
+/// Lets Whisper go after `wait`, unless it's used meanwhile, from here or
+/// any window, even one that's closed by then.
+pub fn let_go_after(wait: Duration) {
+    let use_ = used();
+    std::thread::spawn(move || {
+        std::thread::sleep(wait);
+        let_go_unless_used(use_);
+    });
+}
+
+/// Whether `samples` (16,000 a second) hold speech, rather than silence or
+/// the room's hum: enough 30 ms stretches loud enough to be talking.
+pub fn has_speech(samples: &[f32]) -> bool {
+    samples
+        .chunks(FRAME)
+        .filter(|frame| {
+            let energy = frame.iter().map(|sample| sample * sample).sum::<f32>();
+            (energy / frame.len() as f32).sqrt() > SPEECH_LEVEL
+        })
+        .count()
+        >= SPEECH_FRAMES
+}
+
+/// Whether nothing at all came, not even the room: what a microphone gives
+/// that the app isn't allowed to use.
+pub fn all_zeros(samples: &[f32]) -> bool {
+    !samples.is_empty() && samples.iter().all(|sample| *sample == 0.0)
+}
+
+impl Transcriber {
+    /// Loads the model, once it's downloaded. One that won't load and isn't
+    /// the one expected is removed, to be downloaded again.
+    fn load() -> Result<Transcriber, String> {
+        // Whisper's own log is for whoever works on it, not the terminal.
+        whisper_rs::install_logging_hooks();
+        let path = model_path().ok_or("There’s no speech model yet.")?;
+        match WhisperContext::new_with_params(&path, WhisperContextParameters::default()) {
+            Ok(context) => Ok(Transcriber { context }),
+            Err(error) if !model_whole(&path) => {
+                eprintln!("the speech model: {error}");
+                let _ = std::fs::remove_file(&path);
+                Err(DAMAGED.to_string())
+            }
+            Err(error) => Err(format!("The speech model couldn’t be loaded: {error}")),
+        }
+    }
+
+    /// What was said in `samples` (one channel, 16,000 a second), in
+    /// whatever language it was said in. Empty if nothing was.
+    pub fn transcribe(&self, samples: &[f32]) -> Result<String, String> {
+        // Not the click of letting go of the key.
+        let heard = &samples[..samples.len().saturating_sub(KEY_CLICK)];
+        if !has_speech(heard) {
+            return Ok(String::new());
+        }
+        // Whisper wants at least a second.
+        let mut heard = heard.to_vec();
+        heard.resize(heard.len().max(SAMPLE_RATE as usize * 11 / 10), 0.0);
+        let mut state = self
+            .context
+            .create_state()
+            .map_err(|error| error.to_string())?;
+        let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+        params.set_language(Some("auto"));
+        params.set_n_threads(
+            std::thread::available_parallelism()
+                .map(|threads| threads.get().min(8))
+                .unwrap_or(4) as i32,
+        );
+        params.set_no_context(true);
+        params.set_suppress_blank(true);
+        params.set_print_special(false);
+        params.set_print_progress(false);
+        params.set_print_realtime(false);
+        params.set_print_timestamps(false);
+        state
+            .full(params, &heard)
+            .map_err(|error| format!("It couldn’t be written down: {error}"))?;
+        let text: Vec<String> = state
+            .as_iter()
+            .filter_map(|segment| segment.to_str_lossy().ok().map(|text| text.into_owned()))
+            .collect();
+        let text = tidy(&text.join(" "));
+        // Only punctuation is no words.
+        if !text.chars().any(char::is_alphanumeric) {
+            return Ok(String::new());
+        }
+        Ok(text)
+    }
+}
+
+/// What a model that won't load, and isn't the one expected, says.
+pub const DAMAGED: &str = "The speech model was damaged, so it was removed: download it again.";
+
+/// What Whisper writes for sounds that aren't words, as `[BLANK_AUDIO]`.
+const NOT_WORDS: [&str; 16] = [
+    "blank_audio",
+    "blank audio",
+    "silence",
+    "music",
+    "applause",
+    "laughter",
+    "laughs",
+    "noise",
+    "inaudible",
+    "sound",
+    "typing",
+    "click",
+    "clicking",
+    "keyboard",
+    "background noise",
+    "no speech",
+];
+
+/// What Whisper wrote, without what it writes for sounds that aren't words
+/// (a bracketed `[BLANK_AUDIO]`, `(music)` and the like, or all of it in
+/// brackets), and on one line. Other brackets are kept: they were said.
+pub fn tidy(text: &str) -> String {
+    let trimmed = text.trim();
+    let wrapped = |open: char, close: char| {
+        trimmed.starts_with(open)
+            && trimmed.ends_with(close)
+            && trimmed[1..trimmed.len() - 1].find([open, close]).is_none()
+    };
+    if wrapped('[', ']') || wrapped('(', ')') {
+        return String::new();
+    }
+    let mut kept = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find(['[', '(']) {
+        let close = if rest[at..].starts_with('[') {
+            ']'
+        } else {
+            ')'
+        };
+        let Some(length) = rest[at + 1..].find(close) else {
+            break;
+        };
+        let inner = rest[at + 1..at + 1 + length].trim().to_lowercase();
+        kept.push_str(&rest[..at]);
+        if !NOT_WORDS.contains(&inner.as_str()) {
+            kept.push_str(&rest[at..at + 2 + length]);
+        }
+        rest = &rest[at + 2 + length..];
+    }
+    kept.push_str(rest);
+    kept.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn going_down_to_whisper_rate_averages() {
+        let samples: Vec<f32> = (0..48).map(|n| (n % 3) as f32).collect();
+        let down = to_whisper_rate(&samples, 48_000);
+        assert_eq!(down.len(), 16);
+        assert!(down.iter().all(|sample| (*sample - 1.0).abs() < 1e-6));
+        assert_eq!(to_whisper_rate(&[0.5, 0.25], SAMPLE_RATE), vec![0.5, 0.25]);
+        // Going up, it's drawn between.
+        let up = to_whisper_rate(&[0.0, 1.0, 0.0, 1.0], 8_000);
+        assert_eq!(up.len(), 8);
+        assert!((up[1] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn what_whisper_writes_for_no_words_goes() {
+        assert_eq!(tidy(" [BLANK_AUDIO] "), "");
+        assert_eq!(
+            tidy("(silence) Hello  there\n friend."),
+            "Hello there friend."
+        );
+        assert_eq!(tidy("Deploy it [music] now"), "Deploy it now");
+        assert_eq!(tidy("(speaking in foreign language)"), "");
+        // What was said in brackets stays, and so does a lone bracket.
+        assert_eq!(
+            tidy("I think (maybe) we should ship it"),
+            "I think (maybe) we should ship it"
+        );
+        assert_eq!(
+            tidy("Smile :( it's fine, really"),
+            "Smile :( it's fine, really"
+        );
+    }
+
+    #[test]
+    fn only_speech_is_heard_as_speech() {
+        let second = SAMPLE_RATE as usize;
+        // Silence, and the room's faint hum, aren't.
+        assert!(!has_speech(&vec![0.0; second * 2]));
+        let hum: Vec<f32> = (0..second * 2)
+            .map(|n| 0.005 * ((n as f32 * 0.37).sin()))
+            .collect();
+        assert!(!has_speech(&hum));
+        // A click isn't either: too short.
+        let mut click = vec![0.0; second];
+        click[..second / 20]
+            .iter_mut()
+            .for_each(|sample| *sample = 0.5);
+        assert!(!has_speech(&click));
+        // Half a second of talking is.
+        let talk: Vec<f32> = (0..second / 2)
+            .map(|n| 0.1 * ((n as f32 * 0.05).sin()))
+            .collect();
+        assert!(has_speech(&talk));
+        assert!(all_zeros(&[0.0, 0.0]) && !all_zeros(&[0.0, 0.001]) && !all_zeros(&[]));
+    }
+
+    /// Needs the model downloaded, and `say`, so it's run by hand:
+    /// `cargo test -p yaklet whisper_hears -- --ignored`.
+    #[test]
+    #[ignore]
+    fn whisper_hears_what_was_said() {
+        let folder = std::env::temp_dir().join(format!("yaklet-voice-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let wav = folder.join("said.wav");
+        let made = std::process::Command::new("say")
+            .args(["-o"])
+            .arg(&wav)
+            .args([
+                "--data-format=LEI16@16000",
+                "Deploy the stats dashboard to Cloudflare.",
+            ])
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let heard = Recording::pretend(wav.to_str().unwrap()).unwrap().finish();
+        let started = Instant::now();
+        let text = transcriber().unwrap().transcribe(&heard).unwrap();
+        eprintln!("heard {text:?} in {:?}", started.elapsed());
+        let text = text.to_lowercase();
+        assert!(
+            text.contains("deploy") && text.contains("dashboard"),
+            "{text}"
+        );
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+}
