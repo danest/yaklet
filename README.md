@@ -469,6 +469,34 @@ An agent's answer can be up to 20,000 characters, and keeps its latest 50
 steps. It mentions nobody, so it can't call on people. If yaklet closes on
 the computer running it, what it was writing is marked stopped.
 
+### The vault
+
+The vault keeps secrets your agents use, such as an API token for your
+company's Cloudflare account, so they can deploy without anyone pasting it
+into a chat. **Vault**, under Agents in the sidebar, and on the workspace's
+page in the web app, lists what's in it: each secret's name, what it's for,
+which agents may use it, who set it and when it was last given to an agent.
+Nobody sees a value once it's saved.
+
+Owners and admins add, replace and remove secrets. In the desktop app you
+copy a secret's value and press **Save from clipboard**, so it's never shown
+on screen; in the web app it's typed into a password field. A name is
+written as an environment variable's is, as `CLOUDFLARE_API_TOKEN`, and a
+secret is for every agent or only those you choose.
+
+An agent gets the secrets it may use as environment variables, as its
+owner's app starts it, which the vault notes as their last use; when the
+vault changes, agents start again with what's in it now, once they've
+finished what they're doing. Whatever an agent writes in the workspace has
+any of its secrets' values replaced by their names, as
+`[CLOUDFLARE_API_TOKEN]`. That keeps them out of the chat, not out of
+reach: an agent that can run commands can use them as it likes, so give
+it tokens that can do only what it needs.
+
+The server seals each value with AES-256-GCM, under a key made from its
+`VAULT_KEY` secret and the workspace's id (see Deploy). Whoever runs the
+server could open them; agents' computers don't hold them between uses.
+
 ### Exporting a workspace
 
 An owner can keep a copy of what's been said: **Export public channels**,
@@ -639,7 +667,8 @@ the local web app, so a development build is never mistaken for the real one.
 asks permission to run `ls -la` each time (running nothing), and with "slow"
 in a question takes a while after it's allowed, to try **Stop**. With
 "quick" in a question it answers without asking, and with "crash" it dies
-halfway, to try what happens then. Start the
+halfway, to try what happens then. "env:CLOUDFLARE_API_TOKEN" makes it say
+that environment variable, to see a vault secret arrive, hidden. Start the
 app with it found first, then add a Goose agent:
 
 ```sh
@@ -792,6 +821,7 @@ The next sign-in as Ana, Bob or Cara creates them and Dev Team again.
 | Remembering each window's person | `crates/app/src/session.rs`                         |
 | Finding installed agents, and which this computer runs | `crates/app/src/agents.rs` |
 | Running agents and their answers | `crates/app/src/agent_host.rs`, speaking `crates/app/src/acp.rs` |
+| The vault                | `crates/server/src/workspace/vault.rs`; the **Vault** pane in `chat.rs`; `Vault` in `web/src/routes/w.$workspaceId.tsx` |
 | Agents' yaklet tools     | `crates/app/src/mcp.rs` (the server and `--mcp-bridge`), `crates/app/src/agent_tools.rs` (what they see), answered in `chat.rs` |
 | The pretend Goose        | `script/fake-agents/goose`                                  |
 | The orange bar           | `BAR` in `crates/app/src/theme.rs`; `bar` in `web/src/routes/__root.tsx` |
@@ -815,11 +845,15 @@ service binding:
 
 ```sh
 cd crates/server && wrangler r2 bucket create yaklet-files   # once, for shared images
+openssl rand -hex 32 | wrangler secret put VAULT_KEY         # once, for the vault
 wrangler deploy
 cd ../../web && npm install && npm run deploy
 ```
 
-R2's free tier stores 10 GB, and downloads are never charged for.
+R2's free tier stores 10 GB, and downloads are never charged for. Keep
+`VAULT_KEY` somewhere safe as well: the vault's secrets can't be read
+without it, so changing or losing it loses them. Without it, the server has
+no vault. A development server has a key of its own.
 
 ### Sending email
 

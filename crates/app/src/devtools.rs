@@ -378,6 +378,7 @@ impl Logger {
                 Some(_) => "notifications paused".to_string(),
                 None => "notifications resumed".to_string(),
             },
+            Ok(ServerMsg::Vault { secrets }) => format!("vault · {} secret(s)", secrets.len()),
             Ok(ServerMsg::Settings { members_can_invite }) => format!(
                 "settings · {} can invite",
                 if members_can_invite {

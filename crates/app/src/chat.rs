@@ -23,7 +23,7 @@ use gpui::{
     StyledText, Subscription, WeakEntity, Window, actions, anchored, canvas, deferred, div,
     ease_out_quint, img, list, point, prelude::*, px, relative, rgb, rgba,
 };
-use yaklet_protocol::api::{Invite, Member, Role, UpdateChannel, Workspace};
+use yaklet_protocol::api::{Invite, Member, Role, Secret, SetSecret, UpdateChannel, Workspace};
 use yaklet_protocol::{
     AGENT_RUNTIMES, Agent, BROADCASTS, Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo,
     LinkPreview, MAX_BIO_CHARS, MAX_DIRECT_PEOPLE, MAX_FILES_PER_MESSAGE, MAX_IMAGES_PER_MESSAGE,
@@ -602,6 +602,8 @@ enum Pane {
     NewAgent,
     /// Renaming an agent of yours, or changing its picture.
     EditAgent,
+    /// The secrets the workspace's agents use.
+    Vault,
 }
 
 /// What a message's hover bar offers, from what's true of the message.
@@ -900,6 +902,15 @@ pub struct Chat {
     /// Files shared by agents' tools, by the client id of the message they
     /// went in, until the server says it has it.
     tool_shares: HashMap<String, std::sync::mpsc::Sender<Result<String, String>>>,
+    /// What's in the vault, once it's been fetched.
+    vault: Option<Vec<Secret>>,
+    /// A new secret's name and note, and the agents it's for, or `None` for
+    /// every agent.
+    vault_name_input: Entity<TextInput>,
+    vault_note_input: Entity<TextInput>,
+    vault_only: Option<HashSet<String>>,
+    /// The secret whose removal is waiting to be confirmed.
+    vault_removing: Option<String>,
 }
 
 /// One of an agent's conversations, as its tools know it.
@@ -1138,7 +1149,22 @@ impl Chat {
         .detach();
 
         let connection = net::connect(url, token, api.log().cloned());
-        let agent_host = cx.new(|_| AgentHost::new(connection.outgoing.clone()));
+        let agent_host = cx.new(|_| {
+            AgentHost::new(
+                connection.outgoing.clone(),
+                api.clone(),
+                workspace_id.clone(),
+            )
+        });
+        let vault_name_input =
+            cx.new(|cx| TextInput::new("CLOUDFLARE_API_TOKEN", input_colors(), cx));
+        let vault_note_input = cx.new(|cx| {
+            TextInput::new(
+                "Deploys to the company Cloudflare account",
+                input_colors(),
+                cx,
+            )
+        });
         // What it's doing shows under its messages.
         cx.observe(&agent_host, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&agent_host, |chat, _, heads_up: &HeadsUp, _| {
@@ -1308,6 +1334,11 @@ impl Chat {
             tool_requests: HashMap::new(),
             tool_requests_sent: 0,
             tool_shares: HashMap::new(),
+            vault: None,
+            vault_name_input,
+            vault_note_input,
+            vault_only: None,
+            vault_removing: None,
         }
     }
 
@@ -2057,6 +2088,11 @@ impl Chat {
                 }
             }
             NetEvent::Server(ServerMsg::Person(person)) => self.know(person, window, cx),
+            NetEvent::Server(ServerMsg::Vault { secrets }) => {
+                self.vault = Some(secrets);
+                // Agents start again with what's in it now.
+                self.agent_host.update(cx, |host, _| host.vault_changed());
+            }
         }
         cx.notify();
     }
@@ -6596,6 +6632,393 @@ impl Chat {
             )
     }
 
+    // --- The vault ---
+
+    /// Fetches what's in the vault; changes come as the server tells them.
+    fn load_vault(&mut self, cx: &mut Context<Self>) {
+        let (api, workspace) = (self.api.clone(), self.workspace_id.clone());
+        cx.spawn(async move |this, cx| {
+            let fetched = cx
+                .background_executor()
+                .spawn(async move { api.vault(&workspace) })
+                .await;
+            this.update(cx, |chat, cx| {
+                match fetched {
+                    Ok(secrets) => chat.vault = Some(secrets),
+                    Err(problem) => chat.problem = Some(problem),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Saves the clipboard's text as a secret's value: a new one, named in
+    /// the form, or with `replacing`, a new value for that one. The value is
+    /// never shown.
+    fn save_secret(
+        &mut self,
+        replacing: Option<Secret>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let value = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty());
+        let Some(value) = value else {
+            self.problem = Some("Copy the secret first: the clipboard has no text.".to_string());
+            cx.notify();
+            return;
+        };
+        let (name, set) = match replacing {
+            // Its note and agents stay as they are.
+            Some(secret) => (
+                secret.name,
+                SetSecret {
+                    value: Some(value),
+                    note: secret.note,
+                    agents: secret.agents,
+                },
+            ),
+            None => {
+                let name = self.vault_name_input.read(cx).text().trim().to_string();
+                if !yaklet_protocol::api::is_secret_name(&name) {
+                    self.problem = Some(
+                        "A secret's name is capitals, digits and underscores, as CLOUDFLARE_API_TOKEN."
+                            .to_string(),
+                    );
+                    cx.notify();
+                    return;
+                }
+                let set = SetSecret {
+                    value: Some(value),
+                    note: self.vault_note_input.read(cx).text().to_string(),
+                    agents: self
+                        .vault_only
+                        .as_ref()
+                        .map(|only| only.iter().cloned().collect()),
+                };
+                (name, set)
+            }
+        };
+        self.run(
+            window,
+            cx,
+            move |api, workspace| api.set_secret(&workspace, &name, &set),
+            |chat, _, window, cx| {
+                for input in [&chat.vault_name_input, &chat.vault_note_input] {
+                    input.update(cx, |input, cx| {
+                        input.take_text(window, cx);
+                    });
+                }
+                chat.vault_only = None;
+            },
+        );
+    }
+
+    fn remove_secret(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.run(
+            window,
+            cx,
+            move |api, workspace| api.remove_secret(&workspace, &name),
+            |chat, (), _, _| chat.vault_removing = None,
+        );
+    }
+
+    /// The vault: what's in it, for everyone, and changing it, for owners
+    /// and admins.
+    fn render_vault(&self, cx: &mut Context<Self>) -> AnyElement {
+        let manager = self.role.manages_people();
+        let when = |ms: i64| local(ms).format("%b %-d, %-I:%M %p").to_string();
+        let mut pane =
+            self.pane("Vault")
+                .child(div().max_w(px(560.)).text_color(rgb(INK_SOFT)).child(
+                    "Secrets your agents use, such as an API token for your company’s Cloudflare \
+                 account. Nobody can see a value once it’s saved: an agent gets the ones it may \
+                 use when it starts, as environment variables, and they’re hidden in whatever it \
+                 writes here.",
+                ));
+        match &self.vault {
+            None => {
+                pane = pane.child(div().text_color(rgb(INK_SOFT)).child("Opening the vault…"));
+            }
+            Some(secrets) if secrets.is_empty() => {
+                pane = pane.child(
+                    div()
+                        .pt(px(6.))
+                        .text_color(rgb(INK_SOFT))
+                        .child("Nothing in it yet."),
+                );
+            }
+            Some(secrets) => {
+                pane = pane.child(
+                    div()
+                        .w_full()
+                        .max_w(px(560.))
+                        .pt(px(6.))
+                        .flex()
+                        .flex_col()
+                        .children(secrets.iter().map(|secret| {
+                            let who = match &secret.agents {
+                                None => "Every agent".to_string(),
+                                Some(agents) if agents.is_empty() => "No agent".to_string(),
+                                Some(agents) => agents
+                                    .iter()
+                                    .map(|id| self.name(id))
+                                    .collect::<Vec<_>>()
+                                    .join(", "),
+                            };
+                            let used = match (&secret.used_by, secret.used_at_ms) {
+                                (Some(by), Some(at)) => {
+                                    format!(" · last given to {}, {}", self.name(by), when(at))
+                                }
+                                _ => " · not used yet".to_string(),
+                            };
+                            let (to_replace, to_remove, confirmed) =
+                                (secret.clone(), secret.name.clone(), secret.name.clone());
+                            let removing = self.vault_removing.as_ref() == Some(&secret.name);
+                            div()
+                                .py(px(8.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .border_b_1()
+                                .border_color(rgb(LINE))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(12.))
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .font_family("Menlo")
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_size(px(13.))
+                                                .child(secret.name.clone()),
+                                        )
+                                        .when(manager, |line| {
+                                            line.child(
+                                                div()
+                                                    .flex()
+                                                    .flex_none()
+                                                    .gap(px(14.))
+                                                    .child(
+                                                        link_button(
+                                                            ElementId::Name(
+                                                                format!("replace-{}", secret.name)
+                                                                    .into(),
+                                                            ),
+                                                            "Replace from clipboard",
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |chat, _, window, cx| {
+                                                                chat.save_secret(
+                                                                    Some(to_replace.clone()),
+                                                                    window,
+                                                                    cx,
+                                                                )
+                                                            },
+                                                        )),
+                                                    )
+                                                    .child(
+                                                        link_button(
+                                                            ElementId::Name(
+                                                                format!("remove-{}", secret.name)
+                                                                    .into(),
+                                                            ),
+                                                            "Remove",
+                                                        )
+                                                        .text_color(rgb(CORAL))
+                                                        .on_click(cx.listener(
+                                                            move |chat, _, _, cx| {
+                                                                chat.vault_removing =
+                                                                    Some(to_remove.clone());
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                    ),
+                                            )
+                                        }),
+                                )
+                                .when(!secret.note.is_empty(), |row| {
+                                    row.child(div().child(secret.note.clone()))
+                                })
+                                .child(div().text_size(px(12.)).text_color(rgb(INK_SOFT)).child(
+                                    format!(
+                                        "{who} · set by {}, {}{used}",
+                                        self.name(&secret.updated_by),
+                                        when(secret.updated_at_ms)
+                                    ),
+                                ))
+                                .when(removing, |row| {
+                                    row.child(
+                                    div()
+                                        .mt(px(6.))
+                                        .px(px(12.))
+                                        .py(px(8.))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(14.))
+                                        .rounded(px(8.))
+                                        .bg(rgb(CORAL_WASH))
+                                        .child(div().flex_1().child(format!(
+                                            "Remove {}? Agents started after this won’t have it.",
+                                            secret.name
+                                        )))
+                                        .child(
+                                            link_button("confirm-remove-secret", "Remove")
+                                                .text_color(rgb(CORAL))
+                                                .on_click(cx.listener(
+                                                    move |chat, _, window, cx| {
+                                                        chat.remove_secret(
+                                                            confirmed.clone(),
+                                                            window,
+                                                            cx,
+                                                        )
+                                                    },
+                                                )),
+                                        )
+                                        .child(
+                                            link_button("cancel-remove-secret", "Cancel").on_click(
+                                                cx.listener(|chat, _, _, cx| {
+                                                    chat.vault_removing = None;
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                        ),
+                                )
+                                })
+                        })),
+                );
+            }
+        }
+        if manager {
+            let agents: Vec<String> = {
+                let mut agents: Vec<String> = self
+                    .profiles
+                    .iter()
+                    .filter(|(_, profile)| profile.agent.is_some() && !profile.removed)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                agents.sort_by_key(|id| self.name(id).to_lowercase());
+                agents
+            };
+            let every = self.vault_only.is_none();
+            pane =
+                pane.child(
+                    div()
+                        .w_full()
+                        .max_w(px(440.))
+                        .pt(px(10.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(section_title("Add a secret"))
+                        .child(label("Name"))
+                        .child(field(&self.vault_name_input))
+                        .child(label("What it’s for"))
+                        .child(field(&self.vault_note_input))
+                        .child(label("Which agents can use it"))
+                        .child(
+                            radio_option(
+                                "vault-every",
+                                every,
+                                "Every agent",
+                                "Any agent in the workspace, as it starts.".to_string(),
+                            )
+                            .on_click(cx.listener(|chat, _, _, cx| {
+                                chat.vault_only = None;
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            radio_option(
+                                "vault-some",
+                                !every,
+                                "Only some",
+                                "Those you choose below.".to_string(),
+                            )
+                            .on_click(cx.listener(|chat, _, _, cx| {
+                                chat.vault_only.get_or_insert_with(HashSet::new);
+                                cx.notify();
+                            })),
+                        )
+                        .when(!every, |form| {
+                            form.child(div().pl(px(26.)).flex().flex_col().gap(px(2.)).children(
+                                agents.into_iter().map(|id| {
+                                    let on = self
+                                        .vault_only
+                                        .as_ref()
+                                        .is_some_and(|only| only.contains(&id));
+                                    let toggle = id.clone();
+                                    div()
+                                        .id(ElementId::Name(format!("vault-agent-{id}").into()))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .py(px(3.))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |chat, _, _, cx| {
+                                            if let Some(only) = &mut chat.vault_only
+                                                && !only.remove(&toggle)
+                                            {
+                                                only.insert(toggle.clone());
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .size(px(15.))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded(px(4.))
+                                                .border_1()
+                                                .border_color(rgb(if on { BLUE } else { FIELD }))
+                                                .when(on, |boxed| {
+                                                    boxed.bg(rgb(BLUE)).child(
+                                                        icon("check", 11.).text_color(rgb(PAPER)),
+                                                    )
+                                                }),
+                                        )
+                                        .child(self.avatar(&id, 18.))
+                                        .child(self.name(&id))
+                                }),
+                            ))
+                        })
+                        .child(div().h(px(4.)))
+                        .child(
+                            div().flex().items_center().gap(px(16.)).child(
+                                primary_button(
+                                    "save-secret",
+                                    if self.busy {
+                                        "One sec…"
+                                    } else {
+                                        "Save from clipboard"
+                                    },
+                                )
+                                .on_click(cx.listener(
+                                    |chat, _, window, cx| chat.save_secret(None, window, cx),
+                                )),
+                            ),
+                        )
+                        .child(div().text_size(px(12.)).text_color(rgb(INK_SOFT)).child(
+                            "Copy the secret’s value, then press Save: it’s never shown here.",
+                        )),
+                );
+        }
+        pane.children(self.problem_note())
+            .id("vault-pane")
+            .min_h_0()
+            .overflow_y_scroll()
+            .into_any_element()
+    }
+
     // --- Inviting people ---
 
     /// Fetches who's in the workspace and who's invited. Not through
@@ -6984,6 +7407,10 @@ impl Chat {
         }
         if pane == Pane::NewAgent && self.pane != Pane::NewAgent {
             self.start_adding_agent(window, cx);
+        }
+        if pane == Pane::Vault && self.pane != Pane::Vault {
+            self.vault_removing = None;
+            self.load_vault(cx);
         }
         if pane == Pane::Invite && self.pane != Pane::Invite {
             window.focus(&self.invite_input.focus_handle(cx), cx);
@@ -7721,6 +8148,7 @@ impl Chat {
                     .child(self.section_heading("Agents", "new-agent", Pane::NewAgent, cx))
                     .children(agents.iter().map(|agent| self.agent_row(agent, cx)))
                     .when(agents.is_empty(), |list| list.child(self.add_agent_row(cx)))
+                    .child(self.vault_row(cx))
                     .when(self.can_invite(), |list| list.child(self.invite_row(cx))),
             )
             .when(!me.is_empty(), |sidebar| {
@@ -8096,6 +8524,35 @@ impl Chat {
                     .child(self.name(agent_id)),
             )
             .into_any_element()
+    }
+
+    /// "Vault", under Agents: the secrets they use.
+    fn vault_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let chosen = self.pane == Pane::Vault;
+        div()
+            .id("vault-row")
+            .mx(px(8.))
+            .h(px(26.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .text_color(rgb(if chosen { BLUE_DEEP } else { INK_SOFT }))
+            .when(chosen, |row| row.bg(rgb(BLUE_WASH)))
+            .hover(|style| style.bg(rgb(SIDEBAR_HOVER)))
+            .active(|style| style.bg(rgb(SIDEBAR_PRESSED)))
+            .on_click(cx.listener(|chat, _, window, cx| chat.show(Pane::Vault, window, cx)))
+            .child(
+                div()
+                    .w(px(20.))
+                    .flex_none()
+                    .flex()
+                    .justify_center()
+                    .child(icon("lock", 14.).text_color(rgb(INK_SOFT))),
+            )
+            .child("Vault")
     }
 
     /// "Add an agent", under Agents while you have none.
@@ -8660,6 +9117,7 @@ impl Chat {
             Pane::Saved => self.render_saved(cx),
             Pane::NewAgent => self.render_new_agent(cx),
             Pane::EditAgent => self.render_edit_agent(cx),
+            Pane::Vault => self.render_vault(cx),
         }
     }
 

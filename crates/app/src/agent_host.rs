@@ -27,6 +27,7 @@ use yaklet_protocol::{
 
 use crate::acp::{self, Update};
 use crate::agents;
+use crate::api::Api;
 
 /// How often an answer's progress is sent while it's being written.
 const PROGRESS_EVERY: Duration = Duration::from_millis(400);
@@ -84,6 +85,12 @@ struct Runner {
     closes_sessions: bool,
     /// Counts turns, to find the sessions used least lately.
     turns: u64,
+    /// The vault's secrets it was started with, by name: hidden in whatever
+    /// it writes.
+    secrets: Vec<(String, String)>,
+    /// The vault changed while it was busy: it starts again, with what's
+    /// in it now, once it isn't.
+    stale: bool,
     _events: Option<Task<()>>,
 }
 
@@ -98,7 +105,28 @@ impl Runner {
             conversations: HashMap::new(),
             closes_sessions: false,
             turns: 0,
+            secrets: Vec::new(),
+            stale: false,
             _events: None,
+        }
+    }
+
+    fn busy(&self) -> bool {
+        self.conversations
+            .values()
+            .any(|conversation| conversation.busy)
+    }
+
+    /// Stops its process, so it starts afresh when it's next asked
+    /// something.
+    fn stop(&mut self) {
+        if let Some(agent) = self.agent.take() {
+            agent.kill();
+        }
+        self._events = None;
+        self.stale = false;
+        for conversation in self.conversations.values_mut() {
+            conversation.session = None;
         }
     }
 
@@ -234,6 +262,9 @@ impl Reply {
 
 pub struct AgentHost {
     outgoing: Sender<ClientMsg>,
+    /// For the vault's secrets, as an agent starts.
+    api: Api,
+    workspace: String,
     /// Whether the connection is up and the server knows what this window
     /// runs: until then, what agents write waits.
     online: bool,
@@ -251,9 +282,11 @@ pub struct AgentHost {
 impl EventEmitter<HeadsUp> for AgentHost {}
 
 impl AgentHost {
-    pub fn new(outgoing: Sender<ClientMsg>) -> Self {
+    pub fn new(outgoing: Sender<ClientMsg>, api: Api, workspace: String) -> Self {
         Self {
             outgoing,
+            api,
+            workspace,
             online: false,
             runners: HashMap::new(),
             replies: Vec::new(),
@@ -296,6 +329,21 @@ impl AgentHost {
             }
         }
         self.flush(cx);
+    }
+
+    /// The vault changed: agents start again with what's in it now, those
+    /// working once they've finished.
+    pub fn vault_changed(&mut self) {
+        for runner in self.runners.values_mut() {
+            if runner.agent.is_none() {
+                continue;
+            }
+            if runner.busy() {
+                runner.stale = true;
+            } else {
+                runner.stop();
+            }
+        }
     }
 
     /// Whether what agents write can be sent: the connection is up, and the
@@ -711,6 +759,10 @@ impl AgentHost {
             conversation.busy = false;
             conversation.queue.pop_front()
         });
+        // The vault changed while it worked: it starts again, as it can.
+        if runner.stale && !runner.busy() && next.is_none() {
+            runner.stop();
+        }
         close_old_sessions(runner);
         if let Some(next) = next {
             self.ask(next, cx);
@@ -753,29 +805,50 @@ impl AgentHost {
         };
         runner.starting = true;
         let setup = runner.setup.clone();
+        let (api, workspace, id) = (self.api.clone(), self.workspace.clone(), agent_id.clone());
         cx.spawn(async move |this, cx| {
             let folder = setup.folder.clone();
             let runtime = setup.runtime.clone();
-            let started =
-                cx.background_executor()
-                    .spawn(async move {
-                        std::fs::create_dir_all(&folder).map_err(|error| {
-                            eprintln!("agent's folder {}: {error}", folder.display());
-                            "its folder can’t be made".to_string()
-                        })?;
-                        let (program, args) = agents::command(&runtime)?;
-                        acp::Agent::start(&program, &args, &folder, &agents::path_variable())
-                            .map_err(|error| {
-                                eprintln!("starting {}: {error}", program.display());
-                                "it wouldn’t start".to_string()
-                            })
-                    })
-                    .await;
+            let started = cx
+                .background_executor()
+                .spawn(async move {
+                    std::fs::create_dir_all(&folder).map_err(|error| {
+                        eprintln!("agent's folder {}: {error}", folder.display());
+                        "its folder can’t be made".to_string()
+                    })?;
+                    let (program, args) = agents::command(&runtime)?;
+                    // The vault's secrets it may use, as environment
+                    // variables. Without a vault, it starts without them.
+                    let secrets: Vec<(String, String)> = match api.secrets_for(&workspace, &id) {
+                        Ok(given) => given
+                            .secrets
+                            .into_iter()
+                            .map(|secret| (secret.name, secret.value))
+                            .collect(),
+                        Err(problem) => {
+                            eprintln!("the vault's secrets for {id}: {problem}");
+                            Vec::new()
+                        }
+                    };
+                    let agent = acp::Agent::start(
+                        &program,
+                        &args,
+                        &folder,
+                        &agents::path_variable(),
+                        &secrets,
+                    )
+                    .map_err(|error| {
+                        eprintln!("starting {}: {error}", program.display());
+                        "it wouldn’t start".to_string()
+                    })?;
+                    Ok::<_, String>((agent, secrets))
+                })
+                .await;
             let started = match started {
-                Ok(agent) => {
+                Ok((agent, secrets)) => {
                     let agent = Rc::new(agent);
                     match agent.initialize().await {
-                        Ok(hello) => Ok((agent, hello)),
+                        Ok(hello) => Ok((agent, hello, secrets)),
                         Err(failure) => {
                             agent.kill();
                             Err(failure.message)
@@ -790,15 +863,10 @@ impl AgentHost {
         .detach();
     }
 
-    fn started(
-        &mut self,
-        agent_id: &str,
-        started: Result<(Rc<acp::Agent>, Value), String>,
-        cx: &mut Context<Self>,
-    ) {
+    fn started(&mut self, agent_id: &str, started: Started, cx: &mut Context<Self>) {
         let Some(runner) = self.runners.get_mut(agent_id) else {
             // Not run here any more: it stops.
-            if let Ok((agent, _)) = started {
+            if let Ok((agent, _, _)) = started {
                 agent.kill();
             }
             return;
@@ -806,7 +874,8 @@ impl AgentHost {
         runner.starting = false;
         let waiting = std::mem::take(&mut runner.waiting);
         match started {
-            Ok((agent, hello)) => {
+            Ok((agent, hello, secrets)) => {
+                runner.secrets = secrets;
                 let events = agent.events.clone();
                 let id = agent_id.to_string();
                 runner._events = Some(cx.spawn(async move |this, cx| {
@@ -960,16 +1029,44 @@ impl AgentHost {
             let (true, Some(message_id)) = (reply.dirty, reply.message_id) else {
                 continue;
             };
+            // Nothing in the vault is posted.
+            let secrets = self
+                .runners
+                .get(&reply.agent_id)
+                .map(|runner| runner.secrets.as_slice())
+                .unwrap_or_default();
+            let mut work = reply.work();
+            for step in &mut work.steps {
+                step.title = redact(&step.title, secrets);
+            }
+            work.asking = work.asking.map(|asking| redact(&asking, secrets));
+            work.note = work.note.map(|note| redact(&note, secrets));
             let _ = self.outgoing.try_send(ClientMsg::Progress {
                 channel_id: reply.key.0.clone(),
                 message_id,
-                body: reply.body(),
-                work: reply.work(),
+                body: redact(&reply.body(), secrets),
+                work,
             });
             reply.dirty = false;
             reply.unconfirmed = reply.state != WorkState::Working;
         }
     }
+}
+
+/// How an agent came to start: it, what it said as it did, and the
+/// vault's secrets it was given; or why not.
+type Started = Result<(Rc<acp::Agent>, Value, Vec<(String, String)>), String>;
+
+/// `text` with each secret's value, if it's long enough to be one, as its
+/// name in brackets: an agent can't post what's in the vault.
+fn redact(text: &str, secrets: &[(String, String)]) -> String {
+    let mut text = text.to_string();
+    for (name, value) in secrets {
+        if value.chars().count() >= 6 && text.contains(value.as_str()) {
+            text = text.replace(value.as_str(), &format!("[{name}]"));
+        }
+    }
+    text
 }
 
 /// What an answer says when the agent couldn't answer: never what it said
@@ -1126,6 +1223,18 @@ mod tests {
             message: "ENOENT: /Users/ana/secret/project".into(),
         };
         assert!(!failure_note("Codex", &theirs).contains("/Users"));
+    }
+
+    #[test]
+    fn secrets_are_hidden_in_what_an_agent_writes() {
+        let secrets = [
+            ("CF_TOKEN".to_string(), "abc123secret".to_string()),
+            ("SHORT".to_string(), "1".to_string()),
+        ];
+        assert_eq!(
+            redact("export CF_TOKEN=abc123secret; deploy 1 site", &secrets),
+            "export CF_TOKEN=[CF_TOKEN]; deploy 1 site"
+        );
     }
 
     #[test]

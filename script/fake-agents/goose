@@ -4,8 +4,10 @@
 // question gets a sentence, then a request to run `ls -la` (nothing is
 // run), then an answer that depends on the choice. With "slow" in the
 // question it takes 15 seconds after it's allowed, to try Stop; with
-// "quick" it doesn't ask; with "crash" it dies halfway. It exits when
-// yaklet does. See "Agents without a model" in the README.
+// "quick" it doesn't ask; with "crash" it dies halfway; with "env:NAME"
+// it says that environment variable's value, to see the vault's secrets
+// arrive and stay hidden. It exits when yaklet does. See "Agents without a
+// model" in the README.
 const readline = require("node:readline");
 const send = (m) => process.stdout.write(JSON.stringify(m) + "\n");
 const lines = readline.createInterface({ input: process.stdin });
@@ -22,6 +24,11 @@ lines.on("line", async (line) => {
     const s = m.params.sessionId; const text = m.params.prompt[0].text;
     process.stderr.write(`prompt: ${text.slice(-80)}\n`);
     update(s, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Let me look at the folder." } });
+    const asked = text.match(/env:([A-Z0-9_]+)/);
+    if (asked) {
+      update(s, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: ` ${asked[1]} is ${process.env[asked[1]] ?? "not set"}.` } });
+      return send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    }
     if (text.includes("crash")) { process.stderr.write("pretend crash\n"); process.exit(3); }
     if (text.includes("quick")) {
       update(s, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: " It has 3 files." } });

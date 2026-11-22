@@ -116,12 +116,14 @@ impl Agent {
         args: &[String],
         folder: &Path,
         path: &OsStr,
+        env: &[(String, String)],
     ) -> Result<Agent, String> {
         let mut command = Command::new(program);
         command
             .args(args)
             .current_dir(folder)
             .env("PATH", path)
+            .envs(env.iter().map(|(name, value)| (name, value)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -677,6 +679,7 @@ mod tests {
             &["-c".to_string(), script.to_string()],
             &folder,
             OsStr::new("/usr/bin:/bin"),
+            &[],
         )
         .unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread()
