@@ -3,6 +3,9 @@
 // server has said over it. React reads it with useChat.
 import { useSyncExternalStore } from "react";
 import { forgetNotices, showNotice } from "#/lib/notify";
+import { MAX_FILES_PER_MESSAGE, MAX_IMAGES_PER_MESSAGE, prepare, upload } from "#/lib/uploads";
+import type { Prepared } from "#/lib/uploads";
+import { VOICE_FILE } from "#/lib/voice";
 import {
   MAX_UNREAD_COUNTED,
   PING,
@@ -15,6 +18,8 @@ import {
 import type {
   Channel,
   ClientMsg,
+  FileInfo,
+  ImageInfo,
   Message,
   Person,
   SearchQuery,
@@ -37,7 +42,27 @@ export interface Pending {
   parent_id?: number;
   body: string;
   sent_at_ms: number;
+  /** Images and files it shares: it goes once they've all uploaded. */
+  attachments?: Attachment[];
   /** Why the server refused it, if it did: then it waits for you. */
+  failed?: string;
+}
+
+/** An image or file added to a message, uploading as soon as it's added. */
+export interface Attachment {
+  key: number;
+  name: string;
+  /** Known once it's been looked at. */
+  kind?: "image" | "file";
+  size: number;
+  /** How much has uploaded, from 0 to 1. */
+  progress: number;
+  /** A picture of an image, to show while it's being written. */
+  thumbnail?: string;
+  /** What the server made of it, once uploaded. */
+  image?: ImageInfo;
+  file?: FileInfo;
+  /** Why it couldn't be sent. */
   failed?: string;
 }
 
@@ -90,6 +115,8 @@ export interface ChatState {
   pending: Pending[];
   /** Who's typing where: channel (or channel/thread), then person, then until when. */
   typing: Record<string, Record<string, number>>;
+  /** What's been added to each box, a channel's or a thread's, not yet sent. */
+  attachments: Record<string, Attachment[]>;
   thread?: Thread;
   search?: Search;
   /** The open channel's pinned messages, newest pinned first, once loaded. */
@@ -125,6 +152,7 @@ const EMPTY: ChatState = {
   loadingNewer: {},
   pending: [],
   typing: {},
+  attachments: {},
 };
 
 /** The shortest and longest waits before connecting again. */
@@ -145,8 +173,8 @@ const CHECK_EVERY_MS = 5_000;
 /** How long a message gone to stays lit up (LIT_FOR). */
 const LIT_FOR_MS = 2500;
 
-/** Where typing is noted: a channel, or a thread in it. */
-function typingKey(channelId: string, parentId?: number): string {
+/** Where typing is noted, and what's added kept: a channel, or a thread in it. */
+export function typingKey(channelId: string, parentId?: number): string {
   return parentId === undefined ? channelId : `${channelId}/${parentId}`;
 }
 
@@ -176,6 +204,9 @@ export class Chat {
   private pinsFor?: string;
   /** A reply to light up once its thread loads. */
   private threadLight?: number;
+  /** Stops each upload going on, by its attachment's key. */
+  private uploads = new Map<number, () => void>();
+  private nextAttachment = 1;
   /** What opens a channel, as a clicked notification asks. */
   onOpen?: (channelId: string) => void;
 
@@ -386,7 +417,7 @@ export class Chat {
         for (const reply of msg.replies) this.heard(msg.channel_id, reply.id);
         this.set({
           thread: { ...thread, parent: msg.parent, replies: msg.replies, loaded: true },
-          pending: arrived.size ? s.pending.filter((p) => !arrived.has(p.client_id)) : s.pending,
+          pending: arrived.size ? this.settled(arrived) : s.pending,
         });
         if (this.threadLight !== undefined) {
           this.lightUp(this.threadLight);
@@ -617,7 +648,7 @@ export class Chat {
     // newest; around a message, that can't be told.
     if (msg.around === undefined) {
       const arrived = new Set(msg.messages.map((m) => m.client_id).filter(Boolean));
-      if (arrived.size) change.pending = s.pending.filter((p) => !arrived.has(p.client_id));
+      if (arrived.size) change.pending = this.settled(arrived);
     } else {
       change.jump = undefined;
       // Or the one after, if it was deleted meanwhile.
@@ -632,7 +663,9 @@ export class Chat {
   private heardMessage(message: Message) {
     const s = this.state;
     const id = message.channel_id;
-    const pending = message.client_id ? s.pending.filter((p) => p.client_id !== message.client_id) : s.pending;
+    const confirmed = message.client_id ? s.pending.find((p) => p.client_id === message.client_id) : undefined;
+    for (const attachment of confirmed?.attachments ?? []) this.letGoOf(attachment);
+    const pending = confirmed ? s.pending.filter((p) => p !== confirmed) : s.pending;
     // Someone's typing ends when what they typed arrives.
     const typing = withoutTyping(s.typing, typingKey(id, message.parent_id), message.author_id);
     this.heard(id, message.id);
@@ -846,36 +879,183 @@ export class Chat {
    * as it is. */
   send(channelId: string, body: string, parentId?: number): boolean {
     const text = body.trim();
-    if (!text) return false;
+    const key = typingKey(channelId, parentId);
+    const attachments = this.state.attachments[key] ?? [];
+    if (!text && !attachments.length) return false;
+    // What didn't upload is taken out first.
+    if (attachments.some((a) => a.failed)) return false;
     const client_id = `web-${crypto.randomUUID()}`;
-    const pending: Pending = { client_id, channel_id: channelId, parent_id: parentId, body: text, sent_at_ms: Date.now() };
+    const pending: Pending = {
+      client_id,
+      channel_id: channelId,
+      parent_id: parentId,
+      body: text,
+      sent_at_ms: Date.now(),
+      attachments: attachments.length ? attachments : undefined,
+    };
+    const { [key]: _, ...rest } = this.state.attachments;
+    delete this.typingSaid[key];
+    this.set({ pending: [...this.state.pending, pending], attachments: rest });
     this.sendPending(pending);
-    delete this.typingSaid[typingKey(channelId, parentId)];
-    this.set({ pending: [...this.state.pending, pending] });
     return true;
   }
 
+  /** Sends a voice message: the recording, as the app's, with what's in
+   * the box as its text. */
+  sendVoice(channelId: string, wav: Blob, body: string, parentId?: number) {
+    const attachment: Attachment = { key: this.nextAttachment++, name: VOICE_FILE, kind: "file", size: wav.size, progress: 0 };
+    const pending: Pending = {
+      client_id: `web-voice-${crypto.randomUUID()}`,
+      channel_id: channelId,
+      parent_id: parentId,
+      body: body.trim(),
+      sent_at_ms: Date.now(),
+      attachments: [attachment],
+    };
+    delete this.typingSaid[typingKey(channelId, parentId)];
+    this.set({ pending: [...this.state.pending, pending] });
+    this.startUpload(attachment.key, channelId, { kind: "file", name: VOICE_FILE, blob: wav, contentType: "audio/wav" });
+  }
+
+  /** Sends a message once all it shares has uploaded, and the connection's
+   * there; it goes again with the same id each time it comes back. */
   private sendPending(pending: Pending) {
+    const attachments = pending.attachments ?? [];
+    if (pending.failed || attachments.some((a) => !a.image && !a.file)) return;
     this.say({
       type: "send",
       channel_id: pending.channel_id,
       body: pending.body,
       client_id: pending.client_id,
       parent_id: pending.parent_id,
+      image_ids: attachments.flatMap((a) => (a.image ? [a.image.id] : [])),
+      file_ids: attachments.flatMap((a) => (a.file ? [a.file.id] : [])),
     });
   }
 
-  /** Sends a message the server refused again, as it was. */
+  /** Sends a message the server refused again, as it was, without what
+   * didn't upload. */
   resend(clientId: string) {
     const pending = this.state.pending.find((p) => p.client_id === clientId);
     if (!pending) return;
-    const again = { ...pending, failed: undefined };
+    const attachments = pending.attachments?.filter((a) => !a.failed);
+    if (!pending.body && !attachments?.length) return this.forget(clientId);
+    const again = { ...pending, failed: undefined, attachments: attachments?.length ? attachments : undefined };
     this.set({ pending: this.state.pending.map((p) => (p.client_id === clientId ? again : p)) });
     this.sendPending(again);
   }
 
   forget(clientId: string) {
+    const pending = this.state.pending.find((p) => p.client_id === clientId);
+    for (const attachment of pending?.attachments ?? []) this.letGoOf(attachment);
     this.set({ pending: this.state.pending.filter((p) => p.client_id !== clientId) });
+  }
+
+  // --- Images and files ---
+
+  /** Adds images and files to a box, a channel's or a thread's, and starts
+   * uploading them. Says what's wrong, if some can't be added. */
+  attach(channelId: string, files: File[], parentId?: number) {
+    const key = typingKey(channelId, parentId);
+    const have = this.state.attachments[key] ?? [];
+    const room = Math.max(0, MAX_IMAGES_PER_MESSAGE + MAX_FILES_PER_MESSAGE - have.length);
+    if (files.length > room) this.showNotice(`A message can have up to ${MAX_IMAGES_PER_MESSAGE} images and ${MAX_FILES_PER_MESSAGE} files.`);
+    const added: Attachment[] = files.slice(0, room).map((file) => ({ key: this.nextAttachment++, name: file.name || "Pasted image", size: file.size, progress: 0 }));
+    if (!added.length) return;
+    this.set({ attachments: { ...this.state.attachments, [key]: [...have, ...added] } });
+    added.forEach((attachment, index) => {
+      void prepare(files[index]).then(
+        (prepared) => {
+          // Taken out meanwhile.
+          if (!this.findAttachment(attachment.key)) return;
+          const all = this.state.attachments[key] ?? [];
+          const same = all.filter((a) => a.key !== attachment.key && a.kind === prepared.kind).length;
+          if (prepared.kind === "image" ? same >= MAX_IMAGES_PER_MESSAGE : same >= MAX_FILES_PER_MESSAGE) {
+            this.changeAttachment(attachment.key, {
+              kind: prepared.kind,
+              failed: `A message can have up to ${MAX_IMAGES_PER_MESSAGE} images and ${MAX_FILES_PER_MESSAGE} files.`,
+            });
+            return;
+          }
+          this.changeAttachment(attachment.key, {
+            kind: prepared.kind,
+            name: prepared.name,
+            size: prepared.blob.size,
+            thumbnail: prepared.kind === "image" ? URL.createObjectURL(prepared.blob) : undefined,
+          });
+          this.startUpload(attachment.key, channelId, prepared);
+        },
+        (error: Error) => this.changeAttachment(attachment.key, { failed: error.message }),
+      );
+    });
+  }
+
+  private startUpload(key: number, channelId: string, prepared: Prepared) {
+    const { done, cancel } = upload(this.workspaceId, channelId, prepared, (progress) => this.changeAttachment(key, { progress }));
+    this.uploads.set(key, cancel);
+    done.then(
+      (info) => {
+        this.uploads.delete(key);
+        this.changeAttachment(key, prepared.kind === "image" ? { image: info as ImageInfo, progress: 1 } : { file: info as FileInfo, progress: 1 });
+        // A message waiting for it goes, once the rest are up too.
+        const waiting = this.state.pending.find((p) => p.attachments?.some((a) => a.key === key));
+        if (waiting) this.sendPending(waiting);
+      },
+      (error: Error) => {
+        this.uploads.delete(key);
+        if (error.message === "cancelled") return;
+        const failed = `Couldn't send ${prepared.name}. ${error.message}`;
+        this.changeAttachment(key, { failed });
+        // A message waiting for it says so, and waits for you.
+        this.set({
+          pending: this.state.pending.map((p) => (p.attachments?.some((a) => a.key === key) ? { ...p, failed } : p)),
+        });
+      },
+    );
+  }
+
+  /** What's waiting to be sent, without those that arrived (by their
+   * ids), whose pictures are let go of. */
+  private settled(arrived: Set<string | undefined>): Pending[] {
+    for (const pending of this.state.pending) {
+      if (arrived.has(pending.client_id)) for (const attachment of pending.attachments ?? []) this.letGoOf(attachment);
+    }
+    return this.state.pending.filter((p) => !arrived.has(p.client_id));
+  }
+
+  /** Takes something added out of a box, stopping its upload. */
+  removeAttachment(channelId: string, key: number, parentId?: number) {
+    const box = typingKey(channelId, parentId);
+    const attachment = this.state.attachments[box]?.find((a) => a.key === key);
+    if (attachment) this.letGoOf(attachment);
+    const left = (this.state.attachments[box] ?? []).filter((a) => a.key !== key);
+    const { [box]: _, ...rest } = this.state.attachments;
+    this.set({ attachments: left.length ? { ...rest, [box]: left } : rest });
+  }
+
+  private letGoOf(attachment: Attachment) {
+    this.uploads.get(attachment.key)?.();
+    this.uploads.delete(attachment.key);
+    if (attachment.thumbnail) URL.revokeObjectURL(attachment.thumbnail);
+  }
+
+  private findAttachment(key: number): Attachment | undefined {
+    for (const list of Object.values(this.state.attachments)) {
+      const found = list.find((a) => a.key === key);
+      if (found) return found;
+    }
+    return this.state.pending.flatMap((p) => p.attachments ?? []).find((a) => a.key === key);
+  }
+
+  /** Changes something added, in its box or in the message it went with. */
+  private changeAttachment(key: number, change: Partial<Attachment>) {
+    const each = (list: Attachment[]) => list.map((a) => (a.key === key ? { ...a, ...change } : a));
+    const attachments: Record<string, Attachment[]> = {};
+    for (const [box, list] of Object.entries(this.state.attachments)) attachments[box] = list.some((a) => a.key === key) ? each(list) : list;
+    this.set({
+      attachments,
+      pending: this.state.pending.map((p) => (p.attachments?.some((a) => a.key === key) ? { ...p, attachments: each(p.attachments) } : p)),
+    });
   }
 
   edit(channelId: string, messageId: number, body: string) {

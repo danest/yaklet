@@ -129,7 +129,9 @@ type IconName =
   | "search"
   | "close"
   | "chevron-down"
-  | "moon";
+  | "moon"
+  | "paperclip"
+  | "mic";
 
 const PATHS: Record<IconName, ReactNode> = {
   lock: (
@@ -166,6 +168,13 @@ const PATHS: Record<IconName, ReactNode> = {
   close: <path d="m4 4 8 8M12 4l-8 8" />,
   "chevron-down": <path d="m4.5 6.5 3.5 3.5 3.5-3.5" />,
   moon: <path d="M12.5 10A5.5 5.5 0 0 1 6 3.5a5.5 5.5 0 1 0 6.5 6.5Z" />,
+  paperclip: <path d="m13 7.5-5.3 5.3a3 3 0 0 1-4.2-4.2l5.6-5.6a2 2 0 0 1 2.8 2.8L6.4 11.3a1 1 0 0 1-1.4-1.4l4.9-4.9" />,
+  mic: (
+    <>
+      <rect x="6" y="2" width="4" height="7.5" rx="2" />
+      <path d="M3.8 7.5a4.2 4.2 0 0 0 8.4 0M8 11.7V14" />
+    </>
+  ),
 };
 
 export function Icon({ name, size = 16 }: { name: IconName; size?: number }) {

@@ -5,10 +5,11 @@ import type { ReactNode } from "react";
 import type { Chat, ChatState, Pending } from "#/lib/chat";
 import { channelTitle, statusOf } from "#/lib/chat";
 import { formatBody, onlyEmoji } from "#/lib/format";
-import type { Channel, FileInfo, ImageInfo, Message, Replies } from "#/lib/protocol";
-import { EditBox } from "./Composer";
+import type { Channel, Message, Replies } from "#/lib/protocol";
+import { AttachmentTile, EditBox } from "./Composer";
 import { EmojiPicker } from "./EmojiPicker";
-import { Icon, PersonPicture, StatusMark, dayLabel, dayOf, fileSize, isTouch, timeOf } from "./shared";
+import { Files, Images, Previews, WorkView } from "./Media";
+import { Icon, PersonPicture, StatusMark, dayLabel, dayOf, isTouch, timeOf } from "./shared";
 
 /** Messages from one person within this long show as one group. */
 const GROUP_MS = 5 * 60 * 1000;
@@ -139,7 +140,14 @@ export function MessageList({ context, messages, pending }: { context: RowContex
 export function PendingRow({ chat, state, pending }: { chat: Chat; state: ChatState; pending: Pending }) {
   return (
     <div className="px-4 py-0.5 pl-[60px] md:pl-[62px]">
-      <div className={`break-words whitespace-pre-wrap ${pending.failed ? "text-coral" : "text-ink-soft"}`}>{pending.body}</div>
+      {pending.body && <div className={`break-words whitespace-pre-wrap ${pending.failed ? "text-coral" : "text-ink-soft"}`}>{pending.body}</div>}
+      {pending.attachments && (
+        <ul className="flex flex-wrap gap-2 py-1">
+          {pending.attachments.map((attachment) => (
+            <AttachmentTile key={attachment.key} attachment={attachment} />
+          ))}
+        </ul>
+      )}
       {(pending.failed || state.connection !== "open") && (
         <div className="flex flex-wrap gap-x-3 text-[12px]">
           <span className={pending.failed ? "text-coral" : "text-ink-soft"}>{pending.failed ?? "It goes once you're connected again."}</span>
@@ -264,9 +272,17 @@ export function MessageItem({ context, message, grouped, place }: { context: Row
             {message.edited_at_ms && <span className="text-[12px] text-ink-soft"> (edited)</span>}
           </div>
         )}
-        {message.work && <WorkState work={message.work} />}
-        {message.images?.map((image) => <ImageCard key={image.id} image={image} workspaceId={workspaceId} />)}
-        {message.files?.map((file) => <FileCard key={file.id} file={file} workspaceId={workspaceId} />)}
+        {message.work && (
+          <WorkView
+            message={message}
+            work={message.work}
+            agentName={author?.name ?? message.author}
+            ownerName={author?.agent ? (author.agent.owner_id === me ? "you" : (state.people[author.agent.owner_id]?.name ?? "its owner")) : "its owner"}
+          />
+        )}
+        {message.images && <Images images={message.images} workspaceId={workspaceId} />}
+        {message.files && <Files files={message.files} workspaceId={workspaceId} />}
+        {message.previews && <Previews previews={message.previews} workspaceId={workspaceId} />}
         {message.reactions && message.reactions.length > 0 && (
           <div className="mt-1 flex flex-wrap gap-1">
             {message.reactions.map((r) => {
@@ -370,66 +386,5 @@ function RepliesLink({ context, message, replies }: { context: RowContext; messa
         Last reply {when} at {timeOf(replies.newest_at_ms)}
       </span>
     </button>
-  );
-}
-
-function WorkState({ work }: { work: NonNullable<Message["work"]> }) {
-  const label = { working: "Working…", done: "", stopped: "Stopped", failed: "Failed" }[work.state];
-  return (
-    <div className="mt-1 text-[13px] text-ink-soft">
-      {work.steps && work.steps.length > 0 && (
-        <ul className="space-y-0.5">
-          {work.steps.map((step, n) => (
-            <li key={n} className="flex items-center gap-1.5">
-              <span>{step.status === "done" ? "✓" : step.status === "failed" ? "✕" : "…"}</span>
-              {step.title}
-            </li>
-          ))}
-        </ul>
-      )}
-      {work.asking && <p className="mt-1 text-ink">Asking: {work.asking} (answer in the desktop app that runs it)</p>}
-      {label && (
-        <p>
-          {label}
-          {work.note ? `: ${work.note}` : ""}
-        </p>
-      )}
-    </div>
-  );
-}
-
-function ImageCard({ image, workspaceId }: { image: ImageInfo; workspaceId: string }) {
-  const src = `/api/workspaces/${encodeURIComponent(workspaceId)}/images/${image.id}`;
-  const scale = Math.min(1, 360 / Math.max(image.width, 1), 280 / Math.max(image.height, 1));
-  return (
-    <a href={src} target="_blank" rel="noopener noreferrer" className="mt-1 block w-fit max-w-full">
-      <img
-        src={src}
-        alt={image.name}
-        loading="lazy"
-        width={Math.round(image.width * scale)}
-        height={Math.round(image.height * scale)}
-        className="h-auto max-w-full rounded-md border border-line"
-      />
-    </a>
-  );
-}
-
-function FileCard({ file, workspaceId }: { file: FileInfo; workspaceId: string }) {
-  const src = `/api/workspaces/${encodeURIComponent(workspaceId)}/files/${file.id}`;
-  return (
-    <a
-      href={src}
-      download={file.name}
-      className="mt-1 flex w-fit max-w-full items-center gap-2.5 rounded-md border border-line px-3 py-2 text-ink no-underline hover:bg-blue-tint"
-    >
-      <span className="rounded bg-blue-wash px-1.5 py-0.5 text-[11px] font-bold text-blue-deep">
-        {(file.name.split(".").pop() ?? "file").slice(0, 4).toUpperCase()}
-      </span>
-      <span className="min-w-0">
-        <span className="block truncate text-[14px] font-semibold">{file.name}</span>
-        <span className="text-[12px] text-ink-soft">{fileSize(file.size)}</span>
-      </span>
-    </a>
   );
 }

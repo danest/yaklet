@@ -42,6 +42,8 @@ const ALLOWED: [RegExp, string[]][] = [
   [/^\/workspaces\/[A-Za-z0-9_-]+\/(profile|status)$/, ["POST"]],
   // Your picture: choosing one, and going back to the default figure.
   [/^\/workspaces\/[A-Za-z0-9_-]+\/pictures$/, ["POST", "DELETE"]],
+  // Sharing an image or a file in a message.
+  [/^\/workspaces\/[A-Za-z0-9_-]+\/(images|files)$/, ["POST"]],
   // Images, files and profile pictures.
   [/^\/workspaces\/[A-Za-z0-9_-]+\/(images|files|pictures)\/[A-Za-z0-9_-]+$/, ["GET", "HEAD"]],
 ];

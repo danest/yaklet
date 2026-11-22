@@ -3,7 +3,8 @@
 // kept as a draft until it's sent.
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
-import type { Chat, ChatState } from "#/lib/chat";
+import { typingKey } from "#/lib/chat";
+import type { Attachment, Chat, ChatState } from "#/lib/chat";
 import {
   MAX_SUGGESTIONS,
   emojiNow,
@@ -17,7 +18,10 @@ import {
 import type { Emoji } from "#/lib/emoji";
 import { BROADCASTS, MAX_BODY_CHARS, visibleTo } from "#/lib/protocol";
 import type { Channel } from "#/lib/protocol";
+import { humanSize } from "#/lib/uploads";
+import { MOST_SECONDS, Recorder } from "#/lib/voice";
 import { EmojiPicker } from "./EmojiPicker";
+import { FileBadge } from "./Media";
 import { Icon, PersonPicture, capitalized, composing, isTouch } from "./shared";
 
 type Suggestion = { kind: "emoji"; emoji: Emoji } | { kind: "person"; id: string; name: string };
@@ -54,7 +58,12 @@ export function Composer({
   });
   const box = useRef<HTMLTextAreaElement>(null);
   const emojiButton = useRef<HTMLButtonElement>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
   const [picking, setPicking] = useState(false);
+  const attachments = state.attachments[typingKey(channel.id, parentId)] ?? [];
+  const [recorder, setRecorder] = useState<Recorder | undefined>();
+  const [voiceNote, setVoiceNote] = useState("");
+  const [, tick] = useState(0);
   const [suggesting, setSuggesting] = useState<Suggesting | undefined>();
   const [chosen, setChosen] = useState(0);
   /** Where suggestions were turned down, or a name was chosen: they stay
@@ -155,9 +164,45 @@ export function Composer({
     el?.focus();
   }
 
+  // The time while recording, and recording stops if the box goes.
+  useEffect(() => {
+    if (!recorder) return;
+    const timer = setInterval(() => tick((n) => n + 1), 250);
+    return () => clearInterval(timer);
+  }, [recorder]);
+  useEffect(() => () => recorder?.cancel(), [recorder]);
+
+  async function listen() {
+    setVoiceNote("");
+    try {
+      const started = await Recorder.start();
+      started.onFull = () => tick((n) => n + 1);
+      setRecorder(started);
+    } catch (error) {
+      setVoiceNote((error as Error).message);
+    }
+  }
+
+  /** Sends what's being said as a voice message, with what's in the box. */
+  function sendVoice() {
+    if (!recorder) return;
+    const wav = recorder.stop();
+    setRecorder(undefined);
+    if (!wav) {
+      setVoiceNote("Nothing was heard. Check that the browser may use the microphone.");
+      return;
+    }
+    chat.sendVoice(channel.id, wav, tooLong ? "" : text, parentId);
+    if (!tooLong) setText("");
+    box.current?.focus();
+  }
+
   const tooLong = [...text].length > MAX_BODY_CHARS;
+  const failed = attachments.some((a) => a.failed);
+  const sendable = !tooLong && !failed && (!!text.trim() || attachments.length > 0);
   function submit() {
-    if (tooLong || !text.trim()) return;
+    if (recorder) return sendVoice();
+    if (!sendable) return;
     if (chat.send(channel.id, text, parentId)) {
       setText("");
       setSuggesting(undefined);
@@ -244,7 +289,65 @@ export function Composer({
           ))}
         </ul>
       )}
-      <div className="flex items-end gap-1.5 rounded-lg border border-field bg-paper py-2 pr-2 pl-3 focus-within:border-blue focus-within:ring-1 focus-within:ring-blue">
+      {recorder && (
+        <div className="mb-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 rounded-lg bg-blue-tint px-3 py-2 text-[14px]">
+          <span className="flex items-center gap-2 font-semibold text-blue-deep tabular-nums">
+            <span className="size-2 animate-pulse rounded-full bg-coral" />
+            {recorder.seconds() >= MOST_SECONDS ? "That's the longest a voice message can be:" : "Listening…"} {clock(recorder.seconds())}
+          </span>
+          <button type="button" className="cursor-pointer font-semibold text-blue hover:underline" onClick={sendVoice}>
+            Send as voice message
+          </button>
+          <button
+            type="button"
+            className="cursor-pointer text-ink-soft hover:underline"
+            onClick={() => {
+              recorder.cancel();
+              setRecorder(undefined);
+            }}
+          >
+            Cancel
+          </button>
+        </div>
+      )}
+      {voiceNote && (
+        <div className="mb-1.5 flex items-center gap-3 rounded-lg bg-coral-wash px-3 py-1.5 text-[13px] text-coral">
+          {voiceNote}
+          <button type="button" className="cursor-pointer font-semibold" onClick={() => setVoiceNote("")}>
+            OK
+          </button>
+        </div>
+      )}
+      <div className="rounded-lg border border-field bg-paper focus-within:border-blue focus-within:ring-1 focus-within:ring-blue">
+      {attachments.length > 0 && (
+        <ul className="flex flex-wrap gap-2 px-3 pt-2.5" aria-label="Added to the message">
+          {attachments.map((attachment) => (
+            <AttachmentTile key={attachment.key} attachment={attachment} remove={() => chat.removeAttachment(channel.id, attachment.key, parentId)} />
+          ))}
+        </ul>
+      )}
+      <div className="flex items-end gap-1 py-2 pr-2 pl-1.5">
+        <button
+          type="button"
+          aria-label="Add images or files"
+          title="Add images or files"
+          onClick={() => fileInput.current?.click()}
+          className="flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-md text-ink-soft hover:bg-blue-tint"
+        >
+          <Icon name="paperclip" size={18} />
+        </button>
+        <input
+          ref={fileInput}
+          type="file"
+          multiple
+          hidden
+          onChange={(event) => {
+            const files = [...(event.target.files ?? [])];
+            event.target.value = "";
+            if (files.length) chat.attach(channel.id, files, parentId);
+            box.current?.focus();
+          }}
+        />
         <textarea
           ref={box}
           rows={1}
@@ -263,6 +366,12 @@ export function Composer({
           }}
           onFocus={() => void loadEmoji()}
           onBlur={() => setSuggesting(undefined)}
+          onPaste={(event) => {
+            const files = [...event.clipboardData.files];
+            if (!files.length) return;
+            event.preventDefault();
+            chat.attach(channel.id, files, parentId);
+          }}
           onKeyDown={keyDown}
           className="max-h-60 min-h-6 flex-1 resize-none border-0 bg-transparent text-base md:text-[15px]"
           // The box round it shows it's focused; the site's focus outline
@@ -279,18 +388,106 @@ export function Composer({
         >
           <Icon name="smile" size={18} />
         </button>
+        {!recorder && (
+          <button
+            type="button"
+            aria-label="Record a voice message"
+            title="Record a voice message"
+            onClick={() => void listen()}
+            className="flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-md text-ink-soft hover:bg-blue-tint"
+          >
+            <Icon name="mic" size={18} />
+          </button>
+        )}
         <button
           type="button"
           onClick={submit}
-          disabled={!text.trim() || tooLong}
+          disabled={!recorder && !sendable}
           className="min-h-8 cursor-pointer rounded-md bg-blue px-3 py-1 text-[14px] font-semibold text-white disabled:cursor-default disabled:opacity-40"
         >
           Send
         </button>
       </div>
+      </div>
       {tooLong && <p className="mt-1 text-[12px] text-coral">{[...text].length - MAX_BODY_CHARS} characters too long.</p>}
+      {failed && <p className="mt-1 text-[12px] text-coral">Take out what couldn't be added to send the message.</p>}
       {picking && <EmojiPicker anchor={emojiButton.current} onPick={insert} onClose={() => setPicking(false)} />}
     </div>
+  );
+}
+
+/** Somewhere files can be dropped, to add them to a box. */
+export function DropZone({ onFiles, label, className, children }: { onFiles?: (files: File[]) => void; label: string; className: string; children: React.ReactNode }) {
+  const [over, setOver] = useState(false);
+  const depth = useRef(0);
+  const files = (event: React.DragEvent) => !!onFiles && [...event.dataTransfer.types].includes("Files");
+  return (
+    <div
+      className={`relative ${className}`}
+      onDragEnter={(event) => {
+        if (!files(event)) return;
+        event.preventDefault();
+        depth.current += 1;
+        setOver(true);
+      }}
+      onDragOver={(event) => {
+        if (files(event)) event.preventDefault();
+      }}
+      onDragLeave={() => {
+        depth.current = Math.max(0, depth.current - 1);
+        if (!depth.current) setOver(false);
+      }}
+      onDrop={(event) => {
+        if (!files(event)) return;
+        event.preventDefault();
+        depth.current = 0;
+        setOver(false);
+        onFiles?.([...event.dataTransfer.files]);
+      }}
+    >
+      {children}
+      {over && (
+        <div className="pointer-events-none absolute inset-1 z-30 flex items-center justify-center rounded-xl border-2 border-dashed border-blue bg-blue-wash/85">
+          <p className="text-[16px] font-semibold text-blue-deep">{label}</p>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function clock(seconds: number): string {
+  const whole = Math.floor(seconds);
+  return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, "0")}`;
+}
+
+/** Something added to the box: a picture of an image, or a file's badge,
+ * with how far it's uploaded, and a way to take it out. */
+export function AttachmentTile({ attachment, remove }: { attachment: Attachment; remove?: () => void }) {
+  const uploaded = !!attachment.image || !!attachment.file;
+  return (
+    <li className={`relative flex max-w-[220px] items-center gap-2 rounded-lg border px-2 py-1.5 ${attachment.failed ? "border-coral bg-coral-wash" : "border-line bg-paper"}`}>
+      {attachment.thumbnail ? (
+        <img src={attachment.thumbnail} alt="" className="size-9 shrink-0 rounded-md object-cover" />
+      ) : (
+        <FileBadge name={attachment.name} />
+      )}
+      <span className="min-w-0 flex-1">
+        <span className="block truncate text-[13px] font-semibold">{attachment.name}</span>
+        <span className={`block truncate text-[11px] ${attachment.failed ? "text-coral" : "text-ink-soft"}`} title={attachment.failed}>
+          {attachment.failed ?? (uploaded ? humanSize(attachment.size) : `Uploading… ${Math.round(attachment.progress * 100)}%`)}
+        </span>
+        {!uploaded && !attachment.failed && (
+          <span className="mt-0.5 block h-0.5 rounded bg-line">
+            <span className="block h-full rounded bg-blue" style={{ width: `${Math.round(attachment.progress * 100)}%` }} />
+          </span>
+        )}
+      </span>
+      {remove && (
+        <button type="button" aria-label={`Take out ${attachment.name}`} onClick={remove} className="flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-full text-ink-soft hover:bg-blue-tint">
+          <Icon name="close" size={12} />
+        </button>
+      )}
+    </li>
   );
 }
 

@@ -7,7 +7,7 @@ import { Chat, attentionCount, channelTitle, isGroup, statusOf, typingIn, useCha
 import type { ChatState } from "#/lib/chat";
 import { managesPeople } from "#/lib/protocol";
 import type { Channel, Message } from "#/lib/protocol";
-import { Composer } from "./Composer";
+import { Composer, DropZone } from "./Composer";
 import { MessageList } from "./Messages";
 import type { RowContext } from "./Messages";
 import { AddPeople, Browse, ChannelDetails, NewChannel, NewDirect, Pins, Saved, SearchResults } from "./Panes";
@@ -362,15 +362,27 @@ function ChannelPane({
       ? `${goneName ?? "Everyone else"} ${goneName ? "is" : "are"} no longer in ${workspaceName}, so you can't reply.`
       : undefined;
 
+  // Files dropped on the channel go in its box, if anything can be said
+  // in it; on the thread, in the thread's.
+  const writable = !channel.archived && !gone && !(channel.kind === "public" && state.left.has(channel.id));
+  const place = channel.kind === "direct" ? channelTitle(state, channel) : `#${channel.name}`;
   return (
     <div className="flex min-h-0 min-w-0 flex-1">
-      <div className={`${thread ? "hidden lg:flex" : "flex"} min-h-0 min-w-0 flex-1 flex-col`}>
+      <DropZone
+        className={`${thread ? "hidden lg:flex" : "flex"} min-h-0 min-w-0 flex-1 flex-col`}
+        label={`Drop to add to ${place}`}
+        onFiles={writable ? (files) => chat.attach(channel.id, files) : undefined}
+      >
         <ChannelMessages chat={chat} state={state} channel={channel} context={context} show={show} toList={toList} guest={guest} showProfile={showProfile} gone={gone} goneName={goneName} />
-      </div>
+      </DropZone>
       {thread && (
-        <aside className="flex min-h-0 w-full flex-col border-line lg:w-[42%] lg:max-w-[460px] lg:min-w-[300px] lg:border-l">
+        <DropZone
+          className="flex min-h-0 w-full flex-col border-line lg:w-[42%] lg:max-w-[460px] lg:min-w-[300px] lg:border-l"
+          label="Drop to add to the reply"
+          onFiles={threadBlocked ? undefined : (files) => chat.attach(channel.id, files, thread.parent_id)}
+        >
           <ThreadPanel context={context} thread={thread} typingLine={typingLine} blocked={threadBlocked} />
-        </aside>
+        </DropZone>
       )}
     </div>
   );

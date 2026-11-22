@@ -37,6 +37,9 @@ export function Sidebar({
   const directs = state.channels
     .filter((c) => c.kind === "direct")
     .sort((a, b) => channelTitle(state, a).localeCompare(channelTitle(state, b)));
+  const agents = Object.values(state.people)
+    .filter((p) => p.agent?.owner_id === state.me && !p.removed)
+    .sort((a, b) => a.name.localeCompare(b.name));
   return (
     <>
       <div className="flex items-center justify-between gap-2 px-4 pt-3 pb-2">
@@ -66,6 +69,27 @@ export function Sidebar({
         {directs.map((c) => (
           <Row key={c.id} state={state} channel={c} chosen={open === c.id} onClick={() => show({ kind: "channel", id: c.id })} />
         ))}
+        {/* Your agents, to message. They're added, and run, in the desktop app. */}
+        {!guest && agents.length > 0 && (
+          <>
+            <Heading label="Agents" addLabel="" />
+            {agents.map((agent) => (
+              <PlainRow
+                key={agent.user_id}
+                chosen={!!open && state.channels.find((c) => c.id === open)?.member_ids.includes(agent.user_id) === true && state.channels.find((c) => c.id === open)?.member_ids.length === 2}
+                onClick={() =>
+                  void chat
+                    .openDirect([agent.user_id])
+                    .then((direct) => show({ kind: "channel", id: direct.id }))
+                    .catch((error: Error) => chat.showNotice(error.message))
+                }
+                icon={<PersonPicture person={agent} workspaceId={workspaceId} size={18} online={state.online.has(agent.user_id)} />}
+              >
+                <span className="truncate">{agent.name}</span>
+              </PlainRow>
+            ))}
+          </>
+        )}
       </nav>
       <You chat={chat} state={state} workspaceId={workspaceId} chosen={pane.kind === "profile"} onClick={() => show({ kind: "profile" })} />
     </>
