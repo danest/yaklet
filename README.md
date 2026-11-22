@@ -144,19 +144,27 @@ as it starts. Signing out deletes them all.
 Hold Space in an empty message box (or reply box), talk, and let go: what
 you said is written into the box, to fix or send. A quick tap still types a
 space, and Esc while it's held cancels. The mic button beside the box does
-the same, from one press to the next.
+the same, from one press to the next. If the box loses focus or the window
+goes to the back while Space is held, that counts as letting go. What you
+said goes where you said it: if you've moved to another channel or thread
+while it's written down, it waits in that one's draft. Silence and the
+room's hum write nothing.
 
 It's written down on this computer, by Whisper (whisper.cpp, with Metal on a
 Mac), and the sound never leaves it: it costs nothing, and works offline. The
 first time, the app downloads the speech model it needs once, about 574 MB,
-the multilingual large-v3-turbo, to `~/Library/Application Support/yaklet/models`;
-it's checked against its known size and SHA-256 before it's used. It's
-loaded as you start talking, so it's ready as you let go, and let go after
-10 minutes unused, as it holds most of a gigabyte. macOS asks once for the
-microphone. Talking stops at 5 minutes.
+the multilingual large-v3-turbo, from a pinned version on Hugging Face to
+`~/Library/Application Support/yaklet/models`; it's checked against its
+known size and SHA-256 before it's kept, and if it ever won't load and no
+longer matches, it's removed and offered again. One window downloads it at
+a time. It's loaded as you start talking, so it's ready as you let go, once
+for the whole app, and let go after 10 minutes unused, as it holds most of
+a gigabyte. macOS asks once for the microphone; if it hears pure silence,
+it says to check the microphone's permission. Talking stops at 5 minutes.
 
 With a Japanese, Chinese or Korean input method on, the input method takes
-Space first, so use the mic button.
+Space first, so use the mic button. Holding Space has been checked on macOS;
+on Windows and Linux, the mic button is the sure way until it's tried there.
 
 ### Formatting
 

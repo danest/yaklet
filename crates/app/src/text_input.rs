@@ -157,6 +157,9 @@ pub struct TextInput {
     /// enough to be talking.
     space_down: bool,
     talking: bool,
+    /// Counts presses of Space, so a press's wait only starts talking for
+    /// that press.
+    presses: u64,
 }
 
 impl TextInput {
@@ -186,6 +189,21 @@ impl TextInput {
             talks: false,
             space_down: false,
             talking: false,
+            presses: 0,
+        }
+    }
+
+    /// Lets go of Space as if it were released, as when the box loses
+    /// focus or the window isn't active, where its release never comes:
+    /// talking stops.
+    pub fn release_space(&mut self, cx: &mut Context<Self>) {
+        if !self.space_down && !self.talking {
+            return;
+        }
+        self.space_down = false;
+        if self.talking {
+            self.talking = false;
+            cx.emit(Talk::Stop);
         }
     }
 
@@ -218,7 +236,7 @@ impl TextInput {
                 self.space_down = false;
                 cx.emit(Talk::Cancel);
                 cx.stop_propagation();
-            } else if space {
+            } else if space && self.space_down {
                 cx.stop_propagation();
             }
             return;
@@ -232,11 +250,19 @@ impl TextInput {
             return;
         }
         self.space_down = true;
+        self.presses += 1;
+        let press = self.presses;
         cx.spawn_in(window, async move |input, cx| {
             cx.background_executor().timer(HOLD_TO_TALK).await;
             input
-                .update(cx, |input, cx| {
-                    if input.space_down && !input.talking {
+                .update_in(cx, |input, window, cx| {
+                    // Still this press, held, in an empty box with focus.
+                    if input.presses == press
+                        && input.space_down
+                        && !input.talking
+                        && input.content.is_empty()
+                        && input.focus_handle.is_focused(window)
+                    {
                         input.talking = true;
                         cx.emit(Talk::Start);
                     }
@@ -435,6 +461,13 @@ impl TextInput {
     }
 
     fn cancel(&mut self, _: &Cancel, _: &mut Window, cx: &mut Context<Self>) {
+        // Talking, Escape stops that rather than whatever it'd do.
+        if self.talking {
+            self.talking = false;
+            self.space_down = false;
+            cx.emit(Talk::Cancel);
+            return;
+        }
         cx.emit(Cancelled);
     }
 
