@@ -1082,6 +1082,11 @@ impl Chat {
         let this_window = cx.entity_id();
         cx.on_release(move |chat, cx| {
             agents::release(this_window, cx);
+            // Closed while talking or writing it down: Whisper's let go in
+            // a while all the same.
+            if chat.listening.is_some() || chat.voice_writing.is_some() {
+                voice::let_go_after(TRANSCRIBER_KEPT);
+            }
             for token in chat.tool_sessions.keys() {
                 mcp::unregister(token);
             }
@@ -1153,7 +1158,18 @@ impl Chat {
         cx.subscribe_in(
             &reply_input,
             window,
-            |chat, _, _: &Cancelled, window, cx| chat.close_thread(window, cx),
+            |chat, _, _: &Cancelled, window, cx| {
+                // Talking into it, Escape stops that rather than the thread.
+                if chat
+                    .listening
+                    .as_ref()
+                    .is_some_and(|(into, _, _)| *into == Writing::Reply)
+                {
+                    chat.cancel_listening(cx);
+                } else {
+                    chat.close_thread(window, cx)
+                }
+            },
         )
         .detach();
         cx.subscribe_in(
@@ -3215,13 +3231,14 @@ impl Chat {
         let Some(thread) = self.thread.take() else {
             return;
         };
-        // Talking into its box, that stops.
+        // Talking into its box, that stops, and what was said goes in its
+        // draft.
         if self
             .listening
             .as_ref()
             .is_some_and(|(into, _, _)| *into == Writing::Reply)
         {
-            self.cancel_listening(cx);
+            self.stop_listening(window, cx);
         }
         let draft = self
             .reply_input
@@ -6958,10 +6975,10 @@ impl Chat {
     fn said_in(&self, into: Writing) -> Option<Said> {
         match into {
             Writing::Message => self.selected.clone().map(Said::Channel),
-            Writing::Reply => self
-                .thread
-                .as_ref()
-                .map(|thread| Said::Thread(thread.parent_id)),
+            Writing::Reply => self.thread.as_ref().map(|thread| Said::Thread {
+                channel_id: thread.channel_id.clone(),
+                parent_id: thread.parent_id,
+            }),
         }
     }
 
@@ -7135,7 +7152,21 @@ impl Chat {
                 let draft = joined(self.drafts.remove(channel_id));
                 self.drafts.insert(channel_id.clone(), draft);
             }
-            Said::Thread(parent_id) => {
+            // Deleted meanwhile: to its channel, as a deleted thread's
+            // draft does.
+            Said::Thread {
+                channel_id,
+                parent_id,
+            } if self.gone.contains(parent_id) => {
+                self.put_in_channel_box(
+                    channel_id,
+                    text,
+                    "What you were replying to was deleted, so what you said is here.",
+                    window,
+                    cx,
+                );
+            }
+            Said::Thread { parent_id, .. } => {
                 let draft = joined(self.reply_drafts.remove(parent_id));
                 self.reply_drafts.insert(*parent_id, draft);
             }
@@ -7151,13 +7182,8 @@ impl Chat {
 
     /// Lets Whisper go, and the memory it holds, once it's gone unused for
     /// a while, here or in any other window.
-    fn keep_transcriber_a_while(&mut self, cx: &mut Context<Self>) {
-        let use_ = voice::used();
-        cx.spawn(async move |_, cx| {
-            cx.background_executor().timer(TRANSCRIBER_KEPT).await;
-            voice::let_go_unless_used(use_);
-        })
-        .detach();
+    fn keep_transcriber_a_while(&mut self, _: &mut Context<Self>) {
+        voice::let_go_after(TRANSCRIBER_KEPT);
     }
 
     /// Downloads the speech model, showing how far it's got.
@@ -15270,6 +15296,13 @@ impl Render for Chat {
             .on_action(cx.listener(Self::suggestion_accept))
             .on_action(cx.listener(Self::suggestion_dismiss))
             .on_action(cx.listener(Self::focus_search))
+            // Escape stops talking, however it started, wherever the focus is.
+            .on_key_down(cx.listener(|chat, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" && chat.listening.is_some() {
+                    chat.cancel_listening(cx);
+                    cx.stop_propagation();
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|chat, _, _, cx| {
@@ -15816,7 +15849,7 @@ const TRANSCRIBER_KEPT: Duration = Duration::from_secs(10 * 60);
 #[derive(Clone, PartialEq)]
 enum Said {
     Channel(String),
-    Thread(i64),
+    Thread { channel_id: String, parent_id: i64 },
 }
 
 /// Most models listed whole, without a way to narrow them.

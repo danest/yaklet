@@ -230,6 +230,12 @@ impl TextInput {
             return;
         }
         let space = event.keystroke.key == "space" && !event.keystroke.modifiers.modified();
+        // Something else typed before Space is let go: it was a space,
+        // which goes first.
+        if self.space_down && !self.talking && !space {
+            self.space_down = false;
+            self.replace_text_in_range(None, " ", window, cx);
+        }
         if self.talking {
             if event.keystroke.key == "escape" {
                 self.talking = false;

@@ -385,6 +385,16 @@ pub fn let_go_unless_used(use_: u64) {
     }
 }
 
+/// Lets Whisper go after `wait`, unless it's used meanwhile, from here or
+/// any window, even one that's closed by then.
+pub fn let_go_after(wait: Duration) {
+    let use_ = used();
+    std::thread::spawn(move || {
+        std::thread::sleep(wait);
+        let_go_unless_used(use_);
+    });
+}
+
 /// Whether `samples` (16,000 a second) hold speech, rather than silence or
 /// the room's hum: enough 30 ms stretches loud enough to be talking.
 pub fn has_speech(samples: &[f32]) -> bool {
