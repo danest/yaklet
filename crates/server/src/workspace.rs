@@ -4919,17 +4919,17 @@ impl Workspace {
     /// Makes those of `agent_ids` that are `sender`'s agents the ones `ws`
     /// runs, telling everyone of any that came online or went offline.
     fn host(&self, ws: &WebSocket, sender: &Identity, agent_ids: Vec<String>) -> Api<()> {
-        // A misbehaving app can't make everyone hear of it over and over.
+        // A misbehaving app can't make everyone hear of it over and over:
+        // past the limit, what it runs still changes, so it can speak for
+        // them, but nobody's told till next time.
         let now = now_ms();
-        {
+        let quiet = {
             let mut passed = self.hosts_passed.borrow_mut();
             passed.retain(|_, (since, _)| now - *since < 10_000);
             let (_, times) = passed.entry(sender.user_id.clone()).or_insert((now, 0));
-            if *times >= HOSTS_PER_TEN_SECONDS {
-                return Ok(());
-            }
             *times += 1;
-        }
+            *times > HOSTS_PER_TEN_SECONDS
+        };
         let theirs: HashSet<String> = self
             .agents_of(&sender.user_id)?
             .into_iter()
@@ -4959,6 +4959,9 @@ impl Workspace {
             hosting,
             ..sender.clone()
         })?;
+        if quiet {
+            return Ok(());
+        }
         for id in started {
             self.tell_presence(&id, true);
         }
