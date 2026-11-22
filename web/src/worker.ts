@@ -30,10 +30,18 @@ const ALLOWED: [RegExp, string[]][] = [
   [/^\/workspaces\/[A-Za-z0-9_-]+\/ws$/, ["GET"]],
   // Whether you're still in it, and making a channel.
   [/^\/workspaces\/[A-Za-z0-9_-]+\/channels$/, ["GET", "POST"]],
-  // Joining a channel.
+  // A channel's topic and name, and archiving it.
+  [/^\/workspaces\/[A-Za-z0-9_-]+\/channels\/[A-Za-z0-9_-]+$/, ["PATCH"]],
+  // Joining a channel, and adding people to one.
   [/^\/workspaces\/[A-Za-z0-9_-]+\/channels\/[A-Za-z0-9_-]+\/members$/, ["POST"]],
+  // Leaving one, and taking people out.
+  [/^\/workspaces\/[A-Za-z0-9_-]+\/channels\/[A-Za-z0-9_-]+\/members\/[A-Za-z0-9_-]+$/, ["DELETE"]],
   // Starting a direct message.
   [/^\/workspaces\/[A-Za-z0-9_-]+\/dms$/, ["POST"]],
+  // What you've written about yourself, and your status.
+  [/^\/workspaces\/[A-Za-z0-9_-]+\/(profile|status)$/, ["POST"]],
+  // Your picture: choosing one, and going back to the default figure.
+  [/^\/workspaces\/[A-Za-z0-9_-]+\/pictures$/, ["POST", "DELETE"]],
   // Images, files and profile pictures.
   [/^\/workspaces\/[A-Za-z0-9_-]+\/(images|files|pictures)\/[A-Za-z0-9_-]+$/, ["GET", "HEAD"]],
 ];

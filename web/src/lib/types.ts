@@ -148,6 +148,8 @@ export interface Me {
   user: User;
   workspaces: Workspace[];
   invites: Invite[];
+  /** Whether they're emailed about direct messages and mentions they miss. */
+  email_missed?: boolean;
 }
 
 /** What every action returns: the value, or a message to show the person. */
