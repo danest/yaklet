@@ -271,10 +271,15 @@ pub struct Workspace {
     /// Whether every member may invite people, not only owners and admins.
     #[serde(default)]
     pub members_can_invite: bool,
+    /// Its primary owner, by id: the one owner who can make and unmake
+    /// owners, and hand the workspace to someone else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_owner_id: Option<String>,
 }
 
-/// Changes someone's role in a workspace. Owners only, and a workspace's
-/// last owner stays one.
+/// Changes someone's role in a workspace. Owners change admins' and
+/// members'; only the primary owner makes or unmakes owners, and nobody
+/// changes the primary owner's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateMember {
     pub role: Role,
@@ -297,6 +302,17 @@ pub struct Member {
     pub email: String,
     pub name: String,
     pub role: Role,
+    /// Whether they're the workspace's primary owner (see
+    /// [`Workspace::primary_owner_id`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub primary: bool,
+}
+
+/// Hands a workspace's primary ownership to someone else in it, who becomes
+/// an owner if they weren't. Its primary owner only; they stay an owner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferOwnership {
+    pub user_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

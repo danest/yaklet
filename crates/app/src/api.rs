@@ -12,8 +12,8 @@ use serde_json::json;
 use yaklet_protocol::api::{
     AddToChannel, AgentSecrets, ApiError, CreateChannel, CreateInvite, CreateWorkspace, DevSignIn,
     ExportPage, ExportStart, Invite, Me, Member, NewAgent, OpenDirect, RequestCode, Role, Secret,
-    ServerInfo, Session, SetSecret, SetStatus, UpdateAgent, UpdateChannel, UpdateMe, UpdateMember,
-    UpdateProfile, UpdateWorkspace, User, VerifyCode, Workspace,
+    ServerInfo, Session, SetSecret, SetStatus, TransferOwnership, UpdateAgent, UpdateChannel,
+    UpdateMe, UpdateMember, UpdateProfile, UpdateWorkspace, User, VerifyCode, Workspace,
 };
 use yaklet_protocol::{Channel, FileInfo, ImageInfo, MAX_FILE_BYTES, MAX_IMAGE_BYTES, Person};
 
@@ -281,6 +281,16 @@ impl Api {
     pub fn update_member(&self, workspace: &str, user_id: &str, role: Role) -> Result<Member> {
         let path = format!("/workspaces/{workspace}/members/{user_id}");
         json(self.send("PATCH", &path, Some(&UpdateMember { role }))?)
+    }
+
+    /// Hands the workspace's primary ownership to someone else in it. Its
+    /// primary owner only.
+    pub fn transfer_ownership(&self, workspace: &str, user_id: &str) -> Result<Workspace> {
+        let path = format!("/workspaces/{workspace}/primary-owner");
+        let body = TransferOwnership {
+            user_id: user_id.to_string(),
+        };
+        json(self.send("POST", &path, Some(&body))?)
     }
 
     /// Removes someone from the workspace. Owners and admins, as

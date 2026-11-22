@@ -24,6 +24,8 @@ export interface Workspace {
   role: Role;
   /** Whether every member may invite people, not only owners and admins. */
   members_can_invite?: boolean;
+  /** Its primary owner: the one owner who makes and unmakes owners. */
+  primary_owner_id?: string;
 }
 
 export interface Invite {
@@ -41,6 +43,8 @@ export interface Member {
   email: string;
   name: string;
   role: Role;
+  /** Whether they're the workspace's primary owner. */
+  primary?: boolean;
 }
 
 /** A secret in a workspace's vault, as everyone sees it: never its value. */

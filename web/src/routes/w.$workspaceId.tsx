@@ -15,6 +15,7 @@ import {
   createInvite,
   getWorkspace,
   removeMember,
+  transferOwnership,
   removeSecret,
   revokeInvite,
   setSecret,
@@ -30,8 +31,12 @@ const ROLE_NAMES: Record<Role, string> = {
 
 const managesPeople = (role: Role) => role === "owner" || role === "admin";
 
-/** Whether `mine` may remove someone with `theirs`: owners anyone else, admins only members. */
-function mayRemove(mine: Role, theirs: Role) {
+/**
+ * Whether `mine` may remove someone with `theirs`: owners anyone else but
+ * owners, whom only the primary owner removes; admins only members.
+ */
+function mayRemove(mine: Role, theirs: Role, primary: boolean) {
+  if (theirs === "owner") return primary;
   return mine === "owner" || (mine === "admin" && theirs === "member");
 }
 
@@ -118,6 +123,9 @@ function WorkspacePage() {
                 member={member}
                 you={member.user_id === me.user.id}
                 mine={workspace.role}
+                primary={members.some(
+                  (one) => one.primary && one.user_id === me.user.id,
+                )}
               />
             ))}
           </ul>
@@ -134,18 +142,45 @@ function MemberRow({
   member,
   you,
   mine,
+  primary,
 }: {
   workspaceId: string;
   workspaceName: string;
   member: Member;
   you: boolean;
   mine: Role;
+  /** Whether you're the primary owner. */
+  primary: boolean;
 }) {
   const router = useRouter();
   const [confirming, setConfirming] = useState(false);
+  const [handingOver, setHandingOver] = useState(false);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState("");
-  const removable = !you && mayRemove(mine, member.role);
+  // Nobody removes or changes the primary owner; only they, other owners.
+  const removable =
+    !you && !member.primary && mayRemove(mine, member.role, primary);
+  const changeable =
+    mine === "owner" &&
+    !member.primary &&
+    (member.role !== "owner" || primary);
+
+  async function handOver() {
+    setBusy(true);
+    setProblem("");
+    try {
+      const result = await transferOwnership({
+        data: { workspaceId, userId: member.user_id },
+      });
+      if (!result.ok) return setProblem(result.error);
+      setHandingOver(false);
+      await router.invalidate();
+    } catch {
+      setProblem(SOMETHING_WRONG);
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function change(role: Role) {
     setProblem("");
@@ -190,7 +225,11 @@ function MemberRow({
             {member.email}
           </div>
         </div>
-        {mine === "owner" ? (
+        {member.primary ? (
+          <span className="shrink-0 rounded-full bg-blue-wash px-2 py-0.5 text-xs font-semibold text-blue-deep">
+            Primary owner
+          </span>
+        ) : changeable ? (
           <select
             aria-label={`${member.name}’s role`}
             className="min-h-8 shrink-0 cursor-pointer rounded-lg border border-field bg-paper px-2 text-sm"
@@ -199,7 +238,7 @@ function MemberRow({
           >
             <option value="member">Member</option>
             <option value="admin">Admin</option>
-            <option value="owner">Owner</option>
+            {primary && <option value="owner">Owner</option>}
           </select>
         ) : (
           member.role !== "member" && (
@@ -218,6 +257,35 @@ function MemberRow({
           </button>
         )}
       </div>
+      {primary && !you && !handingOver && (
+        <button
+          type="button"
+          className="mt-0.5 ml-11 min-h-6 cursor-pointer text-[13px] text-blue underline-offset-4 hover:underline"
+          onClick={() => {
+            setHandingOver(true);
+            setConfirming(false);
+          }}
+        >
+          Make primary owner…
+        </button>
+      )}
+      {handingOver && (
+        <div className="mt-2 ml-11 rounded-lg bg-blue-wash px-3 py-2.5 text-sm">
+          <p>
+            Make {member.name} the primary owner of {workspaceName}? They become
+            an owner if they aren’t, and only they can then make or unmake
+            owners or hand it on. You stay an owner.
+          </p>
+          <div className="mt-2 flex items-center gap-4">
+            <Button busy={busy} onClick={handOver}>
+              Make {member.name} primary owner
+            </Button>
+            <Button variant="quiet" onClick={() => setHandingOver(false)}>
+              Cancel
+            </Button>
+          </div>
+        </div>
+      )}
       {confirming && (
         <div className="mt-2 ml-11 rounded-lg bg-coral-wash px-3 py-2.5 text-sm">
           <p>

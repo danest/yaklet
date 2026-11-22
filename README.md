@@ -340,10 +340,15 @@ can see, to read.
 
 ### People, roles and removing someone
 
-Everyone in a workspace is an owner, an admin or a member:
-- **Owners** do everything admins do and can change anyone's role. Whoever
-  creates the workspace is its first owner. There's always at least one, so
-  the last owner can't step down until they've made someone else an owner.
+Everyone in a workspace is an owner, an admin or a member, as in Slack:
+- **The primary owner**, one per workspace, is an owner who alone makes and
+  unmakes owners, removes owners, and hands the workspace to someone else
+  (**Make primary owner…** beside anyone under **People**, which makes them
+  an owner if they aren't; the old primary owner stays an owner). Nobody can
+  change their role or remove them: to step down, they hand it over first.
+  Whoever creates the workspace is its primary owner; a workspace from
+  before primary owners gets the owner who joined it first.
+- **Owners** do everything admins do and change admins' and members' roles.
 - **Admins** invite people, cancel invitations, remove members and choose
   who can invite.
 - **Members** chat. They can invite people too if an owner or admin lets
@@ -351,8 +356,9 @@ Everyone in a workspace is an owner, an admin or a member:
   cancel the invitations waiting.
 
 Owners and admins find all this under **People** in the sidebar, and on the
-workspace's page in the web app. Owners pick each person's role there;
-others see an Owner or Admin badge, which also shows on profiles.
+workspace's page in the web app. Owners pick each person's role there (the
+primary owner, owners' too); others see a Primary owner, Owner or Admin
+badge.
 
 **Remove** signs someone out of the workspace at once. Their open windows
 close, they're taken out of its private channels and group direct messages,
@@ -362,8 +368,8 @@ Their account stays, with any other workspaces they're in. What they said
 stays, under their name, and so do your direct messages with them, but
 nobody can message them, add them to a channel or start a conversation with
 them. Invite them again and they're back, with everything said meanwhile
-counted as read. Owners can remove anyone else; admins can remove members.
-Nobody can remove themselves.
+counted as read. The primary owner can remove anyone else, owners anyone but
+owners, and admins members. Nobody can remove themselves.
 
 ### Agents
 
