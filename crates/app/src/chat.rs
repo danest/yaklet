@@ -5,7 +5,7 @@
 //! message can be selected and copied.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -25,16 +25,16 @@ use gpui::{
     ease_out_quint, img, list, point, prelude::*, px, relative, rgb, rgba,
 };
 use yaklet_protocol::api::{
-    Invite, Member, Role, Secret, SecretFor, SetSecret, SiteFrom, Sites, UpdateAgent,
-    UpdateChannel, Workspace,
+    GuestAccess, GuestInvite, Invite, Member, Role, Secret, SecretFor, SetSecret, SiteFrom, Sites,
+    UpdateAgent, UpdateChannel, Workspace,
 };
 use yaklet_protocol::{
     AGENT_RUNTIMES, Agent, BROADCASTS, Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo,
-    LinkPreview, MAX_BIO_CHARS, MAX_DIRECT_PEOPLE, MAX_FILES_PER_MESSAGE, MAX_IMAGES_PER_MESSAGE,
-    MAX_NAME_CHARS, MAX_STATUS_MS, MAX_TOPIC_CHARS, MAX_UNREAD_COUNTED, Message, Person, Reaction,
-    Replies, SearchQuery, ServerMsg, Status, TYPING_EVERY_MS, TYPING_FOR_MS, Unread, channel_name,
-    find_links, find_mentions, is_broadcast, link_url, parse_search, search_matches, tidy_bio,
-    tidy_status, tidy_topic, visible,
+    LinkPreview, MAX_BIO_CHARS, MAX_BODY_CHARS, MAX_DIRECT_PEOPLE, MAX_FILES_PER_MESSAGE,
+    MAX_IMAGES_PER_MESSAGE, MAX_NAME_CHARS, MAX_STATUS_MS, MAX_TOPIC_CHARS, MAX_UNREAD_COUNTED,
+    Message, Person, Reaction, Replies, SearchQuery, ServerMsg, Status, TYPING_EVERY_MS,
+    TYPING_FOR_MS, Unread, channel_name, find_links, find_mentions, is_broadcast, link_url,
+    parse_search, search_matches, tidy_bio, tidy_status, tidy_topic, visible,
 };
 use yaklet_protocol::{StepStatus, Work, WorkState};
 
@@ -320,6 +320,28 @@ struct Profile {
     status: Option<Status>,
     /// For an agent: whose it is, and what kind.
     agent: Option<Agent>,
+    /// For a guest: what they may reach.
+    guest: Option<GuestAccess>,
+}
+
+/// Who an invitation is for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum InviteAs {
+    Member,
+    /// A guest in the channels picked.
+    MultiGuest,
+    /// A guest in one channel, ever.
+    SingleGuest,
+}
+
+impl InviteAs {
+    fn id(self) -> &'static str {
+        match self {
+            InviteAs::Member => "member",
+            InviteAs::MultiGuest => "multi-guest",
+            InviteAs::SingleGuest => "single-guest",
+        }
+    }
 }
 
 /// When a status you set clears itself.
@@ -643,6 +665,16 @@ pub struct Chat {
     role: Role,
     /// Whether everyone may invite people, not only owners and admins.
     members_can_invite: bool,
+    /// Whether you're a guest here, who sees only the channels they're in.
+    guest: bool,
+    /// The invitation being written: for a member, or a guest of either
+    /// kind.
+    invite_as: InviteAs,
+    /// Its guest's channels, by id, and the box searching for them.
+    guest_channels: Vec<String>,
+    guest_search: Entity<TextInput>,
+    /// How many days its guest's access lasts, if it ends.
+    guest_days: Option<u32>,
     /// Whose removal from the workspace is waiting to be confirmed.
     removing: Option<String>,
     /// The person primary ownership is being handed to, waiting to be
@@ -938,6 +970,23 @@ pub struct Chat {
     voice_downloading: Option<Arc<AtomicU64>>,
     /// What to say under a box: something wrong, or ready to talk.
     voice_note: Option<(Writing, String)>,
+    /// The box whose voice message is being sent.
+    voice_sending: Option<Writing>,
+    voice_sends: u64,
+    /// The sound playing, or paused; sounds fetched to play, by file id,
+    /// oldest first; those being fetched or read; and how fast they play.
+    playing: Option<voice::Playing>,
+    sounds: HashMap<String, Arc<Vec<u8>>>,
+    sounds_kept: VecDeque<String>,
+    fetching_sounds: HashSet<String>,
+    play_speed: f32,
+    /// The sound last asked for: one fetched after another's been asked
+    /// for since doesn't play.
+    wanted_sound: Option<String>,
+    /// Sounds that couldn't be read, shown as files instead.
+    unplayable: HashSet<String>,
+    /// Counts what's shown how far a sound's got, so only the newest does.
+    sound_ticks: u64,
 
     vault_only: Option<HashSet<String>>,
     /// The secret whose removal is waiting to be confirmed.
@@ -982,6 +1031,7 @@ impl Chat {
             name: workspace_name,
             role,
             members_can_invite,
+            guest,
             ..
         } = workspace;
         // Shift-Return starts a new line; the box grows to ten before it
@@ -1041,6 +1091,8 @@ impl Chat {
             cx.observe(input, |_, _, cx| cx.notify()).detach();
         }
         let invite_input = cx.new(|cx| TextInput::new("name@company.com", input_colors(), cx));
+        let guest_search = cx.new(|cx| TextInput::new("Search for a channel", input_colors(), cx));
+        cx.observe(&guest_search, |_, _, cx| cx.notify()).detach();
         // The button says "Send invites" once there are several addresses.
         cx.observe(&invite_input, |_, _, cx| cx.notify()).detach();
         cx.subscribe_in(
@@ -1088,7 +1140,10 @@ impl Chat {
             agents::release(this_window, cx);
             // Closed while talking or writing it down: Whisper's let go in
             // a while all the same.
-            if chat.listening.is_some() || chat.voice_writing.is_some() {
+            if chat.listening.is_some()
+                || chat.voice_writing.is_some()
+                || chat.voice_sending.is_some()
+            {
                 voice::let_go_after(TRANSCRIBER_KEPT);
             }
             for token in chat.tool_sessions.keys() {
@@ -1287,6 +1342,11 @@ impl Chat {
             workspace_name,
             role,
             members_can_invite,
+            guest: guest.is_some(),
+            invite_as: InviteAs::Member,
+            guest_channels: Vec::new(),
+            guest_search,
+            guest_days: None,
             removing: None,
             handing_over: None,
             dev_inbox,
@@ -1433,6 +1493,16 @@ impl Chat {
             voice_asking: None,
             voice_downloading: None,
             voice_note: None,
+            voice_sending: None,
+            voice_sends: 0,
+            playing: None,
+            sounds: HashMap::new(),
+            sounds_kept: VecDeque::new(),
+            fetching_sounds: HashSet::new(),
+            play_speed: 1.0,
+            wanted_sound: None,
+            unplayable: HashSet::new(),
+            sound_ticks: 0,
             vault_only: None,
             vault_removing: None,
             vault_replacing: None,
@@ -1970,6 +2040,17 @@ impl Chat {
                 channel_id,
                 message_id,
             }) => {
+                // Its sound stops.
+                let sound = self.playing.as_ref().map(|p| p.file_id.clone());
+                if let Some(sound) = sound
+                    && self.messages.get(&channel_id).is_some_and(|messages| {
+                        messages.iter().any(|m| {
+                            m.id == message_id && m.files.iter().any(|file| file.id == sound)
+                        })
+                    })
+                {
+                    self.stop_sound();
+                }
                 // An agent's answer being written stops.
                 self.agent_host
                     .update(cx, |host, cx| host.gone(message_id, cx));
@@ -2102,6 +2183,10 @@ impl Chat {
                     self.search.more = more;
                     self.search.loading = false;
                 }
+            }
+            NetEvent::Server(ServerMsg::ChannelGone { channel_id }) => {
+                self.channels.retain(|channel| channel.id != channel_id);
+                self.let_go_of_channels(window, cx);
             }
             NetEvent::Server(ServerMsg::Channel(channel)) => {
                 let open = self.selected.as_ref() == Some(&channel.id);
@@ -2513,6 +2598,8 @@ impl Chat {
             self.close_thread_quietly(window, cx);
             self.close_picker_quietly(cx);
             self.editing = None;
+            // Nothing plays that can't be seen.
+            self.stop_sound();
             self.people_open = false;
             self.fresh_after = match self.unread.get(&channel_id) {
                 Some(unseen) => Some(unseen.after),
@@ -2753,6 +2840,11 @@ impl Chat {
 
     /// Sends what is in the box, with its images.
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Talking into the box, however it started: Return sends that.
+        if self.listening_into(Writing::Message) {
+            self.send_voice_message(window, cx);
+            return;
+        }
         // Keep the draft while offline rather than dropping it on the floor.
         let Some(channel_id) = self.selected.clone() else {
             return;
@@ -3313,6 +3405,10 @@ impl Chat {
 
     /// Sends what's in the reply box to the open thread.
     fn send_reply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.listening_into(Writing::Reply) {
+            self.send_voice_message(window, cx);
+            return;
+        }
         let Some((channel_id, parent_id)) = self
             .thread
             .as_ref()
@@ -7015,6 +7111,7 @@ impl Chat {
             Talk::Start => self.start_listening(into, window, cx),
             Talk::Stop if mine => self.stop_listening(window, cx),
             Talk::Cancel if mine => self.cancel_listening(cx),
+            Talk::Send if mine => self.send_voice_message(window, cx),
             _ => {}
         }
     }
@@ -7029,10 +7126,26 @@ impl Chat {
         }
     }
 
+    /// Whether what's said is being recorded for `into`.
+    fn listening_into(&self, into: Writing) -> bool {
+        self.listening
+            .as_ref()
+            .is_some_and(|(listening, _, _)| *listening == into)
+    }
+
     /// Starts recording what's said for `into`, once the speech model's
     /// here; until then, asks to download it.
     fn start_listening(&mut self, into: Writing, window: &mut Window, cx: &mut Context<Self>) {
-        if self.listening.is_some() || self.voice_writing.is_some() {
+        if self.voice_sending.is_some() && self.listening.is_none() {
+            self.voice_note = Some((
+                into,
+                "One moment: your voice message is still sending.".to_string(),
+            ));
+            cx.notify();
+            return;
+        }
+        if self.listening.is_some() || self.voice_writing.is_some() || self.voice_sending.is_some()
+        {
             return;
         }
         let Some(said) = self.said_in(into) else {
@@ -7196,6 +7309,470 @@ impl Chat {
         }
     }
 
+    /// Stops recording, and sends it as it is: a voice message, where it was
+    /// said, with what Whisper wrote down as its text. If it can't be sent,
+    /// what was said goes where it was said, as text, so nothing's lost.
+    fn send_voice_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((into, said, recording)) = self.listening.take() else {
+            return;
+        };
+        let heard = recording.finish();
+        self.voice_sending = Some(into);
+        self.voice_sends += 1;
+        let upload_channel = match &said {
+            Said::Channel(channel_id) | Said::Thread { channel_id, .. } => channel_id.clone(),
+        };
+        let (api, workspace) = (self.api.clone(), self.workspace_id.clone());
+        cx.spawn_in(window, async move |this, cx| {
+            let sent = cx
+                .background_executor()
+                .spawn(async move {
+                    let text = voice::transcriber()
+                        .and_then(|whisper| whisper.transcribe(&heard))
+                        .map_err(|problem| (None, problem))?;
+                    if text.is_empty() {
+                        return Err((None, "Nothing was heard, so nothing was sent.".to_string()));
+                    }
+                    let text = within_body(&text);
+                    // A name of its own, readable only by you, and gone
+                    // when this is, however it ends.
+                    let wav = tempfile::Builder::new()
+                        .prefix("yaklet-voice-")
+                        .suffix(".wav")
+                        .tempfile()
+                        .map_err(|error| (Some(text.clone()), error.to_string()))?;
+                    voice::write_wav(&heard, wav.path())
+                        .map_err(|problem| (Some(text.clone()), problem))?;
+                    let uploaded = api.upload_file(
+                        &workspace,
+                        &upload_channel,
+                        api::FileUpload {
+                            path: wav.path(),
+                            name: voice::VOICE_FILE,
+                            content_type: "audio/wav",
+                            preview_id: None,
+                        },
+                        api::Progress::default(),
+                    );
+                    match uploaded {
+                        Ok(file) => Ok((text, file)),
+                        Err(problem) => Err((Some(text), problem)),
+                    }
+                })
+                .await;
+            this.update_in(cx, |chat, window, cx| {
+                chat.voice_sending = None;
+                match sent {
+                    Ok((text, file)) => {
+                        chat.post_voice_message(into, &said, text, file, window, cx)
+                    }
+                    Err((Some(text), problem)) => {
+                        chat.put_what_was_said(into, &said, &text, window, cx);
+                        chat.voice_note = Some((
+                            into,
+                            format!(
+                                "Your voice message couldn’t be sent, so what you said is \
+                                 there as text. {problem}"
+                            ),
+                        ));
+                    }
+                    Err((None, problem)) => {
+                        // Damaged and removed: it's downloaded again.
+                        if problem == voice::DAMAGED {
+                            chat.voice_asking = Some(into);
+                        }
+                        chat.voice_note = Some((into, problem));
+                    }
+                }
+                chat.keep_transcriber_a_while(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Sends a voice message whose file is uploaded, kept as any message is
+    /// until the server has it, so that if it's refused or the connection
+    /// drops it's put back in its box.
+    fn post_voice_message(
+        &mut self,
+        into: Writing,
+        said: &Said,
+        text: String,
+        file: FileInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (channel_id, parent_id) = match said {
+            Said::Channel(channel_id) => (channel_id.clone(), None),
+            Said::Thread {
+                channel_id,
+                parent_id,
+            } => (channel_id.clone(), Some(*parent_id)),
+        };
+        // Deleted while it was written down: what was said goes to its
+        // channel's box, as a deleted thread's draft does.
+        if parent_id.is_some_and(|parent| self.gone.contains(&parent)) || !self.connected {
+            self.put_what_was_said(into, said, &text, window, cx);
+            if !self.connected {
+                self.voice_note = Some((
+                    into,
+                    "You’re offline, so what you said is there as text.".to_string(),
+                ));
+            }
+            return;
+        }
+        // From among the messages around a search result: back to the
+        // newest, which it joins.
+        if parent_id.is_none()
+            && self.short_of_newest(&channel_id)
+            && self.selected.as_ref() == Some(&channel_id)
+        {
+            self.jump_to_present(cx);
+        }
+        self.sends += 1;
+        let client_id = format!("voice-{}-{}", now_ms(), self.sends);
+        let key = self.next_attachment;
+        self.next_attachment += 1;
+        self.unconfirmed.push(Unconfirmed {
+            client_id: client_id.clone(),
+            channel_id: channel_id.clone(),
+            body: text.clone(),
+            attachments: vec![Attachment {
+                key,
+                name: file.name.clone(),
+                file: true,
+                sorted: true,
+                thumbnail: None,
+                size: file.size,
+                progress: api::Progress::default(),
+                uploaded: Some(Uploaded::File(file.clone())),
+            }],
+            parent_id,
+        });
+        let _ = self.outgoing.try_send(ClientMsg::Send {
+            channel_id,
+            body: text,
+            image_ids: Vec::new(),
+            file_ids: vec![file.id],
+            client_id: Some(client_id),
+            parent_id,
+            agent_id: None,
+            work: None,
+        });
+    }
+
+    // --- Playing sounds ---
+
+    /// Plays a sound file in a message, or pauses it if it's playing:
+    /// fetched first, the first time.
+    fn toggle_sound(&mut self, file: &FileInfo, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(playing) = &self.playing
+            && playing.file_id == file.id
+            && !playing.finished()
+        {
+            playing.toggle();
+            // Paused, nothing moves, so nothing's redrawn.
+            if !playing.paused() {
+                self.tick_sound(window, cx);
+            }
+            cx.notify();
+            return;
+        }
+        self.playing = None;
+        self.wanted_sound = Some(file.id.clone());
+        if let Some(bytes) = self.sounds.get(&file.id).cloned() {
+            self.play_sound(file.id.clone(), bytes, window, cx);
+            return;
+        }
+        if !self.fetching_sounds.insert(file.id.clone()) {
+            return;
+        }
+        let (api, workspace, id) = (self.api.clone(), self.workspace_id.clone(), file.id.clone());
+        cx.spawn_in(window, async move |this, cx| {
+            let fetch_id = id.clone();
+            let fetched = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut bytes = Vec::new();
+                    api.download_file(&workspace, &fetch_id, &mut bytes)
+                        .map(|_| bytes)
+                })
+                .await;
+            this.update_in(cx, |chat, window, cx| {
+                chat.fetching_sounds.remove(&id);
+                match fetched {
+                    Ok(bytes) => {
+                        let bytes = Arc::new(bytes);
+                        chat.keep_sound(&id, bytes.clone());
+                        // Unless another's been asked for since.
+                        if chat.wanted_sound.as_ref() == Some(&id) {
+                            chat.play_sound(id.clone(), bytes, window, cx);
+                        }
+                    }
+                    Err(problem) => chat.problem = Some(problem),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Keeps a fetched sound for playing again: those fetched longest ago
+    /// go once together they're more than [`SOUND_BYTES_KEPT`].
+    fn keep_sound(&mut self, id: &str, bytes: Arc<Vec<u8>>) {
+        if self.sounds.insert(id.to_string(), bytes).is_none() {
+            self.sounds_kept.push_back(id.to_string());
+        }
+        let mut kept: usize = self.sounds.values().map(|bytes| bytes.len()).sum();
+        while kept > SOUND_BYTES_KEPT && self.sounds_kept.len() > 1 {
+            let Some(oldest) = self.sounds_kept.pop_front() else {
+                break;
+            };
+            kept -= self.sounds.remove(&oldest).map_or(0, |bytes| bytes.len());
+        }
+    }
+
+    /// Reads a fetched sound, off the main thread, and plays it from the
+    /// start, showing how far it's got. One that can't be read shows as a
+    /// file from then on.
+    fn play_sound(
+        &mut self,
+        id: String,
+        bytes: Arc<Vec<u8>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.fetching_sounds.insert(id.clone());
+        cx.spawn_in(window, async move |this, cx| {
+            let read = cx
+                .background_executor()
+                .spawn(async move { voice::read_sound(bytes) })
+                .await;
+            this.update_in(cx, |chat, window, cx| {
+                chat.fetching_sounds.remove(&id);
+                // Another's been asked for meanwhile.
+                if chat.wanted_sound.as_ref() != Some(&id) {
+                    cx.notify();
+                    return;
+                }
+                let started = read.and_then(|sound| {
+                    voice::Playing::start(&id, sound, chat.play_speed).map_err(|problem| {
+                        // The sound's fine; the speakers aren't.
+                        chat.problem = Some(problem);
+                        String::new()
+                    })
+                });
+                match started {
+                    Ok(playing) => {
+                        chat.playing = Some(playing);
+                        chat.tick_sound(window, cx);
+                    }
+                    Err(problem) if problem.is_empty() => {}
+                    Err(problem) => {
+                        chat.unplayable.insert(id.clone());
+                        chat.problem = Some(problem);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Redraws the sound playing ten times a second, so its card shows how
+    /// far it's got, until it's paused, stopped or done.
+    fn tick_sound(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sound_ticks += 1;
+        let tick = self.sound_ticks;
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let going = this
+                    .update(cx, |chat, cx| {
+                        if chat.sound_ticks != tick {
+                            return false;
+                        }
+                        let Some(playing) = &chat.playing else {
+                            return false;
+                        };
+                        // Played to the end: back to the start, stopped.
+                        if playing.finished() {
+                            chat.playing = None;
+                            cx.notify();
+                            return false;
+                        }
+                        cx.notify();
+                        !playing.paused()
+                    })
+                    .unwrap_or(false);
+                if !going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Stops any sound playing, or about to.
+    fn stop_sound(&mut self) {
+        self.playing = None;
+        self.wanted_sound = None;
+    }
+
+    /// Plays sounds faster, round from 1× to 1.5× to 2×.
+    fn next_speed(&mut self, cx: &mut Context<Self>) {
+        self.play_speed = match self.play_speed {
+            speed if speed < 1.25 => 1.5,
+            speed if speed < 1.75 => 2.0,
+            _ => 1.0,
+        };
+        if let Some(playing) = &self.playing {
+            playing.set_speed(self.play_speed);
+        }
+        cx.notify();
+    }
+
+    /// A sound in a message: play or pause, how far it's got, how long it
+    /// is, how fast, and saving it.
+    fn sound_card(&self, file: &FileInfo, selected: bool, cx: &mut Context<Self>) -> AnyElement {
+        let playing = self
+            .playing
+            .as_ref()
+            .filter(|playing| playing.file_id == file.id);
+        let on = playing.is_some_and(|playing| !playing.paused());
+        let fetching = self.fetching_sounds.contains(&file.id);
+        let length = playing
+            .and_then(voice::Playing::length)
+            .or_else(|| voice::voice_length(&file.name, &file.content_type, file.size));
+        let at = playing.map(voice::Playing::position).unwrap_or_default();
+        let fraction = length
+            .filter(|length| !length.is_zero())
+            .map(|length| (at.as_secs_f32() / length.as_secs_f32()).clamp(0.0, 1.0))
+            .unwrap_or(0.0);
+        let clock = |time: Duration| {
+            let seconds = time.as_secs();
+            format!("{}:{:02}", seconds / 60, seconds % 60)
+        };
+        let time = match (playing, length) {
+            (Some(_), Some(length)) => format!("{} / {}", clock(at), clock(length)),
+            (None, Some(length)) => clock(length),
+            (Some(_), None) => clock(at),
+            (None, None) => human_size(file.size),
+        };
+        let voice_message = file.name == voice::VOICE_FILE;
+        let (toggle, save) = (file.clone(), file.clone());
+        div()
+            .id(ElementId::Name(format!("sound-{}", file.id).into()))
+            .w(px(320.))
+            .max_w_full()
+            .px(px(10.))
+            .py(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(PAPER))
+            .when(selected, |card| card.bg(rgba(SELECTION)))
+            .child(
+                div()
+                    .id(ElementId::Name(format!("play-{}", file.id).into()))
+                    .size(px(32.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .bg(rgb(BLUE))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(BLUE_DEEP)))
+                    .tooltip(move |_, cx| Tip::view(if on { "Pause" } else { "Play" }.into(), cx))
+                    .on_click(cx.listener(move |chat, _, window, cx| {
+                        chat.toggle_sound(&toggle, window, cx)
+                    }))
+                    .child(icon(if on { "pause" } else { "play" }, 14.).text_color(rgb(PAPER))),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(
+                        if voice_message {
+                            "Voice message".to_string()
+                        } else {
+                            file.name.clone()
+                        },
+                    ))
+                    .child(
+                        div().h(px(4.)).rounded(px(2.)).bg(rgb(LINE)).child(
+                            div()
+                                .h_full()
+                                .rounded(px(2.))
+                                .bg(rgb(BLUE))
+                                .w(relative(fraction)),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(INK_SOFT))
+                            .child(if fetching {
+                                "Getting it ready…".to_string()
+                            } else {
+                                time
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .id(ElementId::Name(format!("speed-{}", file.id).into()))
+                    .flex_none()
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded(px(6.))
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(INK_SOFT))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(BLUE_TINT)))
+                    .tooltip(|_, cx| Tip::view("How fast sounds play".into(), cx))
+                    .on_click(cx.listener(|chat, _, _, cx| chat.next_speed(cx)))
+                    .child(match self.play_speed {
+                        speed if speed < 1.25 => "1×",
+                        speed if speed < 1.75 => "1.5×",
+                        _ => "2×",
+                    }),
+            )
+            .child(
+                div()
+                    .id(ElementId::Name(format!("save-sound-{}", file.id).into()))
+                    .size(px(28.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.))
+                    .hover(|style| style.bg(rgb(BLUE_TINT)))
+                    .tooltip(|_, cx| Tip::view("Save to Downloads".into(), cx))
+                    .on_click(cx.listener(move |chat, _, _, cx| chat.save_file(&save, cx)))
+                    .child(icon("download", 16.).text_color(rgb(INK_SOFT))),
+            )
+            .into_any_element()
+    }
+
     fn cancel_listening(&mut self, cx: &mut Context<Self>) {
         if self.listening.take().is_some() {
             self.keep_transcriber_a_while(cx);
@@ -7333,16 +7910,26 @@ impl Chat {
                                     .w(px(60. * level)),
                             ),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_color(rgb(INK_SOFT))
-                            .child("Let go of Space, or press the mic, to stop. Esc cancels."),
-                    )
+                    .child(div().flex_1().text_color(rgb(INK_SOFT)).child(
+                        "Let go of Space, or press the mic, to write it down; Return, \
+                             to send it as a voice message. Esc cancels.",
+                    ))
+                    .child(link_button("voice-send", "Send as voice message").on_click(
+                        cx.listener(|chat, _, window, cx| chat.send_voice_message(window, cx)),
+                    ))
                     .child(
                         link_button("voice-cancel", "Cancel")
                             .on_click(cx.listener(|chat, _, _, cx| chat.cancel_listening(cx))),
                     )
+                    .into_any_element(),
+            );
+        }
+        if self.voice_sending == Some(into) {
+            return Some(
+                strip()
+                    .bg(rgb(SIDEBAR))
+                    .text_color(rgb(INK_SOFT))
+                    .child("Sending your voice message…")
                     .into_any_element(),
             );
         }
@@ -7376,7 +7963,7 @@ impl Chat {
                     .child(div().flex_1().min_w_0().child(format!(
                         "To write down what you say right here on this computer, yaklet needs \
                          a speech model: {} MB, downloaded once. Nothing you say leaves this \
-                         computer.",
+                         computer, unless you send it as a voice message.",
                         voice::MODEL_BYTES / 1_000_000
                     )))
                     .child(
@@ -7944,6 +8531,30 @@ impl Chat {
             cx.notify();
             return;
         }
+        let guest = if self.invite_as != InviteAs::Member && self.role.manages_people() {
+            if self.guest_channels.is_empty() {
+                self.problem = Some(
+                    if self.invite_as == InviteAs::SingleGuest {
+                        "Pick the channel they’ll be in."
+                    } else {
+                        "Pick the channels they’ll be in."
+                    }
+                    .to_string(),
+                );
+                cx.notify();
+                return;
+            }
+            let single = self.invite_as == InviteAs::SingleGuest;
+            Some(GuestInvite {
+                channel_ids: self.guest_channels.clone(),
+                single_channel: single,
+                until_ms: self
+                    .guest_days
+                    .map(|days| now_ms() + i64::from(days) * 24 * 60 * 60 * 1000),
+            })
+        } else {
+            None
+        };
         self.run(
             window,
             cx,
@@ -7951,7 +8562,7 @@ impl Chat {
                 let results: Vec<(String, api::Result<Invite>)> = addresses
                     .into_iter()
                     .map(|address| {
-                        let result = api.create_invite(&workspace, &address);
+                        let result = api.create_invite(&workspace, &address, guest.clone());
                         (address, result)
                     })
                     .collect();
@@ -8343,6 +8954,7 @@ impl Chat {
             removed,
             status,
             agent,
+            guest,
         } = person;
         let old = self
             .profiles
@@ -8369,6 +8981,7 @@ impl Chat {
         if self.me.as_deref() == Some(user_id.as_str()) {
             // Tells your windows apart, as main.rs names them.
             window.set_window_title(&format!("yaklet · {name}"));
+            self.guest = guest.is_some();
             if self.role != role {
                 self.role = role;
                 // What you can see of the people pane changes with it.
@@ -8424,6 +9037,7 @@ impl Chat {
                 removed,
                 status,
                 agent,
+                guest,
             },
         );
         if retired && self.hosting.contains(&user_id) {
@@ -8887,6 +9501,20 @@ impl Chat {
     }
 
     /// Whether you may invite people here.
+    /// Whether `user_id` is a guest here.
+    fn is_guest(&self, user_id: &str) -> bool {
+        self.profiles
+            .get(user_id)
+            .is_some_and(|profile| profile.guest.is_some() && !profile.removed)
+    }
+
+    /// Whether the workspace has guests.
+    fn has_guests(&self) -> bool {
+        self.profiles
+            .values()
+            .any(|profile| profile.guest.is_some() && !profile.removed)
+    }
+
     fn can_invite(&self) -> bool {
         self.role.may_invite(self.members_can_invite)
     }
@@ -9050,12 +9678,17 @@ impl Chat {
                             .into_iter()
                             .map(|channel| self.sidebar_row(channel, cx)),
                     )
-                    .child(self.section_heading("Agents", "new-agent", Pane::NewAgent, cx))
-                    .children(agents.iter().map(|agent| self.agent_row(agent, cx)))
-                    .when(agents.is_empty(), |list| list.child(self.add_agent_row(cx)))
-                    .child(self.vault_row(cx))
-                    .child(self.sites_row(cx))
-                    .when(self.can_invite(), |list| list.child(self.invite_row(cx))),
+                    // A guest has none of these.
+                    .when(!self.guest, |list| {
+                        list.child(self.section_heading("Agents", "new-agent", Pane::NewAgent, cx))
+                            .children(agents.iter().map(|agent| self.agent_row(agent, cx)))
+                            .when(agents.is_empty(), |list| list.child(self.add_agent_row(cx)))
+                            .child(self.vault_row(cx))
+                            .child(self.sites_row(cx))
+                    })
+                    .when(self.can_invite() && !self.guest, |list| {
+                        list.child(self.invite_row(cx))
+                    }),
             )
             .when(!me.is_empty(), |sidebar| {
                 sidebar.child(
@@ -9626,6 +10259,247 @@ impl Chat {
             })
     }
 
+    /// Inviting as a member or as a guest, and for a guest, where to and
+    /// for how long: as Slack has it, the kind of invitation first, then
+    /// the channels, searched for and picked from a list.
+    fn guest_choice(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let kinds = [
+            (InviteAs::Member, "Member"),
+            (InviteAs::MultiGuest, "Multi-channel guest"),
+            (InviteAs::SingleGuest, "Single-channel guest"),
+        ];
+        let part =
+            div()
+                .pt(px(6.))
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(label("Invite as"))
+                .child(div().flex().child(pills().children(kinds.into_iter().map(
+                    |(kind, text)| {
+                        let chosen = self.invite_as == kind;
+                        pill(
+                            ElementId::Name(format!("invite-as-{}", kind.id()).into()),
+                            text,
+                            chosen,
+                        )
+                        .when(!chosen, |pill| {
+                            pill.on_click(cx.listener(move |chat, _, _, cx| {
+                                chat.invite_as = kind;
+                                // One channel only: the first picked stays.
+                                if kind == InviteAs::SingleGuest {
+                                    chat.guest_channels.truncate(1);
+                                }
+                                cx.notify();
+                            }))
+                        })
+                    },
+                ))));
+        let single = match self.invite_as {
+            InviteAs::Member => return part,
+            InviteAs::MultiGuest => false,
+            InviteAs::SingleGuest => true,
+        };
+        let lengths: [(Option<u32>, &str); 4] = [
+            (None, "No end"),
+            (Some(7), "1 week"),
+            (Some(30), "30 days"),
+            (Some(90), "90 days"),
+        ];
+        part.child(
+            div()
+                .text_size(px(12.))
+                .text_color(rgb(INK_SOFT))
+                .child(if single {
+                    "A single-channel guest is in one channel only, and sees only the people \
+                     there. They can’t have agents or invite anyone."
+                } else {
+                    "A guest sees only the channels they’re in, and the people there. They \
+                     can’t have agents or invite anyone."
+                }),
+        )
+        .child(label(if single {
+            "Add to a channel"
+        } else {
+            "Add to channels"
+        }))
+        .child(self.guest_channel_picker(single, cx))
+        .child(label("Their access ends"))
+        .child(
+            div()
+                .flex()
+                .child(pills().children(lengths.into_iter().map(|(days, text)| {
+                    let chosen = self.guest_days == days;
+                    pill(
+                        ElementId::Name(format!("guest-days-{}", days.unwrap_or(0)).into()),
+                        text,
+                        chosen,
+                    )
+                    .when(!chosen, |pill| {
+                        pill.on_click(cx.listener(move |chat, _, _, cx| {
+                            chat.guest_days = days;
+                            cx.notify();
+                        }))
+                    })
+                }))),
+        )
+    }
+
+    /// The channels a guest is invited into: those picked, each with an ×,
+    /// then a box to search with and the channels it finds, to pick from.
+    /// Channels a guest may be in are those you can see, but not #general,
+    /// archived ones or direct messages.
+    fn guest_channel_picker(&self, single: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let typed = self.guest_search.read(cx).text().trim().to_lowercase();
+        let typed = typed.trim_start_matches('#');
+        let mut channels: Vec<&Channel> = self
+            .channels
+            .iter()
+            .filter(|channel| channel.kind != ChannelKind::Direct)
+            .filter(|channel| !channel.archived && !channel.is_general())
+            .collect();
+        channels.sort_by(|a, b| a.name.cmp(&b.name));
+        let picked: Vec<&Channel> = self
+            .guest_channels
+            .iter()
+            .filter_map(|id| channels.iter().find(|channel| channel.id == *id).copied())
+            .collect();
+        let found: Vec<&Channel> = channels
+            .iter()
+            .filter(|channel| typed.is_empty() || channel.name.contains(typed))
+            .copied()
+            .collect();
+        let channel_icon = |channel: &Channel, size: f32| {
+            icon(
+                if channel.kind == ChannelKind::Private {
+                    "lock"
+                } else {
+                    "hash"
+                },
+                size,
+            )
+        };
+        let tokens = div()
+            .flex()
+            .flex_wrap()
+            .gap(px(6.))
+            .children(picked.iter().map(|channel| {
+                let id = channel.id.clone();
+                div()
+                    .id(ElementId::Name(
+                        format!("guest-picked-{}", channel.id).into(),
+                    ))
+                    .pl(px(8.))
+                    .pr(px(4.))
+                    .py(px(2.))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .rounded(px(6.))
+                    .bg(rgb(BLUE_WASH))
+                    .text_color(rgb(BLUE_DEEP))
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(channel_icon(channel, 12.).text_color(rgb(BLUE_DEEP)))
+                    .child(channel.name.clone())
+                    .child(
+                        div()
+                            .id(ElementId::Name(
+                                format!("guest-unpick-{}", channel.id).into(),
+                            ))
+                            .size(px(18.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(BLUE_TINT)))
+                            .tooltip(|_, cx| Tip::view("Take it off".into(), cx))
+                            .on_click(cx.listener(move |chat, _, _, cx| {
+                                chat.guest_channels.retain(|picked| *picked != id);
+                                cx.notify();
+                            }))
+                            .child(icon("close", 10.).text_color(rgb(BLUE_DEEP))),
+                    )
+            }));
+        let rows = found.iter().map(|channel| {
+            let id = channel.id.clone();
+            let chosen = self.guest_channels.contains(&channel.id);
+            div()
+                .id(ElementId::Name(
+                    format!("guest-channel-{}", channel.id).into(),
+                ))
+                .h(px(32.))
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(BLUE_TINT)))
+                .when(chosen, |row| row.bg(rgb(BLUE_WASH)))
+                .on_click(cx.listener(move |chat, _, _, cx| {
+                    if single {
+                        chat.guest_channels = vec![id.clone()];
+                    } else if let Some(at) = chat.guest_channels.iter().position(|c| *c == id) {
+                        chat.guest_channels.remove(at);
+                    } else {
+                        chat.guest_channels.push(id.clone());
+                    }
+                    cx.notify();
+                }))
+                .child(channel_icon(channel, 14.).text_color(rgb(INK_SOFT)))
+                .child(
+                    div()
+                        .flex_none()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(channel.name.clone()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.))
+                        .text_color(rgb(INK_SOFT))
+                        .child(channel.topic.clone()),
+                )
+                .when(chosen, |row| {
+                    row.child(icon("check", 14.).text_color(rgb(BLUE_DEEP)))
+                })
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .when(!picked.is_empty(), |picker| picker.child(tokens))
+            .child(field(&self.guest_search))
+            .child(
+                div()
+                    .id("guest-channel-list")
+                    .max_h(px(200.))
+                    .overflow_y_scroll()
+                    .py(px(4.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .bg(rgb(PAPER))
+                    .children(rows)
+                    .when(found.is_empty(), |list| {
+                        list.child(
+                            div()
+                                .px(px(10.))
+                                .py(px(6.))
+                                .text_color(rgb(INK_SOFT))
+                                .child(if channels.is_empty() {
+                                    "There are no channels to invite a guest into yet."
+                                } else {
+                                    "No channel by that name."
+                                }),
+                        )
+                    }),
+            )
+    }
+
     fn render_invite(&self, cx: &mut Context<Self>) -> AnyElement {
         let workspace = self.workspace_name.clone();
         let several = addresses_in(self.invite_input.read(cx).text()).len() > 1;
@@ -9666,6 +10540,9 @@ impl Chat {
                             .text_color(rgb(INK_SOFT))
                             .child("Separate several with commas or spaces."),
                     )
+                    .when(self.role.manages_people(), |form| {
+                        form.child(self.guest_choice(cx))
+                    })
                     .child(
                         div()
                             .pt(px(4.))
@@ -9901,8 +10778,29 @@ impl Chat {
                     ),
             )
             // Who may change their role picks it; everyone else sees it.
+            // A guest's says so, and owners and admins can make them a
+            // member.
             .map(|row| {
-                if member.primary {
+                if let Some(access) = &member.guest {
+                    let user_id = member.user_id.clone();
+                    row.child(guest_badge(access))
+                        .when(self.role.manages_people(), |row| {
+                            row.child(
+                                link_button(
+                                    ElementId::Name(
+                                        format!("make-member-{}", member.user_id).into(),
+                                    ),
+                                    "Make member",
+                                )
+                                .text_size(px(12.))
+                                .on_click(cx.listener(
+                                    move |chat, _, window, cx| {
+                                        chat.change_role(user_id.clone(), Role::Member, window, cx)
+                                    },
+                                )),
+                            )
+                        })
+                } else if member.primary {
                     row.child(primary_badge())
                 } else if changeable {
                     row.child(self.role_picker(member, primary, cx))
@@ -9936,8 +10834,9 @@ impl Chat {
                     },
                 ))
             });
-        // The primary owner can hand the workspace to anyone else.
-        let row = if primary && !you {
+        // The primary owner can hand the workspace to anyone else but a
+        // guest.
+        let row = if primary && !you && member.guest.is_none() {
             let handing = member.user_id.clone();
             div().flex().flex_col().gap(px(2.)).child(row).child(
                 // Only as wide as its words.
@@ -10531,11 +11430,24 @@ impl Chat {
                     .text_color(rgb(INK_SOFT))
                     .child(channel.topic.clone()),
             )
-            .when(private && !channel.archived, |header| {
+            .when(private && !channel.archived && !self.guest, |header| {
                 header.child(link_button("add-people", "Add people").on_click(
                     cx.listener(|chat, _, window, cx| chat.show(Pane::AddPeople, window, cx)),
                 ))
             })
+            // Owners and admins add guests to a public channel.
+            .when(
+                channel.kind == ChannelKind::Public
+                    && !channel.archived
+                    && !channel.is_general()
+                    && self.role.manages_people()
+                    && self.has_guests(),
+                |header| {
+                    header.child(link_button("add-guests", "Add guests").on_click(
+                        cx.listener(|chat, _, window, cx| chat.show(Pane::AddPeople, window, cx)),
+                    ))
+                },
+            )
             .child(
                 div()
                     .id("channel-pins")
@@ -11309,7 +12221,7 @@ impl Chat {
             )
             // A group direct message is always the same people: another
             // group is a new one.
-            .when(channel.kind != ChannelKind::Direct, |list| {
+            .when(channel.kind != ChannelKind::Direct && !self.guest, |list| {
                 list.child(
                     div()
                         .flex_none()
@@ -11650,6 +12562,9 @@ impl Chat {
             .flex_col()
             .gap(px(6.))
             .children(message.files.iter().map(|file| {
+                if voice::playable(&file.content_type) && !self.unplayable.contains(&file.id) {
+                    return self.sound_card(file, selected, cx);
+                }
                 let busy = self.fetching_files.get(&file.id).copied();
                 let detail = busy.map(str::to_string).unwrap_or_else(|| {
                     format!("{} · {}", files::kind(&file.name), human_size(file.size))
@@ -11742,6 +12657,7 @@ impl Chat {
                                     .child(icon("download", 16.).text_color(rgb(INK_SOFT))),
                             ),
                     )
+                    .into_any_element()
             }))
     }
 
@@ -13121,12 +14037,19 @@ impl Chat {
             .child(form)
             .children(self.problem_note());
 
-        // Who's in a private channel, and taking them out.
-        if channel.kind == ChannelKind::Private {
+        // Who's in a private channel, or the guests in a public one, and
+        // taking them out.
+        let public_guests = channel.kind == ChannelKind::Public && !channel.member_ids.is_empty();
+        if channel.kind == ChannelKind::Private || public_guests {
             let mut people: Vec<String> = channel.member_ids.clone();
             people.sort_by_key(|id| self.name(id).to_lowercase());
+            let heading = if public_guests {
+                format!("Guests in #{name} · {}", people.len())
+            } else {
+                format!("In #{name} · {}", people.len())
+            };
             pane = pane
-                .child(section_title(format!("In #{name} · {}", people.len())))
+                .child(section_title(heading))
                 .child(
                     div()
                         .w_full()
@@ -13178,11 +14101,26 @@ impl Chat {
                                 )
                         })),
                 )
-                .when(!channel.archived, |pane| {
-                    pane.child(link_button("details-add-people", "Add people").on_click(
-                        cx.listener(|chat, _, window, cx| chat.show(Pane::AddPeople, window, cx)),
-                    ))
-                });
+                .when(
+                    !channel.archived
+                        && !self.guest
+                        && (!public_guests || self.role.manages_people()),
+                    |pane| {
+                        pane.child(
+                            link_button(
+                                "details-add-people",
+                                if public_guests {
+                                    "Add guests"
+                                } else {
+                                    "Add people"
+                                },
+                            )
+                            .on_click(cx.listener(
+                                |chat, _, window, cx| chat.show(Pane::AddPeople, window, cx),
+                            )),
+                        )
+                    },
+                );
         }
 
         // Leaving, and archiving.
@@ -14457,6 +15395,10 @@ impl Chat {
             .map_or((Role::Member, false), |profile| {
                 (profile.role, profile.removed)
             });
+        let guest = self
+            .profiles
+            .get(&user_id)
+            .and_then(|profile| profile.guest.clone());
         let agent = self.agent_of(&user_id).cloned();
         let mine = self.is_my_agent(&user_id);
         let button = if removed {
@@ -14543,6 +15485,9 @@ impl Chat {
                                 .when(agent.is_some(), |line| line.child(agent_badge(12.)))
                                 .when(!role.is_member() && !removed && agent.is_none(), |line| {
                                     line.child(role_badge(role))
+                                })
+                                .when_some(guest.filter(|_| !removed), |line, access| {
+                                    line.child(guest_badge(&access))
                                 }),
                         )
                         .child(
@@ -15033,21 +15978,45 @@ impl Chat {
         let members: Vec<String> = channel.member_ids.clone();
         let mut names: Vec<String> = members.iter().map(|id| self.name(id)).collect();
         names.sort_by_key(|name| name.to_lowercase());
+        // Every member is in a public channel already: only guests are
+        // added to one.
+        let public = channel.kind == ChannelKind::Public;
         // Agents only by their owners.
         let addable: Vec<(String, String)> = self
             .others()
             .into_iter()
             .filter(|(id, _)| !members.contains(id))
             .filter(|(id, _)| !self.is_agent(id) || self.is_my_agent(id))
+            .filter(|(id, _)| !public || self.is_guest(id))
+            // Only owners and admins add guests.
+            .filter(|(id, _)| self.role.manages_people() || !self.is_guest(id))
             .collect();
 
-        let pane = self.pane(format!("Add people to #{}", channel.name)).child(
-            div()
-                .text_color(rgb(INK_SOFT))
-                .child(format!("In this channel: {}.", names.join(", "))),
-        );
+        let (title, intro, nobody) = if public {
+            (
+                format!("Add guests to #{}", channel.name),
+                if names.is_empty() {
+                    "Every member is in this channel. No guests yet.".to_string()
+                } else {
+                    format!(
+                        "Every member is in this channel, and these guests: {}.",
+                        names.join(", ")
+                    )
+                },
+                "Every guest is already here.",
+            )
+        } else {
+            (
+                format!("Add people to #{}", channel.name),
+                format!("In this channel: {}.", names.join(", ")),
+                "Everyone in the workspace is already here.",
+            )
+        };
+        let pane = self
+            .pane(title)
+            .child(div().text_color(rgb(INK_SOFT)).child(intro));
         let pane = if addable.is_empty() {
-            pane.child(div().child("Everyone in the workspace is already here."))
+            pane.child(div().child(nobody))
         } else {
             pane.child(div().w_full().max_w(px(400.)).flex().flex_col().children(
                 addable.into_iter().map(|(user_id, name)| {
@@ -15986,6 +16955,21 @@ fn skips_asking(value: &str) -> bool {
         .any(|word| value.contains(word))
 }
 
+/// Most fetched sounds kept for playing again.
+/// `text`, cut to what a message can hold, at a word, with "…" if it was
+/// longer.
+fn within_body(text: &str) -> String {
+    if text.chars().count() <= MAX_BODY_CHARS {
+        return text.to_string();
+    }
+    let cut: String = text.chars().take(MAX_BODY_CHARS - 1).collect();
+    let at_word = cut.rfind(char::is_whitespace).unwrap_or(cut.len());
+    format!("{}…", cut[..at_word].trim_end())
+}
+
+/// How many bytes of fetched sounds are kept, for playing again.
+const SOUND_BYTES_KEPT: usize = 64 * 1024 * 1024;
+
 /// How long Whisper stays loaded after it was last used: loading it takes
 /// a few seconds, and it holds most of a gigabyte while it's loaded.
 const TRANSCRIBER_KEPT: Duration = Duration::from_secs(10 * 60);
@@ -16052,6 +17036,67 @@ fn primary_badge() -> impl IntoElement {
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(BLUE_DEEP))
         .child("Primary owner")
+}
+
+/// "Guest", or "Single-channel guest", in a pill beside a name, with when
+/// their access ends.
+fn guest_badge(access: &GuestAccess) -> impl IntoElement {
+    let kind = if access.single_channel {
+        "Single-channel guest"
+    } else {
+        "Guest"
+    };
+    let until = access.until_ms.and_then(|until| {
+        Local
+            .timestamp_millis_opt(until)
+            .single()
+            .map(|day| format!(" · until {}", day.format("%b %-d")))
+    });
+    div()
+        .flex_none()
+        .px(px(8.))
+        .py(px(2.))
+        .rounded_full()
+        .bg(rgb(SIDEBAR))
+        .text_size(px(12.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(INK_SOFT))
+        .child(format!("{kind}{}", until.unwrap_or_default()))
+}
+
+/// One choice of several side by side, as the role picker shows them.
+fn pill(id: impl Into<ElementId>, text: impl Into<SharedString>, chosen: bool) -> Stateful<Div> {
+    div()
+        .id(id.into())
+        .px(px(8.))
+        .py(px(2.))
+        .rounded(px(6.))
+        .text_size(px(12.))
+        .map(|pill| {
+            if chosen {
+                pill.bg(rgb(PAPER))
+                    .text_color(rgb(BLUE_DEEP))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .shadow_sm()
+            } else {
+                pill.text_color(rgb(INK_SOFT))
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(rgb(INK)))
+            }
+        })
+        .child(text.into())
+}
+
+/// Where [`pill`]s go.
+fn pills() -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .flex_wrap()
+        .p(px(2.))
+        .gap(px(2.))
+        .rounded(px(8.))
+        .bg(rgb(SIDEBAR))
 }
 
 /// "Owner" or "Admin", in a pill beside a name.
@@ -16354,6 +17399,20 @@ fn day_divider(day: &DateTime<Local>, selected_day: bool) -> impl IntoElement {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_long_transcript_is_cut_at_a_word() {
+        use super::within_body;
+        assert_eq!(within_body("short and sweet"), "short and sweet");
+        let long = "word ".repeat(super::MAX_BODY_CHARS);
+        let cut = within_body(&long);
+        assert!(
+            cut.chars().count() <= super::MAX_BODY_CHARS,
+            "{}",
+            cut.len()
+        );
+        assert!(cut.ends_with("word…"), "{}", &cut[cut.len() - 12..]);
+    }
+
     use super::*;
 
     #[test]

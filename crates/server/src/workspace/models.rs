@@ -589,9 +589,11 @@ impl Workspace {
         if row.expires_at_ms <= now_ms() {
             return fail(401, "That model token has run out. Ask for another.");
         }
+        // Gone, or a guest since, who has no part in the workspace's models.
         if self
             .person_row(&row.user_id)?
             .is_none_or(|person| person.removed())
+            || self.is_guest(&row.user_id)?
         {
             return refused();
         }

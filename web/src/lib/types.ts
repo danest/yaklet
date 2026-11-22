@@ -26,6 +26,31 @@ export interface Workspace {
   members_can_invite?: boolean;
   /** Its primary owner: the one owner who makes and unmakes owners. */
   primary_owner_id?: string;
+  /** For a guest: what they may reach there. */
+  guest?: GuestAccess;
+}
+
+/** What a guest may reach: only the channels they're added to. */
+export interface GuestAccess {
+  /** In one channel only. */
+  single_channel?: boolean;
+  /** When their access ends, in milliseconds since the Unix epoch. */
+  until_ms?: number;
+}
+
+/** Invites someone as a guest, into these channels. */
+export interface GuestInvite {
+  channel_ids: string[];
+  single_channel?: boolean;
+  until_ms?: number;
+}
+
+/** A channel, as the web page needs one. */
+export interface Channel {
+  id: string;
+  kind: "public" | "private" | "direct";
+  name: string;
+  archived?: boolean;
 }
 
 export interface Invite {
@@ -36,6 +61,8 @@ export interface Invite {
   invited_by: string;
   /** Only when it was just made: whether it was emailed. */
   emailed?: boolean;
+  /** For an invitation as a guest: where to, and until when. */
+  guest?: GuestInvite;
 }
 
 export interface Member {
@@ -45,6 +72,8 @@ export interface Member {
   role: Role;
   /** Whether they're the workspace's primary owner. */
   primary?: boolean;
+  /** For a guest: what they may reach. */
+  guest?: GuestAccess;
 }
 
 /** A secret in a workspace's vault, as everyone sees it: never its value. */

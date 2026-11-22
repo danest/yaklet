@@ -303,7 +303,8 @@ impl Workspace {
             secrets: self.secrets()?,
         }
         .to_json();
-        for (socket, _) in self.live(self.state.get_websockets()) {
+        // Not to guests, who have no part in it.
+        for (socket, _) in self.member_sockets() {
             let _ = socket.send_with_str(&frame);
         }
         Ok(())

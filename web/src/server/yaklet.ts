@@ -14,6 +14,8 @@ import {
 import { env } from "cloudflare:workers";
 import { SOMETHING_WRONG, UNREACHABLE } from "#/lib/messages";
 import type {
+  Channel,
+  GuestInvite,
   Invite,
   Me,
   ModelGateway,
@@ -201,22 +203,26 @@ export const getWorkspace = createServerFn({ method: "GET" })
       sites: Sites | null;
       models: Models | null;
       hosted: boolean;
+      channels: Channel[];
     } | null> => {
       const id = encodeURIComponent(data.workspaceId);
       // All at once: the sites can take a few seconds when Cloudflare's
       // asked afresh.
-      const [members, invites, vault, sites, models, info] = await Promise.all([
-        read<Member[]>(`/workspaces/${id}/members`),
-        // Only owners and admins may list invites; everyone else is refused.
-        read<Invite[]>(`/workspaces/${id}/invites`),
-        // A server without a vault key, or from before vaults, has none.
-        read<Secret[]>(`/workspaces/${id}/vault`).catch(() => null),
-        // Read with the vault's token: none without a vault.
-        read<Sites>(`/workspaces/${id}/sites`).catch(() => null),
-        // Where its agents get models: none from a server before models.
-        read<Models>(`/workspaces/${id}/models`).catch(() => null),
-        read<ServerInfo>("/info").catch(() => null),
-      ]);
+      const [members, invites, vault, sites, models, info, channels] =
+        await Promise.all([
+          read<Member[]>(`/workspaces/${id}/members`),
+          // Only owners and admins may list invites; everyone else is refused.
+          read<Invite[]>(`/workspaces/${id}/invites`),
+          // A server without a vault key, or from before vaults, has none.
+          read<Secret[]>(`/workspaces/${id}/vault`).catch(() => null),
+          // Read with the vault's token: none without a vault.
+          read<Sites>(`/workspaces/${id}/sites`).catch(() => null),
+          // Where its agents get models: none from a server before models.
+          read<Models>(`/workspaces/${id}/models`).catch(() => null),
+          read<ServerInfo>("/info").catch(() => null),
+          // Where a guest can be invited to.
+          read<Channel[]>(`/workspaces/${id}/channels`).catch(() => null),
+        ]);
       if (!members.ok) return null;
       return {
         members: members.value,
@@ -225,6 +231,14 @@ export const getWorkspace = createServerFn({ method: "GET" })
         sites: vault?.ok && sites?.ok ? sites.value : null,
         models: models?.ok ? models.value : null,
         hosted: info?.ok ? info.value.hosted : false,
+        // Only what a guest can be invited into, and only what the form shows.
+        channels: channels?.ok
+          ? channels.value
+              .filter(
+                (channel) => channel.kind !== "direct" && !channel.archived,
+              )
+              .map(({ id, kind, name }) => ({ id, kind, name }))
+          : [],
       };
     },
   );
@@ -323,16 +337,31 @@ export const removeSecret = createServerFn({ method: "POST" })
   );
 
 export const createInvite = createServerFn({ method: "POST" })
-  .validator((data: { workspaceId: string; email: string }) => ({
-    workspaceId: text(data?.workspaceId),
-    email: text(data?.email),
-  }))
+  .validator(
+    (data: { workspaceId: string; email: string; guest?: GuestInvite }) => ({
+      workspaceId: text(data?.workspaceId),
+      email: text(data?.email),
+      guest: data?.guest
+        ? {
+            channel_ids: Array.isArray(data.guest.channel_ids)
+              ? data.guest.channel_ids.map(text)
+              : [],
+            single_channel: data.guest.single_channel === true,
+            until_ms:
+              typeof data.guest.until_ms === "number"
+                ? data.guest.until_ms
+                : undefined,
+          }
+        : undefined,
+    }),
+  )
   .handler(({ data }) =>
     api<Invite>(
       "POST",
       `/workspaces/${encodeURIComponent(data.workspaceId)}/invites`,
       {
         email: data.email,
+        guest: data.guest,
       },
     ),
   );

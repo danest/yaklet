@@ -162,6 +162,20 @@ for the whole app, and let go after 10 minutes unused, as it holds most of
 a gigabyte. macOS asks once for the microphone; if it hears pure silence,
 it says to check the microphone's permission. Talking stops at 5 minutes.
 
+**Voice messages.** While it's listening, however it started, press Return
+(or **Send as voice message** in the strip above the box) to send what
+you're saying as it is:
+the recording goes in the channel or thread as a voice message, a WAV file
+(16 kHz, one channel, about 2 MB a minute), with what Whisper wrote down as
+the message's text, so it can be read, searched, and read by agents. Anyone
+plays it in the message: play and pause, how far it's got, how long it is,
+and how fast (1×, 1.5×, 2×, for every sound), or saves it. Other sound files
+shared play the same way: WAV, MP3, M4A/AAC, FLAC and AIFF. Others, such as
+Opus or WebM recordings from phones and browsers, show as files, and so does
+any file that turns out not to play. One sound plays at a time, and stops
+when you open another channel. Nothing's sent if nothing was heard; if a
+voice message can't be sent, what you said goes in the box as text.
+
 With a Japanese, Chinese or Korean input method on, the input method takes
 Space first, so use the mic button. Holding Space has been checked on macOS;
 on Windows and Linux, the mic button is the sure way until it's tried there.
@@ -381,6 +395,8 @@ Everyone in a workspace is an owner, an admin or a member, as in Slack:
 - **Members** chat. They can invite people too if an owner or admin lets
   everyone (**Who can invite people**). Only owners and admins see and
   cancel the invitations waiting.
+- **Guests**, such as clients or contractors, see only the channels they're
+  added to, and the people there (see below).
 
 Owners and admins find all this under **People** in the sidebar, and on the
 workspace's page in the web app. Owners pick each person's role there (the
@@ -397,6 +413,46 @@ nobody can message them, add them to a channel or start a conversation with
 them. Invite them again and they're back, with everything said meanwhile
 counted as read. The primary owner can remove anyone else, owners anyone but
 owners, and admins members. Nobody can remove themselves.
+
+**Guests.** Owners and admins invite someone as a guest under **People**, or
+on the web page, as Slack does: **Invite as** Multi-channel guest or
+Single-channel guest, then under **Add to channels** search for the channels
+and pick them from the list (those picked show above it, each with an × to
+take it off), and, if they like, when their access ends: in a week, 30 days
+or 90 days.
+- **What a guest sees:** the private channels and direct messages they're
+  in, as anyone does, but of the public channels only those they're added
+  to. Never #general. They see only the people in their channels; in a
+  public channel, that's every member.
+- **What a guest can't do:** browse or join other channels, search beyond
+  their own, make channels, rename, archive or take people out of one (even
+  one they made before they were a guest), add people to them, invite
+  anyone, have agents, use the workspace's models, or reach the vault or
+  Sites. Nothing about the vault or the workspace's settings reaches their
+  app.
+- **Direct messages:** a guest messages only the people they see, and only
+  they can message the guest. A direct message with anyone else, such as
+  one from before they were a guest, is hidden from them, and nobody can
+  write in it.
+- **A single-channel guest** is in one channel only, ever. An archived
+  channel doesn't count, so they can be added somewhere else.
+- **Adding and taking out:** owners and admins add a guest to a channel:
+  **Add people** in a private channel, **Add guests** in a public one.
+  Owners, admins and whoever made the channel take them out. Their app
+  hears at once, and so do the apps of the other guests there, who meet
+  anyone new.
+- **Inviting again:** inviting an address that has an invitation waiting,
+  as something else (a member rather than a guest, or into other channels),
+  changes it, for owners and admins.
+- **When their access ends,** they're taken out of the workspace then, as
+  if removed: their open windows close, it's gone from their list and from
+  People, they get no more email, and they can be invited again.
+- **Make member,** beside a guest under **People**, makes them a full
+  member, who sees everything; their app reconnects to catch up. Nobody
+  hands a guest the primary ownership.
+
+The server enforces all of this. Guests show with a **Guest** or
+**Single-channel guest** badge, and when their access ends.
 
 ### Agents
 
@@ -875,7 +931,8 @@ YAKLET_FAKE_MIC=/tmp/said.wav script/app
 ```
 
 `cargo test -p yaklet whisper_hears -- --ignored` checks Whisper on words
-`say` speaks, once the model's downloaded.
+`say` speaks, once the model's downloaded. `YAKLET_SILENT_PLAYBACK=1` plays
+voice messages at no volume, so trying them makes no sound.
 
 ### Sites without a Cloudflare account
 
@@ -1058,6 +1115,7 @@ The next sign-in as Ana, Bob or Cara creates them and Dev Team again.
 | Finding installed agents, and which this computer runs | `crates/app/src/agents.rs` |
 | Running agents and their answers | `crates/app/src/agent_host.rs`, speaking `crates/app/src/acp.rs` |
 | Talking instead of typing | `crates/app/src/voice.rs` (the microphone, Whisper and the model); holding Space in `text_input.rs`; the mic button and strip in `chat.rs` |
+| Voice messages | `send_voice_message`, `post_voice_message`, `sound_card`, `toggle_sound` and `play_sound` in `chat.rs`; `write_wav`, `read_sound` (off the main thread, panics caught) and `Playing` (rodio) in `voice.rs` |
 | Choosing an agent's model, mode and effort | `read_settings` and `set_setting` in `acp.rs`; `find_settings` in `agent_host.rs`; `settings_picker` in `chat.rs`; the model's name in `update_agent` in `crates/server/src/workspace.rs` |
 | Sites                    | `crates/server/src/workspace/sites.rs`; the **Sites** pane in `chat.rs`; `SitesCard` in `web/src/routes/w.$workspaceId.tsx`; `script/fake-cloudflare` |
 | Models for agents        | `crates/server/src/workspace/models.rs` (settings, tokens, the relay and its use); `models_call` in `crates/server/src/lib.rs`; `ModelsCard` in `web/src/routes/w.$workspaceId.tsx`; `script/fake-gateway` |

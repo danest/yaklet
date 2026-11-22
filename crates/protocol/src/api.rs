@@ -280,6 +280,9 @@ pub struct Workspace {
     /// owners, and hand the workspace to someone else.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_owner_id: Option<String>,
+    /// For a guest: what they may reach there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest: Option<GuestAccess>,
 }
 
 /// Changes someone's role in a workspace. Owners change admins' and
@@ -311,6 +314,10 @@ pub struct Member {
     /// [`Workspace::primary_owner_id`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub primary: bool,
+    /// For a guest: what they may reach. Giving a guest a role makes them a
+    /// full member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest: Option<GuestAccess>,
 }
 
 /// Hands a workspace's primary ownership to someone else in it, who becomes
@@ -323,6 +330,46 @@ pub struct TransferOwnership {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateInvite {
     pub email: String,
+    /// To invite them as a guest, in these channels, rather than as a
+    /// member. Owners and admins only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest: Option<GuestInvite>,
+}
+
+/// Most channels a guest is invited into at once.
+pub const MAX_GUEST_CHANNELS: usize = 50;
+
+/// What a guest may reach, as Slack's guests: only the channels they're
+/// added to, never the rest of the workspace. A guest is a member with
+/// this; apps from before guests see them as members, and the server
+/// keeps them to it all the same.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestAccess {
+    /// In one channel only, never more.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub single_channel: bool,
+    /// When their access ends, in milliseconds since the Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_ms: Option<i64>,
+}
+
+impl GuestAccess {
+    /// Whether their access has ended by `now_ms`.
+    pub fn ended(&self, now_ms: i64) -> bool {
+        self.until_ms.is_some_and(|until| until <= now_ms)
+    }
+}
+
+/// Invites someone as a guest.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestInvite {
+    /// The channels they're added to as they join: exactly one for a
+    /// single-channel guest, up to [`MAX_GUEST_CHANNELS`].
+    pub channel_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub single_channel: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_ms: Option<i64>,
 }
 
 /// An invitation for one email address to join one workspace. Whoever signs in
@@ -340,6 +387,9 @@ pub struct Invite {
     /// still see the invitation when they sign in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub emailed: Option<bool>,
+    /// For an invitation as a guest: where to, and until when.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest: Option<GuestInvite>,
 }
 
 /// Creates a channel. The person creating it is its first member.

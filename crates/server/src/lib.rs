@@ -49,6 +49,9 @@ struct Identity {
     /// `ClientMsg::Host`), which are online while it's open.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     hosting: Vec<String>,
+    /// A guest, who sees only the channels they're in.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    guest: bool,
 }
 
 /// What the directory tells a workspace about someone in it: who they are
@@ -59,6 +62,12 @@ struct PersonNews {
     person: Person,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     joined_at_ms: Option<i64>,
+    /// For a guest just joined: the channels they were invited into.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    guest_channels: Vec<String>,
+    /// And who invited them, whose channels those must be.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    guest_invited_by: Option<String>,
 }
 
 /// Someone the directory removed from a workspace, and when. A workspace
@@ -381,6 +390,9 @@ async fn call_workspace(
     if let Some(joined) = caller.joined_at_ms {
         url.query_pairs_mut()
             .append_pair("joined_at_ms", &joined.to_string());
+    }
+    if caller.guest {
+        url.query_pairs_mut().append_pair("guest", "true");
     }
     let headers = Headers::new();
     let mut init = RequestInit::new();
