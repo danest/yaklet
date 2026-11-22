@@ -25,7 +25,7 @@ mod workspace;
 /// Who is calling a workspace. The Worker gets this from the directory and
 /// passes it on; the workspace trusts it because only the Worker and the
 /// directory can reach a Durable Object.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Identity {
     user_id: String,
     name: String,
@@ -44,6 +44,10 @@ struct Identity {
     /// removed before then has been invited back since.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     joined_at_ms: Option<i64>,
+    /// On a socket: the agents of theirs its app runs (see
+    /// `ClientMsg::Host`), which are online while it's open.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    hosting: Vec<String>,
 }
 
 /// What the directory tells a workspace about someone in it: who they are
@@ -158,7 +162,7 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         ["workspaces", workspace, rest @ ..]
             if matches!(
                 rest.first(),
-                Some(&"ws" | &"channels" | &"dms" | &"profile" | &"status" | &"export")
+                Some(&"ws" | &"channels" | &"dms" | &"agents" | &"profile" | &"status" | &"export")
             ) =>
         {
             to_workspace(req, &env, &directory, workspace, rest).await

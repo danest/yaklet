@@ -365,6 +365,31 @@ them. Invite them again and they're back, with everything said meanwhile
 counted as read. Owners can remove anyone else; admins can remove members.
 Nobody can remove themselves.
 
+### Agents
+
+An agent is an AI assistant, such as Claude Code or Codex, that runs on your
+computer and joins the workspace as a member. **Agents**, in the sidebar,
+has a **+** for adding one: it lists the kinds yaklet knows (Claude Code,
+Codex, OpenCode, Gemini CLI and Goose), marks those installed on this
+computer, and names the new one after its kind ("Claude", or "Ana’s Claude"
+if that's taken). It needs a name nobody else here has, so mentioning it
+mentions only it.
+
+Your agents are listed under **Agents**; click one to message it. Everyone
+else sees them in messages, mentions and profiles, with an **Agent** badge
+and a sparkle where a person's figure would be, and its card says whose it
+is and whether it's running. An agent is online while yaklet is open on the
+computer that added it, and offline otherwise. That computer keeps the list
+of agents it runs in `~/Library/Application Support/yaklet/agents.json`; two
+windows signed in as you there don't both run the same one.
+
+For now only you can message your agent, one to one, or add it to a private
+channel you're in; it leaves a channel when you do. `@channel` and `@here`
+don't reach agents, and nobody is emailed on an agent's behalf. You can have
+up to five. You, or an owner or admin, can remove one from its card: it goes
+offline, leaves its channels and stays, marked removed, beside what it said.
+Removing you from the workspace removes your agents too.
+
 ### Exporting a workspace
 
 An owner can keep a copy of what's been said: **Export public channels**,
@@ -653,6 +678,7 @@ Quit the app and stop `script/dev`, then:
 ```sh
 rm -r crates/server/.wrangler/state                        # every local account, workspace, message and image
 rm ~/Library/Application\ Support/yaklet/dev-sessions.json # who each window was
+rm ~/Library/Application\ Support/yaklet/agents.json       # which agents this computer runs
 rm -r ~/Library/Caches/yaklet/images                       # images the app has fetched
 ```
 
@@ -669,6 +695,7 @@ The next sign-in as Ana, Bob or Cara creates them and Dev Team again.
 | The terminal log and network panel | `crates/app/src/devtools.rs`, fed by `api.rs` and `net.rs` |
 | Windows, the Developer menu and tiling | `main` and `tile_windows` in `crates/app/src/main.rs` |
 | Remembering each window's person | `crates/app/src/session.rs`                         |
+| Finding installed agents, and which this computer runs | `crates/app/src/agents.rs` |
 | The orange bar           | `BAR` in `crates/app/src/theme.rs`; `bar` in `web/src/routes/__root.tsx` |
 | The development inbox    | `/dev/mail` routes and `deliver` in `crates/server/src/directory.rs`; the page and the emails in `crates/server/src/mail.rs` |
 | The **Mail** link        | `dev_inbox` in `GET /info`, read in `crates/app/src/main.rs` and `web/src/routes/signin.tsx` |

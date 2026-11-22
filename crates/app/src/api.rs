@@ -11,9 +11,9 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 use yaklet_protocol::api::{
     AddToChannel, ApiError, CreateChannel, CreateInvite, CreateWorkspace, DevSignIn, ExportPage,
-    ExportStart, Invite, Me, Member, OpenDirect, RequestCode, Role, ServerInfo, Session, SetStatus,
-    UpdateChannel, UpdateMe, UpdateMember, UpdateProfile, UpdateWorkspace, User, VerifyCode,
-    Workspace,
+    ExportStart, Invite, Me, Member, NewAgent, OpenDirect, RequestCode, Role, ServerInfo, Session,
+    SetStatus, UpdateChannel, UpdateMe, UpdateMember, UpdateProfile, UpdateWorkspace, User,
+    VerifyCode, Workspace,
 };
 use yaklet_protocol::{Channel, FileInfo, ImageInfo, MAX_FILE_BYTES, MAX_IMAGE_BYTES, Person};
 
@@ -104,6 +104,11 @@ impl Api {
 
     pub fn log(&self) -> Option<&Logger> {
         self.log.as_ref()
+    }
+
+    /// The server's address.
+    pub fn base(&self) -> &str {
+        &self.base
     }
 
     /// Signs in as one of the made-up people on a development server.
@@ -358,6 +363,25 @@ impl Api {
             },
         };
         json(self.send("POST", &format!("/workspaces/{workspace}/dms"), Some(&body))?)
+    }
+
+    /// Adds an agent of yours to `workspace`, to run on this computer.
+    pub fn create_agent(&self, workspace: &str, name: &str, runtime: &str) -> Result<Person> {
+        let body = NewAgent {
+            name: name.to_string(),
+            runtime: runtime.to_string(),
+        };
+        json(self.send(
+            "POST",
+            &format!("/workspaces/{workspace}/agents"),
+            Some(&body),
+        )?)
+    }
+
+    /// Removes an agent: yours, or anyone's as an owner or admin.
+    pub fn remove_agent(&self, workspace: &str, agent_id: &str) -> Result<()> {
+        let path = format!("/workspaces/{workspace}/agents/{agent_id}");
+        self.send("DELETE", &path, None::<&()>).map(drop)
     }
 
     /// Uploads an image to a channel, counting the bytes sent so far into

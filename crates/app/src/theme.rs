@@ -174,6 +174,18 @@ pub fn avatar(user_id: &str, size: f32) -> Div {
         .child(icon("person", size).text_color(rgb(figure)))
 }
 
+/// An agent's default picture: a sparkle where a person has a figure, in
+/// colors from its id as theirs are.
+pub fn agent_avatar(user_id: &str, size: f32) -> Div {
+    let (background, figure) = avatar_colors(user_id);
+    div()
+        .size(px(size))
+        .flex_none()
+        .rounded(px(size * 0.26))
+        .bg(rgb(background))
+        .child(icon("agent", size).text_color(rgb(figure)))
+}
+
 /// Fixed-width digits, so times line up and don't shift as they change.
 pub fn tabular_digits() -> FontFeatures {
     FontFeatures(Arc::new(vec![("tnum".to_string(), 1)]))

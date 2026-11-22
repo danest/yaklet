@@ -4,13 +4,18 @@ use std::borrow::Cow;
 
 use gpui::{AssetSource, Result, SharedString};
 
-const ICONS: [(&str, &str); 24] = [
+const ICONS: [(&str, &str); 25] = [
     // The figure on a default profile picture. Clipped to the picture's
     // rounded corners (see `theme::avatar`), so the shoulders follow them.
     // web/src/components/Avatar.tsx draws the same shapes.
     (
         "icons/person.svg",
         r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><defs><clipPath id="tile"><rect width="100" height="100" rx="26"/></clipPath></defs><g clip-path="url(#tile)"><circle cx="50" cy="40" r="17"/><path d="M13 100C13 79 29 66 50 66s37 13 37 34Z"/></g></svg>"##,
+    ),
+    // An agent: a sparkle, on its default picture and beside "Add an agent".
+    (
+        "icons/agent.svg",
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><path d="M50 18C52.8 40 60 47.2 82 50 60 52.8 52.8 60 50 82 47.2 60 40 52.8 18 50 40 47.2 47.2 40 50 18Z"/></svg>"##,
     ),
     // Saving a message for later.
     (
