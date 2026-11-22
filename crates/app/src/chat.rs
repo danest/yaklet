@@ -44,6 +44,7 @@ actions!(
 
 use crate::ToggleNetwork;
 use crate::agent_host::{AgentHost, Ask, HeadsUp, Setup};
+use crate::agent_tools::{self, Attached};
 use crate::agents;
 use crate::api::{self, Api};
 use crate::devtools;
@@ -52,6 +53,7 @@ use crate::emoji_picker::{EmojiPicker, PickerEvent};
 use crate::files::{self, Tint, Viewable};
 use crate::format::shown as format;
 use crate::images::{self, human_size};
+use crate::mcp;
 use crate::mention;
 use crate::net::{self, NetEvent};
 use crate::notify::{self, Notice, Thread};
@@ -885,6 +887,29 @@ pub struct Chat {
     agent_host: Entity<AgentHost>,
     /// Agents' messages whose steps are showing.
     expanded_work: HashSet<i64>,
+    /// Where the agents' tool calls come in, for this window to answer.
+    tool_calls: async_channel::Sender<mcp::Call>,
+    /// Each conversation's tools, by its token.
+    tool_sessions: HashMap<String, ToolSession>,
+    /// The token of each agent's conversation: by agent, channel and thread.
+    tool_tokens: HashMap<(String, String, Option<i64>), String>,
+    /// What the tools have asked the server, by the request's id: for which
+    /// conversation, and where the answer goes.
+    tool_requests: HashMap<String, (String, std::sync::mpsc::Sender<Result<String, String>>)>,
+    tool_requests_sent: u64,
+}
+
+/// One of an agent's conversations, as its tools know it.
+struct ToolSession {
+    agent_id: String,
+    /// Where the conversation is: what its tools can see follows from this.
+    channel_id: String,
+    thread: Option<i64>,
+    folder: PathBuf,
+    /// How an agent starts its tools, as ACP's `session/new` takes it.
+    entry: serde_json::Value,
+    /// The files it's been shown, which it may get, by id.
+    files: HashMap<String, Attached>,
 }
 
 impl Chat {
@@ -998,8 +1023,13 @@ impl Chat {
         // Another window may run your agents once this one's gone, and
         // this one takes over those another lets go.
         let this_window = cx.entity_id();
-        cx.on_release(move |_, cx| agents::release(this_window, cx))
-            .detach();
+        cx.on_release(move |chat, cx| {
+            agents::release(this_window, cx);
+            for token in chat.tool_sessions.keys() {
+                mcp::unregister(token);
+            }
+        })
+        .detach();
         cx.observe_global::<agents::Claims>(|chat, cx| chat.host_agents(cx))
             .detach();
         let status_input = cx.new(|cx| TextInput::new("What’s your status?", input_colors(), cx));
@@ -1107,6 +1137,19 @@ impl Chat {
         cx.observe(&agent_host, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&agent_host, |chat, _, heads_up: &HeadsUp, _| {
             chat.agent_heads_up(heads_up)
+        })
+        .detach();
+        // Agents' tool calls are answered here.
+        let (tool_calls, incoming_calls) = async_channel::unbounded::<mcp::Call>();
+        cx.spawn(async move |this, cx| {
+            while let Ok(call) = incoming_calls.recv().await {
+                if this
+                    .update(cx, |chat, cx| chat.answer_tool(call, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
         })
         .detach();
         let events = connection.events;
@@ -1253,6 +1296,11 @@ impl Chat {
             agent_folder: None,
             agent_host,
             expanded_work: HashSet::new(),
+            tool_calls,
+            tool_sessions: HashMap::new(),
+            tool_tokens: HashMap::new(),
+            tool_requests: HashMap::new(),
+            tool_requests_sent: 0,
         }
     }
 
@@ -1431,6 +1479,7 @@ impl Chat {
                     let _ = self.outgoing.try_send(ClientMsg::LoadThread {
                         channel_id: thread.channel_id.clone(),
                         parent_id: thread.parent_id,
+                        request: None,
                     });
                 }
                 // A search result being opened opens at the newest instead.
@@ -1447,6 +1496,7 @@ impl Chat {
                             before: None,
                             after: None,
                             around: None,
+                            request: None,
                         });
                     } else {
                         // Gone while offline: open another, taking focus
@@ -1462,6 +1512,29 @@ impl Chat {
                     }
                 }
             }
+            // Answers an agent's tools asked for, not to show.
+            NetEvent::Server(ServerMsg::History {
+                request: Some(request),
+                messages,
+                more,
+                ..
+            }) => self.tool_answered(&request, messages, more),
+            NetEvent::Server(ServerMsg::Thread {
+                request: Some(request),
+                parent,
+                replies,
+                ..
+            }) => self.tool_answered(
+                &request,
+                std::iter::once(parent).chain(replies).collect(),
+                false,
+            ),
+            NetEvent::Server(ServerMsg::SearchResults {
+                request: Some(request),
+                messages,
+                more,
+                ..
+            }) => self.tool_answered(&request, messages, more),
             NetEvent::Server(ServerMsg::History {
                 channel_id,
                 messages,
@@ -1470,6 +1543,7 @@ impl Chat {
                 around,
                 more,
                 newer,
+                request: _,
             }) => 'history: {
                 let showing = self.selected.as_deref() == Some(channel_id.as_str());
                 let jumping_here = self.jump.as_ref().map(|(id, at)| (id == &channel_id, *at));
@@ -1783,6 +1857,7 @@ impl Chat {
                 channel_id,
                 parent,
                 replies,
+                request: _,
             }) => {
                 if let Some(thread) = &mut self.thread
                     && thread.parent_id == parent.id
@@ -1837,6 +1912,7 @@ impl Chat {
                 before,
                 messages,
                 more,
+                request: _,
             }) => {
                 if query == self.search.query {
                     match before {
@@ -2297,6 +2373,7 @@ impl Chat {
                     before: None,
                     after: None,
                     around,
+                    request: None,
                 });
             }
         }
@@ -2963,6 +3040,7 @@ impl Chat {
         let _ = self.outgoing.try_send(ClientMsg::LoadThread {
             channel_id,
             parent_id,
+            request: None,
         });
         window.focus(&self.reply_input.focus_handle(cx), cx);
         cx.notify();
@@ -3721,6 +3799,7 @@ impl Chat {
             before: Some(oldest),
             after: None,
             around: None,
+            request: None,
         });
         cx.notify();
     }
@@ -3749,6 +3828,7 @@ impl Chat {
             before: None,
             after: Some(newest),
             around: None,
+            request: None,
         });
         cx.notify();
     }
@@ -3781,6 +3861,7 @@ impl Chat {
             before: None,
             after: None,
             around: None,
+            request: None,
         });
         cx.notify();
     }
@@ -3893,7 +3974,11 @@ impl Chat {
         self.search.query = query.clone();
         self.search.parsed = parsed;
         self.search.loading = true;
-        let _ = self.outgoing.try_send(ClientMsg::Search { query, before });
+        let _ = self.outgoing.try_send(ClientMsg::Search {
+            query,
+            before,
+            request: None,
+        });
         cx.notify();
     }
 
@@ -5595,12 +5680,14 @@ impl Chat {
             } else {
                 Some(thread)
             };
+            let tools = self.tools_for(&agent_id, &channel, conversation, message);
             let ask = Ask {
                 agent_id: agent_id.clone(),
                 channel_id: channel.id.clone(),
                 thread: conversation,
                 intro: self.agent_intro(&agent_id, &channel, conversation, message),
                 text: asked(message),
+                tools,
             };
             self.agent_host.update(cx, |host, cx| host.ask(ask, cx));
         }
@@ -5654,7 +5741,9 @@ impl Chat {
              their team’s chat app, in the {workspace} workspace. You work in {}. Only {owner} \
              can ask you things for now.\n{place}\nWrite as you would in a chat: briefly, in \
              plain sentences. yaklet shows *bold*, _italic_, `code`, ```code blocks```, > quotes \
-             and - lists, but not headings or tables.",
+             and - lists, but not headings or tables.\nYour yaklet tools read the workspace's \
+             channels and threads, search it, list who's here, get attached files, and share \
+             files from your folder here. They see only what everyone here can see.",
             folder.display()
         );
         if let Some(start) = thread
@@ -5669,6 +5758,396 @@ impl Chat {
         }
         intro.push_str(&format!("\n\n{owner} says:"));
         intro
+    }
+
+    // --- Agents' tools ---
+
+    /// The tools for an agent's conversation, registered the first time
+    /// it's asked something there, as `session/new` takes them; the files
+    /// attached to `asked` become ones it may get.
+    fn tools_for(
+        &mut self,
+        agent_id: &str,
+        channel: &Channel,
+        thread: Option<i64>,
+        asked: &Message,
+    ) -> Vec<serde_json::Value> {
+        let key = (agent_id.to_string(), channel.id.clone(), thread);
+        let token = match self.tool_tokens.get(&key) {
+            Some(token) => token.clone(),
+            None => match mcp::register(self.tool_calls.clone()) {
+                Ok((token, entry)) => {
+                    self.tool_sessions.insert(
+                        token.clone(),
+                        ToolSession {
+                            agent_id: agent_id.to_string(),
+                            channel_id: channel.id.clone(),
+                            thread,
+                            folder: self.folder_of(agent_id),
+                            entry,
+                            files: HashMap::new(),
+                        },
+                    );
+                    self.tool_tokens.insert(key, token.clone());
+                    token
+                }
+                // It can still answer, just without them.
+                Err(problem) => {
+                    eprintln!("agents' tools didn't start: {problem}");
+                    return Vec::new();
+                }
+            },
+        };
+        let Some(session) = self.tool_sessions.get_mut(&token) else {
+            return Vec::new();
+        };
+        for file in agent_tools::attached(std::slice::from_ref(asked)) {
+            session.files.insert(file.id.clone(), file);
+        }
+        vec![session.entry.clone()]
+    }
+
+    /// Answers a tool an agent called, as its conversation may see: from
+    /// what this window knows, or by asking the server.
+    fn answer_tool(&mut self, call: mcp::Call, cx: &mut Context<Self>) {
+        let reply = call.answer.clone();
+        let refuse = |problem: &str| {
+            let _ = reply.send(Err(problem.to_string()));
+        };
+        let Some(session) = self.tool_sessions.get(&call.token) else {
+            return refuse("That conversation is over.");
+        };
+        let Some(conversation) = self.channel(&session.channel_id).cloned() else {
+            return refuse("The channel of this conversation is gone.");
+        };
+        let readable: Vec<&Channel> = agent_tools::readable(&self.channels, &conversation);
+        let args = &call.args;
+        match call.tool.as_str() {
+            "list_channels" => {
+                let listed: Vec<serde_json::Value> = readable
+                    .iter()
+                    .map(|channel| {
+                        let kind = match channel.kind {
+                            ChannelKind::Public => "public",
+                            ChannelKind::Private => "private",
+                            ChannelKind::Direct => "direct",
+                        };
+                        serde_json::json!({
+                            "id": channel.id,
+                            "name": if channel.kind == ChannelKind::Direct {
+                                format!("direct message with {}", self.others_in(channel)
+                                    .iter()
+                                    .map(|id| self.name(id))
+                                    .collect::<Vec<_>>()
+                                    .join(", "))
+                            } else {
+                                format!("#{}", channel.name)
+                            },
+                            "kind": kind,
+                            "topic": channel.topic,
+                            "members": if channel.kind == ChannelKind::Public {
+                                self.people.len()
+                            } else {
+                                channel.member_ids.len()
+                            },
+                            "archived": channel.archived,
+                        })
+                    })
+                    .collect();
+                let _ = reply.send(Ok(serde_json::to_string_pretty(&listed).unwrap_or_default()));
+            }
+            "list_people" => {
+                let mut people: Vec<serde_json::Value> = self
+                    .people
+                    .iter()
+                    .filter(|(id, _)| !self.is_removed(id))
+                    .map(|(id, name)| {
+                        let profile = self.profiles.get(id);
+                        let mut person = serde_json::json!({
+                            "name": name,
+                            "role": role_name(profile.map_or(Role::Member, |profile| profile.role)),
+                            "online": self.online.contains(id),
+                        });
+                        if let Some(status) = self.status_of(id) {
+                            person["status"] = serde_json::json!(status_line(status));
+                        }
+                        if let Some(agent) = self.agent_of(id) {
+                            person["agent_of"] = serde_json::json!(self.name(&agent.owner_id));
+                        }
+                        person
+                    })
+                    .collect();
+                people.sort_by_key(|person| {
+                    person["name"].as_str().unwrap_or_default().to_lowercase()
+                });
+                let _ = reply.send(Ok(serde_json::to_string_pretty(&people).unwrap_or_default()));
+            }
+            "read_channel" | "read_thread" => {
+                let asked = args["channel"].as_str().unwrap_or_default();
+                let Some(channel) = agent_tools::find_channel(&readable, asked) else {
+                    return refuse(
+                        "No channel you can read from here is called that. list_channels lists them.",
+                    );
+                };
+                let channel_id = channel.id.clone();
+                let request = self.tool_request(&call.token, reply.clone(), cx);
+                let msg = if call.tool == "read_thread" {
+                    let Some(parent_id) = args["message_id"].as_i64() else {
+                        self.tool_requests.remove(&request);
+                        return refuse("read_thread needs the message_id the thread is under.");
+                    };
+                    ClientMsg::LoadThread {
+                        channel_id,
+                        parent_id,
+                        request: Some(request),
+                    }
+                } else {
+                    ClientMsg::LoadHistory {
+                        channel_id,
+                        before: args["before"].as_i64(),
+                        after: None,
+                        around: None,
+                        request: Some(request),
+                    }
+                };
+                let _ = self.outgoing.try_send(msg);
+            }
+            "search" => {
+                let Some(query) = args["query"]
+                    .as_str()
+                    .filter(|query| !query.trim().is_empty())
+                else {
+                    return refuse("search needs something to look for.");
+                };
+                let request = self.tool_request(&call.token, reply.clone(), cx);
+                let _ = self.outgoing.try_send(ClientMsg::Search {
+                    query: query.to_string(),
+                    before: args["before"].as_i64(),
+                    request: Some(request),
+                });
+            }
+            "get_file" => self.get_file(
+                &call.token,
+                args["file_id"].as_str().unwrap_or_default(),
+                reply,
+                cx,
+            ),
+            "share_file" => self.share_file(
+                &call.token,
+                args["path"].as_str().unwrap_or_default(),
+                args["message"].as_str().unwrap_or_default(),
+                reply,
+                cx,
+            ),
+            other => refuse(&format!("yaklet has no tool called {other}.")),
+        }
+    }
+
+    /// Remembers what a tool asked the server, under a new request id,
+    /// giving up on it if the server doesn't answer.
+    fn tool_request(
+        &mut self,
+        token: &str,
+        reply: std::sync::mpsc::Sender<Result<String, String>>,
+        cx: &mut Context<Self>,
+    ) -> String {
+        self.tool_requests_sent += 1;
+        let request = format!("tool-{}", self.tool_requests_sent);
+        self.tool_requests
+            .insert(request.clone(), (token.to_string(), reply));
+        let waiting = request.clone();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(20))
+                .await;
+            this.update(cx, |chat, _| {
+                if let Some((_, reply)) = chat.tool_requests.remove(&waiting) {
+                    let _ = reply.send(Err(
+                        "The server didn’t answer: that may not be there, or the connection's down."
+                            .to_string(),
+                    ));
+                }
+            })
+            .ok();
+        })
+        .detach();
+        request
+    }
+
+    /// The server answered a tool: with only what its conversation may see,
+    /// whose files it may then get.
+    fn tool_answered(&mut self, request: &str, messages: Vec<Message>, more: bool) {
+        let Some((token, reply)) = self.tool_requests.remove(request) else {
+            return;
+        };
+        let Some(conversation) = self
+            .tool_sessions
+            .get(&token)
+            .and_then(|session| self.channel(&session.channel_id))
+        else {
+            let _ = reply.send(Err("That conversation is over.".to_string()));
+            return;
+        };
+        let readable: HashSet<String> = agent_tools::readable(&self.channels, conversation)
+            .into_iter()
+            .map(|channel| channel.id.clone())
+            .collect();
+        let shown: Vec<Message> = messages
+            .into_iter()
+            .filter(|message| readable.contains(&message.channel_id))
+            .collect();
+        let described = agent_tools::describe(&shown, &|id| self.name(id));
+        if let Some(session) = self.tool_sessions.get_mut(&token) {
+            for file in agent_tools::attached(&shown) {
+                session.files.insert(file.id.clone(), file);
+            }
+        }
+        let answer = serde_json::json!({ "messages": described, "more": more });
+        let _ = reply.send(Ok(serde_json::to_string_pretty(&answer).unwrap_or_default()));
+    }
+
+    /// Saves a file the agent's been shown into its folder's attachments.
+    fn get_file(
+        &mut self,
+        token: &str,
+        file_id: &str,
+        reply: std::sync::mpsc::Sender<Result<String, String>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.tool_sessions.get(token) else {
+            let _ = reply.send(Err("That conversation is over.".to_string()));
+            return;
+        };
+        let Some(file) = session.files.get(file_id).cloned() else {
+            let _ = reply.send(Err(
+                "That isn't a file you've been shown here. Files' ids are in what read_channel, \
+                 read_thread and search give."
+                    .to_string(),
+            ));
+            return;
+        };
+        let target = session.folder.join("attachments").join(&file.name);
+        let (api, workspace) = (self.api.clone(), self.workspace_id.clone());
+        cx.background_executor()
+            .spawn(async move {
+                let saved = (|| -> Result<String, String> {
+                    if let Some(folder) = target.parent() {
+                        std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
+                    }
+                    if file.image {
+                        let bytes = api.download_image(&workspace, &file.id)?;
+                        std::fs::write(&target, bytes).map_err(|error| error.to_string())?;
+                    } else {
+                        let mut out =
+                            std::fs::File::create(&target).map_err(|error| error.to_string())?;
+                        api.download_file(&workspace, &file.id, &mut out)?;
+                    }
+                    Ok(format!("Saved {} to {}", file.name, target.display()))
+                })();
+                let _ = reply.send(saved);
+            })
+            .detach();
+    }
+
+    /// Shares a file from the agent's folder in its conversation, as a
+    /// message of its own: only from its folder, so nothing else on this
+    /// computer can be sent.
+    fn share_file(
+        &mut self,
+        token: &str,
+        path: &str,
+        text: &str,
+        reply: std::sync::mpsc::Sender<Result<String, String>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.tool_sessions.get(token) else {
+            let _ = reply.send(Err("That conversation is over.".to_string()));
+            return;
+        };
+        let folder = session.folder.clone();
+        let wanted = std::path::Path::new(path);
+        let wanted = if wanted.is_absolute() {
+            wanted.to_path_buf()
+        } else {
+            folder.join(wanted)
+        };
+        // Followed through any link, it must still be in the folder.
+        let inside = match (folder.canonicalize(), wanted.canonicalize()) {
+            (Ok(folder), Ok(real)) if real.starts_with(&folder) && real.is_file() => real,
+            (_, Err(_)) => {
+                let _ = reply.send(Err(format!("There’s no file at {}.", wanted.display())));
+                return;
+            }
+            _ => {
+                let _ = reply.send(Err(format!(
+                    "Only files in your folder, {}, can be shared.",
+                    folder.display()
+                )));
+                return;
+            }
+        };
+        let (agent_id, channel_id, thread) = (
+            session.agent_id.clone(),
+            session.channel_id.clone(),
+            session.thread,
+        );
+        let text = text.trim().to_string();
+        let (api, workspace) = (self.api.clone(), self.workspace_id.clone());
+        let upload_channel = channel_id.clone();
+        cx.spawn(async move |this, cx| {
+            let uploaded = cx
+                .background_executor()
+                .spawn(async move {
+                    let progress = api::Progress::default();
+                    if files::is_image(&inside)
+                        && let Ok(upload) = images::from_path(&inside)
+                    {
+                        let image =
+                            api.upload_image(&workspace, &upload_channel, &upload, progress)?;
+                        return Ok((Some(image.id), None, upload.name));
+                    }
+                    let checked = files::check(&inside)?;
+                    let file = api.upload_file(
+                        &workspace,
+                        &upload_channel,
+                        api::FileUpload {
+                            path: &checked.path,
+                            name: &checked.name,
+                            content_type: files::content_type(&checked.name),
+                            preview_id: None,
+                        },
+                        progress,
+                    )?;
+                    Ok::<_, String>((None, Some(file.id), checked.name))
+                })
+                .await;
+            this.update(cx, |chat, _| match uploaded {
+                Ok((image, file, name)) => {
+                    chat.sends += 1;
+                    let _ = chat.outgoing.try_send(ClientMsg::Send {
+                        channel_id,
+                        body: text,
+                        image_ids: image.into_iter().collect(),
+                        file_ids: file.into_iter().collect(),
+                        client_id: Some(format!("agent-share-{}-{}", now_ms(), chat.sends)),
+                        parent_id: thread,
+                        agent_id: Some(agent_id),
+                        work: Some(Work {
+                            state: WorkState::Done,
+                            steps: Vec::new(),
+                            asking: None,
+                            note: None,
+                        }),
+                    });
+                    let _ = reply.send(Ok(format!("Shared {name} here.")));
+                }
+                Err(problem) => {
+                    let _ = reply.send(Err(format!("It couldn’t be shared: {problem}")));
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Tells its owner what one of their agents did, if they aren't
@@ -13116,9 +13595,13 @@ fn asked(message: &Message) -> String {
         .chain(message.files.iter().map(|file| file.name.as_str()))
         .collect();
     if !attached.is_empty() {
+        let files: Vec<String> = agent_tools::attached(std::slice::from_ref(message))
+            .into_iter()
+            .map(|file| format!("{} (file id {})", file.name, file.id))
+            .collect();
         text.push_str(&format!(
-            "\n\n(Attached: {}. You can’t open attachments yet.)",
-            attached.join(", ")
+            "\n\n(Attached: {}. get_file saves them in your folder.)",
+            files.join(", ")
         ));
     }
     text

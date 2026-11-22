@@ -170,10 +170,12 @@ impl Logger {
             ClientMsg::Search {
                 query,
                 before: None,
+                ..
             } => format!("search {}", quote(query)),
             ClientMsg::Search {
                 query,
                 before: Some(id),
+                ..
             } => format!("search {} before message {id}", quote(query)),
             ClientMsg::React {
                 emoji, on: true, ..

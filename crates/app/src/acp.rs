@@ -522,12 +522,22 @@ pub fn read_update(update: &Value) -> Update {
 }
 
 /// What to call a tool call: its title, and when that's only the tool's
-/// name, as "write", the file it's about too.
+/// name, as "write", the file it's about too, or the tools it ran, as
+/// OpenCode's "execute" runs code calling them.
 fn step_title(update: &Value) -> Option<String> {
     let title = update["title"]
         .as_str()
         .map(str::trim)
         .filter(|title| !title.is_empty())?;
+    let ran = tools_run(update);
+    if !title.contains(' ') && !ran.is_empty() {
+        return Some(ran.join(", "));
+    }
+    // OpenCode looks for the right tool by running code that searches.
+    let code = update["rawInput"]["code"].as_str().unwrap_or_default();
+    if title == "execute" && code.contains("search(") {
+        return Some("Looking for a tool".to_string());
+    }
     let file = update["locations"][0]["path"]
         .as_str()
         .and_then(|path| Path::new(path).file_name())
@@ -538,9 +548,55 @@ fn step_title(update: &Value) -> Option<String> {
     })
 }
 
+/// The tools a tool call ran, as "yaklet: read channel", from the code it
+/// ran (`tools.yaklet.read_channel(…)`).
+fn tools_run(update: &Value) -> Vec<String> {
+    let code = update["rawInput"]["code"].as_str().unwrap_or_default();
+    let mut ran: Vec<String> = Vec::new();
+    for (at, _) in code.match_indices("tools.") {
+        let rest = &code[at + "tools.".len()..];
+        let name: String = rest
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            .collect();
+        let Some((server, tool)) = name.split_once('.') else {
+            continue;
+        };
+        let shown = format!("{server}: {}", tool.replace('_', " "));
+        if !ran.contains(&shown) {
+            ran.push(shown);
+        }
+    }
+    ran
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn looking_for_a_tool_says_so() {
+        let update = json!({ "sessionUpdate": "tool_call_update", "toolCallId": "t1",
+                             "title": "execute",
+                             "rawInput": { "code": "return await search({ query: \"people\" });" } });
+        assert!(matches!(read_update(&update),
+            Update::Tool { title: Some(title), .. } if title == "Looking for a tool"));
+    }
+
+    #[test]
+    fn the_tools_code_ran_name_its_step() {
+        let update = json!({ "sessionUpdate": "tool_call_update", "toolCallId": "t1",
+                             "title": "execute", "status": "in_progress",
+                             "rawInput": { "code": "const a = await tools.yaklet.list_channels(); return await tools.yaklet.read_channel({channel: 'general'}); tools.yaklet.list_channels()" } });
+        assert_eq!(
+            read_update(&update),
+            Update::Tool {
+                id: "t1".into(),
+                title: Some("yaklet: list channels, yaklet: read channel".into()),
+                status: Some(StepStatus::Running)
+            }
+        );
+    }
 
     #[test]
     fn updates_are_read() {

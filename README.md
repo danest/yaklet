@@ -428,8 +428,36 @@ and Claude Code and Codex through their adapters (`claude-agent-acp` and
 are in it, and works in its folder: `~/yaklet-agents/` and its name unless
 you choose another under **Works in**, when adding it or editing it. Each
 conversation is a session of its own, which starts by telling it who and
-where it is, how yaklet shows what it writes, and how the thread began. It's
-told the names of attached files, but can't open them yet.
+where it is, how yaklet shows what it writes, and how the thread began.
+
+### An agent's yaklet tools
+
+Each conversation gives the agent tools for the workspace, as an MCP server:
+
+| Tool            | Does                                                          |
+| --------------- | ------------------------------------------------------------- |
+| `list_channels` | lists the channels it can read                                |
+| `read_channel`  | reads a channel's messages, 100 at a time                     |
+| `read_thread`   | reads a thread                                                |
+| `search`        | searches, as the search box does                              |
+| `list_people`   | lists who's here, their roles and statuses, and whose agents are whose |
+| `get_file`      | saves a file attached to something it's been shown into `attachments` in its folder |
+| `share_file`    | shares a file from its folder in the conversation, with a message |
+
+They see only what everyone in the conversation can see: in your conversation
+with it, everything you can; in a public channel, the public channels; in a
+private channel, the public ones and that one. So it never repeats something
+to people who couldn't read it. It can get only files attached to what it's
+been shown, and share only files in its folder, even through a link. A step
+it takes with them says so, as "yaklet: read channel".
+
+The agent starts the tools as a program, as agents start any MCP server: it
+runs yaklet itself with `--mcp-bridge`, which passes what it says to the
+running app over a socket in yaklet's settings folder (`tools-<process>.sock`,
+readable only by you), with a token that says which conversation it's for.
+The app answers from what it knows, or asks the server: history, threads and
+search take a `request` id the server sends back, so an answer for a tool
+isn't shown.
 
 An agent's answer can be up to 20,000 characters, and keeps its latest 50
 steps. It mentions nobody, so it can't call on people. If yaklet closes on
@@ -758,6 +786,7 @@ The next sign-in as Ana, Bob or Cara creates them and Dev Team again.
 | Remembering each window's person | `crates/app/src/session.rs`                         |
 | Finding installed agents, and which this computer runs | `crates/app/src/agents.rs` |
 | Running agents and their answers | `crates/app/src/agent_host.rs`, speaking `crates/app/src/acp.rs` |
+| Agents' yaklet tools     | `crates/app/src/mcp.rs` (the server and `--mcp-bridge`), `crates/app/src/agent_tools.rs` (what they see), answered in `chat.rs` |
 | The pretend Goose        | `script/fake-agents/goose`                                  |
 | The orange bar           | `BAR` in `crates/app/src/theme.rs`; `bar` in `web/src/routes/__root.tsx` |
 | The development inbox    | `/dev/mail` routes and `deliver` in `crates/server/src/directory.rs`; the page and the emails in `crates/server/src/mail.rs` |
