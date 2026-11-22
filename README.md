@@ -1343,30 +1343,60 @@ signs in first creates its workspace, and everyone after is invited. Its
 agents get models through the `yaklet-test` AI Gateway, Workers AI's only.
 To set one up on your account:
 
-```sh
-cd crates/server
-wrangler r2 bucket create yaklet-active-test-files     # once
-wrangler deploy --env active-test
-# once, its secrets:
-openssl rand -hex 32 | wrangler secret put VAULT_KEY --env active-test
-wrangler secret put MODELS_KEY --env active-test       # a token with Workers AI Read
-wrangler secret put MODELS_ACCOUNT --env active-test   # the account's ID
-wrangler secret put APP_URL --env active-test          # the web app's address
-cd ../../web
-CLOUDFLARE_ENV=active-test npm run build && wrangler deploy
-```
+1. Create an AI Gateway named `yaklet-test` (dashboard: **AI** → **AI Gateway**,
+   or the `ai-gateway/gateways` API). Only a gateway named `default` is made
+   by itself; any other has to exist first, or every model call fails.
+2. Deploy the API, and give it its secrets:
+
+   ```sh
+   cd crates/server
+   wrangler r2 bucket create yaklet-active-test-files     # once
+   wrangler deploy --env active-test
+   # once, its secrets:
+   openssl rand -hex 32 | wrangler secret put VAULT_KEY --env active-test
+   wrangler secret put MODELS_KEY --env active-test       # a token with Workers AI Read
+   wrangler secret put MODELS_ACCOUNT --env active-test   # the account's ID
+   wrangler secret put APP_URL --env active-test          # the web app's address, with https://
+   ```
+
+   `APP_URL` is a whole address, such as `https://active-test.yaklet.app`:
+   without `https://`, invitations lose their Join button.
+3. Deploy the web app. In `web/`, the environment is chosen when it's built,
+   so don't pass `--env` there; `wrangler deploy --env active-test` after a
+   plain build deploys production instead. This builds and deploys it, and
+   checks the two match:
+
+   ```sh
+   cd ../../web
+   npm install                                            # once
+   CLOUDFLARE_ENV=active-test npm run deploy
+   ```
+
+4. **Sign in right away**, with a team address. Until a workspace exists,
+   whoever signs in first owns it, with its models and its email, and the
+   addresses can be found. Check it's taken:
+   `curl https://active-test-api.yaklet.app/info` should say
+   `"can_create_workspace":false`.
 
 Keep its `VAULT_KEY` somewhere safe, as for production. What's particular to
-an account is set as secrets, not in the files.
+an account is set as secrets, not in the files. The models token runs out
+when it was made to (the one in use now, on 2026-12-22): after that, agents'
+model calls are turned down until a new one is put in `MODELS_KEY`.
 
 It lives at **https://active-test.yaklet.app**, with its API at
 `active-test-api.yaklet.app` (and their `workers.dev` addresses), and sends
-sign-in codes and invitations from `no-reply@yaklet.app`. Those need
-yaklet.app on the account and onboarded for Email Sending
-(`wrangler email sending enable yaklet.app`); elsewhere, change the routes
-and `EMAIL_FROM` under `[env.active-test]`, or drop them and read the codes
-with `wrangler tail --env active-test`. A Mac app that reaches it:
+sign-in codes and invitations from `no-reply@yaklet.app`, the only sender its
+email binding allows. Those need yaklet.app on the account and onboarded for
+Email Sending (`wrangler email sending enable yaklet.app`). Elsewhere, change
+both addresses, the API's route and `EMAIL_FROM` under `[env.active-test]` in
+`crates/server/wrangler.toml` and the web app's route under
+`env.active-test` in `web/wrangler.jsonc`, or drop the routes and read the
+codes with `wrangler tail --env active-test`. A Mac app that reaches it:
 `YAKLET_SERVER=https://active-test-api.yaklet.app crates/app/bundle-macos.sh`.
+
+A plain `wrangler deploy` or `secret put` in `crates/server`, or
+`npm run deploy` in `web/`, still goes to production; wrangler warns that
+several environments are defined, which `--env=""` quiets.
 
 ## API
 

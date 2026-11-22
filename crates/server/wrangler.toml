@@ -94,6 +94,8 @@ bucket_name = "yaklet-active-test-files"
 # Sending.
 [[env.active-test.send_email]]
 name = "EMAIL"
+# Only ever from its own sender, whatever the code asks.
+allowed_sender_addresses = ["no-reply@yaklet.app"]
 
 [env.active-test.durable_objects]
 bindings = [
