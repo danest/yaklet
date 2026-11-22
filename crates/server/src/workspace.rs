@@ -16,8 +16,8 @@ use std::collections::{HashMap, HashSet};
 use serde::Deserialize;
 use worker::*;
 use yaklet_protocol::api::{
-    AddToChannel, CreateChannel, EXPORT_PAGE, ExportPage, ExportStart, NewAgent, OpenDirect, Role,
-    SetSecret, SetStatus, UpdateAgent, UpdateChannel, UpdateProfile,
+    AddToChannel, CreateChannel, EXPORT_PAGE, ExportPage, ExportStart, NewAgent, NewModelToken,
+    OpenDirect, Role, SetModels, SetSecret, SetStatus, UpdateAgent, UpdateChannel, UpdateProfile,
 };
 use yaklet_protocol::{
     Agent, BROADCASTS, Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, LinkPreview,
@@ -34,6 +34,7 @@ use yaklet_protocol::{
     tidy_work, visible,
 };
 
+mod models;
 mod sites;
 mod vault;
 
@@ -108,6 +109,37 @@ const SCHEMA: &str = "
         pinned_at_ms INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS pins_by_channel ON pins (channel_id, pinned_at_ms);
+    -- Where the workspace's agents get AI models (see models.rs): one row.
+    CREATE TABLE IF NOT EXISTS models (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        source TEXT NOT NULL DEFAULT 'off',
+        gateway TEXT,
+        account TEXT,
+        gateway_id TEXT,
+        key_sealed TEXT,
+        key_set_at_ms INTEGER,
+        key_set_by TEXT,
+        monthly_tokens INTEGER
+    );
+    -- Tokens agents make model calls with, by a hash of each.
+    CREATE TABLE IF NOT EXISTS model_tokens (
+        hash TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        agent_id TEXT,
+        expires_at_ms INTEGER NOT NULL
+    );
+    -- What each model call used.
+    CREATE TABLE IF NOT EXISTS model_use (
+        id INTEGER PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        agent_id TEXT,
+        model TEXT NOT NULL,
+        prompt_tokens INTEGER NOT NULL,
+        completion_tokens INTEGER NOT NULL,
+        cost REAL NOT NULL DEFAULT 0,
+        at_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS model_use_by_time ON model_use (at_ms);
     -- Secrets the workspace's agents use, each value sealed (see vault.rs).
     CREATE TABLE IF NOT EXISTS vault (
         name TEXT PRIMARY KEY,
@@ -1122,6 +1154,13 @@ impl Workspace {
         // new role or is removed, and when it sets up the development
         // workspace.
         match segments.as_slice() {
+            // An agent's model call, from the Worker, with a model token
+            // this checks.
+            ["internal", "models", rest @ ..] => {
+                let rest: Vec<String> = rest.iter().map(|s| s.to_string()).collect();
+                let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+                return self.model_call(req, &rest).await;
+            }
             ["internal", "person"] => {
                 let news: PersonNews = body(&mut req).await?;
                 let person = news.person;
@@ -1237,6 +1276,15 @@ impl Workspace {
                 no_content()
             }
             (Method::Get, ["vault"]) => json(&self.secrets()?),
+            (Method::Get, ["models"]) => json(&self.models(&caller)?),
+            (Method::Put, ["models"]) => {
+                let body: SetModels = body(&mut req).await?;
+                json(&self.set_models(&caller, body)?)
+            }
+            (Method::Post, ["models", "tokens"]) => {
+                let body: NewModelToken = body(&mut req).await?;
+                json(&self.model_token(&caller, body)?)
+            }
             (Method::Get, ["sites"]) => json(&self.sites(&caller, false).await?),
             // Asks Cloudflare again now, rather than for what it said lately.
             (Method::Get, ["sites", "fresh"]) => json(&self.sites(&caller, true).await?),

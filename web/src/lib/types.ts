@@ -62,6 +62,34 @@ export interface Secret {
   used_at_ms?: number;
 }
 
+/** A gateway agents reach AI models through. */
+export type ModelGateway = "open_router" | "vercel" | "cloudflare";
+
+export const GATEWAY_NAMES: Record<ModelGateway, string> = {
+  open_router: "OpenRouter",
+  vercel: "Vercel AI Gateway",
+  cloudflare: "Cloudflare AI Gateway",
+};
+
+/** Where a workspace's agents get AI models. */
+export type ModelSource = "off" | "provided" | "own";
+
+/** A workspace's models; only owners and admins get `usage`. */
+export interface Models {
+  source: ModelSource;
+  gateway?: ModelGateway;
+  /** The gateway this server provides, if it does. */
+  provided?: ModelGateway;
+  account?: string;
+  gateway_id?: string;
+  key_set_at_ms?: number;
+  key_set_by?: string;
+  monthly_tokens?: number;
+  used_tokens: number;
+  used_cost: number;
+  usage?: { user_id: string; tokens: number; cost: number; calls: number }[];
+}
+
 /** What's deployed in the company's Cloudflare account. */
 export interface Sites {
   account?: string;
@@ -76,7 +104,12 @@ export interface Site {
   urls?: string[];
   updated_at_ms?: number;
   /** The agent's answer that last linked to it, if you can see it. */
-  from?: { channel_id: string; message_id: number; agent_id: string; at_ms: number };
+  from?: {
+    channel_id: string;
+    message_id: number;
+    agent_id: string;
+    at_ms: number;
+  };
 }
 
 export interface Me {

@@ -408,7 +408,7 @@ fn route_host(pattern: &str) -> Option<&str> {
 }
 
 /// Whether `base` is an address on this computer.
-fn on_this_computer(base: &str) -> bool {
+pub(super) fn on_this_computer(base: &str) -> bool {
     Url::parse(base)
         .is_ok_and(|url| matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")))
 }

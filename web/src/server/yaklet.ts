@@ -16,6 +16,9 @@ import { SOMETHING_WRONG, UNREACHABLE } from "#/lib/messages";
 import type {
   Invite,
   Me,
+  ModelGateway,
+  ModelSource,
+  Models,
   Member,
   Result,
   Role,
@@ -196,11 +199,13 @@ export const getWorkspace = createServerFn({ method: "GET" })
       invites: Invite[];
       vault: Secret[] | null;
       sites: Sites | null;
+      models: Models | null;
+      hosted: boolean;
     } | null> => {
       const id = encodeURIComponent(data.workspaceId);
       // All at once: the sites can take a few seconds when Cloudflare's
       // asked afresh.
-      const [members, invites, vault, sites] = await Promise.all([
+      const [members, invites, vault, sites, models, info] = await Promise.all([
         read<Member[]>(`/workspaces/${id}/members`),
         // Only owners and admins may list invites; everyone else is refused.
         read<Invite[]>(`/workspaces/${id}/invites`),
@@ -208,6 +213,9 @@ export const getWorkspace = createServerFn({ method: "GET" })
         read<Secret[]>(`/workspaces/${id}/vault`).catch(() => null),
         // Read with the vault's token: none without a vault.
         read<Sites>(`/workspaces/${id}/sites`).catch(() => null),
+        // Where its agents get models: none from a server before models.
+        read<Models>(`/workspaces/${id}/models`).catch(() => null),
+        read<ServerInfo>("/info").catch(() => null),
       ]);
       if (!members.ok) return null;
       return {
@@ -215,8 +223,57 @@ export const getWorkspace = createServerFn({ method: "GET" })
         invites: invites.ok ? invites.value : [],
         vault: vault?.ok ? vault.value : null,
         sites: vault?.ok && sites?.ok ? sites.value : null,
+        models: models?.ok ? models.value : null,
+        hosted: info?.ok ? info.value.hosted : false,
       };
     },
+  );
+
+/** Changes where the workspace's agents get models. Owners and admins only. */
+export const setModels = createServerFn({ method: "POST" })
+  .validator(
+    (data: {
+      workspaceId: string;
+      source: ModelSource;
+      gateway?: ModelGateway;
+      key?: string;
+      account?: string;
+      gatewayId?: string;
+      monthlyTokens?: number;
+    }) => ({
+      workspaceId: text(data?.workspaceId),
+      source: (["off", "provided", "own"] as const).includes(data?.source)
+        ? data.source
+        : "off",
+      gateway: (["open_router", "vercel", "cloudflare"] as const).includes(
+        data?.gateway as ModelGateway,
+      )
+        ? data.gateway
+        : undefined,
+      key: data?.key ? text(data.key) : undefined,
+      account: data?.account ? text(data.account) : undefined,
+      gatewayId: data?.gatewayId ? text(data.gatewayId) : undefined,
+      monthlyTokens:
+        typeof data?.monthlyTokens === "number" &&
+        Number.isFinite(data.monthlyTokens) &&
+        data.monthlyTokens >= 0
+          ? Math.floor(data.monthlyTokens)
+          : undefined,
+    }),
+  )
+  .handler(({ data }) =>
+    api<Models>(
+      "PUT",
+      `/workspaces/${encodeURIComponent(data.workspaceId)}/models`,
+      {
+        source: data.source,
+        gateway: data.gateway,
+        key: data.key,
+        account: data.account,
+        gateway_id: data.gatewayId,
+        monthly_tokens: data.monthlyTokens,
+      },
+    ),
   );
 
 /** Adds a secret to the vault or changes one. Owners and admins only. */
@@ -242,7 +299,12 @@ export const setSecret = createServerFn({ method: "POST" })
       "PUT",
       `/workspaces/${encodeURIComponent(data.workspaceId)}/vault/${encodeURIComponent(data.name)}`,
       data.add
-        ? { value: data.value, note: data.add.note, agents: "admins", only_new: true }
+        ? {
+            value: data.value,
+            note: data.add.note,
+            agents: "admins",
+            only_new: true,
+          }
         : { value: data.value },
     ),
   );

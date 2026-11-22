@@ -617,6 +617,49 @@ reads them afresh. An account still named after its owner's email address,
 as Cloudflare names them, isn't named here. Without a token, it says what
 to add.
 
+### Models for agents
+
+Claude Code and Codex bring their own models, through each person's own
+subscription. For agents that don't, a workspace can offer models through
+an AI gateway: one key for models from many companies. Owners and admins
+choose under **Models for agents** on the workspace's page in the web app:
+- **None:** agents bring their own.
+- **This server's:** the gateway whoever runs the server provides. On
+  yaklet's hosted service that's yaklet's own account ("Use yaklet's
+  models"); on a server you run, it's whatever you set up for it (below).
+- **The workspace's own:** an OpenRouter key, a Vercel AI Gateway key, or a
+  Cloudflare AI Gateway token with its account and gateway IDs. It's kept
+  sealed with the vault's key, and never shown again, even to admins;
+  pasting a new one replaces it.
+
+Either way, the key stays on the server. An agent's app asks for a model
+token, which works only for model calls in that workspace and runs out in a
+day, and the agent calls `/workspaces/{id}/models/v1`, an OpenAI-compatible
+API (`/chat/completions`, streamed or not, and `/models`). The server checks
+the token, adds the key and passes the call on, streaming the answer back.
+It asks the gateway to say what each answer used, and keeps it per person:
+tokens, and what it cost where the gateway says (OpenRouter does). Owners
+and admins see this month's use by person, and can set the most tokens the
+workspace's agents use a month; past it, calls are refused until the 1st
+(UTC). Everyone else sees where models come from and the month's total. A
+token stops working if its person is removed, or if it was for an agent
+that's no longer theirs.
+
+To provide models from a server you run, set its gateway and key:
+
+```sh
+cd crates/server
+wrangler secret put MODELS_KEY        # the gateway's key or token
+# then in wrangler.toml under [vars]:
+#   MODELS_GATEWAY = "openrouter"      # or "vercel" or "cloudflare"
+#   MODELS_ACCOUNT = "…"               # Cloudflare only: the account ID
+#   MODELS_GATEWAY_ID = "…"            # Cloudflare only: the gateway's ID
+#   MODELS_MONTHLY_TOKENS = "2000000"  # the most a workspace uses a month
+```
+
+A workspace using the server's models gets at most `MODELS_MONTHLY_TOKENS`
+a month (2,000,000 unless set), or its own limit if that's lower.
+
 ### Exporting a workspace
 
 An owner can keep a copy of what's been said: **Export public channels**,
@@ -826,6 +869,28 @@ it. Besides a Worker on a custom domain, one on a route, one on
 `workers.dev`, one that only runs on a schedule and a Pages project, it
 counts the calls it answers, at `/__count`.
 
+### Models without a gateway account
+
+`script/fake-gateway` is a pretend AI gateway on port 8798. It answers chat
+completions, streamed or not, with what they used, and lists two models. It
+says "You said: …" back; given tools, `[tool:NAME {"arg": 1}]` in a message
+makes it call NAME; and after a tool, it says what the tool said. To have
+the development server provide models through it, put this in
+`crates/server/.dev.vars`, which git ignores, and restart `script/dev`:
+
+```sh
+MODELS_GATEWAY=openrouter
+MODELS_KEY=pretend-server-key
+MODELS_BASE=http://localhost:8798
+```
+
+Then choose **Use yaklet's models** on the workspace's page. Only a
+development server follows `MODELS_BASE`, and only to an address on the same
+computer; it keeps each gateway's own path, so the pretend one can tell them
+apart, and a workspace's own key goes there too. `GET /__requests` shows
+what the last calls were sent, headers and all. To try a real gateway, set
+`MODELS_GATEWAY` and `MODELS_KEY` to a real one and remove `MODELS_BASE`.
+
 ### Notifications
 
 macOS lets only an app post notifications, so `cargo run`, which starts a bare
@@ -973,6 +1038,7 @@ The next sign-in as Ana, Bob or Cara creates them and Dev Team again.
 | Talking instead of typing | `crates/app/src/voice.rs` (the microphone, Whisper and the model); holding Space in `text_input.rs`; the mic button and strip in `chat.rs` |
 | Choosing an agent's model, mode and effort | `read_settings` and `set_setting` in `acp.rs`; `find_settings` in `agent_host.rs`; `settings_picker` in `chat.rs`; the model's name in `update_agent` in `crates/server/src/workspace.rs` |
 | Sites                    | `crates/server/src/workspace/sites.rs`; the **Sites** pane in `chat.rs`; `SitesCard` in `web/src/routes/w.$workspaceId.tsx`; `script/fake-cloudflare` |
+| Models for agents        | `crates/server/src/workspace/models.rs` (settings, tokens, the relay and its use); `models_call` in `crates/server/src/lib.rs`; `ModelsCard` in `web/src/routes/w.$workspaceId.tsx`; `script/fake-gateway` |
 | The vault                | `crates/server/src/workspace/vault.rs`; the **Vault** pane in `chat.rs`; `Vault` in `web/src/routes/w.$workspaceId.tsx` |
 | Agents' yaklet tools     | `crates/app/src/mcp.rs` (the server and `--mcp-bridge`), `crates/app/src/agent_tools.rs` (what they see), answered in `chat.rs` |
 | The pretend Goose        | `script/fake-agents/goose`                                  |

@@ -612,6 +612,135 @@ pub struct SecretValue {
     pub set_at_ms: i64,
 }
 
+/// A gateway agents reach AI models through: one key for models from many
+/// companies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelGateway {
+    /// openrouter.ai.
+    OpenRouter,
+    /// Vercel's AI Gateway.
+    Vercel,
+    /// Cloudflare's AI Gateway, which needs an account and a gateway id.
+    Cloudflare,
+}
+
+impl ModelGateway {
+    pub fn name(self) -> &'static str {
+        match self {
+            ModelGateway::OpenRouter => "OpenRouter",
+            ModelGateway::Vercel => "Vercel AI Gateway",
+            ModelGateway::Cloudflare => "Cloudflare AI Gateway",
+        }
+    }
+}
+
+/// Where a workspace's agents get AI models.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelSource {
+    /// Nowhere: agents bring their own, as Claude Code and Codex do.
+    #[default]
+    Off,
+    /// The account whoever runs this server provides: yaklet's, when we
+    /// host it.
+    Provided,
+    /// The workspace's own gateway key.
+    Own,
+}
+
+/// A workspace's models, as its people see them. Only owners and admins
+/// see who's used how much.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Models {
+    pub source: ModelSource,
+    /// The gateway in use, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<ModelGateway>,
+    /// The gateway this server provides, if it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provided: Option<ModelGateway>,
+    /// For the workspace's own Cloudflare gateway: the account and gateway
+    /// it's in, which aren't secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_id: Option<String>,
+    /// For the workspace's own key: when it was set, and by whom. Never the
+    /// key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_set_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_set_by: Option<String>,
+    /// The most tokens the workspace's agents use a month, if there's a
+    /// limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monthly_tokens: Option<u64>,
+    /// Tokens used this month, since the 1st (UTC).
+    #[serde(default)]
+    pub used_tokens: u64,
+    /// What that cost, in US dollars, where the gateway says.
+    #[serde(default)]
+    pub used_cost: f64,
+    /// Each person's use this month, most first. Owners and admins only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub usage: Vec<ModelUse>,
+}
+
+/// One person's use of the workspace's models this month, their agents'
+/// included.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ModelUse {
+    pub user_id: String,
+    pub tokens: u64,
+    pub cost: f64,
+    pub calls: u64,
+}
+
+/// Changes where a workspace's agents get models. Owners and admins.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetModels {
+    pub source: ModelSource,
+    /// For [`ModelSource::Own`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<ModelGateway>,
+    /// The workspace's own key. Left out to keep the one there, when the
+    /// gateway hasn't changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// For Cloudflare: the account id and the gateway's id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_id: Option<String>,
+    /// The most tokens a month, or none for no limit. With models this
+    /// server provides, its own limit applies too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monthly_tokens: Option<u64>,
+}
+
+/// Asks for a token an agent's model calls are made with.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewModelToken {
+    /// The agent of yours it's for, if it's for one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+}
+
+/// A token for model calls through the workspace, and where to make them:
+/// an OpenAI-compatible API at `base_path` on the same server,
+/// `/chat/completions` and `/models`. It works for nothing else, and runs
+/// out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelToken {
+    pub token: String,
+    pub base_path: String,
+    pub expires_at_ms: i64,
+}
+
+/// Longest a gateway key can be.
+pub const MAX_GATEWAY_KEY_BYTES: usize = 512;
+
 /// What's deployed in the company's Cloudflare account, as everyone in the
 /// workspace sees it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

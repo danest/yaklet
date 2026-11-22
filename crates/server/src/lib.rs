@@ -159,6 +159,11 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
             )
             .await
         }
+        // An agent's model calls, with a model token rather than a session:
+        // the workspace's object checks the token itself.
+        ["workspaces", workspace, "models", "v1", rest @ ..] => {
+            models_call(req, &env, workspace, rest).await
+        }
         ["workspaces", workspace, rest @ ..]
             if matches!(
                 rest.first(),
@@ -169,6 +174,7 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
                         | &"agents"
                         | &"vault"
                         | &"sites"
+                        | &"models"
                         | &"profile"
                         | &"status"
                         | &"export"
@@ -216,6 +222,41 @@ async fn to_workspace(
         }
     };
     call_workspace(env, workspace, &caller, req.method(), &path, body).await
+}
+
+/// The most a model call's body can be: a long conversation, with what its
+/// tools said.
+const MAX_MODEL_CALL_BYTES: usize = 8 * 1024 * 1024;
+
+/// Hands an agent's model call, `/models/v1/{rest}`, to the workspace's
+/// object as it is, with its token, which the object checks: there's no
+/// session to ask the directory about. Its answer, streamed as it comes.
+async fn models_call(
+    mut req: Request,
+    env: &Env,
+    workspace: &str,
+    rest: &[&str],
+) -> Result<Response> {
+    let url = format!("https://workspace/internal/models/{}", rest.join("/"));
+    let headers = Headers::new();
+    if let Some(auth) = req.headers().get("Authorization")? {
+        headers.set("Authorization", &auth)?;
+    }
+    let mut init = RequestInit::new();
+    init.with_method(req.method());
+    if req.method() == Method::Post {
+        let bytes = match http::read_body_up_to(&mut req, MAX_MODEL_CALL_BYTES).await {
+            Ok(bytes) => bytes,
+            Err(failure) => return http::failure_response(failure),
+        };
+        headers.set("Content-Type", "application/json")?;
+        init.with_body(Some(js_sys::Uint8Array::from(bytes.as_slice()).into()));
+    }
+    init.with_headers(headers);
+    env.durable_object("WORKSPACE")?
+        .get_by_name(workspace)?
+        .fetch_with_request(Request::new_with_init(&url, &init)?)
+        .await
 }
 
 /// Asks the directory who is calling and whether they belong to `workspace`.

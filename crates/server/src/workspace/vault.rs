@@ -311,7 +311,7 @@ impl Workspace {
 
     /// The cipher for this workspace's vault: its key made from the
     /// server's `VAULT_KEY` and the workspace's id.
-    fn vault_cipher(&self) -> Api<Aes256Gcm> {
+    pub(super) fn vault_cipher(&self) -> Api<Aes256Gcm> {
         let secret = match self.env.secret("VAULT_KEY") {
             Ok(secret) => secret.to_string(),
             Err(_) if self.trace => DEVELOPMENT_KEY.to_string(),
@@ -337,7 +337,7 @@ impl Workspace {
 
     /// `value`, the secret `name`'s, encrypted: which key, then as hex a
     /// fresh nonce and the ciphertext, bound to its name.
-    fn seal(&self, name: &str, value: &str) -> Api<String> {
+    pub(super) fn seal(&self, name: &str, value: &str) -> Api<String> {
         let mut nonce = [0u8; 12];
         getrandom::getrandom(&mut nonce).map_err(|error| Failure(500, error.to_string()))?;
         let sealed = self
@@ -358,7 +358,7 @@ impl Workspace {
 }
 
 /// The secret `name`'s value, from what [`Workspace::seal`] made of it.
-fn open(cipher: &Aes256Gcm, name: &str, sealed: &str) -> Api<String> {
+pub(super) fn open(cipher: &Aes256Gcm, name: &str, sealed: &str) -> Api<String> {
     let damaged = || Failure(500, "A secret is damaged.".to_string());
     let bytes = sealed
         .strip_prefix(SEALED_WITH)
