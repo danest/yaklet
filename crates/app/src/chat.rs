@@ -897,6 +897,9 @@ pub struct Chat {
     /// conversation, and where the answer goes.
     tool_requests: HashMap<String, (String, std::sync::mpsc::Sender<Result<String, String>>)>,
     tool_requests_sent: u64,
+    /// Files shared by agents' tools, by the client id of the message they
+    /// went in, until the server says it has it.
+    tool_shares: HashMap<String, std::sync::mpsc::Sender<Result<String, String>>>,
 }
 
 /// One of an agent's conversations, as its tools know it.
@@ -906,6 +909,9 @@ struct ToolSession {
     channel_id: String,
     thread: Option<i64>,
     folder: PathBuf,
+    /// Where its attachments go: a folder of its own, so another
+    /// conversation can't share what this one got.
+    attachments: PathBuf,
     /// How an agent starts its tools, as ACP's `session/new` takes it.
     entry: serde_json::Value,
     /// The files it's been shown, which it may get, by id.
@@ -1301,6 +1307,7 @@ impl Chat {
             tool_tokens: HashMap::new(),
             tool_requests: HashMap::new(),
             tool_requests_sent: 0,
+            tool_shares: HashMap::new(),
         }
     }
 
@@ -1316,6 +1323,7 @@ impl Chat {
             }
             NetEvent::Disconnected => {
                 self.connected = false;
+                self.tools_disconnected();
                 // What the agents write waits for the server to hear again
                 // what this window runs.
                 self.agent_host
@@ -1341,6 +1349,23 @@ impl Chat {
                 // Someone who may no longer invite isn't left inviting.
                 if self.pane == Pane::Invite && !self.can_invite() {
                     self.back_to_messages(window, cx);
+                }
+            }
+            // Refused what a tool asked for: the tool says why.
+            NetEvent::Server(ServerMsg::Error {
+                client_id: Some(id),
+                message,
+            }) if id.starts_with("request:") => {
+                if let Some((_, reply)) = self.tool_requests.remove(&id["request:".len()..]) {
+                    let _ = reply.send(Err(message));
+                }
+            }
+            NetEvent::Server(ServerMsg::Error {
+                client_id: Some(id),
+                message,
+            }) if self.tool_shares.contains_key(&id) => {
+                if let Some(reply) = self.tool_shares.remove(&id) {
+                    let _ = reply.send(Err(format!("It wasn’t shared: {message}")));
                 }
             }
             // An agent's answer refused, or what it's writing: it stops,
@@ -1518,7 +1543,7 @@ impl Chat {
                 messages,
                 more,
                 ..
-            }) => self.tool_answered(&request, messages, more),
+            }) => self.tool_answered(&request, messages, more, false),
             NetEvent::Server(ServerMsg::Thread {
                 request: Some(request),
                 parent,
@@ -1528,13 +1553,14 @@ impl Chat {
                 &request,
                 std::iter::once(parent).chain(replies).collect(),
                 false,
+                false,
             ),
             NetEvent::Server(ServerMsg::SearchResults {
                 request: Some(request),
                 messages,
                 more,
                 ..
-            }) => self.tool_answered(&request, messages, more),
+            }) => self.tool_answered(&request, messages, more, true),
             NetEvent::Server(ServerMsg::History {
                 channel_id,
                 messages,
@@ -5630,6 +5656,20 @@ impl Chat {
             return;
         }
         if self.hosting.contains(&message.author_id) {
+            // A file its tools shared, now that the server has it.
+            if let Some(reply) = message
+                .client_id
+                .as_ref()
+                .and_then(|id| self.tool_shares.remove(id))
+            {
+                let names: Vec<&str> = message
+                    .images
+                    .iter()
+                    .map(|image| image.name.as_str())
+                    .chain(message.files.iter().map(|file| file.name.as_str()))
+                    .collect();
+                let _ = reply.send(Ok(format!("Shared {} here.", names.join(", "))));
+            }
             self.agent_host
                 .update(cx, |host, cx| host.heard(message, cx));
             return;
@@ -5777,13 +5817,19 @@ impl Chat {
             Some(token) => token.clone(),
             None => match mcp::register(self.tool_calls.clone()) {
                 Ok((token, entry)) => {
+                    let folder = self.folder_of(agent_id);
+                    let conversation = match thread {
+                        Some(thread) => format!("{}-{thread}", channel.id),
+                        None => channel.id.clone(),
+                    };
                     self.tool_sessions.insert(
                         token.clone(),
                         ToolSession {
                             agent_id: agent_id.to_string(),
                             channel_id: channel.id.clone(),
                             thread,
-                            folder: self.folder_of(agent_id),
+                            attachments: folder.join("attachments").join(conversation),
+                            folder,
                             entry,
                             files: HashMap::new(),
                         },
@@ -5975,8 +6021,15 @@ impl Chat {
     }
 
     /// The server answered a tool: with only what its conversation may see,
-    /// whose files it may then get.
-    fn tool_answered(&mut self, request: &str, messages: Vec<Message>, more: bool) {
+    /// whose files it may then get, and where to go on from, as the next
+    /// page's `before`, even if none of this one could be shown.
+    fn tool_answered(
+        &mut self,
+        request: &str,
+        messages: Vec<Message>,
+        more: bool,
+        newest_first: bool,
+    ) {
         let Some((token, reply)) = self.tool_requests.remove(request) else {
             return;
         };
@@ -5988,25 +6041,64 @@ impl Chat {
             let _ = reply.send(Err("That conversation is over.".to_string()));
             return;
         };
+        // History comes oldest first, search newest first: the next page is
+        // before the oldest either way.
+        let oldest = if newest_first {
+            messages.last()
+        } else {
+            messages.first()
+        }
+        .map(|message| message.id);
         let readable: HashSet<String> = agent_tools::readable(&self.channels, conversation)
             .into_iter()
             .map(|channel| channel.id.clone())
             .collect();
-        let shown: Vec<Message> = messages
+        let mut shown: Vec<Message> = messages
             .into_iter()
             .filter(|message| readable.contains(&message.channel_id))
             .collect();
-        let described = agent_tools::describe(&shown, &|id| self.name(id));
+        // Within what an agent takes from a tool: the newest kept.
+        let cut = agent_tools::fit(&mut shown, newest_first);
+        let described = agent_tools::describe(&shown, &|id| self.name(id), &|id| {
+            self.channel(id)
+                .map(|channel| {
+                    if channel.kind == ChannelKind::Direct {
+                        "a direct message".to_string()
+                    } else {
+                        format!("#{}", channel.name)
+                    }
+                })
+                .unwrap_or_default()
+        });
         if let Some(session) = self.tool_sessions.get_mut(&token) {
             for file in agent_tools::attached(&shown) {
                 session.files.insert(file.id.clone(), file);
             }
         }
-        let answer = serde_json::json!({ "messages": described, "more": more });
+        let mut answer = serde_json::json!({ "messages": described, "more": more || cut });
+        if more && let Some(oldest) = oldest {
+            answer["before"] = serde_json::json!(oldest);
+        }
         let _ = reply.send(Ok(serde_json::to_string_pretty(&answer).unwrap_or_default()));
     }
 
-    /// Saves a file the agent's been shown into its folder's attachments.
+    /// Gives up on what the tools are waiting for from the server, as the
+    /// connection dropped.
+    fn tools_disconnected(&mut self) {
+        for (_, (_, reply)) in self.tool_requests.drain() {
+            let _ = reply.send(Err(
+                "The connection to the server dropped. Try again in a moment.".to_string(),
+            ));
+        }
+        for (_, reply) in self.tool_shares.drain() {
+            let _ = reply.send(Err(
+                "The connection to the server dropped, so it may not have been shared.".to_string(),
+            ));
+        }
+    }
+
+    /// Saves a file the agent's been shown into its conversation's own
+    /// attachments folder, all at once, under a name of its own.
     fn get_file(
         &mut self,
         token: &str,
@@ -6026,22 +6118,34 @@ impl Chat {
             ));
             return;
         };
-        let target = session.folder.join("attachments").join(&file.name);
+        let short: String = file.id.chars().take(8).collect();
+        let name = format!("{short}-{}", yaklet_protocol::file_name(&file.name));
+        let target = session.attachments.join(name);
         let (api, workspace) = (self.api.clone(), self.workspace_id.clone());
         cx.background_executor()
             .spawn(async move {
                 let saved = (|| -> Result<String, String> {
-                    if let Some(folder) = target.parent() {
-                        std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
-                    }
-                    if file.image {
-                        let bytes = api.download_image(&workspace, &file.id)?;
-                        std::fs::write(&target, bytes).map_err(|error| error.to_string())?;
+                    let folder = target.parent().ok_or("There's no folder for it.")?;
+                    std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
+                    // Written beside it, then put in place, which never
+                    // follows a link and never leaves half a file.
+                    let partial = target.with_extension("partial");
+                    let fetched = if file.image {
+                        api.download_image(&workspace, &file.id).and_then(|bytes| {
+                            std::fs::write(&partial, bytes).map_err(|error| error.to_string())
+                        })
                     } else {
-                        let mut out =
-                            std::fs::File::create(&target).map_err(|error| error.to_string())?;
-                        api.download_file(&workspace, &file.id, &mut out)?;
+                        std::fs::File::create(&partial)
+                            .map_err(|error| error.to_string())
+                            .and_then(|mut out| {
+                                api.download_file(&workspace, &file.id, &mut out).map(drop)
+                            })
+                    };
+                    if let Err(problem) = fetched {
+                        let _ = std::fs::remove_file(&partial);
+                        return Err(problem);
                     }
+                    std::fs::rename(&partial, &target).map_err(|error| error.to_string())?;
                     Ok(format!("Saved {} to {}", file.name, target.display()))
                 })();
                 let _ = reply.send(saved);
@@ -6050,8 +6154,9 @@ impl Chat {
     }
 
     /// Shares a file from the agent's folder in its conversation, as a
-    /// message of its own: only from its folder, so nothing else on this
-    /// computer can be sent.
+    /// message of its own, answering once the server has it. Only from its
+    /// folder, so nothing else on this computer can be sent, and not what
+    /// another of its conversations got.
     fn share_file(
         &mut self,
         token: &str,
@@ -6064,6 +6169,12 @@ impl Chat {
             let _ = reply.send(Err("That conversation is over.".to_string()));
             return;
         };
+        if !self.connected {
+            let _ = reply.send(Err(
+                "yaklet isn't connected just now. Try again in a moment.".to_string(),
+            ));
+            return;
+        }
         let folder = session.folder.clone();
         let wanted = std::path::Path::new(path);
         let wanted = if wanted.is_absolute() {
@@ -6071,16 +6182,32 @@ impl Chat {
         } else {
             folder.join(wanted)
         };
-        // Followed through any link, it must still be in the folder.
-        let inside = match (folder.canonicalize(), wanted.canonicalize()) {
-            (Ok(folder), Ok(real)) if real.starts_with(&folder) && real.is_file() => real,
-            (_, Err(_)) => {
+        // Followed through any link, it must still be in the folder, and
+        // if it's an attachment, this conversation's.
+        let attachments = folder.join("attachments");
+        let inside = match (
+            folder.canonicalize(),
+            wanted.canonicalize(),
+            attachments.canonicalize(),
+            session.attachments.canonicalize(),
+        ) {
+            (Ok(folder), Ok(real), attachments, own)
+                if real.starts_with(&folder)
+                    && real.is_file()
+                    && (attachments.is_err()
+                        || !real.starts_with(attachments.as_ref().unwrap_or(&folder))
+                        || own.as_ref().is_ok_and(|own| real.starts_with(own))) =>
+            {
+                real
+            }
+            (_, Err(_), _, _) => {
                 let _ = reply.send(Err(format!("There’s no file at {}.", wanted.display())));
                 return;
             }
             _ => {
                 let _ = reply.send(Err(format!(
-                    "Only files in your folder, {}, can be shared.",
+                    "Only files in your folder, {}, can be shared, and not what another \
+                     conversation got.",
                     folder.display()
                 )));
                 return;
@@ -6098,38 +6225,44 @@ impl Chat {
             let uploaded = cx
                 .background_executor()
                 .spawn(async move {
+                    // A copy of what's there now, so the file can't be
+                    // swapped for another between checking and sending.
+                    let copy = agent_tools::copy_to_share(&inside)?;
                     let progress = api::Progress::default();
-                    if files::is_image(&inside)
-                        && let Ok(upload) = images::from_path(&inside)
+                    let sent = if files::is_image(&copy.path)
+                        && let Ok(upload) = images::from_path(&copy.path)
                     {
-                        let image =
-                            api.upload_image(&workspace, &upload_channel, &upload, progress)?;
-                        return Ok((Some(image.id), None, upload.name));
-                    }
-                    let checked = files::check(&inside)?;
-                    let file = api.upload_file(
-                        &workspace,
-                        &upload_channel,
-                        api::FileUpload {
-                            path: &checked.path,
-                            name: &checked.name,
-                            content_type: files::content_type(&checked.name),
-                            preview_id: None,
-                        },
-                        progress,
-                    )?;
-                    Ok::<_, String>((None, Some(file.id), checked.name))
+                        api.upload_image(&workspace, &upload_channel, &upload, progress)
+                            .map(|image| (Some(image.id), None, upload.name))
+                    } else {
+                        let checked = files::check(&copy.path)?;
+                        api.upload_file(
+                            &workspace,
+                            &upload_channel,
+                            api::FileUpload {
+                                path: &checked.path,
+                                name: &checked.name,
+                                content_type: files::content_type(&checked.name),
+                                preview_id: None,
+                            },
+                            progress,
+                        )
+                        .map(|file| (None, Some(file.id), checked.name))
+                    };
+                    drop(copy);
+                    sent
                 })
                 .await;
-            this.update(cx, |chat, _| match uploaded {
+            this.update(cx, |chat, cx| match uploaded {
                 Ok((image, file, name)) => {
                     chat.sends += 1;
+                    let client_id = format!("agent-share-{}-{}", now_ms(), chat.sends);
                     let _ = chat.outgoing.try_send(ClientMsg::Send {
                         channel_id,
                         body: text,
                         image_ids: image.into_iter().collect(),
                         file_ids: file.into_iter().collect(),
-                        client_id: Some(format!("agent-share-{}-{}", now_ms(), chat.sends)),
+                        client_id: Some(client_id.clone()),
                         parent_id: thread,
                         agent_id: Some(agent_id),
                         work: Some(Work {
@@ -6139,7 +6272,24 @@ impl Chat {
                             note: None,
                         }),
                     });
-                    let _ = reply.send(Ok(format!("Shared {name} here.")));
+                    // Answered as the server says it has it, or not.
+                    let _ = name;
+                    chat.tool_shares.insert(client_id.clone(), reply);
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_secs(30))
+                            .await;
+                        this.update(cx, |chat, _| {
+                            if let Some(reply) = chat.tool_shares.remove(&client_id) {
+                                let _ =
+                                    reply
+                                        .send(Err("The server didn’t say whether it was shared."
+                                            .to_string()));
+                            }
+                        })
+                        .ok();
+                    })
+                    .detach();
                 }
                 Err(problem) => {
                     let _ = reply.send(Err(format!("It couldn’t be shared: {problem}")));

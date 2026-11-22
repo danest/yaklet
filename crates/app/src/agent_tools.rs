@@ -164,21 +164,74 @@ pub fn attached(messages: &[Message]) -> Vec<Attached> {
         .collect()
 }
 
+/// Longest a message's text is in a tool's answer, in characters.
+const MAX_TEXT_CHARS: usize = 1500;
+/// Most characters of messages' text one answer holds, so it's within
+/// what an agent takes from a tool.
+const MAX_ANSWER_CHARS: usize = 40_000;
+
+/// Cuts `messages` down to what one answer holds, keeping the newest: the
+/// last when they're oldest first, the first when they're newest first.
+/// Whether any were left out.
+pub fn fit(messages: &mut Vec<Message>, newest_first: bool) -> bool {
+    let mut total = 0;
+    let keep = |message: &Message, total: &mut usize| {
+        *total += message.body.chars().count().min(MAX_TEXT_CHARS) + 200;
+        *total <= MAX_ANSWER_CHARS
+    };
+    let before = messages.len();
+    if newest_first {
+        let mut kept = Vec::new();
+        for message in messages.drain(..) {
+            if !keep(&message, &mut total) {
+                break;
+            }
+            kept.push(message);
+        }
+        *messages = kept;
+    } else {
+        let mut kept = Vec::new();
+        for message in messages.drain(..).rev() {
+            if !keep(&message, &mut total) {
+                break;
+            }
+            kept.push(message);
+        }
+        kept.reverse();
+        *messages = kept;
+    }
+    messages.len() < before
+}
+
 /// `messages` as a tool answers with them: each with what an agent needs
-/// to follow it, by name rather than id, and its time in local time.
-pub fn describe(messages: &[Message], name_of: &dyn Fn(&str) -> String) -> Vec<Value> {
+/// to follow it, by name rather than id, where it is, and its time in
+/// local time. A long message is cut short.
+pub fn describe(
+    messages: &[Message],
+    name_of: &dyn Fn(&str) -> String,
+    channel_of: &dyn Fn(&str) -> String,
+) -> Vec<Value> {
     messages
         .iter()
         .map(|message| {
+            let length = message.body.chars().count();
+            let text = if length > MAX_TEXT_CHARS {
+                let cut: String = message.body.chars().take(MAX_TEXT_CHARS).collect();
+                format!("{cut}… ({} more characters)", length - MAX_TEXT_CHARS)
+            } else {
+                message.body.clone()
+            };
             let mut described = json!({
                 "id": message.id,
+                "channel_id": message.channel_id,
+                "channel": channel_of(&message.channel_id),
                 "author": name_of(&message.author_id),
                 "at": Local
                     .timestamp_millis_opt(message.sent_at_ms)
                     .single()
                     .map(|at| at.format("%Y-%m-%d %H:%M").to_string())
                     .unwrap_or_default(),
-                "text": message.body,
+                "text": text,
             });
             if let Some(parent) = message.parent_id {
                 described["in_thread_of"] = json!(parent);
@@ -196,6 +249,59 @@ pub fn describe(messages: &[Message], name_of: &dyn Fn(&str) -> String) -> Vec<V
             described
         })
         .collect()
+}
+
+/// A copy of a file to share, in a folder of its own, gone with it.
+pub struct Copy {
+    pub path: std::path::PathBuf,
+    folder: std::path::PathBuf,
+}
+
+impl Drop for Copy {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.folder);
+    }
+}
+
+/// Copies the file at `path` to share: opened once, not through a link,
+/// and refused if it has other names (a hard link to something outside
+/// the folder), so what's sent is what was checked.
+pub fn copy_to_share(path: &std::path::Path) -> Result<Copy, String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    #[cfg(target_os = "macos")]
+    const NO_FOLLOW: i32 = 0x0100;
+    #[cfg(not(target_os = "macos"))]
+    const NO_FOLLOW: i32 = 0o400000;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(NO_FOLLOW)
+        .open(path)
+        .map_err(|_| "It can’t be opened, or it’s a link.".to_string())?;
+    let metadata = file.metadata().map_err(|error| error.to_string())?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err("It isn’t a plain file of its own.".to_string());
+    }
+    let mut random = [0u8; 8];
+    getrandom::fill(&mut random).map_err(|error| error.to_string())?;
+    let folder = std::env::temp_dir().join(format!(
+        "yaklet-share-{}",
+        random
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    ));
+    std::fs::create_dir(&folder).map_err(|error| error.to_string())?;
+    let name = path
+        .file_name()
+        .map(|name| name.to_os_string())
+        .unwrap_or_else(|| "file".into());
+    let copy = Copy {
+        path: folder.join(name),
+        folder,
+    };
+    let mut out = std::fs::File::create(&copy.path).map_err(|error| error.to_string())?;
+    std::io::copy(&mut file, &mut out).map_err(|error| error.to_string())?;
+    Ok(copy)
 }
 
 #[cfg(test)]
@@ -251,6 +357,66 @@ mod tests {
         // A direct message has no name to find it by.
         assert_eq!(find_channel(&readable, ""), None);
         assert_eq!(find_channel(&readable, "#nope"), None);
+    }
+
+    #[test]
+    fn answers_keep_the_newest_within_their_size() {
+        let message = |id: i64| Message {
+            id,
+            channel_id: "c".into(),
+            author_id: "u".into(),
+            author: "U".into(),
+            body: "x".repeat(MAX_TEXT_CHARS * 2),
+            sent_at_ms: 0,
+            images: vec![],
+            files: vec![],
+            previews: vec![],
+            reactions: vec![],
+            client_id: None,
+            mentions: vec![],
+            edited_at_ms: None,
+            parent_id: None,
+            replies: None,
+            thread_people: vec![],
+            pinned_by: None,
+            work: None,
+        };
+        let mut oldest_first: Vec<Message> = (1..=100).map(message).collect();
+        assert!(fit(&mut oldest_first, false));
+        assert_eq!(oldest_first.last().map(|m| m.id), Some(100));
+        let mut newest_first: Vec<Message> = (1..=100).rev().map(message).collect();
+        assert!(fit(&mut newest_first, true));
+        assert_eq!(newest_first.first().map(|m| m.id), Some(100));
+        let described = describe(&newest_first[..1], &|_| "Ana".into(), &|_| {
+            "#general".into()
+        });
+        assert!(
+            described[0]["text"]
+                .as_str()
+                .unwrap()
+                .ends_with("(1500 more characters)")
+        );
+        assert_eq!(described[0]["channel"], "#general");
+    }
+
+    #[test]
+    fn only_a_plain_file_is_copied_to_share() {
+        let folder = std::env::temp_dir().join(format!("yaklet-share-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let plain = folder.join("notes.txt");
+        std::fs::write(&plain, "hi").unwrap();
+        let copy = copy_to_share(&plain).unwrap();
+        assert_eq!(std::fs::read_to_string(&copy.path).unwrap(), "hi");
+        let copied = copy.path.clone();
+        drop(copy);
+        assert!(!copied.exists(), "the copy goes with it");
+        // A link, or a file with another name, isn't.
+        std::os::unix::fs::symlink(&plain, folder.join("link")).unwrap();
+        assert!(copy_to_share(&folder.join("link")).is_err());
+        std::fs::hard_link(&plain, folder.join("other-name")).unwrap();
+        assert!(copy_to_share(&plain).is_err());
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]

@@ -966,6 +966,8 @@ impl DurableObject for Workspace {
                 around,
                 request,
             }) => {
+                // A refusal says which request it's about.
+                about = request.as_ref().map(|request| format!("request:{request}"));
                 let page = match (around, after, before) {
                     (Some(id), _, _) => Page::Around(id),
                     (None, Some(id), _) => Page::After(id),
@@ -978,12 +980,18 @@ impl DurableObject for Workspace {
                 query,
                 before,
                 request,
-            }) => self.search(&ws, &sender.user_id, &query, before, request),
+            }) => {
+                about = request.as_ref().map(|request| format!("request:{request}"));
+                self.search(&ws, &sender.user_id, &query, before, request)
+            }
             Ok(ClientMsg::LoadThread {
                 channel_id,
                 parent_id,
                 request,
-            }) => self.send_thread(&ws, &sender.user_id, &channel_id, parent_id, request),
+            }) => {
+                about = request.as_ref().map(|request| format!("request:{request}"));
+                self.send_thread(&ws, &sender.user_id, &channel_id, parent_id, request)
+            }
             // Nobody needs to hear why typing went nowhere.
             Ok(ClientMsg::Typing {
                 channel_id,
@@ -2904,6 +2912,14 @@ impl Workspace {
             .to_array()?
             .pop();
         let Some(mut parent) = parent else {
+            // Asked for by a tool, it's no thread there, not something
+            // deleted: the app mustn't take it away.
+            if request.is_some() {
+                return fail(
+                    404,
+                    "That isn’t the first message of a thread in that channel.",
+                );
+            }
             let gone = ServerMsg::Deleted {
                 channel_id: channel.id,
                 message_id: parent_id,

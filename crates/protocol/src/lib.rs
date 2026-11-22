@@ -715,7 +715,9 @@ pub enum ClientMsg {
         channel_id: String,
         parent_id: i64,
         /// An id the app makes up for an answer it wants for itself, as an
-        /// agent's tools do, rather than to show: sent back on the answer.
+        /// agent's tools do, rather than to show: sent back on the answer,
+        /// and on a refusal as `request:<id>`. With one, a thread that isn't
+        /// there is refused, not said to be deleted.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request: Option<String>,
     },

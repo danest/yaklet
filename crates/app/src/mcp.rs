@@ -16,13 +16,15 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::mpsc;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
-/// The MCP version the app speaks, if the agent doesn't ask for another.
-const PROTOCOL_VERSION: &str = "2025-06-18";
+/// The MCP versions the app speaks, newest first.
+const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
+/// How long a bridge may take to say which conversation it's for.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a tool may take to answer: a file can be big.
 const CALL_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -48,12 +50,17 @@ static SERVER: OnceLock<Result<Server, String>> = OnceLock::new();
 /// how an agent starts the server, as ACP's `session/new` takes it.
 pub fn register(calls: async_channel::Sender<Call>) -> Result<(String, Value), String> {
     let server = SERVER.get_or_init(start).as_ref().map_err(Clone::clone)?;
-    let token = random_token();
-    server
-        .routes
-        .lock()
-        .map_err(|_| "The tools stopped.".to_string())?
-        .insert(token.clone(), calls);
+    let token = random_token()?;
+    {
+        let mut routes = server
+            .routes
+            .lock()
+            .map_err(|_| "The tools stopped.".to_string())?;
+        if routes.contains_key(&token) {
+            return Err("Two conversations drew the same token.".to_string());
+        }
+        routes.insert(token.clone(), calls);
+    }
     let program = std::env::current_exe().map_err(|error| error.to_string())?;
     let entry = json!({
         "name": "yaklet",
@@ -81,6 +88,19 @@ fn start() -> Result<Server, String> {
         .ok_or("There's no folder for yaklet’s settings.")?
         .join("yaklet");
     std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+    // Those of apps that have quit: nothing answers on them.
+    if let Ok(entries) = std::fs::read_dir(&folder) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with("tools-")
+                && name.ends_with(".sock")
+                && UnixStream::connect(&path).is_err()
+            {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
     let socket = folder.join(format!("tools-{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&socket);
     let listener = UnixListener::bind(&socket).map_err(|error| error.to_string())?;
@@ -106,14 +126,24 @@ fn start() -> Result<Server, String> {
     })
 }
 
-/// Talks MCP with one agent's bridge: its token first, then requests.
+/// Talks MCP with one agent's bridge: its token first, then requests,
+/// each answered on a thread of its own, so a ping or another call never
+/// waits for a slow one.
 fn serve(stream: UnixStream) {
     let Ok(writer) = stream.try_clone() else {
         return;
     };
-    let mut writer = writer;
-    let mut lines = BufReader::new(stream).lines().map_while(Result::ok);
-    let Some(hello) = lines.next() else { return };
+    let writer = Arc::new(Mutex::new(writer));
+    let _ = stream.set_read_timeout(Some(HELLO_TIMEOUT));
+    let mut lines = BufReader::new(stream);
+    let mut hello = String::new();
+    // Up to a line's worth: a token is short.
+    if std::io::Read::take(&mut lines, 4096)
+        .read_line(&mut hello)
+        .is_err()
+    {
+        return;
+    }
     let token = serde_json::from_str::<Value>(&hello)
         .ok()
         .and_then(|hello| hello["token"].as_str().map(str::to_string))
@@ -123,28 +153,46 @@ fn serve(stream: UnixStream) {
         .and_then(|server| server.as_ref().ok())
         .and_then(|server| server.routes.lock().ok()?.get(&token).cloned());
     let Some(route) = route else { return };
-    for line in lines {
+    let _ = lines.get_ref().set_read_timeout(None);
+    for line in lines.lines().map_while(Result::ok) {
         let Ok(message) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
-        if let Some(answer) = answer(&message, &token, &route) {
-            let mut line = answer.to_string();
-            line.push('\n');
-            if writer.write_all(line.as_bytes()).is_err() {
-                return;
-            }
-        }
+        let (writer, token, route) = (writer.clone(), token.clone(), route.clone());
+        let _ = std::thread::Builder::new()
+            .name("agent-tools-answer".into())
+            .spawn(move || {
+                if let Some(answer) = answer(&message, &token, &route) {
+                    let mut line = answer.to_string();
+                    line.push('\n');
+                    if let Ok(mut writer) = writer.lock() {
+                        let _ = writer.write_all(line.as_bytes());
+                    }
+                }
+            });
     }
 }
 
-/// The answer to one MCP message, if it wants one.
+/// The answer to one MCP message, if it wants one: not a notification,
+/// nor an answer to something asked of the agent.
 fn answer(message: &Value, token: &str, route: &async_channel::Sender<Call>) -> Option<Value> {
+    // Several at once: the app doesn't take them.
+    if message.is_array() {
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "error": { "code": -32600, "message": "yaklet takes one request at a time." },
+        }));
+    }
     let id = message.get("id").cloned().filter(|id| !id.is_null())?;
-    let result = match message["method"].as_str().unwrap_or_default() {
+    let method = message.get("method")?.as_str().unwrap_or_default();
+    let result = match method {
         "initialize" => json!({
+            // The version asked for, if the app speaks it; else its newest.
             "protocolVersion": message["params"]["protocolVersion"]
                 .as_str()
-                .unwrap_or(PROTOCOL_VERSION),
+                .and_then(|asked| PROTOCOL_VERSIONS.iter().find(|known| **known == asked))
+                .unwrap_or(&PROTOCOL_VERSIONS[0]),
             "capabilities": { "tools": {} },
             "serverInfo": { "name": "yaklet", "version": env!("CARGO_PKG_VERSION") },
             "instructions": crate::agent_tools::INSTRUCTIONS,
@@ -184,14 +232,11 @@ fn answer(message: &Value, token: &str, route: &async_channel::Sender<Call>) -> 
     Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
 }
 
-/// A token no one can guess, from the system's randomness.
-fn random_token() -> String {
+/// A token no one can guess, from the system's randomness, or none.
+fn random_token() -> Result<String, String> {
     let mut bytes = [0u8; 24];
-    if let Ok(mut random) = std::fs::File::open("/dev/urandom") {
-        use std::io::Read;
-        let _ = random.read_exact(&mut bytes);
-    }
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    getrandom::fill(&mut bytes).map_err(|error| format!("No randomness for a token: {error}"))?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 /// Runs as the MCP server an agent started: passes its standard input to
@@ -259,6 +304,12 @@ mod tests {
         writeln!(stream, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-03-26"}}}}"#).unwrap();
         let hello: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
         assert_eq!(hello["result"]["protocolVersion"], "2025-03-26");
+        // A version it doesn't speak gets its newest.
+        writeln!(stream, r#"{{"jsonrpc":"2.0","id":9,"method":"initialize","params":{{"protocolVersion":"1999-01-01"}}}}"#).unwrap();
+        let newest: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        assert_eq!(newest["result"]["protocolVersion"], PROTOCOL_VERSIONS[0]);
+        // An answer from the agent's side wants none back.
+        writeln!(stream, r#"{{"jsonrpc":"2.0","id":5,"result":{{}}}}"#).unwrap();
         writeln!(
             stream,
             r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
