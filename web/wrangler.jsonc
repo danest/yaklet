@@ -10,5 +10,15 @@
 	"upload_source_maps": true,
 	// The web app has no data of its own. Its server functions call the
 	// yaklet API Worker (crates/server) directly, Worker to Worker.
-	"services": [{ "binding": "API", "service": "yaklet" }]
+	"services": [{ "binding": "API", "service": "yaklet" }],
+	// The "Active Test" deployment (see crates/server/wrangler.toml): built
+	// with CLOUDFLARE_ENV=active-test, it reaches that API instead.
+	"env": {
+		"active-test": {
+			"name": "yaklet-active-test-web",
+			"routes": [{ "pattern": "active-test.yaklet.app", "custom_domain": true }],
+			"workers_dev": true,
+			"services": [{ "binding": "API", "service": "yaklet-active-test" }]
+		}
+	}
 }

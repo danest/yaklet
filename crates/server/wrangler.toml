@@ -62,3 +62,43 @@ new_sqlite_classes = ["Directory"]
 tag = "v3"
 new_sqlite_classes = ["Workspace"]
 deleted_classes = ["Channel"]
+
+# A test deployment, "Active Test": its own Worker, objects and bucket,
+# apart from production, to try things out as the team would. Deploy with
+#   wrangler r2 bucket create yaklet-active-test-files   # once
+#   wrangler deploy --env active-test
+# It's at active-test-api.yaklet.app, and its web app at
+# active-test.yaklet.app. What's particular to an account (APP_URL,
+# MODELS_ACCOUNT) and the keys
+# (VAULT_KEY, MODELS_KEY) are its secrets, set once with
+# `wrangler secret put NAME --env active-test`. See "A test deployment" in
+# the README.
+[env.active-test]
+name = "yaklet-active-test"
+routes = [{ pattern = "active-test-api.yaklet.app", custom_domain = true }]
+workers_dev = true
+
+[env.active-test.vars]
+HOSTED = "false"
+EMAIL_FROM = "no-reply@yaklet.app"
+MODELS_GATEWAY = "cloudflare"
+MODELS_GATEWAY_ID = "yaklet-test"
+MODELS_ALLOWED = "@cf/*"
+MODELS_MONTHLY_TOKENS = "1000000"
+
+[[env.active-test.r2_buckets]]
+binding = "FILES"
+bucket_name = "yaklet-active-test-files"
+
+# Sign-in codes and invitations, from yaklet.app, onboarded for Email
+# Sending.
+[[env.active-test.send_email]]
+name = "EMAIL"
+# Only ever from its own sender, whatever the code asks.
+allowed_sender_addresses = ["no-reply@yaklet.app"]
+
+[env.active-test.durable_objects]
+bindings = [
+  { name = "DIRECTORY", class_name = "Directory" },
+  { name = "WORKSPACE", class_name = "Workspace" },
+]
