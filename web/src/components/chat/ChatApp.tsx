@@ -1,6 +1,7 @@
 // The chat in the browser: channels and direct messages down the side, the
 // open one's messages, its thread beside it, and a box to write in. The
 // same workspace as the desktop app, over the same live connection.
+import { useRouter } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { attentionCount, channelTitle, chatFor, isGroup, statusOf, typingIn, useChat } from "#/lib/chat";
@@ -36,6 +37,7 @@ function wide(): boolean {
 
 export function ChatApp({ userId, workspaceId, workspaceName, guest }: { userId: string; workspaceId: string; workspaceName: string; guest: boolean }) {
   const chat = useMemo(() => chatFor(workspaceId, userId), [workspaceId, userId]);
+  const router = useRouter();
   const state = useChat(chat);
   const [pane, setPane] = useState<Pane>({ kind: "none" });
   const [card, setCard] = useState<string | undefined>();
@@ -66,29 +68,28 @@ export function ChatApp({ userId, workspaceId, workspaceName, guest }: { userId:
     // In development, to poke at from the console (and drop the connection
     // on purpose, to see what happens).
     if (import.meta.env.DEV) (window as { yakletChat?: Chat }).yakletChat = chat;
-    // Leaving the tab with something on its way would lose it: the browser
-    // asks first.
-    const leaving = (event: BeforeUnloadEvent) => {
-      if (!chat.busy()) return;
-      event.preventDefault();
-      event.returnValue = "";
-    };
+    // Leaving the tab with something on its way, the browser asks first:
+    // that's the store's, for every workspace's chat (chatFor).
     // A file dropped anywhere but where files are taken would replace the
     // page, and whatever's on its way with it.
     const stray = (event: DragEvent) => {
       if ([...(event.dataTransfer?.types ?? [])].includes("Files")) event.preventDefault();
     };
-    window.addEventListener("beforeunload", leaving);
     window.addEventListener("dragover", stray);
     window.addEventListener("drop", stray);
     return () => {
-      window.removeEventListener("beforeunload", leaving);
       window.removeEventListener("dragover", stray);
       window.removeEventListener("drop", stray);
+      // A notification from it while it finishes in the background opens
+      // its workspace, at that channel.
+      chat.onOpen = (id) => {
+        remember(workspaceId, id);
+        void router.navigate({ to: "/w/$workspaceId", params: { workspaceId } });
+      };
       // Closed once what's on its way has gone, as when opening Settings.
       chat.release();
     };
-  }, [chat]);
+  }, [chat, router, workspaceId]);
 
   // The channel last open here, or #general, once the channels are first
   // known. Not on a phone, where the list comes first, as in the app.
@@ -171,7 +172,9 @@ export function ChatApp({ userId, workspaceId, workspaceName, guest }: { userId:
     clearTimeout(searchTimer.current);
     if (!text.trim()) {
       chat.clearSearch();
-      if (pane.kind === "search") setPane(beforeSearch.current);
+      // On a phone the box is over the results: emptied, it stays there, to
+      // type again, and ‹ goes back.
+      if (pane.kind === "search" && wide()) setPane(beforeSearch.current);
       return;
     }
     if (pane.kind !== "search") {
@@ -193,6 +196,15 @@ export function ChatApp({ userId, workspaceId, workspaceName, guest }: { userId:
 
   if (state.connection === "signed-out") {
     return <Gone title="You're signed out" body="Sign in again to keep chatting." link={{ to: "/signin", label: "Sign in" }} />;
+  }
+  if (state.connection === "switched") {
+    return (
+      <Gone
+        title="You're signed in as someone else"
+        body="Another tab signed in to yaklet as someone else. Reload to carry on as them."
+        link={{ to: `/w/${workspaceId}`, label: "Reload" }}
+      />
+    );
   }
   if (state.connection === "removed") {
     return <Gone title={`You're no longer in ${workspaceName}`} body="Ask someone there to invite you again." link={{ to: "/", label: "Your workspaces" }} />;

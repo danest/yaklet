@@ -678,7 +678,7 @@ export function SearchResults({
       back={back}
       wide
     >
-      {box && <div className="-mx-4 -mt-4 mb-1">{box}</div>}
+      {box && <div className="-mx-4 -mt-4 mb-1 md:hidden">{box}</div>}
       <p className="mb-3 text-[13px] text-ink-soft">Narrow it with in:#channel, from:name, or "exact words"</p>
       {body}
     </PaneFrame>

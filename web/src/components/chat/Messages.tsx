@@ -9,7 +9,7 @@ import type { Channel, Message, Person, Replies } from "#/lib/protocol";
 import { AttachmentTile, EditBox } from "./Composer";
 import { EmojiPicker } from "./EmojiPicker";
 import { Files, Images, Previews, WorkView } from "./Media";
-import { Icon, PersonPicture, StatusMark, dayLabel, dayOf, isTouch, timeOf } from "./shared";
+import { Icon, PersonPicture, StatusMark, dayLabel, dayOf, isTouch, timeOf, useRedrawAt } from "./shared";
 
 /** Messages from one person within this long show as one group. */
 const GROUP_MS = 5 * 60 * 1000;
@@ -36,8 +36,9 @@ export interface RowContext {
 }
 
 /** What a row shows that changes, as values a row can be compared by. */
-export function rowState(state: ChatState, message: Message, place: Place, editing: Editing | undefined) {
+export function rowState(state: ChatState, message: Message, place: Place, editing: Editing | undefined, tabbable = false) {
   return {
+    tabbable,
     me: state.me,
     peopleById: state.people,
     saved: state.saved.has(message.id),
@@ -147,7 +148,14 @@ export function MessageList({ context, state, editing, messages, pending }: { co
       );
     }
     items.push(
-      <MessageItem key={message.id} context={context} message={message} grouped={groupedWith(previous, message)} place="channel" {...rowState(state, message, "channel", editing)} />,
+      <MessageItem
+        key={message.id}
+        context={context}
+        message={message}
+        grouped={groupedWith(previous, message)}
+        place="channel"
+        {...rowState(state, message, "channel", editing, message === messages?.at(-1))}
+      />,
     );
     previous = message;
   }
@@ -155,7 +163,7 @@ export function MessageList({ context, state, editing, messages, pending }: { co
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
       <div ref={box} onScroll={scrolled} className="min-h-0 flex-1 overflow-y-auto py-2 [overflow-anchor:none]">
-        <div ref={content}>
+        <div ref={content} data-list>
         {!messages && <p className="px-4 py-6 text-center text-[14px] text-ink-soft">Loading…</p>}
         {messages && !state.older[channel.id] && (
           <p className="px-4 pt-4 pb-2 text-[14px] text-ink-soft">
@@ -226,6 +234,7 @@ export const MessageItem = memo(function MessageItem({
   freshAfter,
   editing: isEditing,
   threadOpen,
+  tabbable,
 }: {
   context: RowContext;
   message: Message;
@@ -246,6 +255,9 @@ export const MessageItem = memo(function MessageItem({
   const freshMention = mentionsMe && !mine && freshAfter !== undefined && message.id > freshAfter;
   const big = onlyEmoji(message.body);
   const status = author?.status && (author.status.until_ms === undefined || author.status.until_ms > Date.now()) ? author.status : undefined;
+  // Drawn again as the status ends: the row isn't, otherwise, by changes
+  // elsewhere.
+  useRedrawAt(status?.until_ms);
   const showBar = !isEditing;
 
   // Tapped elsewhere on a phone: the buttons go.
@@ -280,14 +292,24 @@ export const MessageItem = memo(function MessageItem({
   return (
     <div
       data-message={message.id}
-      // Reachable with Tab, so what can be done to it shows for the keyboard
-      // too, even on a message with nothing else to focus.
-      tabIndex={0}
+      // One stop for Tab, the newest message; ↑ and ↓ go between messages
+      // from there, as Slack's do, and what can be done to one shows.
+      role="article"
+      aria-label={`${author?.name ?? message.author}, ${timeOf(message.sent_at_ms)}`}
+      tabIndex={tabbable ? 0 : -1}
+      onKeyDown={(event) => {
+        if (event.target !== event.currentTarget || (event.key !== "ArrowUp" && event.key !== "ArrowDown")) return;
+        const rows = [...(event.currentTarget.closest("[data-list]")?.querySelectorAll<HTMLElement>("[data-message]") ?? [])];
+        const next = rows[rows.indexOf(event.currentTarget) + (event.key === "ArrowUp" ? -1 : 1)];
+        if (!next) return;
+        event.preventDefault();
+        next.focus();
+      }}
       onClick={(event) => {
         if (!showBar || !isTouch() || (event.target as HTMLElement).closest("a, button, textarea, input")) return;
         setChosen((was) => !was);
       }}
-      className={`group relative flex gap-2.5 px-4 transition-colors duration-700 hover:bg-[#f7f9fc] focus-visible:bg-[#f7f9fc] focus-visible:outline-none ${grouped ? "py-0.5" : "pt-2 pb-0.5"} ${lit ? "bg-[#fff3c4]" : freshMention ? "bg-[#fffaeb]" : ""} ${chosen ? "bg-[#f7f9fc]" : ""}`}
+      className={`group relative flex gap-2.5 px-4 transition-colors duration-700 hover:bg-[#f7f9fc] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-blue ${grouped ? "py-0.5" : "pt-2 pb-0.5"} ${lit ? "bg-[#fff3c4]" : freshMention ? "bg-[#fffaeb]" : ""} ${chosen ? "bg-[#f7f9fc]" : ""}`}
     >
       <div className="w-9 shrink-0">
         {!grouped && <PersonPicture person={author} workspaceId={workspaceId} size={36} onClick={() => showProfile(message.author_id)} />}
@@ -396,7 +418,7 @@ export const MessageItem = memo(function MessageItem({
       </div>
       {showBar && (
         <div
-          className={`absolute top-0 right-4 z-10 -translate-y-1/3 gap-0.5 rounded-lg border border-line bg-paper p-0.5 shadow-sm group-focus-within:flex group-hover:flex ${chosen || picker ? "flex" : "hidden"}`}
+          className={`absolute top-0 right-4 z-10 -translate-y-1/3 gap-0.5 rounded-lg border border-line bg-paper p-0.5 shadow-sm group-focus-visible:flex group-has-[:focus-visible]:flex group-hover:flex ${chosen || picker ? "flex" : "hidden"}`}
         >
           {!channel.archived && threadable && button("Reply in thread", "thread", () => openThread(message.id))}
           {!channel.archived &&

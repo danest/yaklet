@@ -29,7 +29,7 @@ import type {
   Unread,
 } from "#/lib/protocol";
 
-export type Connection = "connecting" | "open" | "reconnecting" | "signed-out" | "removed";
+export type Connection = "connecting" | "open" | "reconnecting" | "signed-out" | "removed" | "switched";
 
 /**
  * A message sent and not yet back from the server. It goes again, with the
@@ -229,8 +229,12 @@ export class Chat {
   /** What opens a channel, as a clicked notification asks. */
   onOpen?: (channelId: string) => void;
 
-  constructor(workspaceId: string) {
+  /** Who this chat is for: a hello for anyone else ends it. */
+  readonly userId?: string;
+
+  constructor(workspaceId: string, userId?: string) {
     this.workspaceId = workspaceId;
+    this.userId = userId;
   }
 
   subscribe = (listener: () => void) => {
@@ -248,7 +252,7 @@ export class Chat {
 
   /** Whether something's on its way: an upload, or a message not yet sent. */
   busy(): boolean {
-    return this.uploads.size > 0 || this.state.pending.some((p) => !p.failed);
+    return this.uploads.size > 0 || this.outbox.length > 0 || this.state.pending.some((p) => !p.failed);
   }
 
   /** The page is done with the chat: it closes now, or once what's on its
@@ -268,6 +272,9 @@ export class Chat {
     this.released = false;
     // Still open from before, as when coming back from Settings.
     if (this.started && !this.closed) return;
+    // Opened again after closing: whatever it last said about the
+    // connection is out of date until it's connected.
+    if (this.started) this.set({ connection: "connecting" });
     this.started = true;
     this.closed = false;
     this.connect();
@@ -424,7 +431,15 @@ export class Chat {
         this.retryMs = RETRY_FIRST_MS;
         // Someone else, on a chat that was another person's: nothing of
         // theirs carries over, to show, to send again or to do.
-        if (s.me && s.me !== msg.user_id) this.forgetPerson();
+        // Someone else, as when another tab signed in as them: this chat
+        // was for the last person, and the page still shows their things
+        // (what's typed, the top bar), so it ends here, asking for a reload.
+        if ((this.userId && this.userId !== msg.user_id) || (s.me && s.me !== msg.user_id)) {
+          this.forgetPerson();
+          this.set({ connection: "switched" });
+          this.close();
+          return;
+        }
         const people: Record<string, Person> = {};
         for (const person of msg.people) people[person.user_id] = person;
         // Nothing counts unread in a channel you've left or that's archived.
@@ -1606,11 +1621,23 @@ export function chatFor(workspaceId: string, userId: string): Chat {
   chatsFor = userId;
   let chat = chats.get(workspaceId);
   if (!chat) {
-    chat = new Chat(workspaceId);
+    chat = new Chat(workspaceId, userId);
     chats.set(workspaceId, chat);
+  }
+  if (typeof window !== "undefined" && !askingBeforeLeaving) {
+    askingBeforeLeaving = true;
+    // Closing the tab with anything on its way, in any workspace's chat (one
+    // finishing in the background too), the browser asks first.
+    window.addEventListener("beforeunload", (event) => {
+      if (![...chats.values()].some((one) => one.busy())) return;
+      event.preventDefault();
+      event.returnValue = "";
+    });
   }
   return chat;
 }
+
+let askingBeforeLeaving = false;
 
 /** Closes and forgets every chat in this tab, as signing out does. */
 export function forgetChats() {

@@ -63,7 +63,16 @@ export function ThreadPanel({
   const items: ReactNode[] = [];
   let previous = undefined as (typeof thread.replies)[number] | undefined;
   for (const reply of thread.replies) {
-    items.push(<MessageItem key={reply.id} context={context} message={reply} grouped={groupedWith(previous, reply)} place="thread" {...rowState(state, reply, "thread", editing)} />);
+    items.push(
+      <MessageItem
+        key={reply.id}
+        context={context}
+        message={reply}
+        grouped={groupedWith(previous, reply)}
+        place="thread"
+        {...rowState(state, reply, "thread", editing, reply === thread.replies.at(-1))}
+      />,
+    );
     previous = reply;
   }
 
@@ -90,9 +99,15 @@ export function ThreadPanel({
         }}
         className="min-h-0 flex-1 overflow-y-auto py-2"
       >
-        <div ref={content}>
+        <div ref={content} data-list>
         {thread.parent ? (
-          <MessageItem context={context} message={thread.parent} grouped={false} place="thread" {...rowState(state, thread.parent, "thread", editing)} />
+          <MessageItem
+            context={context}
+            message={thread.parent}
+            grouped={false}
+            place="thread"
+            {...rowState(state, thread.parent, "thread", editing, !thread.replies.length)}
+          />
         ) : (
           <p className="px-4 py-6 text-center text-[14px] text-ink-soft">Loading…</p>
         )}
