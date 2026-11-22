@@ -5,7 +5,7 @@
 //! message can be selected and copied.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -30,11 +30,11 @@ use yaklet_protocol::api::{
 };
 use yaklet_protocol::{
     AGENT_RUNTIMES, Agent, BROADCASTS, Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo,
-    LinkPreview, MAX_BIO_CHARS, MAX_DIRECT_PEOPLE, MAX_FILES_PER_MESSAGE, MAX_IMAGES_PER_MESSAGE,
-    MAX_NAME_CHARS, MAX_STATUS_MS, MAX_TOPIC_CHARS, MAX_UNREAD_COUNTED, Message, Person, Reaction,
-    Replies, SearchQuery, ServerMsg, Status, TYPING_EVERY_MS, TYPING_FOR_MS, Unread, channel_name,
-    find_links, find_mentions, is_broadcast, link_url, parse_search, search_matches, tidy_bio,
-    tidy_status, tidy_topic, visible,
+    LinkPreview, MAX_BIO_CHARS, MAX_BODY_CHARS, MAX_DIRECT_PEOPLE, MAX_FILES_PER_MESSAGE,
+    MAX_IMAGES_PER_MESSAGE, MAX_NAME_CHARS, MAX_STATUS_MS, MAX_TOPIC_CHARS, MAX_UNREAD_COUNTED,
+    Message, Person, Reaction, Replies, SearchQuery, ServerMsg, Status, TYPING_EVERY_MS,
+    TYPING_FOR_MS, Unread, channel_name, find_links, find_mentions, is_broadcast, link_url,
+    parse_search, search_matches, tidy_bio, tidy_status, tidy_topic, visible,
 };
 use yaklet_protocol::{StepStatus, Work, WorkState};
 
@@ -941,12 +941,20 @@ pub struct Chat {
     /// The box whose voice message is being sent.
     voice_sending: Option<Writing>,
     voice_sends: u64,
-    /// The sound playing, or paused; sounds fetched to play, by file id;
-    /// those being fetched; and how fast they play.
+    /// The sound playing, or paused; sounds fetched to play, by file id,
+    /// oldest first; those being fetched or read; and how fast they play.
     playing: Option<voice::Playing>,
     sounds: HashMap<String, Arc<Vec<u8>>>,
+    sounds_kept: VecDeque<String>,
     fetching_sounds: HashSet<String>,
     play_speed: f32,
+    /// The sound last asked for: one fetched after another's been asked
+    /// for since doesn't play.
+    wanted_sound: Option<String>,
+    /// Sounds that couldn't be read, shown as files instead.
+    unplayable: HashSet<String>,
+    /// Counts what's shown how far a sound's got, so only the newest does.
+    sound_ticks: u64,
 
     vault_only: Option<HashSet<String>>,
     /// The secret whose removal is waiting to be confirmed.
@@ -1097,7 +1105,10 @@ impl Chat {
             agents::release(this_window, cx);
             // Closed while talking or writing it down: Whisper's let go in
             // a while all the same.
-            if chat.listening.is_some() || chat.voice_writing.is_some() {
+            if chat.listening.is_some()
+                || chat.voice_writing.is_some()
+                || chat.voice_sending.is_some()
+            {
                 voice::let_go_after(TRANSCRIBER_KEPT);
             }
             for token in chat.tool_sessions.keys() {
@@ -1446,8 +1457,12 @@ impl Chat {
             voice_sends: 0,
             playing: None,
             sounds: HashMap::new(),
+            sounds_kept: VecDeque::new(),
             fetching_sounds: HashSet::new(),
             play_speed: 1.0,
+            wanted_sound: None,
+            unplayable: HashSet::new(),
+            sound_ticks: 0,
             vault_only: None,
             vault_removing: None,
             vault_replacing: None,
@@ -1985,6 +2000,17 @@ impl Chat {
                 channel_id,
                 message_id,
             }) => {
+                // Its sound stops.
+                let sound = self.playing.as_ref().map(|p| p.file_id.clone());
+                if let Some(sound) = sound
+                    && self.messages.get(&channel_id).is_some_and(|messages| {
+                        messages.iter().any(|m| {
+                            m.id == message_id && m.files.iter().any(|file| file.id == sound)
+                        })
+                    })
+                {
+                    self.stop_sound();
+                }
                 // An agent's answer being written stops.
                 self.agent_host
                     .update(cx, |host, cx| host.gone(message_id, cx));
@@ -2528,6 +2554,8 @@ impl Chat {
             self.close_thread_quietly(window, cx);
             self.close_picker_quietly(cx);
             self.editing = None;
+            // Nothing plays that can't be seen.
+            self.stop_sound();
             self.people_open = false;
             self.fresh_after = match self.unread.get(&channel_id) {
                 Some(unseen) => Some(unseen.after),
@@ -2768,6 +2796,11 @@ impl Chat {
 
     /// Sends what is in the box, with its images.
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Talking into the box, however it started: Return sends that.
+        if self.listening_into(Writing::Message) {
+            self.send_voice_message(window, cx);
+            return;
+        }
         // Keep the draft while offline rather than dropping it on the floor.
         let Some(channel_id) = self.selected.clone() else {
             return;
@@ -3328,6 +3361,10 @@ impl Chat {
 
     /// Sends what's in the reply box to the open thread.
     fn send_reply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.listening_into(Writing::Reply) {
+            self.send_voice_message(window, cx);
+            return;
+        }
         let Some((channel_id, parent_id)) = self
             .thread
             .as_ref()
@@ -7045,9 +7082,24 @@ impl Chat {
         }
     }
 
+    /// Whether what's said is being recorded for `into`.
+    fn listening_into(&self, into: Writing) -> bool {
+        self.listening
+            .as_ref()
+            .is_some_and(|(listening, _, _)| *listening == into)
+    }
+
     /// Starts recording what's said for `into`, once the speech model's
     /// here; until then, asks to download it.
     fn start_listening(&mut self, into: Writing, window: &mut Window, cx: &mut Context<Self>) {
+        if self.voice_sending.is_some() && self.listening.is_none() {
+            self.voice_note = Some((
+                into,
+                "One moment: your voice message is still sending.".to_string(),
+            ));
+            cx.notify();
+            return;
+        }
         if self.listening.is_some() || self.voice_writing.is_some() || self.voice_sending.is_some()
         {
             return;
@@ -7214,7 +7266,8 @@ impl Chat {
     }
 
     /// Stops recording, and sends it as it is: a voice message, where it was
-    /// said, with what Whisper wrote down as its text.
+    /// said, with what Whisper wrote down as its text. If it can't be sent,
+    /// what was said goes where it was said, as text, so nothing's lost.
     fn send_voice_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((into, said, recording)) = self.listening.take() else {
             return;
@@ -7222,62 +7275,70 @@ impl Chat {
         let heard = recording.finish();
         self.voice_sending = Some(into);
         self.voice_sends += 1;
-        let (channel_id, parent_id) = match &said {
-            Said::Channel(channel_id) => (channel_id.clone(), None),
-            Said::Thread {
-                channel_id,
-                parent_id,
-            } => (channel_id.clone(), Some(*parent_id)),
+        let upload_channel = match &said {
+            Said::Channel(channel_id) | Said::Thread { channel_id, .. } => channel_id.clone(),
         };
         let (api, workspace) = (self.api.clone(), self.workspace_id.clone());
-        let wav = std::env::temp_dir().join(format!(
-            "yaklet-voice-{}-{}.wav",
-            std::process::id(),
-            self.voice_sends
-        ));
-        let upload_channel = channel_id.clone();
         cx.spawn_in(window, async move |this, cx| {
             let sent = cx
                 .background_executor()
                 .spawn(async move {
-                    let text = voice::transcriber()?.transcribe(&heard)?;
+                    let text = voice::transcriber()
+                        .and_then(|whisper| whisper.transcribe(&heard))
+                        .map_err(|problem| (None, problem))?;
                     if text.is_empty() {
-                        return Err("Nothing was heard, so nothing was sent.".to_string());
+                        return Err((None, "Nothing was heard, so nothing was sent.".to_string()));
                     }
-                    voice::write_wav(&heard, &wav)?;
+                    let text = within_body(&text);
+                    // A name of its own, readable only by you, and gone
+                    // when this is, however it ends.
+                    let wav = tempfile::Builder::new()
+                        .prefix("yaklet-voice-")
+                        .suffix(".wav")
+                        .tempfile()
+                        .map_err(|error| (Some(text.clone()), error.to_string()))?;
+                    voice::write_wav(&heard, wav.path())
+                        .map_err(|problem| (Some(text.clone()), problem))?;
                     let uploaded = api.upload_file(
                         &workspace,
                         &upload_channel,
                         api::FileUpload {
-                            path: &wav,
+                            path: wav.path(),
                             name: voice::VOICE_FILE,
                             content_type: "audio/wav",
                             preview_id: None,
                         },
                         api::Progress::default(),
                     );
-                    let _ = std::fs::remove_file(&wav);
-                    Ok((text, uploaded?))
+                    match uploaded {
+                        Ok(file) => Ok((text, file)),
+                        Err(problem) => Err((Some(text), problem)),
+                    }
                 })
                 .await;
-            this.update(cx, |chat, cx| {
+            this.update_in(cx, |chat, window, cx| {
                 chat.voice_sending = None;
                 match sent {
                     Ok((text, file)) => {
-                        chat.sends += 1;
-                        let client_id = format!("voice-{}-{}", now_ms(), chat.sends);
-                        let _ = chat.outgoing.try_send(ClientMsg::Send {
-                            channel_id,
-                            body: text,
-                            image_ids: Vec::new(),
-                            file_ids: vec![file.id],
-                            client_id: Some(client_id),
-                            parent_id,
-                            agent_id: None,
-                            work: None,
-                        });
+                        chat.post_voice_message(into, &said, text, file, window, cx)
                     }
-                    Err(problem) => chat.voice_note = Some((into, problem)),
+                    Err((Some(text), problem)) => {
+                        chat.put_what_was_said(into, &said, &text, window, cx);
+                        chat.voice_note = Some((
+                            into,
+                            format!(
+                                "Your voice message couldn’t be sent, so what you said is \
+                                 there as text. {problem}"
+                            ),
+                        ));
+                    }
+                    Err((None, problem)) => {
+                        // Damaged and removed: it's downloaded again.
+                        if problem == voice::DAMAGED {
+                            chat.voice_asking = Some(into);
+                        }
+                        chat.voice_note = Some((into, problem));
+                    }
                 }
                 chat.keep_transcriber_a_while(cx);
                 cx.notify();
@@ -7286,6 +7347,77 @@ impl Chat {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Sends a voice message whose file is uploaded, kept as any message is
+    /// until the server has it, so that if it's refused or the connection
+    /// drops it's put back in its box.
+    fn post_voice_message(
+        &mut self,
+        into: Writing,
+        said: &Said,
+        text: String,
+        file: FileInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (channel_id, parent_id) = match said {
+            Said::Channel(channel_id) => (channel_id.clone(), None),
+            Said::Thread {
+                channel_id,
+                parent_id,
+            } => (channel_id.clone(), Some(*parent_id)),
+        };
+        // Deleted while it was written down: what was said goes to its
+        // channel's box, as a deleted thread's draft does.
+        if parent_id.is_some_and(|parent| self.gone.contains(&parent)) || !self.connected {
+            self.put_what_was_said(into, said, &text, window, cx);
+            if !self.connected {
+                self.voice_note = Some((
+                    into,
+                    "You’re offline, so what you said is there as text.".to_string(),
+                ));
+            }
+            return;
+        }
+        // From among the messages around a search result: back to the
+        // newest, which it joins.
+        if parent_id.is_none()
+            && self.short_of_newest(&channel_id)
+            && self.selected.as_ref() == Some(&channel_id)
+        {
+            self.jump_to_present(cx);
+        }
+        self.sends += 1;
+        let client_id = format!("voice-{}-{}", now_ms(), self.sends);
+        let key = self.next_attachment;
+        self.next_attachment += 1;
+        self.unconfirmed.push(Unconfirmed {
+            client_id: client_id.clone(),
+            channel_id: channel_id.clone(),
+            body: text.clone(),
+            attachments: vec![Attachment {
+                key,
+                name: file.name.clone(),
+                file: true,
+                sorted: true,
+                thumbnail: None,
+                size: file.size,
+                progress: api::Progress::default(),
+                uploaded: Some(Uploaded::File(file.clone())),
+            }],
+            parent_id,
+        });
+        let _ = self.outgoing.try_send(ClientMsg::Send {
+            channel_id,
+            body: text,
+            image_ids: Vec::new(),
+            file_ids: vec![file.id],
+            client_id: Some(client_id),
+            parent_id,
+            agent_id: None,
+            work: None,
+        });
     }
 
     // --- Playing sounds ---
@@ -7298,12 +7430,17 @@ impl Chat {
             && !playing.finished()
         {
             playing.toggle();
+            // Paused, nothing moves, so nothing's redrawn.
+            if !playing.paused() {
+                self.tick_sound(window, cx);
+            }
             cx.notify();
             return;
         }
         self.playing = None;
+        self.wanted_sound = Some(file.id.clone());
         if let Some(bytes) = self.sounds.get(&file.id).cloned() {
-            self.play_sound(&file.id, bytes, window, cx);
+            self.play_sound(file.id.clone(), bytes, window, cx);
             return;
         }
         if !self.fetching_sounds.insert(file.id.clone()) {
@@ -7325,12 +7462,11 @@ impl Chat {
                 match fetched {
                     Ok(bytes) => {
                         let bytes = Arc::new(bytes);
-                        // A few kept, for playing again.
-                        if chat.sounds.len() >= SOUNDS_KEPT {
-                            chat.sounds.clear();
+                        chat.keep_sound(&id, bytes.clone());
+                        // Unless another's been asked for since.
+                        if chat.wanted_sound.as_ref() == Some(&id) {
+                            chat.play_sound(id.clone(), bytes, window, cx);
                         }
-                        chat.sounds.insert(id.clone(), bytes.clone());
-                        chat.play_sound(&id, bytes, window, cx);
                     }
                     Err(problem) => chat.problem = Some(problem),
                 }
@@ -7342,23 +7478,75 @@ impl Chat {
         cx.notify();
     }
 
-    /// Plays a fetched sound from the start, showing how far it's got.
+    /// Keeps a fetched sound for playing again: those fetched longest ago
+    /// go once together they're more than [`SOUND_BYTES_KEPT`].
+    fn keep_sound(&mut self, id: &str, bytes: Arc<Vec<u8>>) {
+        if self.sounds.insert(id.to_string(), bytes).is_none() {
+            self.sounds_kept.push_back(id.to_string());
+        }
+        let mut kept: usize = self.sounds.values().map(|bytes| bytes.len()).sum();
+        while kept > SOUND_BYTES_KEPT && self.sounds_kept.len() > 1 {
+            let Some(oldest) = self.sounds_kept.pop_front() else {
+                break;
+            };
+            kept -= self.sounds.remove(&oldest).map_or(0, |bytes| bytes.len());
+        }
+    }
+
+    /// Reads a fetched sound, off the main thread, and plays it from the
+    /// start, showing how far it's got. One that can't be read shows as a
+    /// file from then on.
     fn play_sound(
         &mut self,
-        id: &str,
+        id: String,
         bytes: Arc<Vec<u8>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match voice::Playing::start(id, bytes.as_ref().clone(), self.play_speed) {
-            Ok(playing) => self.playing = Some(playing),
-            Err(problem) => {
-                self.problem = Some(problem);
+        self.fetching_sounds.insert(id.clone());
+        cx.spawn_in(window, async move |this, cx| {
+            let read = cx
+                .background_executor()
+                .spawn(async move { voice::read_sound(bytes) })
+                .await;
+            this.update_in(cx, |chat, window, cx| {
+                chat.fetching_sounds.remove(&id);
+                // Another's been asked for meanwhile.
+                if chat.wanted_sound.as_ref() != Some(&id) {
+                    cx.notify();
+                    return;
+                }
+                let started = read.and_then(|sound| {
+                    voice::Playing::start(&id, sound, chat.play_speed).map_err(|problem| {
+                        // The sound's fine; the speakers aren't.
+                        chat.problem = Some(problem);
+                        String::new()
+                    })
+                });
+                match started {
+                    Ok(playing) => {
+                        chat.playing = Some(playing);
+                        chat.tick_sound(window, cx);
+                    }
+                    Err(problem) if problem.is_empty() => {}
+                    Err(problem) => {
+                        chat.unplayable.insert(id.clone());
+                        chat.problem = Some(problem);
+                    }
+                }
                 cx.notify();
-                return;
-            }
-        }
-        let id = id.to_string();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Redraws the sound playing ten times a second, so its card shows how
+    /// far it's got, until it's paused, stopped or done.
+    fn tick_sound(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sound_ticks += 1;
+        let tick = self.sound_ticks;
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -7366,12 +7554,12 @@ impl Chat {
                     .await;
                 let going = this
                     .update(cx, |chat, cx| {
+                        if chat.sound_ticks != tick {
+                            return false;
+                        }
                         let Some(playing) = &chat.playing else {
                             return false;
                         };
-                        if playing.file_id != id {
-                            return false;
-                        }
                         // Played to the end: back to the start, stopped.
                         if playing.finished() {
                             chat.playing = None;
@@ -7379,7 +7567,7 @@ impl Chat {
                             return false;
                         }
                         cx.notify();
-                        true
+                        !playing.paused()
                     })
                     .unwrap_or(false);
                 if !going {
@@ -7388,7 +7576,12 @@ impl Chat {
             }
         })
         .detach();
-        cx.notify();
+    }
+
+    /// Stops any sound playing, or about to.
+    fn stop_sound(&mut self) {
+        self.playing = None;
+        self.wanted_sound = None;
     }
 
     /// Plays sounds faster, round from 1× to 1.5× to 2×.
@@ -7459,6 +7652,7 @@ impl Chat {
                     .bg(rgb(BLUE))
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(BLUE_DEEP)))
+                    .tooltip(move |_, cx| Tip::view(if on { "Pause" } else { "Play" }.into(), cx))
                     .on_click(cx.listener(move |chat, _, window, cx| {
                         chat.toggle_sound(&toggle, window, cx)
                     }))
@@ -7492,7 +7686,7 @@ impl Chat {
                             .text_size(px(12.))
                             .text_color(rgb(INK_SOFT))
                             .child(if fetching {
-                                "Fetching…".to_string()
+                                "Getting it ready…".to_string()
                             } else {
                                 time
                             }),
@@ -7725,7 +7919,7 @@ impl Chat {
                     .child(div().flex_1().min_w_0().child(format!(
                         "To write down what you say right here on this computer, yaklet needs \
                          a speech model: {} MB, downloaded once. Nothing you say leaves this \
-                         computer.",
+                         computer, unless you send it as a voice message.",
                         voice::MODEL_BYTES / 1_000_000
                     )))
                     .child(
@@ -11999,7 +12193,7 @@ impl Chat {
             .flex_col()
             .gap(px(6.))
             .children(message.files.iter().map(|file| {
-                if voice::playable(&file.content_type) {
+                if voice::playable(&file.content_type) && !self.unplayable.contains(&file.id) {
                     return self.sound_card(file, selected, cx);
                 }
                 let busy = self.fetching_files.get(&file.id).copied();
@@ -16340,7 +16534,19 @@ fn skips_asking(value: &str) -> bool {
 }
 
 /// Most fetched sounds kept for playing again.
-const SOUNDS_KEPT: usize = 20;
+/// `text`, cut to what a message can hold, at a word, with "…" if it was
+/// longer.
+fn within_body(text: &str) -> String {
+    if text.chars().count() <= MAX_BODY_CHARS {
+        return text.to_string();
+    }
+    let cut: String = text.chars().take(MAX_BODY_CHARS - 1).collect();
+    let at_word = cut.rfind(char::is_whitespace).unwrap_or(cut.len());
+    format!("{}…", cut[..at_word].trim_end())
+}
+
+/// How many bytes of fetched sounds are kept, for playing again.
+const SOUND_BYTES_KEPT: usize = 64 * 1024 * 1024;
 
 /// How long Whisper stays loaded after it was last used: loading it takes
 /// a few seconds, and it holds most of a gigabyte while it's loaded.
@@ -16710,6 +16916,20 @@ fn day_divider(day: &DateTime<Local>, selected_day: bool) -> impl IntoElement {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_long_transcript_is_cut_at_a_word() {
+        use super::within_body;
+        assert_eq!(within_body("short and sweet"), "short and sweet");
+        let long = "word ".repeat(super::MAX_BODY_CHARS);
+        let cut = within_body(&long);
+        assert!(
+            cut.chars().count() <= super::MAX_BODY_CHARS,
+            "{}",
+            cut.len()
+        );
+        assert!(cut.ends_with("word…"), "{}", &cut[cut.len() - 12..]);
+    }
+
     use super::*;
 
     #[test]
