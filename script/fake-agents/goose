@@ -7,9 +7,9 @@
 // "quick" it doesn't ask; with "crash" it dies halfway; with "env:NAME"
 // it says that environment variable's value, a few characters at a time,
 // and its process id, to see the vault's secrets arrive and stay hidden,
-// and whether it started again. It offers three pretend models, and
-// "which model" says the one it's using; a .goose-model file in its folder
-// sets the one a session starts with. It exits when yaklet does. See "Agents without a
+// and whether it started again. It offers three pretend models, a mode
+// and an effort, and "which model" says what it's using; a .goose-model
+// file in its folder sets the model a session starts with. It exits when yaklet does. See "Agents without a
 // model" in the README.
 const readline = require("node:readline");
 const send = (m) => process.stdout.write(JSON.stringify(m) + "\n");
@@ -22,10 +22,26 @@ const MODELS = [
   { value: "goose-local", name: "Goose Local", group: "On this computer" },
 ];
 const models = new Map();
+// Its other settings, as Claude Code's adapter offers: a mode, and how
+// hard it thinks.
+const OTHERS = {
+  mode: { name: "Mode", category: "mode", start: "ask", values: [
+    { value: "ask", name: "Ask", description: "Asks before it runs anything" },
+    { value: "auto", name: "Auto", description: "Runs what it thinks is safe" },
+    { value: "plan", name: "Plan", description: "Only plans, changing nothing" } ] },
+  effort: { name: "Effort", category: "thought_level", start: "medium", values: [
+    { value: "low", name: "Low" }, { value: "medium", name: "Medium" }, { value: "high", name: "High" } ] },
+};
+const set = new Map();
+const value = (sessionId, id) => set.get(`${sessionId}/${id}`) ?? OTHERS[id].start;
 const options = (sessionId) => [
+  { id: "mode", name: "Mode", category: "mode", type: "select", currentValue: value(sessionId, "mode"),
+    options: OTHERS.mode.values },
   { id: "model", name: "Model", category: "model", type: "select", currentValue: models.get(sessionId),
     options: [...new Set(MODELS.map((model) => model.group))].map((group) => ({ group, name: group,
       options: MODELS.filter((model) => model.group === group).map(({ value, name }) => ({ value, name })) })) },
+  { id: "effort", name: "Effort", category: "thought_level", type: "select", currentValue: value(sessionId, "effort"),
+    options: OTHERS.effort.values },
 ];
 const update = (sessionId, u) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: u } });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -42,11 +58,14 @@ lines.on("line", async (line) => {
     return send({ jsonrpc: "2.0", id: m.id, result: { sessionId, configOptions: options(sessionId) } });
   }
   if (m.method === "session/set_config_option") {
-    const { sessionId, configId, value } = m.params;
-    if (configId !== "model" || !MODELS.some((model) => model.value === value)) {
-      return send({ jsonrpc: "2.0", id: m.id, error: { code: -32602, message: `No such model: ${value}` } });
+    const { sessionId, configId, value: to } = m.params;
+    if (configId === "model" && MODELS.some((model) => model.value === to)) {
+      models.set(sessionId, to);
+    } else if (OTHERS[configId]?.values.some((one) => one.value === to)) {
+      set.set(`${sessionId}/${configId}`, to);
+    } else {
+      return send({ jsonrpc: "2.0", id: m.id, error: { code: -32602, message: `No such value: ${configId} ${to}` } });
     }
-    models.set(sessionId, value);
     return send({ jsonrpc: "2.0", id: m.id, result: { configOptions: options(sessionId) } });
   }
   if (m.method === "session/cancel") { cancelled.add(m.params.sessionId); return; }
@@ -57,7 +76,8 @@ lines.on("line", async (line) => {
     update(s, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Let me look at the folder." } });
     if (text.includes("which model")) {
       const model = MODELS.find((one) => one.value === models.get(s));
-      update(s, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: ` I'm using ${model?.name ?? "no model"}.` } });
+      const named = (id) => OTHERS[id].values.find((one) => one.value === value(s, id))?.name;
+      update(s, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: ` I'm using ${model?.name ?? "no model"}, in ${named("mode")} mode, with ${named("effort")} effort.` } });
       return send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
     }
     // Said a few characters at a time, as a model writes, and which

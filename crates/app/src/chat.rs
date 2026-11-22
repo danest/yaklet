@@ -46,7 +46,7 @@ actions!(
 );
 
 use crate::ToggleNetwork;
-use crate::agent_host::{AgentHost, Ask, HeadsUp, ModelsKnown, Setup};
+use crate::agent_host::{AgentHost, Ask, HeadsUp, SettingsKnown, Setup};
 use crate::agent_tools::{self, Attached};
 use crate::agents;
 use crate::api::{self, Api};
@@ -1195,8 +1195,8 @@ impl Chat {
             chat.agent_heads_up(heads_up)
         })
         .detach();
-        cx.subscribe(&agent_host, |chat, _, known: &ModelsKnown, cx| {
-            chat.models_known(known, cx)
+        cx.subscribe(&agent_host, |chat, _, known: &SettingsKnown, cx| {
+            chat.settings_known(known, cx)
         })
         .detach();
         // Agents' tool calls are answered here.
@@ -5701,7 +5701,7 @@ impl Chat {
                     Setup {
                         folder: hosted.folder_or_default(&name),
                         runtime: hosted.runtime.clone(),
-                        model: hosted.model.clone(),
+                        chosen: hosted.chosen.clone(),
                         name,
                     },
                 ))
@@ -6524,8 +6524,8 @@ impl Chat {
                     agent_id: agent.user_id.clone(),
                     runtime: runtime.to_string(),
                     folder: Some(folder),
-                    model: None,
-                    models: Vec::new(),
+                    chosen: Default::default(),
+                    offered: Vec::new(),
                 });
                 chat.local_agents.insert(agent.user_id.clone());
                 let id = agent.user_id.clone();
@@ -13233,7 +13233,7 @@ impl Chat {
                         ),
                     )
                     .child(div().h(px(6.)))
-                    .child(self.model_picker(&agent_id, kind, cx))
+                    .child(self.settings_picker(&agent_id, kind, cx))
                     .child(div().h(px(4.)))
                     .child(
                         div()
@@ -13256,41 +13256,53 @@ impl Chat {
             .into_any_element()
     }
 
-    /// Choosing the model an agent uses, from those it offers on this
-    /// computer: chosen at once, it switches at its next question.
-    fn model_picker(&self, agent_id: &str, kind: &str, cx: &mut Context<Self>) -> AnyElement {
-        let section = div().flex().flex_col().gap(px(4.)).child(label("Model"));
-        // Only the window running it can switch it.
+    /// The settings an agent offers (its model, mode, effort…): as it said
+    /// in this window, or as this computer kept them.
+    fn offered_settings<'a>(
+        &'a self,
+        agent_id: &str,
+        cx: &'a gpui::App,
+    ) -> &'a [crate::acp::Setting] {
+        match self.agent_host.read(cx).settings(agent_id) {
+            Some(settings) => &settings.0,
+            None => self
+                .hosted(agent_id)
+                .map_or(&[][..], |hosted| hosted.offered.as_slice()),
+        }
+    }
+
+    /// Choosing an agent's settings, from those it offers on this computer:
+    /// its model first, then the rest (its mode, effort…) in the agent's
+    /// order. Each is chosen at once, and used from its next question.
+    fn settings_picker(&self, agent_id: &str, kind: &str, cx: &mut Context<Self>) -> AnyElement {
+        // Only the window running it can change it.
         if !self.hosting.iter().any(|id| id == agent_id) || !self.is_my_agent(agent_id) {
             let elsewhere = if self.local_agents.contains(agent_id) {
-                "Choose its model in the window that runs it."
+                "Choose its model and modes in the window that runs it."
             } else {
-                "Choose its model on the computer that runs it."
+                "Choose its model and modes on the computer that runs it."
             };
-            return section
+            return div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(label("Model"))
                 .child(div().text_color(rgb(INK_SOFT)).child(elsewhere))
                 .into_any_element();
         }
-        let hosted = self.hosted(agent_id);
-        let chosen = hosted.and_then(|hosted| hosted.model.clone());
         let host = self.agent_host.read(cx);
-        let finding = host.finding_models(agent_id);
+        let finding = host.finding_settings(agent_id);
         let problem = host.find_problem(agent_id).map(str::to_string);
-        let options: &[crate::acp::ModelOption] = match host.models(agent_id) {
-            Some(models) => &models.options,
-            None => hosted.map_or(&[], |hosted| hosted.models.as_slice()),
-        };
-        let default = host.default_model(agent_id).and_then(|value| {
-            options
-                .iter()
-                .find(|option| option.value == value)
-                .map(|option| option.name.clone())
-        });
-        if options.is_empty() {
-            return section
+        let offered = self.offered_settings(agent_id, cx);
+        if offered.is_empty() {
+            return div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(label("Model"))
                 .child(div().text_color(rgb(INK_SOFT)).child(format!(
                     "Whichever {kind} uses by default, until you choose: it says which models \
-                     it offers once it’s started."
+                     and modes it offers once it’s started."
                 )))
                 .children(
                     problem
@@ -13300,77 +13312,123 @@ impl Chat {
                 .child(if finding {
                     div()
                         .text_color(rgb(INK_SOFT))
-                        .child("Finding its models…")
+                        .child("Finding its models and modes…")
                         .into_any_element()
                 } else {
                     let id = agent_id.to_string();
-                    link_button("find-models", "Find its models")
+                    link_button("find-settings", "Find its models and modes")
                         .on_click(cx.listener(move |chat, _, _, cx| {
                             chat.agent_host
-                                .update(cx, |host, cx| host.find_models(&id, cx));
+                                .update(cx, |host, cx| host.find_settings(&id, cx));
                         }))
                         .into_any_element()
                 })
                 .into_any_element();
         }
-        let offered = chosen
-            .as_ref()
-            .is_none_or(|chosen| options.iter().any(|option| &option.value == chosen));
-        // A long list can be narrowed, and shows at most so many at once;
-        // the one chosen always shows.
-        let long = options.len() > MODELS_LISTED_WHOLE;
+        let mut pane = div().flex().flex_col().gap(px(12.));
+        if let Some(model) = offered.iter().find(|setting| setting.is_model()) {
+            pane = pane.child(self.model_setting(agent_id, kind, model, cx));
+        }
+        for setting in offered.iter().filter(|setting| !setting.is_model()) {
+            pane = pane.child(self.other_setting(agent_id, kind, setting, cx));
+        }
+        pane.child(
+            div()
+                .text_size(px(12.))
+                .text_color(rgb(INK_SOFT))
+                .child(format!(
+                    "Chosen at once, from what {kind} offers on this computer. Each applies \
+                     from its next question, in conversations already going too, and everyone \
+                     sees which model it uses."
+                )),
+        )
+        .into_any_element()
+    }
+
+    /// What's chosen for one of an agent's settings, if anything.
+    fn chosen_setting(&self, agent_id: &str, setting: &str) -> Option<String> {
+        self.hosted(agent_id)?.chosen.get(setting).cloned()
+    }
+
+    /// "Its default" for a setting: what a new session of it starts with,
+    /// by name, once that's known.
+    fn default_option(
+        &self,
+        agent_id: &str,
+        kind: &str,
+        setting: &crate::acp::Setting,
+        chosen: bool,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let default = self
+            .agent_host
+            .read(cx)
+            .default_of(agent_id, &setting.id)
+            .and_then(|value| setting.name_of(&value).map(str::to_string));
+        let (id, setting_id) = (agent_id.to_string(), setting.id.clone());
+        radio_option(
+            ElementId::Name(format!("setting-{}-default", setting.id).into()),
+            chosen,
+            "Its default",
+            match default {
+                Some(name) => format!("{name}, unless {kind} is set up otherwise"),
+                None => format!("Whichever {kind} uses unless told"),
+            },
+        )
+        .on_click(cx.listener(move |chat, _, _, cx| chat.choose(&id, &setting_id, None, cx)))
+    }
+
+    /// Choosing its model: a long list (OpenCode's has every provider's)
+    /// can be narrowed by name, and shows so many at once, the one chosen
+    /// first.
+    fn model_setting(
+        &self,
+        agent_id: &str,
+        kind: &str,
+        model: &crate::acp::Setting,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let chosen = self.chosen_setting(agent_id, &model.id);
+        let offered = chosen.as_ref().is_none_or(|chosen| model.offers(chosen));
+        let long = model.values.len() > MODELS_LISTED_WHOLE;
         let wanted = self
             .model_filter_input
             .read(cx)
             .text()
             .trim()
             .to_lowercase();
-        let matches = |option: &&crate::acp::ModelOption| {
+        let matches = |value: &&crate::acp::SettingValue| {
             wanted.is_empty()
-                || option.name.to_lowercase().contains(&wanted)
-                || option.value.to_lowercase().contains(&wanted)
-                || option.group.to_lowercase().contains(&wanted)
+                || value.name.to_lowercase().contains(&wanted)
+                || value.value.to_lowercase().contains(&wanted)
+                || value.group.to_lowercase().contains(&wanted)
         };
-        let matching = options.iter().filter(matches).count();
-        // The one chosen first, wherever it's listed, then those that match.
-        let mut options: Vec<&crate::acp::ModelOption> = options
+        let matching = model.values.iter().filter(matches).count();
+        // A long list, cut short, shows the one chosen first; a short one
+        // keeps the agent's order.
+        let mut shown: Vec<&crate::acp::SettingValue> = model
+            .values
             .iter()
-            .filter(|option| chosen.as_ref() == Some(&option.value))
+            .filter(|value| long && chosen.as_ref() == Some(&value.value))
             .collect();
-        options.extend(
-            self.agent_host
-                .read(cx)
-                .models(agent_id)
-                .map_or_else(
-                    || hosted.map_or(&[][..], |hosted| hosted.models.as_slice()),
-                    |models| models.options.as_slice(),
-                )
+        shown.extend(
+            model
+                .values
                 .iter()
                 .filter(matches)
-                .filter(|option| chosen.as_ref() != Some(&option.value))
+                .filter(|value| !long || chosen.as_ref() != Some(&value.value))
                 .take(MODELS_SHOWN),
         );
         let hidden = matching.saturating_sub(MODELS_SHOWN);
-        let id = agent_id.to_string();
-        let mut list = div().flex().flex_col().gap(px(2.)).child(
-            radio_option(
-                "model-default",
-                chosen.is_none(),
-                "Its default",
-                match &default {
-                    Some(name) => format!("{name}, unless {kind} is set up otherwise"),
-                    None => format!("Whichever {kind} uses unless told"),
-                },
-            )
-            .on_click(cx.listener({
-                let id = id.clone();
-                move |chat, _, _, cx| chat.choose_model(&id, None, cx)
-            })),
-        );
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(self.default_option(agent_id, kind, model, chosen.is_none(), cx));
         let mut group = String::new();
-        for (n, option) in options.iter().enumerate() {
-            if option.group != group {
-                group = option.group.clone();
+        for (n, value) in shown.iter().enumerate() {
+            if value.group != group {
+                group = value.group.clone();
                 list = list.child(
                     div()
                         .pt(px(6.))
@@ -13381,20 +13439,25 @@ impl Chat {
                         .child(group.clone()),
                 );
             }
-            let (value, id) = (option.value.clone(), id.clone());
+            let (id, setting, chosen_value) =
+                (agent_id.to_string(), model.id.clone(), value.value.clone());
             list = list.child(
                 radio_option(
-                    ElementId::Name(format!("model-{n}-{}", option.value).into()),
-                    chosen.as_ref() == Some(&option.value),
-                    option.name.clone(),
-                    String::new(),
+                    ElementId::Name(format!("model-{n}-{}", value.value).into()),
+                    chosen.as_ref() == Some(&value.value),
+                    value.name.clone(),
+                    value.description.clone(),
                 )
                 .on_click(cx.listener(move |chat, _, _, cx| {
-                    chat.choose_model(&id, Some(value.clone()), cx)
+                    chat.choose(&id, &setting, Some(chosen_value.clone()), cx)
                 })),
             );
         }
-        section
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(label("Model"))
             .when(long, |section| {
                 section.child(field(&self.model_filter_input))
             })
@@ -13416,52 +13479,106 @@ impl Chat {
                         )),
                 )
             })
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(rgb(INK_SOFT))
-                    .child(if offered {
-                        format!(
-                            "Chosen at once, from what {kind} offers on this computer. It \
-                             switches at its next question, and everyone sees which it uses."
-                        )
-                    } else {
-                        format!(
+            .when(!offered, |section| {
+                section.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(CORAL))
+                        .child(format!(
                             "{kind} doesn’t offer the model chosen any more, so it uses its \
                              default."
-                        )
-                    }),
+                        )),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// Choosing one of its other settings, as its mode or effort.
+    fn other_setting(
+        &self,
+        agent_id: &str,
+        kind: &str,
+        setting: &crate::acp::Setting,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let chosen = self.chosen_setting(agent_id, &setting.id);
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(self.default_option(agent_id, kind, setting, chosen.is_none(), cx));
+        for (n, value) in setting.values.iter().enumerate() {
+            let (id, setting_id, chosen_value) = (
+                agent_id.to_string(),
+                setting.id.clone(),
+                value.value.clone(),
+            );
+            list = list.child(
+                radio_option(
+                    ElementId::Name(format!("setting-{}-{n}", setting.id).into()),
+                    chosen.as_ref() == Some(&value.value),
+                    value.name.clone(),
+                    value.description.clone(),
+                )
+                .on_click(cx.listener(move |chat, _, _, cx| {
+                    chat.choose(&id, &setting_id, Some(chosen_value.clone()), cx)
+                })),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(label(setting.name.clone()))
+            .when(!setting.description.is_empty(), |section| {
+                section.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(INK_SOFT))
+                        .child(setting.description.clone()),
+                )
+            })
+            .child(
+                div()
+                    .id(ElementId::Name(
+                        format!("setting-list-{}", setting.id).into(),
+                    ))
+                    .max_h(px(280.))
+                    .overflow_y_scroll()
+                    .child(list),
             )
             .into_any_element()
     }
 
-    /// Chooses the model an agent of yours uses (`None` for its default):
-    /// kept on this computer, used from its next question, and its name
-    /// told to everyone.
-    fn choose_model(&mut self, agent_id: &str, model: Option<String>, cx: &mut Context<Self>) {
+    /// Chooses one of an agent of yours's settings (`None` for its
+    /// default): kept on this computer, used from its next question, and,
+    /// for its model, its name told to everyone.
+    fn choose(
+        &mut self,
+        agent_id: &str,
+        setting: &str,
+        value: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         if !self.is_my_agent(agent_id) {
             return;
         }
-        agents::set_model(self.api.base(), agent_id, model);
+        agents::choose(self.api.base(), agent_id, setting, value);
         self.reload_hosted();
         self.run_agents(cx);
         self.tell_model(agent_id, cx);
         cx.notify();
     }
 
-    /// The models an agent offers are known: kept, to choose from, and the
-    /// one it uses told to everyone if that's changed.
-    fn models_known(&mut self, known: &ModelsKnown, cx: &mut Context<Self>) {
-        // Saved only when the list itself has changed.
+    /// The settings an agent offers are known: kept, to choose from, and the
+    /// model it uses told to everyone if that's changed.
+    fn settings_known(&mut self, known: &SettingsKnown, cx: &mut Context<Self>) {
+        // Saved only when what's offered has changed.
         let kept = self
             .hosted(&known.agent_id)
-            .is_some_and(|hosted| hosted.models == known.models.options);
+            .is_some_and(|hosted| hosted.offered == known.settings.0);
         if !kept {
-            agents::keep_models(
-                self.api.base(),
-                &known.agent_id,
-                known.models.options.clone(),
-            );
+            agents::keep_offered(self.api.base(), &known.agent_id, known.settings.0.clone());
             self.reload_hosted();
         }
         self.tell_model(&known.agent_id, cx);
@@ -13476,25 +13593,25 @@ impl Chat {
         if !self.is_my_agent(agent_id) || !self.hosting.iter().any(|id| id == agent_id) {
             return;
         }
-        let Some(hosted) = self.hosted(agent_id) else {
+        let Some(model) = self
+            .offered_settings(agent_id, cx)
+            .iter()
+            .find(|setting| setting.is_model())
+            .cloned()
+        else {
             return;
         };
         let host = self.agent_host.read(cx);
-        let options: &[crate::acp::ModelOption] = host
-            .models(agent_id)
-            .map_or(hosted.models.as_slice(), |models| models.options.as_slice());
-        let name_of = |value: &str| {
-            options
-                .iter()
-                .find(|option| option.value == value)
-                .map(|option| option.name.clone())
-        };
+        let name_of = |value: &str| model.name_of(value).map(str::to_string);
         let name = host
-            .model_in_use(agent_id)
+            .in_use(agent_id, &model.id)
             .and_then(|value| name_of(&value))
-            .or_else(|| hosted.model.as_deref().and_then(name_of))
             .or_else(|| {
-                host.default_model(agent_id)
+                self.chosen_setting(agent_id, &model.id)
+                    .and_then(|value| name_of(&value))
+            })
+            .or_else(|| {
+                host.default_of(agent_id, &model.id)
                     .and_then(|value| name_of(&value))
             })
             .map(|name| shown_model(&name))
@@ -15238,11 +15355,11 @@ fn section_title(text: impl Into<SharedString>) -> impl IntoElement {
         .child(text.into())
 }
 
-fn label(text: &'static str) -> impl IntoElement {
+fn label(text: impl Into<SharedString>) -> impl IntoElement {
     div()
         .text_size(px(12.))
         .font_weight(FontWeight::SEMIBOLD)
-        .child(text)
+        .child(text.into())
 }
 
 fn field(input: &Entity<TextInput>) -> impl IntoElement {

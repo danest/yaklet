@@ -8,7 +8,7 @@
 //! to do something (`session/request_permission`). It offers the agent no
 //! files or terminal of its own: an agent uses its own, in its folder.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
@@ -284,12 +284,12 @@ impl Agent {
     }
 
     /// Opens a session working in `folder`, with these MCP servers: its
-    /// id, and the models it offers, if it says.
+    /// id, and the settings it has (its model, mode and so on), if it says.
     pub async fn new_session(
         &self,
         folder: &Path,
         mcp: Vec<Value>,
-    ) -> Result<(String, Option<Models>), Failure> {
+    ) -> Result<(String, Option<Settings>), Failure> {
         let answer = self
             .request(
                 "session/new",
@@ -300,37 +300,32 @@ impl Agent {
             .as_str()
             .map(str::to_string)
             .ok_or_else(|| Failure::local("The agent didn’t start a session."))?;
-        Ok((session, read_models(&answer)))
+        Ok((session, read_settings(&answer)))
     }
 
-    /// Has a session use the model `value`, one of those `models` offers:
-    /// the models as they are now, if it says.
-    pub async fn set_model(
+    /// Sets one of a session's settings to `value`, one it offers: the
+    /// settings as they are now, if it says.
+    pub async fn set_setting(
         &self,
         session: &str,
-        models: &Models,
+        setting: &Setting,
         value: &str,
-    ) -> Result<Option<Models>, Failure> {
-        match &models.config_id {
-            Some(config_id) => {
-                let answer = self
-                    .request(
-                        "session/set_config_option",
-                        json!({ "sessionId": session, "configId": config_id, "value": value }),
-                    )
-                    .await?;
-                Ok(read_models(&answer))
-            }
-            // Agents from before config options.
-            None => {
-                self.request(
-                    "session/set_model",
-                    json!({ "sessionId": session, "modelId": value }),
-                )
-                .await?;
-                Ok(None)
-            }
+    ) -> Result<Option<Settings>, Failure> {
+        if setting.legacy {
+            self.request(
+                "session/set_model",
+                json!({ "sessionId": session, "modelId": value }),
+            )
+            .await?;
+            return Ok(None);
         }
+        let answer = self
+            .request(
+                "session/set_config_option",
+                json!({ "sessionId": session, "configId": setting.id, "value": value }),
+            )
+            .await?;
+        Ok(read_settings(&answer))
     }
 
     /// Sends `text` to a session, waiting till the agent's done with it.
@@ -525,109 +520,183 @@ fn last_line(text: &str) -> String {
         .to_string()
 }
 
-/// Most models listed for one agent: OpenCode lists every provider's.
-const MAX_MODELS: usize = 2000;
+/// Most values listed for one of an agent's settings: OpenCode lists every
+/// provider's models.
+const MAX_SETTING_VALUES: usize = 2000;
 
-/// A model an agent offers.
+/// One of the values a choice offers, as one model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ModelOption {
+pub struct SettingValue {
     /// What the agent calls it, to choose it.
     pub value: String,
     /// What to show.
     pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
     /// The group it's listed in, as a provider, if any.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub group: String,
 }
 
-/// The models an agent offers in a session, and the one it uses.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Models {
-    /// The config option that chooses it, or `None` for an agent that only
-    /// has the older `session/set_model`.
-    pub config_id: Option<String>,
+/// A setting an agent's sessions have, as its model, its mode
+/// or how hard it thinks: one of ACP's session config options that's a
+/// `select`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Setting {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// What it's for, as ACP says: "model", "mode", "thought_level",
+    /// "model_config", or none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub category: String,
     pub current: String,
-    pub options: Vec<ModelOption>,
+    pub values: Vec<SettingValue>,
+    /// Set with the older `session/set_model`, by an agent from before
+    /// config options.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub legacy: bool,
 }
 
-impl Models {
+impl Setting {
     pub fn offers(&self, value: &str) -> bool {
-        self.options.iter().any(|option| option.value == value)
+        self.values.iter().any(|offered| offered.value == value)
     }
 
     pub fn name_of(&self, value: &str) -> Option<&str> {
-        self.options
+        self.values
             .iter()
-            .find(|option| option.value == value)
-            .map(|option| option.name.as_str())
+            .find(|offered| offered.value == value)
+            .map(|offered| offered.name.as_str())
+    }
+
+    pub fn is_model(&self) -> bool {
+        self.category == "model"
     }
 }
 
-/// The models a session's setup (or a change to it) says it offers: its
-/// config option for choosing a model (`category: "model"`), or, from
-/// agents before config options, its `models`.
-pub fn read_models(answer: &Value) -> Option<Models> {
-    let options = answer["configOptions"].as_array();
-    let chooser = options.and_then(|options| {
-        options
+/// The choices a session has, in the order the agent gives them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Settings(pub Vec<Setting>);
+
+impl Settings {
+    /// The one that chooses its model.
+    #[cfg(test)]
+    pub fn model(&self) -> Option<&Setting> {
+        self.0.iter().find(|choice| choice.is_model())
+    }
+
+    pub fn get(&self, id: &str) -> Option<&Setting> {
+        self.0.iter().find(|choice| choice.id == id)
+    }
+
+    /// What each is set to, by its id.
+    pub fn current(&self) -> BTreeMap<String, String> {
+        self.0
             .iter()
-            .filter(|option| option["type"] == "select")
-            .find(|option| option["category"] == "model")
-            .or_else(|| {
-                options
-                    .iter()
-                    .find(|option| option["type"] == "select" && option["id"] == "model")
-            })
-    });
-    if let Some(chooser) = chooser {
-        let mut listed: Vec<ModelOption> = Vec::new();
-        let mut add = |option: &Value, group: &str| {
-            if let Some(value) = option["value"].as_str() {
-                listed.push(ModelOption {
+            .map(|choice| (choice.id.clone(), choice.current.clone()))
+            .collect()
+    }
+}
+
+/// The choices a session's setup (or a change to it) says it has: its
+/// config options that are a `select`, and, from an agent before config
+/// options, its `models`. `None` if it says none.
+pub fn read_settings(answer: &Value) -> Option<Settings> {
+    let mut choices: Vec<Setting> = Vec::new();
+    for option in answer["configOptions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|option| option["type"] == "select")
+    {
+        let Some(id) = option["id"].as_str() else {
+            continue;
+        };
+        let mut values: Vec<SettingValue> = Vec::new();
+        let mut add = |offered: &Value, group: &str| {
+            if let Some(value) = offered["value"].as_str() {
+                values.push(SettingValue {
                     value: value.to_string(),
-                    name: option["name"].as_str().unwrap_or(value).to_string(),
+                    name: offered["name"].as_str().unwrap_or(value).to_string(),
+                    description: offered["description"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
                     group: group.to_string(),
                 });
             }
         };
-        for item in chooser["options"].as_array().into_iter().flatten() {
+        for item in option["options"].as_array().into_iter().flatten() {
             match item["options"].as_array() {
                 // A group of them.
                 Some(grouped) => {
                     let group = item["name"].as_str().unwrap_or_default();
-                    grouped.iter().for_each(|option| add(option, group));
+                    grouped.iter().for_each(|offered| add(offered, group));
                 }
                 None => add(item, ""),
             }
         }
-        listed.truncate(MAX_MODELS);
-        return Some(Models {
-            config_id: Some(chooser["id"].as_str()?.to_string()),
-            current: chooser["currentValue"]
+        values.truncate(MAX_SETTING_VALUES);
+        choices.push(Setting {
+            id: id.to_string(),
+            name: option["name"].as_str().unwrap_or(id).to_string(),
+            description: option["description"]
                 .as_str()
                 .unwrap_or_default()
                 .to_string(),
-            options: listed,
+            category: option["category"].as_str().unwrap_or_default().to_string(),
+            current: option["currentValue"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+            values,
+            legacy: false,
         });
     }
+    // A chooser called "model" with no category is the model's.
+    if !choices.iter().any(Setting::is_model)
+        && let Some(named) = choices.iter_mut().find(|choice| choice.id == "model")
+    {
+        named.category = "model".to_string();
+    }
+    if !choices.iter().any(Setting::is_model)
+        && let Some(older) = older_models(answer)
+    {
+        choices.insert(0, older);
+    }
+    (!choices.is_empty()).then_some(Settings(choices))
+}
+
+/// The models of an agent from before config options, as a choice.
+fn older_models(answer: &Value) -> Option<Setting> {
     let models = &answer["models"];
-    let mut listed: Vec<ModelOption> = models["availableModels"]
+    let mut values: Vec<SettingValue> = models["availableModels"]
         .as_array()?
         .iter()
         .filter_map(|model| {
             let value = model["modelId"].as_str()?;
-            Some(ModelOption {
+            Some(SettingValue {
                 value: value.to_string(),
                 name: model["name"].as_str().unwrap_or(value).to_string(),
+                description: model["description"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
                 group: String::new(),
             })
         })
         .collect();
-    listed.truncate(MAX_MODELS);
-    Some(Models {
-        config_id: None,
+    values.truncate(MAX_SETTING_VALUES);
+    Some(Setting {
+        id: "model".to_string(),
+        name: "Model".to_string(),
+        description: String::new(),
+        category: "model".to_string(),
         current: models["currentModelId"].as_str()?.to_string(),
-        options: listed,
+        values,
+        legacy: true,
     })
 }
 
@@ -728,10 +797,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_models_an_agent_offers_are_read() {
+    fn the_settings_an_agent_offers_are_read() {
         let setup = json!({ "sessionId": "s1", "configOptions": [
-            { "id": "mode", "category": "mode", "type": "select", "currentValue": "ask",
-              "options": [{ "value": "ask", "name": "Ask" }] },
+            { "id": "mode", "name": "Mode", "category": "mode", "type": "select",
+              "currentValue": "auto",
+              "options": [{ "value": "auto", "name": "Auto" },
+                          { "value": "plan", "name": "Plan", "description": "Plans first" }] },
             { "id": "model", "name": "Model", "category": "model", "type": "select",
               "currentValue": "sonnet",
               "options": [
@@ -739,15 +810,25 @@ mod tests {
                     { "value": "sonnet", "name": "Sonnet" },
                     { "value": "opus", "name": "Opus", "description": "Most capable" }] },
                 { "group": "openai", "name": "OpenAI", "options": [
-                    { "value": "gpt", "name": "GPT" }] } ] } ] });
-        let models = read_models(&setup).unwrap();
-        assert_eq!(models.config_id.as_deref(), Some("model"));
-        assert_eq!(models.current, "sonnet");
+                    { "value": "gpt", "name": "GPT" }] } ] },
+            { "id": "brave", "name": "Brave", "type": "boolean", "currentValue": false } ] });
+        let choices = read_settings(&setup).unwrap();
         assert_eq!(
-            models
-                .options
+            choices
+                .0
                 .iter()
-                .map(|option| (option.value.as_str(), option.group.as_str()))
+                .map(|choice| choice.id.as_str())
+                .collect::<Vec<_>>(),
+            ["mode", "model"],
+            "in the agent's order, and only selects"
+        );
+        let model = choices.model().unwrap();
+        assert_eq!(model.current, "sonnet");
+        assert_eq!(
+            model
+                .values
+                .iter()
+                .map(|value| (value.value.as_str(), value.group.as_str()))
                 .collect::<Vec<_>>(),
             [
                 ("sonnet", "Anthropic"),
@@ -755,16 +836,28 @@ mod tests {
                 ("gpt", "OpenAI")
             ]
         );
-        assert_eq!(models.name_of("opus"), Some("Opus"));
-        assert!(!models.offers("haiku"));
+        assert_eq!(model.name_of("opus"), Some("Opus"));
+        assert!(!model.offers("haiku"));
+        assert_eq!(
+            choices.get("mode").unwrap().values[1].description,
+            "Plans first"
+        );
+        assert_eq!(
+            choices.current().get("mode").map(String::as_str),
+            Some("auto")
+        );
         // From before config options.
         let older = json!({ "sessionId": "s1", "models": { "currentModelId": "m1",
             "availableModels": [{ "modelId": "m1", "name": "Model One" }, { "modelId": "m2" }] } });
-        let models = read_models(&older).unwrap();
-        assert_eq!(models.config_id, None);
-        assert_eq!(models.name_of("m2"), Some("m2"));
+        let model = read_settings(&older).unwrap().model().cloned().unwrap();
+        assert!(model.legacy);
+        assert_eq!(model.name_of("m2"), Some("m2"));
+        // A chooser called "model", without a category, is the model's.
+        let plain = json!({ "configOptions": [{ "id": "model", "type": "select",
+            "currentValue": "a", "options": [{ "value": "a", "name": "A" }] }] });
+        assert!(read_settings(&plain).unwrap().model().is_some());
         // None said.
-        assert_eq!(read_models(&json!({ "sessionId": "s1" })), None);
+        assert_eq!(read_settings(&json!({ "sessionId": "s1" })), None);
     }
 
     #[test]
@@ -878,9 +971,9 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             agent.initialize().await.unwrap();
-            let (session, models) = agent.new_session(&folder, Vec::new()).await.unwrap();
+            let (session, settings) = agent.new_session(&folder, Vec::new()).await.unwrap();
             assert_eq!(session, "s1");
-            assert_eq!(models, None);
+            assert_eq!(settings, None);
             let stop = agent.prompt(&session, "hi").await.unwrap();
             assert_eq!(stop, "end_turn");
             let Ok(Event::Update { session, update }) = agent.events.recv().await else {

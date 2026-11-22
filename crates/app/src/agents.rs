@@ -303,13 +303,14 @@ pub struct Hosted {
     /// work in [`default_folder`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<PathBuf>,
-    /// The model chosen for it, as it calls it: `None` for its default.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    /// The models it offered last, to choose from before it's next
+    /// What's chosen for its settings (its model, mode, effort…), by each
+    /// setting's id: one left out is its own default.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub chosen: crate::agent_host::Values,
+    /// The settings it offered last, to choose from before it's next
     /// started.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub models: Vec<crate::acp::ModelOption>,
+    pub offered: Vec<crate::acp::Setting>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -369,15 +370,22 @@ pub fn set_folder(server: &str, agent_id: &str, folder: PathBuf) {
     change(server, agent_id, |hosted| hosted.folder = Some(folder));
 }
 
-/// Chooses the model an agent this computer runs uses: `None` for its
-/// default.
-pub fn set_model(server: &str, agent_id: &str, model: Option<String>) {
-    change(server, agent_id, |hosted| hosted.model = model);
+/// Chooses one of the settings of an agent this computer runs, as its
+/// model: `None` for its default.
+pub fn choose(server: &str, agent_id: &str, setting: &str, value: Option<String>) {
+    change(server, agent_id, |hosted| match value {
+        Some(value) => {
+            hosted.chosen.insert(setting.to_string(), value);
+        }
+        None => {
+            hosted.chosen.remove(setting);
+        }
+    });
 }
 
-/// Keeps the models an agent offers, to choose from later.
-pub fn keep_models(server: &str, agent_id: &str, models: Vec<crate::acp::ModelOption>) {
-    change(server, agent_id, |hosted| hosted.models = models);
+/// Keeps the settings an agent offers, to choose from later.
+pub fn keep_offered(server: &str, agent_id: &str, offered: Vec<crate::acp::Setting>) {
+    change(server, agent_id, |hosted| hosted.offered = offered);
 }
 
 /// Changes what's saved of an agent this computer runs.

@@ -430,30 +430,32 @@ you choose another under **Works in**, when adding it or editing it. Each
 conversation is a session of its own, which starts by telling it who and
 where it is, how yaklet shows what it writes, and how the thread began.
 
-### Choosing an agent's model
+### Choosing an agent's model, mode and effort
 
-Under **Model**, when editing an agent of yours in the window that runs
-it, you choose which of the models it offers it uses: whatever its harness
-has for you on this computer, as Opus or Sonnet for Claude Code, or every
-provider's for OpenCode (a long list has a box to find one by name, and
-shows 60 at a time, the one chosen first). It's chosen at once, kept on
-this computer with the agent, and used from its next question, in
-conversations already going too. **Its default** leaves each new
-conversation on the model it starts with, as the agent or its folder's
-settings choose, and takes one already going back to the model it started
-with. Everyone sees the name of the model it last answered with on the
+When editing an agent of yours in the window that runs it, you choose its
+settings from those it offers on this computer: its **Model** first (Opus
+or Sonnet for Claude Code, every provider's for OpenCode; a long list has
+a box to find one by name, and shows 60 at a time, the one chosen first),
+then whatever else it offers, in its own order, as its **Mode** (Claude
+Code's auto, plan, accept edits…; OpenCode's build and plan) and its
+**Effort**. Each is chosen at once, kept on this computer with the agent,
+and used from its next question, in conversations already going too.
+**Its default** leaves each new conversation as it starts, as the agent or
+its folder's settings choose, and takes one already going back to how it
+started. Everyone sees the name of the model it last answered with on the
 agent, as "Claude Code · Opus".
 
-The app learns the models from the agent itself: each session says which
-it offers (ACP's session config options, with `category: "model"`, or the
-older `models`), and the app switches with `session/set_config_option` (or
-`session/set_model`), following the agent when it switches on its own
-(`config_option_update`). Until the agent has been asked something, **Find
-its models** starts it, as it would to answer, and has it start a session,
-which says them, and close it: nothing goes to a model, so it costs
-nothing. A switch that fails, or takes over 45 seconds, is shown as a step
-in the answer, which goes on with the model it has; a model chosen that
-the agent no longer offers is left for its default.
+The app learns them from the agent itself: each session says what it
+offers (ACP's session config options that are a `select`, or the older
+`models`), and the app sets them with `session/set_config_option` (or
+`session/set_model`), in the agent's order, as one can change another's
+choices (a model, its efforts), and follows the agent when it changes one
+on its own (`config_option_update`). Until the agent has been asked
+something, **Find its models and modes** starts it, as it would to answer,
+and has it start a session, which says them, and close it: nothing goes to
+a model, so it costs nothing. One that can't be set, or takes over 45
+seconds, is shown as a step in the answer, which goes on as it is; one
+chosen that the agent no longer offers is left for its default.
 
 ### An agent's yaklet tools
 
@@ -749,9 +751,10 @@ in a question takes a while after it's allowed, to try **Stop**. With
 "quick" in a question it answers without asking, and with "crash" it dies
 halfway, to try what happens then. "env:CLOUDFLARE_API_TOKEN" makes it say
 that environment variable, a few characters at a time, to see a vault
-secret arrive, hidden. It offers three pretend models, in two groups, and
-"which model" makes it say the one it's using. Start the app with it found
-first, then add a Goose agent:
+secret arrive, hidden. It offers three pretend models, in two groups, a
+mode and an effort, and "which model" makes it say what it's using; a
+`.goose-model` file in its folder sets the model a session starts with.
+Start the app with it found first, then add a Goose agent:
 
 ```sh
 PATH="$PWD/script/fake-agents:$PATH" script/app
@@ -916,7 +919,7 @@ The next sign-in as Ana, Bob or Cara creates them and Dev Team again.
 | Remembering each window's person | `crates/app/src/session.rs`                         |
 | Finding installed agents, and which this computer runs | `crates/app/src/agents.rs` |
 | Running agents and their answers | `crates/app/src/agent_host.rs`, speaking `crates/app/src/acp.rs` |
-| Choosing an agent's model | `read_models` and `set_model` in `acp.rs`; `find_models` in `agent_host.rs`; `model_picker` in `chat.rs`; the name in `update_agent` in `crates/server/src/workspace.rs` |
+| Choosing an agent's model, mode and effort | `read_settings` and `set_setting` in `acp.rs`; `find_settings` in `agent_host.rs`; `settings_picker` in `chat.rs`; the model's name in `update_agent` in `crates/server/src/workspace.rs` |
 | Sites                    | `crates/server/src/workspace/sites.rs`; the **Sites** pane in `chat.rs`; `SitesCard` in `web/src/routes/w.$workspaceId.tsx`; `script/fake-cloudflare` |
 | The vault                | `crates/server/src/workspace/vault.rs`; the **Vault** pane in `chat.rs`; `Vault` in `web/src/routes/w.$workspaceId.tsx` |
 | Agents' yaklet tools     | `crates/app/src/mcp.rs` (the server and `--mcp-bridge`), `crates/app/src/agent_tools.rs` (what they see), answered in `chat.rs` |
