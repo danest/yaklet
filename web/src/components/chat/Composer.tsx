@@ -193,6 +193,20 @@ export function Composer({
     return () => clearInterval(timer);
   }, [recorder]);
   useEffect(() => () => recorder?.cancel(), [recorder]);
+  // Esc while recording stops the recording, and nothing else (not the
+  // thread it's in), wherever the keyboard is.
+  useEffect(() => {
+    if (!recorder) return;
+    const key = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== "Escape" || event.isComposing) return;
+      event.preventDefault();
+      event.stopPropagation();
+      recorder.cancel();
+      setRecorder(undefined);
+    };
+    document.addEventListener("keydown", key, true);
+    return () => document.removeEventListener("keydown", key, true);
+  }, [recorder]);
 
   async function listen() {
     if (starting || recorder) return;
@@ -204,6 +218,9 @@ export function Composer({
       if (!mounted.current) return started.cancel();
       started.onFull = () => tick((n) => n + 1);
       setRecorder(started);
+      // The mic button goes while recording: the box takes the keyboard,
+      // for Return to send it.
+      box.current?.focus();
     } catch (error) {
       if (mounted.current) setVoiceNote((error as Error).message);
     } finally {
@@ -534,6 +551,9 @@ export function EditBox({ initial, save, cancel }: { initial: string; save: (bod
             event.preventDefault();
             save(text);
           } else if (event.key === "Escape" && !composing(event)) {
+            // Only the edit: not the thread it's in, whose Esc listens
+            // where React does, on the document.
+            event.preventDefault();
             event.stopPropagation();
             cancel();
           }

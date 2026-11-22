@@ -186,8 +186,15 @@ instead of typing stay in the desktop app: they need your computer.
 
 On a phone the list of channels comes first, and a channel or thread fills
 the screen, with ‹ (or ✕) to go back. Tap a message to see what you can do
-with it; Return starts a new line there, and **Send** sends. A guest sees
-only their channels, and makes none.
+with it; Return starts a new line there, and **Send** sends. Searching moves
+the box above the results, so typing goes on there. A guest sees only their
+channels, and makes none.
+
+With the keyboard, Shift-Tab back from the box reaches the newest message,
+and ↑ and ↓ go between messages, each showing what can be done to it. Each
+person's chat is their own in a tab: signing out closes it, and whoever signs
+in next starts afresh, without the last person's drafts. If another tab signs
+in as someone else, this one stops and asks for a reload.
 
 Like the desktop app, the page pings the server every 20 seconds and
 reconnects after 45 seconds of silence, or sooner when the browser comes

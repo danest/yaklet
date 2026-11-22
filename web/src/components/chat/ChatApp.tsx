@@ -1,6 +1,7 @@
 // The chat in the browser: channels and direct messages down the side, the
 // open one's messages, its thread beside it, and a box to write in. The
 // same workspace as the desktop app, over the same live connection.
+import { useRouter } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { attentionCount, channelTitle, chatFor, isGroup, statusOf, typingIn, useChat } from "#/lib/chat";
@@ -10,7 +11,7 @@ import { managesPeople } from "#/lib/protocol";
 import type { Channel, Message } from "#/lib/protocol";
 import { Composer, DropZone } from "./Composer";
 import { MessageList } from "./Messages";
-import type { RowContext } from "./Messages";
+import type { Editing, RowContext } from "./Messages";
 import { AddPeople, Browse, ChannelDetails, NewChannel, NewDirect, Pins, Saved, SearchResults } from "./Panes";
 import { ProfileCard, ProfilePane } from "./Profile";
 import { Sidebar } from "./Sidebar";
@@ -34,8 +35,9 @@ function wide(): boolean {
   return window.matchMedia("(min-width: 768px)").matches;
 }
 
-export function ChatApp({ workspaceId, workspaceName, guest }: { workspaceId: string; workspaceName: string; guest: boolean }) {
-  const chat = useMemo(() => chatFor(workspaceId), [workspaceId]);
+export function ChatApp({ userId, workspaceId, workspaceName, guest }: { userId: string; workspaceId: string; workspaceName: string; guest: boolean }) {
+  const chat = useMemo(() => chatFor(workspaceId, userId), [workspaceId, userId]);
+  const router = useRouter();
   const state = useChat(chat);
   const [pane, setPane] = useState<Pane>({ kind: "none" });
   const [card, setCard] = useState<string | undefined>();
@@ -46,6 +48,16 @@ export function ChatApp({ workspaceId, workspaceName, guest }: { workspaceId: st
   const [searchText, setSearchText] = useState("");
   const [chosenResult, setChosenResult] = useState(0);
   const searchTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  /** The search box over the results, on a phone, where the sidebar's is
+   * hidden once the results show: typing goes on there. */
+  const phoneSearch = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (pane.kind !== "search" || wide()) return;
+    const box = phoneSearch.current;
+    if (!box || document.activeElement === box) return;
+    box.focus();
+    box.setSelectionRange(box.value.length, box.value.length);
+  }, [pane.kind]);
 
   useEffect(() => {
     chat.start();
@@ -56,29 +68,28 @@ export function ChatApp({ workspaceId, workspaceName, guest }: { workspaceId: st
     // In development, to poke at from the console (and drop the connection
     // on purpose, to see what happens).
     if (import.meta.env.DEV) (window as { yakletChat?: Chat }).yakletChat = chat;
-    // Leaving the tab with something on its way would lose it: the browser
-    // asks first.
-    const leaving = (event: BeforeUnloadEvent) => {
-      if (!chat.busy()) return;
-      event.preventDefault();
-      event.returnValue = "";
-    };
+    // Leaving the tab with something on its way, the browser asks first:
+    // that's the store's, for every workspace's chat (chatFor).
     // A file dropped anywhere but where files are taken would replace the
     // page, and whatever's on its way with it.
     const stray = (event: DragEvent) => {
       if ([...(event.dataTransfer?.types ?? [])].includes("Files")) event.preventDefault();
     };
-    window.addEventListener("beforeunload", leaving);
     window.addEventListener("dragover", stray);
     window.addEventListener("drop", stray);
     return () => {
-      window.removeEventListener("beforeunload", leaving);
       window.removeEventListener("dragover", stray);
       window.removeEventListener("drop", stray);
+      // A notification from it while it finishes in the background opens
+      // its workspace, at that channel.
+      chat.onOpen = (id) => {
+        remember(workspaceId, id);
+        void router.navigate({ to: "/w/$workspaceId", params: { workspaceId } });
+      };
       // Closed once what's on its way has gone, as when opening Settings.
       chat.release();
     };
-  }, [chat]);
+  }, [chat, router, workspaceId]);
 
   // The channel last open here, or #general, once the channels are first
   // known. Not on a phone, where the list comes first, as in the app.
@@ -148,7 +159,9 @@ export function ChatApp({ workspaceId, workspaceName, guest }: { workspaceId: st
       if (!chat.get().channels.some((c) => c.id === message.channel_id)) return;
       setCard(undefined);
       chat.jumpTo(message.channel_id, message.parent_id ?? message.id);
+      // A reply opens in its thread; anything else isn't hidden behind one.
       if (message.parent_id) chat.openThread(message.channel_id, message.parent_id, message.id);
+      else chat.closeThread();
       setPane({ kind: "channel", id: message.channel_id });
     },
     [chat],
@@ -159,7 +172,9 @@ export function ChatApp({ workspaceId, workspaceName, guest }: { workspaceId: st
     clearTimeout(searchTimer.current);
     if (!text.trim()) {
       chat.clearSearch();
-      if (pane.kind === "search") setPane(beforeSearch.current);
+      // On a phone the box is over the results: emptied, it stays there, to
+      // type again, and ‹ goes back.
+      if (pane.kind === "search" && wide()) setPane(beforeSearch.current);
       return;
     }
     if (pane.kind !== "search") {
@@ -182,6 +197,15 @@ export function ChatApp({ workspaceId, workspaceName, guest }: { workspaceId: st
   if (state.connection === "signed-out") {
     return <Gone title="You're signed out" body="Sign in again to keep chatting." link={{ to: "/signin", label: "Sign in" }} />;
   }
+  if (state.connection === "switched") {
+    return (
+      <Gone
+        title="You're signed in as someone else"
+        body="Another tab signed in to yaklet as someone else. Reload to carry on as them."
+        link={{ to: `/w/${workspaceId}`, label: "Reload" }}
+      />
+    );
+  }
   if (state.connection === "removed") {
     return <Gone title={`You're no longer in ${workspaceName}`} body="Ask someone there to invite you again." link={{ to: "/", label: "Your workspaces" }} />;
   }
@@ -189,11 +213,12 @@ export function ChatApp({ workspaceId, workspaceName, guest }: { workspaceId: st
   const channel = channelId ? state.channels.find((c) => c.id === channelId) : undefined;
   const results = state.search?.query === searchText ? state.search.results : [];
 
-  const searchBox = state.searches && (
+  const searchField = (ref?: React.RefObject<HTMLInputElement | null>) => (
     <div className="px-3 pb-2">
       <label className="flex min-h-9 items-center gap-2 rounded-lg border border-field bg-paper px-2.5 text-ink-soft focus-within:border-blue focus-within:ring-1 focus-within:ring-blue">
         <Icon name="search" size={14} />
         <input
+          ref={ref}
           type="search"
           value={searchText}
           placeholder="Search"
@@ -235,6 +260,7 @@ export function ChatApp({ workspaceId, workspaceName, guest }: { workspaceId: st
       </label>
     </div>
   );
+  const searchBox = state.searches && searchField();
 
   return (
     <div className="flex h-[calc(100dvh-2.75rem)] min-h-0 bg-paper">
@@ -280,7 +306,15 @@ export function ChatApp({ workspaceId, workspaceName, guest }: { workspaceId: st
         {pane.kind === "saved" && <Saved chat={chat} state={state} back={back} open={goTo} />}
         {pane.kind === "profile" && <ProfilePane chat={chat} state={state} workspaceName={workspaceName} back={back} />}
         {pane.kind === "search" && (
-          <SearchResults chat={chat} state={state} chosen={chosenResult} setChosen={setChosenResult} open={goTo} back={leaveSearch} />
+          <SearchResults
+            chat={chat}
+            state={state}
+            chosen={chosenResult}
+            setChosen={setChosenResult}
+            open={goTo}
+            back={leaveSearch}
+            box={<div className="pt-2 md:hidden">{searchField(phoneSearch)}</div>}
+          />
         )}
       </section>
       {card && (
@@ -353,20 +387,23 @@ function ChannelPane({
   showProfile: (userId: string) => void;
   goTo: (message: Message) => void;
 }) {
-  const [editing, setEditing] = useState<number | undefined>();
+  const [editing, setEditing] = useState<Editing | undefined>();
   const toMessages = () => setPane({ kind: "channel", id: channel.id });
   const people = useMemo(() => Object.values(state.people).filter((p) => !p.removed).map((p) => ({ id: p.user_id, name: p.name })), [state.people]);
-  const context: RowContext = {
-    chat,
-    state,
-    channel,
-    people,
-    workspaceId,
-    editing,
-    setEditing,
-    showProfile,
-    openThread: (parentId) => chat.openThread(channel.id, parentId),
-  };
+  // The same from one change to the next, so rows draw again only when what
+  // they show does.
+  const context: RowContext = useMemo(
+    () => ({
+      chat,
+      channel,
+      people,
+      workspaceId,
+      setEditing,
+      showProfile,
+      openThread: (parentId: number) => chat.openThread(channel.id, parentId),
+    }),
+    [chat, channel, people, workspaceId, showProfile],
+  );
 
   if (view === "details") return <ChannelDetails chat={chat} state={state} channel={channel} show={show} back={toMessages} guest={guest} />;
   if (view === "add-people") return <AddPeople chat={chat} state={state} channel={channel} back={toMessages} />;
@@ -395,7 +432,7 @@ function ChannelPane({
         label={`Drop to add to ${place}`}
         onFiles={writable ? (files) => chat.attach(channel.id, files) : undefined}
       >
-        <ChannelMessages chat={chat} state={state} channel={channel} context={context} show={show} toList={toList} guest={guest} showProfile={showProfile} gone={gone} goneName={goneName} />
+        <ChannelMessages chat={chat} state={state} editing={editing} channel={channel} context={context} show={show} toList={toList} guest={guest} showProfile={showProfile} gone={gone} goneName={goneName} />
       </DropZone>
       {thread && (
         <DropZone
@@ -403,7 +440,7 @@ function ChannelPane({
           label="Drop to add to the reply"
           onFiles={threadBlocked ? undefined : (files) => chat.attach(channel.id, files, thread.parent_id)}
         >
-          <ThreadPanel context={context} thread={thread} typingLine={typingLine} blocked={threadBlocked} />
+          <ThreadPanel context={context} state={state} editing={editing} thread={thread} typingLine={typingLine} blocked={threadBlocked} />
         </DropZone>
       )}
     </div>
@@ -413,6 +450,7 @@ function ChannelPane({
 function ChannelMessages({
   chat,
   state,
+  editing,
   channel,
   context,
   show,
@@ -424,6 +462,7 @@ function ChannelMessages({
 }: {
   chat: Chat;
   state: ChatState;
+  editing?: Editing;
   channel: Channel;
   context: RowContext;
   show: (pane: Pane) => void;
@@ -523,7 +562,7 @@ function ChannelMessages({
           />
         )}
       </header>
-      <MessageList context={context} messages={messages} pending={pending} />
+      <MessageList context={context} state={state} editing={editing} messages={messages} pending={pending} />
       <div className="min-h-5 px-4 text-[12px] text-ink-soft">{typing.length > 0 && typingLine(typing.map((id) => state.people[id]?.name ?? "Someone"))}</div>
       {channel.archived ? (
         <p className="border-t border-line px-4 py-3 text-center text-[14px] text-ink-soft">#{channel.name} is archived: nothing in it can change.</p>
@@ -545,7 +584,7 @@ function ChannelMessages({
           state={state}
           channel={channel}
           placeholder={channel.kind === "direct" ? `Message ${title}` : `Message #${channel.name}`}
-          editLast={() => lastMine && context.setEditing(lastMine.id)}
+          editLast={() => lastMine && context.setEditing({ id: lastMine.id, place: "channel" })}
         />
       )}
     </>

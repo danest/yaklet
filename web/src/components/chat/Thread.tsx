@@ -1,28 +1,49 @@
 // The open thread, beside its channel (or over it on a narrow screen): the
 // message it's about, its replies, and a box to reply in.
-import { useEffect, useLayoutEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { channelTitle, typingIn } from "#/lib/chat";
-import type { Thread } from "#/lib/chat";
+import type { ChatState, Thread } from "#/lib/chat";
 import { Composer } from "./Composer";
-import { MessageItem, PendingRow, groupedWith } from "./Messages";
-import type { RowContext } from "./Messages";
+import { MessageItem, PendingRow, groupedWith, rowState, useStayAtEnd } from "./Messages";
+import type { Editing, RowContext } from "./Messages";
 import { Icon } from "./shared";
 
-export function ThreadPanel({ context, thread, typingLine, blocked }: { context: RowContext; thread: Thread; typingLine: (names: string[]) => string; blocked?: string }) {
-  const { chat, state, channel } = context;
+export function ThreadPanel({
+  context,
+  state,
+  editing,
+  thread,
+  typingLine,
+  blocked,
+}: {
+  context: RowContext;
+  state: ChatState;
+  editing?: Editing;
+  thread: Thread;
+  typingLine: (names: string[]) => string;
+  blocked?: string;
+}) {
+  const { chat, channel } = context;
   const box = useRef<HTMLDivElement>(null);
+  const content = useRef<HTMLDivElement>(null);
   const atBottom = useRef(true);
+  const lit = useRef(state.lit);
+  lit.current = state.lit;
+  const [holdAtEnd] = useState(() => () => lit.current !== undefined);
+  useStayAtEnd(box, content, atBottom, holdAtEnd);
   const pending = state.pending.filter((p) => p.channel_id === thread.channel_id && p.parent_id === thread.parent_id);
   const typing = typingIn(state, thread.channel_id, thread.parent_id);
   const place = channel.kind === "direct" ? channelTitle(state, channel) : `#${channel.name}`;
   const count = thread.replies.length;
   const lastMine = [...thread.replies].reverse().find((m) => m.author_id === state.me && !m.work);
 
-  // Esc closes it, unless something in it is using Esc already.
+  // Esc closes it, unless something in it is using Esc already, or it's
+  // ending an input method's conversion.
   useEffect(() => {
     const key = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !event.defaultPrevented) chat.closeThread();
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+      chat.closeThread();
     };
     document.addEventListener("keydown", key);
     return () => document.removeEventListener("keydown", key);
@@ -42,7 +63,16 @@ export function ThreadPanel({ context, thread, typingLine, blocked }: { context:
   const items: ReactNode[] = [];
   let previous = undefined as (typeof thread.replies)[number] | undefined;
   for (const reply of thread.replies) {
-    items.push(<MessageItem key={reply.id} context={context} message={reply} grouped={groupedWith(previous, reply)} place="thread" />);
+    items.push(
+      <MessageItem
+        key={reply.id}
+        context={context}
+        message={reply}
+        grouped={groupedWith(previous, reply)}
+        place="thread"
+        {...rowState(state, reply, "thread", editing, reply === thread.replies.at(-1))}
+      />,
+    );
     previous = reply;
   }
 
@@ -69,8 +99,15 @@ export function ThreadPanel({ context, thread, typingLine, blocked }: { context:
         }}
         className="min-h-0 flex-1 overflow-y-auto py-2"
       >
+        <div ref={content} data-list>
         {thread.parent ? (
-          <MessageItem context={context} message={thread.parent} grouped={false} place="thread" />
+          <MessageItem
+            context={context}
+            message={thread.parent}
+            grouped={false}
+            place="thread"
+            {...rowState(state, thread.parent, "thread", editing, !thread.replies.length)}
+          />
         ) : (
           <p className="px-4 py-6 text-center text-[14px] text-ink-soft">Loading…</p>
         )}
@@ -82,8 +119,9 @@ export function ThreadPanel({ context, thread, typingLine, blocked }: { context:
         </div>
         {items}
         {pending.map((p) => (
-          <PendingRow key={p.client_id} chat={chat} state={state} pending={p} />
+          <PendingRow key={p.client_id} chat={chat} connected={state.connection === "open"} pending={p} />
         ))}
+        </div>
       </div>
       {blocked ? (
         <p className="border-t border-line px-4 py-3 text-center text-[14px] text-ink-soft">{blocked}</p>
@@ -95,7 +133,7 @@ export function ThreadPanel({ context, thread, typingLine, blocked }: { context:
           channel={channel}
           parentId={thread.parent_id}
           placeholder="Reply…"
-          editLast={() => lastMine && context.setEditing(lastMine.id)}
+          editLast={() => lastMine && context.setEditing({ id: lastMine.id, place: "thread" })}
         />
       )}
       <div className="-mt-2 min-h-5 px-4 pb-1 text-[12px] text-ink-soft">
