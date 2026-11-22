@@ -13389,7 +13389,9 @@ impl Chat {
         cx: &Context<Self>,
     ) -> AnyElement {
         let chosen = self.chosen_setting(agent_id, &model.id);
-        let offered = chosen.as_ref().is_none_or(|chosen| model.offers(chosen));
+        // Nothing chosen, or what's chosen isn't offered: its default.
+        let offered = chosen.as_ref().is_some_and(|chosen| model.offers(chosen));
+        let gone = chosen.is_some() && !offered;
         let long = model.values.len() > MODELS_LISTED_WHOLE;
         let wanted = self
             .model_filter_input
@@ -13424,7 +13426,7 @@ impl Chat {
             .flex()
             .flex_col()
             .gap(px(2.))
-            .child(self.default_option(agent_id, kind, model, chosen.is_none(), cx));
+            .child(self.default_option(agent_id, kind, model, !offered, cx));
         let mut group = String::new();
         for (n, value) in shown.iter().enumerate() {
             if value.group != group {
@@ -13479,7 +13481,7 @@ impl Chat {
                         )),
                 )
             })
-            .when(!offered, |section| {
+            .when(gone, |section| {
                 section.child(
                     div()
                         .text_size(px(12.))
@@ -13502,11 +13504,17 @@ impl Chat {
         cx: &Context<Self>,
     ) -> AnyElement {
         let chosen = self.chosen_setting(agent_id, &setting.id);
+        let offered = chosen.as_ref().is_some_and(|chosen| setting.offers(chosen));
+        let gone = chosen.is_some() && !offered;
+        let unasking = chosen
+            .as_ref()
+            .filter(|_| offered)
+            .is_some_and(|chosen| skips_asking(chosen));
         let mut list = div()
             .flex()
             .flex_col()
             .gap(px(2.))
-            .child(self.default_option(agent_id, kind, setting, chosen.is_none(), cx));
+            .child(self.default_option(agent_id, kind, setting, !offered, cx));
         for (n, value) in setting.values.iter().enumerate() {
             let (id, setting_id, chosen_value) = (
                 agent_id.to_string(),
@@ -13518,7 +13526,13 @@ impl Chat {
                     ElementId::Name(format!("setting-{}-{n}", setting.id).into()),
                     chosen.as_ref() == Some(&value.value),
                     value.name.clone(),
-                    value.description.clone(),
+                    if skips_asking(&value.value) {
+                        format!("{} It won’t ask you first.", value.description)
+                            .trim()
+                            .to_string()
+                    } else {
+                        value.description.clone()
+                    },
                 )
                 .on_click(cx.listener(move |chat, _, _, cx| {
                     chat.choose(&id, &setting_id, Some(chosen_value.clone()), cx)
@@ -13547,6 +13561,24 @@ impl Chat {
                     .overflow_y_scroll()
                     .child(list),
             )
+            .when(gone, |section| {
+                section.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(CORAL))
+                        .child(format!(
+                            "{kind} doesn’t offer what was chosen any more, so it uses its \
+                             default."
+                        )),
+                )
+            })
+            .when(unasking, |section| {
+                section.child(div().text_size(px(12.)).text_color(rgb(CORAL)).child(
+                    "It won’t ask before running commands or changing files. A message \
+                             in a conversation it reads could lead it to do anything you could, \
+                             such as sharing a file with the vault’s secrets in it.",
+                ))
+            })
             .into_any_element()
     }
 
@@ -13574,11 +13606,12 @@ impl Chat {
     /// model it uses told to everyone if that's changed.
     fn settings_known(&mut self, known: &SettingsKnown, cx: &mut Context<Self>) {
         // Saved only when what's offered has changed.
+        let offered = known.settings.offered();
         let kept = self
             .hosted(&known.agent_id)
-            .is_some_and(|hosted| hosted.offered == known.settings.0);
+            .is_some_and(|hosted| hosted.offered == offered);
         if !kept {
-            agents::keep_offered(self.api.base(), &known.agent_id, known.settings.0.clone());
+            agents::keep_offered(self.api.base(), &known.agent_id, offered);
             self.reload_hosted();
         }
         self.tell_model(&known.agent_id, cx);
@@ -15286,6 +15319,26 @@ fn shown_model(name: &str) -> String {
         .take(yaklet_protocol::MAX_MODEL_CHARS - 1)
         .collect();
     format!("{}…", cut.trim_end())
+}
+
+/// Whether a mode runs everything without asking first, as Claude Code's
+/// "bypass permissions" and "don't ask".
+#[cfg(test)]
+#[test]
+fn modes_that_dont_ask_are_known() {
+    for unasking in ["bypassPermissions", "dontAsk", "dont_ask", "yolo"] {
+        assert!(skips_asking(unasking), "{unasking}");
+    }
+    for asking in ["default", "auto", "plan", "acceptEdits", "build"] {
+        assert!(!skips_asking(asking), "{asking}");
+    }
+}
+
+fn skips_asking(value: &str) -> bool {
+    let value = value.to_lowercase().replace(['-', '_', ' '], "");
+    ["bypass", "dontask", "yolo", "neverask"]
+        .iter()
+        .any(|word| value.contains(word))
 }
 
 /// Most models listed whole, without a way to narrow them.

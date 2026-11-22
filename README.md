@@ -439,7 +439,12 @@ a box to find one by name, and shows 60 at a time, the one chosen first),
 then whatever else it offers, in its own order, as its **Mode** (Claude
 Code's auto, plan, accept edits…; OpenCode's build and plan) and its
 **Effort**. Each is chosen at once, kept on this computer with the agent,
-and used from its next question, in conversations already going too.
+and used from its next question, in conversations already going too,
+including any that only appears once another's changed (Claude Code's
+fast mode comes with some models only). A mode that runs everything
+without asking, as Claude Code's "bypass permissions", says so: a message
+in a conversation the agent reads could then lead it to do anything its
+owner could, such as sharing a file with the vault's secrets in it.
 **Its default** leaves each new conversation as it starts, as the agent or
 its folder's settings choose, and takes one already going back to how it
 started. Everyone sees the name of the model it last answered with on the

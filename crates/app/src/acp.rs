@@ -42,6 +42,9 @@ pub enum Event {
     },
     /// It stopped, saying this last on its standard error, if anything.
     Exited(String),
+    /// Everything it said before this has been heard: answered when it is
+    /// (see [`Agent::heard_all`]).
+    Heard(Sender<()>),
 }
 
 /// What an agent asks permission for, and the answers it offers.
@@ -107,6 +110,8 @@ pub struct Agent {
     killed: AtomicBool,
     next_id: AtomicU64,
     pub events: Receiver<Event>,
+    /// For [`Event::Heard`], which goes after whatever it's said.
+    events_in: Sender<Event>,
 }
 
 impl Agent {
@@ -168,6 +173,7 @@ impl Agent {
         let stdin = to_stdin;
         let pending: Pending = Arc::default();
         let (events_tx, events) = async_channel::unbounded();
+        let events_in = events_tx.clone();
 
         let said = Arc::new(Mutex::new(String::new()));
         let kept = said.clone();
@@ -220,7 +226,17 @@ impl Agent {
             killed: AtomicBool::new(false),
             next_id: AtomicU64::new(0),
             events,
+            events_in,
         })
+    }
+
+    /// Answers once everything the agent has said so far has been heard:
+    /// its answers come one way, what it writes another, so what it wrote
+    /// before saying it's done is heard before that's acted on.
+    pub fn heard_all(&self) -> Receiver<()> {
+        let (heard, all) = async_channel::bounded(1);
+        let _ = self.events_in.try_send(Event::Heard(heard));
+        all
     }
 
     /// Asks the agent `method`, waiting for its answer.
@@ -551,7 +567,9 @@ pub struct Setting {
     /// "model_config", or none.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub category: String,
+    #[serde(default)]
     pub current: String,
+    #[serde(default)]
     pub values: Vec<SettingValue>,
     /// Set with the older `session/set_model`, by an agent from before
     /// config options.
@@ -581,12 +599,39 @@ impl Setting {
 pub struct Settings(pub Vec<Setting>);
 
 impl Settings {
+    /// These, with the model of `before` if it was set the older way and
+    /// these say nothing of it: an agent from before config options says
+    /// its models only as a session starts.
+    pub fn keeping_older_model(mut self, before: Option<&Settings>) -> Settings {
+        if !self.0.iter().any(Setting::is_model)
+            && let Some(older) = before
+                .into_iter()
+                .flat_map(|before| before.0.iter())
+                .find(|setting| setting.is_model() && setting.legacy)
+        {
+            self.0.insert(0, older.clone());
+        }
+        self
+    }
+
+    /// The same, but saying nothing of what each is set to: what's offered.
+    pub fn offered(&self) -> Vec<Setting> {
+        self.0
+            .iter()
+            .map(|setting| Setting {
+                current: String::new(),
+                ..setting.clone()
+            })
+            .collect()
+    }
+
     /// The one that chooses its model.
     #[cfg(test)]
     pub fn model(&self) -> Option<&Setting> {
         self.0.iter().find(|choice| choice.is_model())
     }
 
+    #[cfg(test)]
     pub fn get(&self, id: &str) -> Option<&Setting> {
         self.0.iter().find(|choice| choice.id == id)
     }
@@ -657,7 +702,9 @@ pub fn read_settings(answer: &Value) -> Option<Settings> {
     }
     // A chooser called "model" with no category is the model's.
     if !choices.iter().any(Setting::is_model)
-        && let Some(named) = choices.iter_mut().find(|choice| choice.id == "model")
+        && let Some(named) = choices
+            .iter_mut()
+            .find(|choice| choice.id == "model" && choice.category.is_empty())
     {
         named.category = "model".to_string();
     }
@@ -856,8 +903,44 @@ mod tests {
         let plain = json!({ "configOptions": [{ "id": "model", "type": "select",
             "currentValue": "a", "options": [{ "value": "a", "name": "A" }] }] });
         assert!(read_settings(&plain).unwrap().model().is_some());
+        // One called "model" but for something else isn't the model's.
+        let other = json!({ "configOptions": [{ "id": "model", "category": "_flavour",
+            "type": "select", "currentValue": "a", "options": [{ "value": "a", "name": "A" }] }] });
+        assert!(read_settings(&other).unwrap().model().is_none());
         // None said.
         assert_eq!(read_settings(&json!({ "sessionId": "s1" })), None);
+    }
+
+    #[test]
+    fn an_older_model_is_kept_when_other_settings_change() {
+        let setup = json!({ "configOptions": [{ "id": "mode", "category": "mode",
+                "type": "select", "currentValue": "ask",
+                "options": [{ "value": "ask", "name": "Ask" }, { "value": "code", "name": "Code" }] }],
+            "models": { "currentModelId": "m2",
+                "availableModels": [{ "modelId": "m1" }, { "modelId": "m2" }] } });
+        let before = read_settings(&setup).unwrap();
+        // Setting its mode answers with config options alone.
+        let reply = json!({ "configOptions": [{ "id": "mode", "category": "mode",
+            "type": "select", "currentValue": "code",
+            "options": [{ "value": "ask", "name": "Ask" }, { "value": "code", "name": "Code" }] }] });
+        let after = read_settings(&reply)
+            .unwrap()
+            .keeping_older_model(Some(&before));
+        assert_eq!(
+            after.model().map(|model| model.current.as_str()),
+            Some("m2")
+        );
+        assert_eq!(
+            after.current().get("mode").map(String::as_str),
+            Some("code")
+        );
+        // What's offered says nothing of what each is set to.
+        assert!(
+            after
+                .offered()
+                .iter()
+                .all(|setting| setting.current.is_empty())
+        );
     }
 
     #[test]
@@ -976,11 +1059,18 @@ mod tests {
             assert_eq!(settings, None);
             let stop = agent.prompt(&session, "hi").await.unwrap();
             assert_eq!(stop, "end_turn");
+            // Asked once it's said it's done: after what it wrote before.
+            let all = agent.heard_all();
             let Ok(Event::Update { session, update }) = agent.events.recv().await else {
                 panic!("no update");
             };
             assert_eq!(session, "s1");
             assert_eq!(read_update(&update), Update::Text("hello".into()));
+            let Ok(Event::Heard(heard)) = agent.events.recv().await else {
+                panic!("not heard after what it wrote");
+            };
+            heard.try_send(()).unwrap();
+            all.recv().await.unwrap();
             let Ok(Event::Exited(said)) = agent.events.recv().await else {
                 panic!("didn't hear it stop");
             };

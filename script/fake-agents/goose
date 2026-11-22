@@ -8,8 +8,9 @@
 // it says that environment variable's value, a few characters at a time,
 // and its process id, to see the vault's secrets arrive and stay hidden,
 // and whether it started again. It offers three pretend models, a mode
-// and an effort, and "which model" says what it's using; a .goose-model
-// file in its folder sets the model a session starts with. It exits when yaklet does. See "Agents without a
+// and an effort, and a speed only with Goose Deep; "which model" says what
+// it's using, and a .goose-model file in its folder sets the model a
+// session starts with. It exits when yaklet does. See "Agents without a
 // model" in the README.
 const readline = require("node:readline");
 const send = (m) => process.stdout.write(JSON.stringify(m) + "\n");
@@ -31,6 +32,9 @@ const OTHERS = {
     { value: "plan", name: "Plan", description: "Only plans, changing nothing" } ] },
   effort: { name: "Effort", category: "thought_level", start: "medium", values: [
     { value: "low", name: "Low" }, { value: "medium", name: "Medium" }, { value: "high", name: "High" } ] },
+  // Only Goose Deep has a speed, as some models alone have a fast mode.
+  speed: { name: "Speed", category: "model_config", start: "normal", values: [
+    { value: "normal", name: "Normal" }, { value: "fast", name: "Fast" } ] },
 };
 const set = new Map();
 const value = (sessionId, id) => set.get(`${sessionId}/${id}`) ?? OTHERS[id].start;
@@ -42,6 +46,10 @@ const options = (sessionId) => [
       options: MODELS.filter((model) => model.group === group).map(({ value, name }) => ({ value, name })) })) },
   { id: "effort", name: "Effort", category: "thought_level", type: "select", currentValue: value(sessionId, "effort"),
     options: OTHERS.effort.values },
+  ...(models.get(sessionId) === "goose-deep"
+    ? [{ id: "speed", name: "Speed", category: "model_config", type: "select", currentValue: value(sessionId, "speed"),
+         options: OTHERS.speed.values }]
+    : []),
 ];
 const update = (sessionId, u) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: u } });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -61,7 +69,8 @@ lines.on("line", async (line) => {
     const { sessionId, configId, value: to } = m.params;
     if (configId === "model" && MODELS.some((model) => model.value === to)) {
       models.set(sessionId, to);
-    } else if (OTHERS[configId]?.values.some((one) => one.value === to)) {
+    } else if (OTHERS[configId]?.values.some((one) => one.value === to)
+               && (configId !== "speed" || models.get(sessionId) === "goose-deep")) {
       set.set(`${sessionId}/${configId}`, to);
     } else {
       return send({ jsonrpc: "2.0", id: m.id, error: { code: -32602, message: `No such value: ${configId} ${to}` } });
@@ -77,7 +86,7 @@ lines.on("line", async (line) => {
     if (text.includes("which model")) {
       const model = MODELS.find((one) => one.value === models.get(s));
       const named = (id) => OTHERS[id].values.find((one) => one.value === value(s, id))?.name;
-      update(s, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: ` I'm using ${model?.name ?? "no model"}, in ${named("mode")} mode, with ${named("effort")} effort.` } });
+      update(s, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: ` I'm using ${model?.name ?? "no model"}${model?.value === "goose-deep" ? ` (${named("speed")})` : ""}, in ${named("mode")} mode, with ${named("effort")} effort.` } });
       return send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
     }
     // Said a few characters at a time, as a model writes, and which
