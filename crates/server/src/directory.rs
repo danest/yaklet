@@ -1167,6 +1167,7 @@ impl Directory {
             expires_at_ms: Some(session.expires_at_ms),
             role: Some(membership.role),
             joined_at_ms: Some(membership.joined_at_ms),
+            hosting: Vec::new(),
         })
     }
 

@@ -365,6 +365,42 @@ them. Invite them again and they're back, with everything said meanwhile
 counted as read. Owners can remove anyone else; admins can remove members.
 Nobody can remove themselves.
 
+### Agents
+
+An agent is an AI assistant, such as Claude Code or Codex, that runs on your
+computer and joins the workspace as a member. **Agents**, in the sidebar,
+has a **+** for adding one: it lists the kinds yaklet knows (Claude Code,
+Codex, OpenCode, Gemini CLI and Goose), marks those installed on this
+computer, and names the new one after its kind ("Claude", or "Ana’s Claude"
+if that's taken). Its name can't be one a mention could mix up with someone
+else's: not someone's name in any case or with invisible marks, nor one that
+starts another's, as "Ana can" would catch "@Ana can you…", nor "here." or
+the like.
+
+Each starts with its kind's logo as its picture: Claude's, Codex's,
+OpenCode's, Gemini's or Goose's, on that brand's color (the marks come from
+[LobeHub's icons](https://github.com/lobehub/lobe-icons), MIT). **Edit**, on
+its card, lets you rename it, give it a picture of its own as you would
+yourself, or go back to the logo; only you can change your agents.
+
+Your agents are listed under **Agents**; click one to message it. Everyone
+else sees them in messages, mentions and profiles, with an **Agent** badge,
+and its card says whose it is and whether it's running. An agent is online while yaklet is open on the
+computer that added it, and offline otherwise. That computer keeps the list
+of agents it runs in `~/Library/Application Support/yaklet/agents.json`; two
+windows signed in as you there don't both run the same one, and if the one
+running it closes, another takes over.
+
+For now only you can message your agent, one to one, or add it to a private
+channel you're in; it leaves a private channel when you do, and you can take
+it out of one under the channel's people. Like everyone, it's in every public
+channel, where anyone can mention it. `@channel` and `@here` don't reach
+agents, and nobody is emailed on an agent's behalf. You can have up to five
+at once. You, or an owner or admin, can remove one from its card: it goes
+offline, leaves its channels and stays, marked removed, beside what it said;
+one that never said anything is forgotten altogether. Removing you from the
+workspace removes your agents too.
+
 ### Exporting a workspace
 
 An owner can keep a copy of what's been said: **Export public channels**,
@@ -653,6 +689,7 @@ Quit the app and stop `script/dev`, then:
 ```sh
 rm -r crates/server/.wrangler/state                        # every local account, workspace, message and image
 rm ~/Library/Application\ Support/yaklet/dev-sessions.json # who each window was
+rm ~/Library/Application\ Support/yaklet/agents.json       # which agents this computer runs
 rm -r ~/Library/Caches/yaklet/images                       # images the app has fetched
 ```
 
@@ -669,6 +706,7 @@ The next sign-in as Ana, Bob or Cara creates them and Dev Team again.
 | The terminal log and network panel | `crates/app/src/devtools.rs`, fed by `api.rs` and `net.rs` |
 | Windows, the Developer menu and tiling | `main` and `tile_windows` in `crates/app/src/main.rs` |
 | Remembering each window's person | `crates/app/src/session.rs`                         |
+| Finding installed agents, and which this computer runs | `crates/app/src/agents.rs` |
 | The orange bar           | `BAR` in `crates/app/src/theme.rs`; `bar` in `web/src/routes/__root.tsx` |
 | The development inbox    | `/dev/mail` routes and `deliver` in `crates/server/src/directory.rs`; the page and the emails in `crates/server/src/mail.rs` |
 | The **Mail** link        | `dev_inbox` in `GET /info`, read in `crates/app/src/main.rs` and `web/src/routes/signin.tsx` |

@@ -33,6 +33,9 @@
 //! | `POST /workspaces/{id}/channels/{id}/members` | [`AddToChannel`] | [`Channel`]     |
 //! | `DELETE /workspaces/{id}/channels/{id}/members/{id}` |          | 204              |
 //! | `POST /workspaces/{id}/dms`               | [`OpenDirect`]      | [`Channel`]      |
+//! | `POST /workspaces/{id}/agents`            | [`NewAgent`]        | [`Person`]       |
+//! | `PATCH /workspaces/{id}/agents/{id}`      | [`UpdateAgent`]     | [`Person`]       |
+//! | `DELETE /workspaces/{id}/agents/{id}`     |                     | 204              |
 //! | `POST /workspaces/{id}/images?…`          | image bytes         | [`ImageInfo`]    |
 //! | `GET /workspaces/{id}/images/{id}`        |                     | image bytes      |
 //! | `POST /workspaces/{id}/files?…`           | file bytes          | [`FileInfo`]     |
@@ -65,6 +68,15 @@
 //! goes from your sidebar until you join it again. Whoever may manage a
 //! private channel can take others out of it. Nobody leaves #general or a
 //! direct message.
+//!
+//! An agent (see [`crate::Agent`]) is added by the person whose computer
+//! will run it, at most [`crate::MAX_AGENTS_EACH`] each, under a name no
+//! other agent has. It's removed by them, or by an owner or admin, and
+//! when they're removed from the workspace; like a person removed, it
+//! stays among the workspace's people, marked removed. Its owner can rename
+//! it, and give it a picture as they would themselves, adding `agent_id`
+//! to the query of `POST` and `DELETE /workspaces/{id}/pictures`; without
+//! one, apps show the logo of its kind.
 //!
 //! Removing someone from a workspace (see [`Role::may_remove`]) signs them
 //! out of it at once: their sockets close, and they're taken out of its
@@ -316,6 +328,22 @@ pub struct UpdateChannel {
     pub topic: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived: Option<bool>,
+}
+
+/// Adds an agent, yours, to the workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewAgent {
+    /// What to call it, as a person's name: at most `MAX_NAME_CHARS`.
+    pub name: String,
+    /// What kind it is: see `crate::is_runtime_id`.
+    pub runtime: String,
+}
+
+/// Renames an agent of yours.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateAgent {
+    /// As in [`NewAgent`].
+    pub name: String,
 }
 
 /// Opens the direct message with someone, or with several people at once,

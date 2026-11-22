@@ -16,18 +16,20 @@ use std::collections::{HashMap, HashSet};
 use serde::Deserialize;
 use worker::*;
 use yaklet_protocol::api::{
-    AddToChannel, CreateChannel, EXPORT_PAGE, ExportPage, ExportStart, OpenDirect, Role, SetStatus,
-    UpdateChannel, UpdateProfile,
+    AddToChannel, CreateChannel, EXPORT_PAGE, ExportPage, ExportStart, NewAgent, OpenDirect, Role,
+    SetStatus, UpdateAgent, UpdateChannel, UpdateProfile,
 };
 use yaklet_protocol::{
-    BROADCASTS, Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, LinkPreview, MAX_BIO_CHARS,
-    MAX_BODY_CHARS, MAX_DIRECT_PEOPLE, MAX_FILES_PER_MESSAGE, MAX_IMAGES_PER_MESSAGE, MAX_PAUSE_MS,
-    MAX_PICTURE_BYTES, MAX_PICTURE_SIDE, MAX_PINS, MAX_REACTIONS, MAX_REPLIERS, MAX_SAVED,
-    MAX_STATUS_MS, MAX_THREAD_REPLIES, MAX_TOPIC_CHARS, MAX_UNREAD_COUNTED, Message, PICTURE_TYPES,
-    Person, Reaction, Replies, SEARCH_PAGE, SearchQuery, ServerMsg, Status, Unread, channel_name,
-    file_name, file_type, find_links, find_mentions, image_name, is_broadcast, is_reaction,
-    link_url, parse_search, tidy_bio, tidy_status, tidy_topic,
+    Agent, BROADCASTS, Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, LinkPreview,
+    MAX_BIO_CHARS, MAX_BODY_CHARS, MAX_DIRECT_PEOPLE, MAX_FILES_PER_MESSAGE,
+    MAX_IMAGES_PER_MESSAGE, MAX_PAUSE_MS, MAX_PICTURE_BYTES, MAX_PICTURE_SIDE, MAX_PINS,
+    MAX_REACTIONS, MAX_REPLIERS, MAX_SAVED, MAX_STATUS_MS, MAX_THREAD_REPLIES, MAX_TOPIC_CHARS,
+    MAX_UNREAD_COUNTED, Message, PICTURE_TYPES, Person, Reaction, Replies, SEARCH_PAGE,
+    SearchQuery, ServerMsg, Status, Unread, channel_name, file_name, file_type, find_links,
+    find_mentions, image_name, is_broadcast, is_reaction, link_url, parse_search, tidy_bio,
+    tidy_status, tidy_topic,
 };
+use yaklet_protocol::{MAX_AGENTS_EACH, MAX_NAME_CHARS, is_broadcast_name, is_runtime_id, visible};
 
 use crate::http::*;
 use crate::images::Kind;
@@ -237,6 +239,12 @@ const MAX_EMAILED_CHARS: usize = 300;
 /// Most times one person is said to be typing in a second, wherever:
 /// enough for a channel's box and a thread's at once.
 const TYPING_PER_SECOND: u32 = 2;
+/// Most times one person can change which agents their apps run in ten
+/// seconds: each change tells everyone connected.
+const HOSTS_PER_TEN_SECONDS: u32 = 10;
+/// Most agents one person can have added, removed ones that said something
+/// included, which are kept for what they said.
+const MAX_AGENTS_KEPT: i64 = 50;
 
 /// What a [`ClientMsg::Send`] asks to post.
 struct Posting<'a> {
@@ -259,7 +267,7 @@ enum Page {
 
 /// Changes to tables made by earlier versions, run after [`SCHEMA`]. Each
 /// runs once: it's skipped when what it adds is already there.
-const MIGRATIONS: [(&str, &str, &str); 18] = [
+const MIGRATIONS: [(&str, &str, &str); 20] = [
     (
         "messages",
         "client_id",
@@ -370,6 +378,17 @@ const MIGRATIONS: [(&str, &str, &str); 18] = [
         "people",
         "status_until_ms",
         "ALTER TABLE people ADD COLUMN status_until_ms INTEGER",
+    ),
+    // For an agent: whose it is, and what kind. Null for a person.
+    (
+        "people",
+        "agent_owner",
+        "ALTER TABLE people ADD COLUMN agent_owner TEXT",
+    ),
+    (
+        "people",
+        "agent_runtime",
+        "ALTER TABLE people ADD COLUMN agent_runtime TEXT",
     ),
 ];
 
@@ -565,6 +584,8 @@ struct PersonRow {
     status_emoji: Option<String>,
     status_text: Option<String>,
     status_until_ms: Option<i64>,
+    agent_owner: Option<String>,
+    agent_runtime: Option<String>,
 }
 
 impl PersonRow {
@@ -597,12 +618,16 @@ impl From<PersonRow> for Person {
                     until_ms: row.status_until_ms,
                 })
                 .filter(|status| status.current(now_ms())),
+            agent: row.agent_owner.map(|owner_id| Agent {
+                owner_id,
+                runtime: row.agent_runtime.unwrap_or_default(),
+            }),
         }
     }
 }
 
 const PERSON_COLUMNS: &str = "user_id, name, bio, picture, role, removed_at_ms, joined_at_ms,
-    status_emoji, status_text, status_until_ms";
+    status_emoji, status_text, status_until_ms, agent_owner, agent_runtime";
 
 #[derive(Deserialize)]
 struct PictureRow {
@@ -711,6 +736,9 @@ pub struct Workspace {
     /// to be typing, and how many times in it, so a busy or misbehaving app
     /// can't flood the others.
     typing_passed: RefCell<HashMap<String, (i64, u32)>>,
+    /// Likewise, when ten seconds began in which they last changed which
+    /// agents their apps run, and how many times in them.
+    hosts_passed: RefCell<HashMap<String, (i64, u32)>>,
     /// Log every socket message, on a development server.
     trace: bool,
 }
@@ -756,6 +784,12 @@ impl DurableObject for Workspace {
             None,
         )
         .expect("index replies by who wrote them");
+        // A person's agents.
+        sql.exec(
+            "CREATE INDEX IF NOT EXISTS people_by_agent_owner ON people (agent_owner)",
+            None,
+        )
+        .expect("index agents by owner");
         create_search_index(&sql);
         let workspace = Self {
             state,
@@ -765,6 +799,7 @@ impl DurableObject for Workspace {
             previewing: Cell::new(0),
             ended_sessions: RefCell::default(),
             typing_passed: RefCell::default(),
+            hosts_passed: RefCell::default(),
         };
         if workspace.ensure_general().is_err() {
             console_error!("could not create #general");
@@ -878,6 +913,7 @@ impl DurableObject for Workspace {
                 self.mute(&sender.user_id, &channel_id, muted)
             }
             Ok(ClientMsg::Pause { until_ms }) => self.pause(&sender.user_id, until_ms).await,
+            Ok(ClientMsg::Host { agent_ids }) => self.host(&ws, &sender, agent_ids),
             Ok(ClientMsg::LoadHistory {
                 channel_id,
                 before,
@@ -1018,10 +1054,10 @@ impl Workspace {
                 if self.trace {
                     console_log!("signed out: closing {} socket(s)", sockets.len());
                 }
-                let mut gone: Vec<String> = Vec::new();
+                let mut gone: Vec<Identity> = Vec::new();
                 for socket in sockets {
                     if let Ok(Some(identity)) = socket.deserialize_attachment::<Identity>() {
-                        gone.push(identity.user_id);
+                        gone.push(identity);
                     }
                     let _ = socket.close(Some(4001), Some("signed out"));
                 }
@@ -1079,6 +1115,18 @@ impl Workspace {
                 let body: OpenDirect = body(&mut req).await?;
                 self.open_direct(&caller, body)
             }
+            (Method::Post, ["agents"]) => {
+                let body: NewAgent = body(&mut req).await?;
+                json(&self.create_agent(&caller, body)?)
+            }
+            (Method::Patch, ["agents", agent]) => {
+                let body: UpdateAgent = body(&mut req).await?;
+                json(&self.rename_agent(&caller, agent, &body.name)?)
+            }
+            (Method::Delete, ["agents", agent]) => {
+                self.remove_agent(&caller, agent)?;
+                no_content()
+            }
             (Method::Post, ["profile"]) => {
                 let update: UpdateProfile = body(&mut req).await?;
                 json(&self.set_bio(&caller, update)?)
@@ -1091,9 +1139,19 @@ impl Workspace {
             // to the default figure.
             (Method::Post, ["pictures"]) => {
                 let picture: ImageInfo = body(&mut req).await?;
-                json(&self.set_picture(&caller, Some(picture)).await?)
+                json(&self.set_picture(&caller.user_id, Some(picture)).await?)
             }
-            (Method::Delete, ["pictures"]) => json(&self.set_picture(&caller, None).await?),
+            (Method::Delete, ["pictures"]) => json(&self.set_picture(&caller.user_id, None).await?),
+            // An agent's, by its owner.
+            (Method::Post, ["pictures", "agents", agent]) => {
+                let picture: ImageInfo = body(&mut req).await?;
+                self.own_agent(&caller, agent)?;
+                json(&self.set_picture(agent, Some(picture)).await?)
+            }
+            (Method::Delete, ["pictures", "agents", agent]) => {
+                self.own_agent(&caller, agent)?;
+                json(&self.set_picture(agent, None).await?)
+            }
             // The Worker, before it hands out a picture's bytes.
             (Method::Get, ["pictures", id]) => json(&self.picture_for(id)?),
             // The Worker, once it has stored an image's bytes.
@@ -1232,6 +1290,17 @@ impl Workspace {
         if !self.is_person(&body.user_id)? {
             return fail(404, "That person isn’t in this workspace.");
         }
+        // It sees what it's added to on its owner's computer, so it's
+        // theirs to add, to a channel they're in.
+        if let Some(owner) = self.owner_of(&body.user_id)?
+            && owner != caller.user_id
+        {
+            let owner = self.name_of(&owner)?.unwrap_or_default();
+            return fail(
+                403,
+                &format!("Only {owner} can add their agent to a channel."),
+            );
+        }
         if !channel.visible_to(&body.user_id) {
             self.add_member(&channel.id, &body.user_id)?;
             // Someone added to a channel starts with what was said before
@@ -1349,6 +1418,8 @@ impl Workspace {
             return fail(400, "Everyone stays in #general.");
         }
         let you = user_id == caller.user_id;
+        // Your agent you can take out as you can leave.
+        let yours = self.owner_of(user_id)?.as_deref() == Some(caller.user_id.as_str());
         match channel.kind {
             ChannelKind::Public if you => {
                 self.sql.exec(
@@ -1364,10 +1435,10 @@ impl Workspace {
             _ => {}
         }
         // Archived, only leaving changes anything.
-        if !you && channel.archived {
+        if !you && !yours && channel.archived {
             return fail(403, &format!("#{} is archived.", channel.name));
         }
-        if !you && !channel.may_manage(&caller.user_id, caller.role.unwrap_or_default()) {
+        if !you && !yours && !channel.may_manage(&caller.user_id, caller.role.unwrap_or_default()) {
             return fail(
                 403,
                 &format!(
@@ -1384,6 +1455,15 @@ impl Workspace {
             vec![channel.id.clone().into(), user_id.into()],
         )?;
         self.forget_saves_in(user_id, &channel.id)?;
+        // Their agents go with them: an agent is only where its owner is.
+        for agent in self.agents_of(user_id)? {
+            if channel.member_ids.contains(&agent.user_id) {
+                self.sql.exec(
+                    "DELETE FROM channel_members WHERE channel_id = ? AND user_id = ?",
+                    vec![channel.id.clone().into(), agent.user_id.into()],
+                )?;
+            }
+        }
         // The others see who's left, and so do they: their apps let it go.
         let channel = self.channel(&channel.id)?;
         let frame = ServerMsg::Channel(channel.clone()).to_json();
@@ -1835,6 +1915,17 @@ impl Workspace {
         for id in &people {
             if !self.is_person(id)? {
                 return fail(404, "That person isn’t in this workspace.");
+            }
+            // An agent takes messages from its owner alone, one to one.
+            if let Some(owner) = self.owner_of(id)? {
+                let agent = self.name_of(id)?.unwrap_or_default();
+                if owner != caller.user_id {
+                    let owner = self.name_of(&owner)?.unwrap_or_default();
+                    return fail(403, &format!("Only {owner} can message {agent} for now."));
+                }
+                if people.len() > 1 {
+                    return fail(400, &format!("{agent} can’t be in a group message."));
+                }
             }
         }
         let mut everyone = people.clone();
@@ -2829,9 +2920,10 @@ impl Workspace {
         online_only: bool,
     ) -> Api<Vec<String>> {
         let people = self.people()?;
+        // Agents aren't told of everything said to everyone.
         let removed: HashSet<&str> = people
             .iter()
-            .filter(|person| person.removed)
+            .filter(|person| person.removed || person.agent.is_some())
             .map(|person| person.user_id.as_str())
             .collect();
         let candidates: Vec<String> = match parent_id {
@@ -3384,6 +3476,12 @@ impl Workspace {
         if recipients.is_empty() {
             return Ok(());
         }
+        // An agent has no inbox; its owner hears from their own app.
+        let agents: HashSet<String> = self.agent_ids()?.into_iter().collect();
+        let recipients: Vec<String> = recipients
+            .into_iter()
+            .filter(|id| !agents.contains(id))
+            .collect();
         let muted: HashSet<String> = self.muted_by(&channel.id)?.into_iter().collect();
         let due = now_ms() + self.email_after();
         let mut planned = false;
@@ -4012,7 +4110,7 @@ impl Workspace {
     /// session has run out, which an idle app wouldn't otherwise notice.
     fn live(&self, sockets: Vec<WebSocket>) -> Vec<(WebSocket, Option<Identity>)> {
         let now = now_ms();
-        let mut ended: Vec<String> = Vec::new();
+        let mut ended: Vec<Identity> = Vec::new();
         let live = sockets
             .into_iter()
             .filter_map(|socket| {
@@ -4028,7 +4126,7 @@ impl Workspace {
                     .is_some_and(|expires| expires <= now);
                 if expired {
                     let _ = socket.close(Some(4001), Some("session ended"));
-                    ended.extend(identity.map(|identity| identity.user_id));
+                    ended.extend(identity);
                     return None;
                 }
                 Some((socket, identity))
@@ -4103,24 +4201,35 @@ impl Workspace {
         let mut online: Vec<String> = Vec::new();
         for (socket, identity) in self.live(self.state.get_websockets()) {
             let socket: &web_sys::WebSocket = socket.as_ref();
-            if let Some(identity) = identity
-                && socket.ready_state() == web_sys::WebSocket::OPEN
-                && !online.contains(&identity.user_id)
-            {
-                online.push(identity.user_id);
+            let Some(identity) = identity else {
+                continue;
+            };
+            if socket.ready_state() != web_sys::WebSocket::OPEN {
+                continue;
+            }
+            // Its person, and the agents it runs.
+            for id in std::iter::once(identity.user_id).chain(identity.hosting) {
+                if !online.contains(&id) {
+                    online.push(id);
+                }
             }
         }
         online
     }
 
     /// A socket closed: if it was its person's last, everyone hears they've
-    /// gone.
+    /// gone, and likewise for each agent it ran that nothing else runs.
     fn left(&self, ws: &WebSocket) {
         let Ok(Some(identity)) = ws.deserialize_attachment::<Identity>() else {
             return;
         };
         if !self.connected(&identity.user_id, Some(ws)) {
             self.tell_presence(&identity.user_id, false);
+        }
+        for agent in &identity.hosting {
+            if !self.hosted(&identity.user_id, agent, Some(ws)) {
+                self.tell_presence(agent, false);
+            }
         }
     }
 
@@ -4139,15 +4248,40 @@ impl Workspace {
 
     /// Whoever had these sockets, closed by the server, and has no other
     /// open: everyone hears they've gone, now rather than once their app
-    /// answers.
-    fn closed_by_us(&self, user_ids: Vec<String>) {
+    /// answers. So do the agents the sockets ran, unless another runs them.
+    fn closed_by_us(&self, closed: Vec<Identity>) {
         let mut told: Vec<String> = Vec::new();
-        for user_id in user_ids {
+        for identity in closed {
+            let user_id = identity.user_id;
             if !told.contains(&user_id) && !self.connected(&user_id, None) {
                 self.tell_presence(&user_id, false);
-                told.push(user_id);
+                told.push(user_id.clone());
+            }
+            for agent in identity.hosting {
+                if !told.contains(&agent) && !self.hosted(&user_id, &agent, None) {
+                    self.tell_presence(&agent, false);
+                    told.push(agent);
+                }
             }
         }
+    }
+
+    /// Whether an open socket of `owner_id`'s other than `leaving` runs
+    /// their agent `agent_id`.
+    fn hosted(&self, owner_id: &str, agent_id: &str, leaving: Option<&WebSocket>) -> bool {
+        self.state
+            .get_websockets_with_tag(owner_id)
+            .iter()
+            .any(|socket| {
+                let raw: &web_sys::WebSocket = socket.as_ref();
+                raw.ready_state() == web_sys::WebSocket::OPEN
+                    && leaving.is_none_or(|leaving| raw != leaving.as_ref())
+                    && socket
+                        .deserialize_attachment::<Identity>()
+                        .ok()
+                        .flatten()
+                        .is_some_and(|identity| identity.hosting.iter().any(|id| id == agent_id))
+            })
     }
 
     /// Tells everyone else who can see `channel_id` that `user_id` is
@@ -4353,14 +4487,22 @@ impl Workspace {
                 self.send_to_person(&channel.created_by, &frame);
             }
         }
+        // Their agents go with them, as nobody runs them now.
+        for agent in self.agents_of(user_id)? {
+            self.retire_agent(&agent)?;
+        }
         let sockets = self.state.get_websockets_with_tag(user_id);
         if self.trace {
             console_log!("removed: closing {} socket(s)", sockets.len());
         }
+        let mut closed: Vec<Identity> = Vec::new();
         for socket in sockets {
+            if let Ok(Some(identity)) = socket.deserialize_attachment::<Identity>() {
+                closed.push(identity);
+            }
             let _ = socket.close(Some(4003), Some("removed from the workspace"));
         }
-        self.closed_by_us(vec![user_id.to_string()]);
+        self.closed_by_us(closed);
         self.tell_about(user_id)
     }
 
@@ -4512,10 +4654,10 @@ impl Workspace {
             .map_or_else(|| fail(404, "You aren't in this workspace."), Ok)
     }
 
-    /// Makes `picture`, whose bytes the Worker has just stored, `caller`'s
+    /// Makes `picture`, whose bytes the Worker has just stored, `user_id`'s
     /// picture, or with `None` goes back to the default figure. The one
     /// before is deleted, bytes and all.
-    async fn set_picture(&self, caller: &Identity, picture: Option<ImageInfo>) -> Api<Person> {
+    async fn set_picture(&self, user_id: &str, picture: Option<ImageInfo>) -> Api<Person> {
         if let Some(picture) = &picture {
             let sensible = PICTURE_TYPES.contains(&picture.content_type.as_str())
                 && (1..=MAX_PICTURE_SIDE).contains(&picture.width)
@@ -4525,7 +4667,7 @@ impl Workspace {
                 return fail(400, "That picture can’t be used.");
             }
         }
-        let Some(before) = self.person(&caller.user_id)? else {
+        let Some(before) = self.person(user_id)? else {
             return fail(404, "You aren't in this workspace.");
         };
         let stored = picture
@@ -4535,7 +4677,7 @@ impl Workspace {
             .map_err(|error| Failure(500, error.to_string()))?;
         self.sql.exec(
             "UPDATE people SET picture = ? WHERE user_id = ?",
-            vec![stored.into(), caller.user_id.clone().into()],
+            vec![stored.into(), user_id.into()],
         )?;
         // From here the new picture is set, so nothing may fail the upload:
         // the Worker would delete its bytes. At worst the old one's stay.
@@ -4591,6 +4733,290 @@ impl Workspace {
                  AND (removed_at_ms IS NULL OR removed_at_ms <= COALESCE(joined_at_ms, 0))",
             vec![user_id.into()],
         )? > 0)
+    }
+
+    // --- Agents ---
+
+    /// Adds an agent of `caller`'s, and tells everyone connected.
+    fn create_agent(&self, caller: &Identity, new: NewAgent) -> Api<Person> {
+        let name = self.agent_name(&new.name, None)?;
+        if !is_runtime_id(&new.runtime) {
+            return fail(400, "That isn’t a kind of agent.");
+        }
+        if self.owner_of(&caller.user_id)?.is_some() {
+            return fail(403, "An agent can’t add agents.");
+        }
+        // Removed ones that said something are kept, so there's a limit to
+        // those too.
+        let kept = self.count(
+            "SELECT COUNT(*) AS n FROM people WHERE agent_owner = ?",
+            vec![caller.user_id.clone().into()],
+        )?;
+        if kept >= MAX_AGENTS_KEPT {
+            return fail(400, "You’ve added as many agents here as one person can.");
+        }
+        if self.agents_of(&caller.user_id)?.len() >= MAX_AGENTS_EACH {
+            return fail(
+                400,
+                &format!(
+                    "You can have up to {MAX_AGENTS_EACH} agents here. Remove one to add another."
+                ),
+            );
+        }
+        let id = format!("agent-{}", random_hex(8)?);
+        // As someone joining, it starts with everything said till now read.
+        self.sql.exec(
+            "INSERT INTO people
+                 (user_id, name, role, joined_at_ms, read_since, agent_owner, agent_runtime)
+             VALUES (?, ?, 'member', ?, (SELECT COALESCE(MAX(id), 0) FROM messages), ?, ?)",
+            vec![
+                id.clone().into(),
+                name.into(),
+                now_ms().into(),
+                caller.user_id.clone().into(),
+                new.runtime.into(),
+            ],
+        )?;
+        self.tell_about(&id)?;
+        self.person(&id)?
+            .map_or_else(|| fail(500, "The agent wasn’t saved."), Ok)
+    }
+
+    /// `typed` tidied into a name for an agent, `agent_id` or a new one, as
+    /// a person's is, unless it's no name, means everyone, or is someone
+    /// else's here: mentioning it mustn't mention anyone else too.
+    fn agent_name(&self, typed: &str, agent_id: Option<&str>) -> Api<String> {
+        let name: String = visible(typed).trim().chars().take(MAX_NAME_CHARS).collect();
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return fail(400, "An agent needs a name.");
+        }
+        if is_broadcast_name(&name) {
+            return fail(
+                400,
+                &format!("@{name} means everyone, so an agent can’t be called that."),
+            );
+        }
+        // "here." and the like would take @here's place.
+        if let Some((_, word)) = BROADCASTS
+            .iter()
+            .find(|(_, word)| broadcast_lookalike(&name, word))
+        {
+            return fail(
+                400,
+                &format!("@{word} means everyone, so an agent can’t be called that."),
+            );
+        }
+        // Anyone it could be mistaken for in a mention, even someone removed
+        // who could be invited back. Not an agent removed, which can't be.
+        let taken = self.people()?.into_iter().find(|person| {
+            Some(person.user_id.as_str()) != agent_id
+                && !(person.removed && person.agent.is_some())
+                && names_clash(&name, &person.name)
+        });
+        if let Some(person) = taken {
+            return fail(
+                409,
+                &format!(
+                    "{} is here, and mentions of them and of {name} would get mixed up.",
+                    person.name
+                ),
+            );
+        }
+        Ok(name)
+    }
+
+    /// `agent_id`, if it's an agent of `caller`'s still here: only they
+    /// change its name and picture.
+    fn own_agent(&self, caller: &Identity, agent_id: &str) -> Api<PersonRow> {
+        match self.person_row(agent_id)? {
+            Some(row) if row.agent_owner.is_none() || row.removed() => fail(404, "No such agent."),
+            Some(row) if row.agent_owner.as_deref() != Some(caller.user_id.as_str()) => {
+                fail(403, "Only whoever added an agent can change it.")
+            }
+            Some(row) => Ok(row),
+            None => fail(404, "No such agent."),
+        }
+    }
+
+    /// Renames an agent of `caller`'s, and tells everyone connected, whose
+    /// apps show its messages under the new name.
+    fn rename_agent(&self, caller: &Identity, agent_id: &str, typed: &str) -> Api<Person> {
+        self.own_agent(caller, agent_id)?;
+        let name = self.agent_name(typed, Some(agent_id))?;
+        self.sql.exec(
+            "UPDATE people SET name = ? WHERE user_id = ?",
+            vec![name.into(), agent_id.into()],
+        )?;
+        self.tell_about(agent_id)?;
+        self.person(agent_id)?
+            .map_or_else(|| fail(404, "No such agent."), Ok)
+    }
+
+    /// Removes an agent, for its owner or an owner or admin.
+    fn remove_agent(&self, caller: &Identity, agent_id: &str) -> Api<()> {
+        let Some(row) = self
+            .person_row(agent_id)?
+            .filter(|row| row.agent_owner.is_some())
+        else {
+            return fail(404, "No such agent.");
+        };
+        if row.removed() {
+            return Ok(());
+        }
+        let theirs = row.agent_owner.as_deref() == Some(caller.user_id.as_str());
+        if !theirs && !caller.role.unwrap_or_default().manages_people() {
+            return fail(
+                403,
+                "Only whoever added an agent, or an owner or admin, can remove it.",
+            );
+        }
+        self.retire_agent(&row)
+    }
+
+    /// Stops whatever runs an agent and removes it as a person is removed:
+    /// out of private channels, marked removed, and kept for what it said.
+    fn retire_agent(&self, agent: &PersonRow) -> Api<()> {
+        if let Some(owner) = &agent.agent_owner
+            && self.stop_hosting(owner, &agent.user_id)
+        {
+            self.tell_presence(&agent.user_id, false);
+        }
+        self.remove_person(&Removal {
+            user_id: agent.user_id.clone(),
+            name: agent.name.clone(),
+            // After it was added, however soon.
+            removed_at_ms: now_ms().max(agent.joined_at_ms.unwrap_or(0) + 1),
+        })?;
+        // One that never said anything, in no conversation, is forgotten
+        // altogether, so adding and removing agents leaves nothing behind.
+        let id = agent.user_id.as_str();
+        let said = self.count(
+            "SELECT COUNT(*) AS n FROM messages WHERE author_id = ?",
+            vec![id.into()],
+        )?;
+        let in_any = self.count(
+            "SELECT COUNT(*) AS n FROM channel_members WHERE user_id = ?",
+            vec![id.into()],
+        )?;
+        if said == 0 && in_any == 0 {
+            for table in [
+                "reads",
+                "mentions",
+                "muted_channels",
+                "left_channels",
+                "people",
+            ] {
+                self.sql.exec(
+                    &format!("DELETE FROM {table} WHERE user_id = ?"),
+                    vec![id.into()],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Makes those of `agent_ids` that are `sender`'s agents the ones `ws`
+    /// runs, telling everyone of any that came online or went offline.
+    fn host(&self, ws: &WebSocket, sender: &Identity, agent_ids: Vec<String>) -> Api<()> {
+        // A misbehaving app can't make everyone hear of it over and over:
+        // past the limit, what it runs still changes, so it can speak for
+        // them, but nobody's told till next time.
+        let now = now_ms();
+        let quiet = {
+            let mut passed = self.hosts_passed.borrow_mut();
+            passed.retain(|_, (since, _)| now - *since < 10_000);
+            let (_, times) = passed.entry(sender.user_id.clone()).or_insert((now, 0));
+            *times += 1;
+            *times > HOSTS_PER_TEN_SECONDS
+        };
+        let theirs: HashSet<String> = self
+            .agents_of(&sender.user_id)?
+            .into_iter()
+            .map(|agent| agent.user_id)
+            .collect();
+        let mut hosting: Vec<String> = Vec::new();
+        for id in agent_ids {
+            if theirs.contains(&id) && !hosting.contains(&id) {
+                hosting.push(id);
+            }
+        }
+        // Run by another socket already, they're online already.
+        let started: Vec<String> = hosting
+            .iter()
+            .filter(|id| {
+                !sender.hosting.contains(id) && !self.hosted(&sender.user_id, id, Some(ws))
+            })
+            .cloned()
+            .collect();
+        let stopped: Vec<String> = sender
+            .hosting
+            .iter()
+            .filter(|id| !hosting.contains(id))
+            .cloned()
+            .collect();
+        ws.serialize_attachment(&Identity {
+            hosting,
+            ..sender.clone()
+        })?;
+        if quiet {
+            return Ok(());
+        }
+        for id in started {
+            self.tell_presence(&id, true);
+        }
+        for id in stopped {
+            if !self.hosted(&sender.user_id, &id, None) {
+                self.tell_presence(&id, false);
+            }
+        }
+        Ok(())
+    }
+
+    /// Stops `owner_id`'s sockets running `agent_id`. Whether any were.
+    fn stop_hosting(&self, owner_id: &str, agent_id: &str) -> bool {
+        let mut stopped = false;
+        for socket in self.state.get_websockets_with_tag(owner_id) {
+            if let Ok(Some(mut identity)) = socket.deserialize_attachment::<Identity>()
+                && identity.hosting.iter().any(|id| id == agent_id)
+            {
+                identity.hosting.retain(|id| id != agent_id);
+                let _ = socket.serialize_attachment(&identity);
+                stopped = true;
+            }
+        }
+        stopped
+    }
+
+    /// `owner_id`'s agents, not those removed.
+    fn agents_of(&self, owner_id: &str) -> Api<Vec<PersonRow>> {
+        let rows: Vec<PersonRow> = self
+            .sql
+            .exec(
+                &format!("SELECT {PERSON_COLUMNS} FROM people WHERE agent_owner = ?"),
+                vec![owner_id.into()],
+            )?
+            .to_array()?;
+        Ok(rows.into_iter().filter(|row| !row.removed()).collect())
+    }
+
+    /// Whose agent `user_id` is, if it's an agent.
+    fn owner_of(&self, user_id: &str) -> Api<Option<String>> {
+        Ok(self.person_row(user_id)?.and_then(|row| row.agent_owner))
+    }
+
+    /// Every agent's id, removed ones too.
+    fn agent_ids(&self) -> Api<Vec<String>> {
+        Ok(self
+            .sql
+            .exec(
+                "SELECT user_id FROM people WHERE agent_owner IS NOT NULL",
+                None,
+            )?
+            .to_array::<UserIdRow>()?
+            .into_iter()
+            .map(|row| row.user_id)
+            .collect())
     }
 
     fn count(&self, query: &str, bindings: Vec<SqlStorageValue>) -> Api<i64> {
@@ -4659,6 +5085,52 @@ fn direct_people<'a>(
     everyone.push(caller);
     everyone.sort();
     Ok((people, everyone.join(":")))
+}
+
+/// `name` with what changes how it looks but not how it's read taken out,
+/// as mentions are matched: lowercase, without the marks that only choose
+/// a character's style or join it to the next, and with every kind of
+/// space as one.
+fn folded(name: &str) -> String {
+    let kept: String = name
+        .chars()
+        .filter(|c| {
+            !matches!(*c as u32,
+                0x034F | 0x180E | 0x200B..=0x200F | 0x2060..=0x2064 | 0xFE00..=0xFE0F | 0xFEFF)
+        })
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .collect();
+    kept.to_lowercase()
+        .split(' ')
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Whether a mention of one name could reach the other: they're the same,
+/// or one starts the other and then a word ends, as "Ana" and "Ana can".
+fn names_clash(a: &str, b: &str) -> bool {
+    let (a, b) = (folded(a), folded(b));
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let starts = |long: &str, short: &str| {
+        long.strip_prefix(short).is_some_and(|rest| {
+            rest.chars()
+                .next()
+                .is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+        })
+    };
+    starts(&a, &b) || starts(&b, &a)
+}
+
+/// Whether `name` is `word`, one of the [`BROADCASTS`], with nothing but
+/// punctuation after it, as "here." is: a mention of it would be taken for
+/// the broadcast's.
+fn broadcast_lookalike(name: &str, word: &str) -> bool {
+    folded(name)
+        .strip_prefix(word)
+        .is_some_and(|rest| !rest.chars().any(char::is_alphanumeric))
 }
 
 /// Makes the search index if there isn't one: every message's text and the
@@ -4769,6 +5241,23 @@ mod tests {
             Some(r#""say""hi"""*"#.to_string())
         );
         assert_eq!(expression("from:ana in:#sales"), None);
+    }
+
+    #[test]
+    fn names_that_would_mix_up_mentions_clash() {
+        assert!(names_clash("Ana", "ana"));
+        assert!(names_clash("Ana can", "Ana"));
+        assert!(names_clash("Claude\u{FE0F}", "Claude"));
+        assert!(names_clash("Claude\u{034F}", "claude"));
+        assert!(names_clash("Ana\u{00A0}Lopez", "Ana Lopez"));
+        assert!(names_clash("Bob!", "Bob"));
+        assert!(!names_clash("Anabel", "Ana"));
+        assert!(!names_clash("Claude", "Codex"));
+        assert!(broadcast_lookalike("here.", "here"));
+        assert!(broadcast_lookalike("Channel,", "channel"));
+        assert!(broadcast_lookalike("everyone", "everyone"));
+        assert!(!broadcast_lookalike("Here Bot", "here"));
+        assert!(!broadcast_lookalike("Hereford", "here"));
     }
 
     #[test]

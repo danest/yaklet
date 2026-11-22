@@ -71,15 +71,13 @@ pub async fn handle(
         (Method::Get, [id]) => download(env, workspace, &caller, id, kind).await,
         // Back to the default figure. The workspace deletes the bytes.
         (Method::Delete, []) if kind == Kind::Picture => {
-            call_workspace(
-                env,
-                workspace,
-                &caller,
-                Method::Delete,
-                "pictures",
-                Body::Empty,
-            )
-            .await
+            let Ok(whose) = req.query::<Whose>() else {
+                return refuse(400, "That isn’t an agent.");
+            };
+            let Some(route) = picture_route(&whose.agent_id) else {
+                return refuse(400, "That isn’t an agent.");
+            };
+            call_workspace(env, workspace, &caller, Method::Delete, &route, Body::Empty).await
         }
         _ => refuse(404, "not found"),
     }
@@ -98,11 +96,31 @@ struct Upload {
     height: u32,
 }
 
-/// The query string of a picture of yourself.
+/// The query string of a picture of yourself, or of an agent of yours.
 #[derive(Deserialize)]
 struct PictureUpload {
     width: u32,
     height: u32,
+    #[serde(default)]
+    agent_id: Option<String>,
+}
+
+/// Whose picture is going back to the default: yours, or with `agent_id`
+/// an agent of yours.
+#[derive(Deserialize)]
+struct Whose {
+    #[serde(default)]
+    agent_id: Option<String>,
+}
+
+/// Where in the workspace a picture of yours, or of `agent_id`, is set,
+/// unless the agent's id could steer the request elsewhere.
+fn picture_route(agent_id: &Option<String>) -> Option<String> {
+    match agent_id {
+        None => Some("pictures".to_string()),
+        Some(agent) if crate::plain(agent) => Some(format!("pictures/agents/{agent}")),
+        Some(_) => None,
+    }
 }
 
 /// The query string of any other file's upload.
@@ -173,7 +191,8 @@ async fn upload(
             Err(_) => return refuse(400, "An upload needs channel_id and name."),
         },
         Kind::Picture => match req.query::<PictureUpload>() {
-            Ok(upload) => Record::Picture(upload),
+            Ok(upload) if picture_route(&upload.agent_id).is_some() => Record::Picture(upload),
+            Ok(_) => return refuse(400, "That isn’t an agent."),
             Err(_) => return refuse(400, "A picture's upload needs its width and height."),
         },
     };
@@ -219,6 +238,10 @@ async fn upload(
         .execute()
         .await?;
 
+    let route = match &record {
+        Record::Picture(upload) => picture_route(&upload.agent_id).unwrap_or_default(),
+        _ => kind.route().to_string(),
+    };
     let json = match record {
         Record::Image(upload) => serde_json::to_string(&NewImage {
             channel_id: upload.channel_id,
@@ -256,7 +279,7 @@ async fn upload(
         workspace,
         caller,
         Method::Post,
-        kind.route(),
+        &route,
         Body::Json(json),
     )
     .await

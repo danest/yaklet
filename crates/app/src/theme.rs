@@ -174,6 +174,42 @@ pub fn avatar(user_id: &str, size: f32) -> Div {
         .child(icon("person", size).text_color(rgb(figure)))
 }
 
+/// An agent's default picture: its kind's logo on that kind's color, or
+/// for a kind the app doesn't know, a sparkle where a person has a figure,
+/// in colors from its id as theirs are.
+pub fn agent_avatar(user_id: &str, runtime: &str, size: f32) -> Div {
+    let tile = div()
+        .size(px(size))
+        .flex_none()
+        .rounded(px(size * 0.26))
+        .flex()
+        .items_center()
+        .justify_center();
+    match agent_logo(runtime) {
+        Some((logo, background, mark)) => tile
+            .bg(rgb(background))
+            .child(icon(logo, size * 0.6).text_color(rgb(mark))),
+        None => {
+            let (background, figure) = avatar_colors(user_id);
+            tile.bg(rgb(background))
+                .child(icon("agent", size).text_color(rgb(figure)))
+        }
+    }
+}
+
+/// A kind of agent's logo, in `assets.rs`, and the colors it's drawn in:
+/// the tile's, then the mark's.
+fn agent_logo(runtime: &str) -> Option<(&'static str, u32, u32)> {
+    Some(match runtime {
+        "claude-code" => ("logo-claude-code", 0xd97757, 0xffffff),
+        "codex" => ("logo-codex", 0x0d0d0d, 0xffffff),
+        "opencode" => ("logo-opencode", 0xf1eeea, 0x211e1e),
+        "gemini" => ("logo-gemini", 0x3186ff, 0xffffff),
+        "goose" => ("logo-goose", 0x101010, 0xffffff),
+        _ => return None,
+    })
+}
+
 /// Fixed-width digits, so times line up and don't shift as they change.
 pub fn tabular_digits() -> FontFeatures {
     FontFeatures(Arc::new(vec![("tnum".to_string(), 1)]))

@@ -117,7 +117,7 @@ impl Sessions {
 /// Writes `bytes` to `path` readable only by this user from the start, and
 /// all at once: a file beside it is written and then renamed over it, so a
 /// crash midway never leaves half a file.
-fn write_privately(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_privately(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     let partial = path.with_extension("partial");
     let written = write_then_rename(&partial, path, bytes);
     if written.is_err() {

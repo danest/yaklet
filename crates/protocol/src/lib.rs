@@ -30,6 +30,37 @@ pub const MAX_DIRECT_PEOPLE: usize = 9;
 pub const MAX_PAUSE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 /// Furthest ahead a status can say it ends; one for longer doesn't end.
 pub const MAX_STATUS_MS: i64 = 366 * 24 * 60 * 60 * 1000;
+/// Most agents one person can have in a workspace at once.
+pub const MAX_AGENTS_EACH: usize = 5;
+
+/// The kinds of agent the app knows how to run, as (id, name). An agent
+/// of another kind still shows, under its id.
+pub const AGENT_RUNTIMES: [(&str, &str); 5] = [
+    ("claude-code", "Claude Code"),
+    ("codex", "Codex"),
+    ("opencode", "OpenCode"),
+    ("gemini", "Gemini CLI"),
+    ("goose", "Goose"),
+];
+
+/// What to call a kind of agent: its name, or its id if it isn't one of
+/// [`AGENT_RUNTIMES`].
+pub fn runtime_name(id: &str) -> &str {
+    AGENT_RUNTIMES
+        .iter()
+        .find(|(known, _)| *known == id)
+        .map_or(id, |(_, name)| name)
+}
+
+/// Whether `id` could name a kind of agent: a short lowercase word, maybe
+/// with digits and hyphens, so it's safe to show anywhere.
+pub fn is_runtime_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 32
+        && id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
 
 /// Mentions of more than one person, as (id, name) for [`find_mentions`]:
 /// `@channel` and `@everyone` are everyone in the channel, and `@here`
@@ -182,6 +213,23 @@ pub struct Person {
     /// What they say they're up to, if anything, shown beside their name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<Status>,
+    /// For an agent, rather than a person: whose it is, and what kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<Agent>,
+}
+
+/// An AI agent someone runs on their own computer, such as Claude Code or
+/// Codex, in the workspace as a member. It has no sign-in of its own: its
+/// owner's app speaks for it, and it's online while that app runs it (see
+/// [`ClientMsg::Host`]). Only its owner can add it to a private channel or
+/// message it directly, and it goes when they do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Agent {
+    /// Whose it is.
+    pub owner_id: String,
+    /// What kind it is: one of [`AGENT_RUNTIMES`], or something
+    /// [`is_runtime_id`] allows.
+    pub runtime: String,
 }
 
 /// What someone says they're up to, beside their name: an emoji and a few
@@ -645,6 +693,11 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         until_ms: Option<i64>,
     },
+    /// The agents of yours this app runs, from now on: they're online, as a
+    /// [`ServerMsg::Presence`] tells everyone, while this socket is open or
+    /// until it says otherwise. Replaces what it said before. Ids that
+    /// aren't your agents are left out.
+    Host { agent_ids: Vec<String> },
 }
 
 /// Sent by the server.
@@ -665,7 +718,8 @@ pub enum ServerMsg {
         /// them says nothing, which is false.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         search: bool,
-        /// Who has the app open in this workspace now, you included.
+        /// Who has the app open in this workspace now, you included, and
+        /// the agents being run.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         online: Vec<String>,
         /// Whether every member may invite people, not only owners and
@@ -726,7 +780,8 @@ pub enum ServerMsg {
     /// An owner or admin changed the workspace's settings.
     Settings { members_can_invite: bool },
     /// Someone opened the app in this workspace, having had it closed
-    /// everywhere, or closed it everywhere they had it open.
+    /// everywhere, or closed it everywhere they had it open; or an agent
+    /// started or stopped being run.
     Presence { user_id: String, online: bool },
     /// Someone else is typing in a channel you can see, or in a thread's
     /// reply box: until they send it, or [`TYPING_FOR_MS`] pass without
@@ -1762,6 +1817,43 @@ mod tests {
             serde_json::from_str(r#"{"type":"hello","user_id":"u1","channels":[],"people":[]}"#)
                 .unwrap();
         assert!(matches!(old, ServerMsg::Hello { saved, .. } if saved.is_empty()));
+    }
+
+    #[test]
+    fn agents_on_the_wire() {
+        assert_eq!(
+            ClientMsg::Host {
+                agent_ids: vec!["agent-1".into()]
+            }
+            .to_json(),
+            r#"{"type":"host","agent_ids":["agent-1"]}"#
+        );
+        let person: Person = serde_json::from_str(
+            r#"{"user_id":"agent-1","name":"Claude","agent":{"owner_id":"u1","runtime":"claude-code"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            person.agent,
+            Some(Agent {
+                owner_id: "u1".into(),
+                runtime: "claude-code".into()
+            })
+        );
+        // A person is no agent, and says nothing about it.
+        let ana: Person = serde_json::from_str(r#"{"user_id":"u1","name":"Ana"}"#).unwrap();
+        assert_eq!(ana.agent, None);
+        assert!(!serde_json::to_string(&ana).unwrap().contains("agent"));
+    }
+
+    #[test]
+    fn kinds_of_agent_are_named() {
+        assert_eq!(runtime_name("codex"), "Codex");
+        assert_eq!(runtime_name("kimi"), "kimi");
+        assert!(is_runtime_id("claude-code"));
+        assert!(is_runtime_id("qwen3"));
+        for odd in ["", "Claude", "a b", "x/y", &"a".repeat(33)] {
+            assert!(!is_runtime_id(odd), "{odd:?}");
+        }
     }
 
     #[test]

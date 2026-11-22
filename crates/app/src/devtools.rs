@@ -206,6 +206,7 @@ impl Logger {
             ClientMsg::Mute { muted: false, .. } => "unmute".to_string(),
             ClientMsg::Pause { until_ms: Some(_) } => "pause notifications".to_string(),
             ClientMsg::Pause { until_ms: None } => "resume notifications".to_string(),
+            ClientMsg::Host { agent_ids } => format!("run {} agent(s)", agent_ids.len()),
         };
         self.record(Entry {
             at: Local::now(),

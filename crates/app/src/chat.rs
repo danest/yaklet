@@ -25,10 +25,10 @@ use gpui::{
 };
 use yaklet_protocol::api::{Invite, Member, Role, UpdateChannel, Workspace};
 use yaklet_protocol::{
-    BROADCASTS, Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, LinkPreview, MAX_BIO_CHARS,
-    MAX_DIRECT_PEOPLE, MAX_FILES_PER_MESSAGE, MAX_IMAGES_PER_MESSAGE, MAX_NAME_CHARS,
-    MAX_STATUS_MS, MAX_TOPIC_CHARS, MAX_UNREAD_COUNTED, Message, Person, Reaction, Replies,
-    SearchQuery, ServerMsg, Status, TYPING_EVERY_MS, TYPING_FOR_MS, Unread, channel_name,
+    AGENT_RUNTIMES, Agent, BROADCASTS, Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo,
+    LinkPreview, MAX_BIO_CHARS, MAX_DIRECT_PEOPLE, MAX_FILES_PER_MESSAGE, MAX_IMAGES_PER_MESSAGE,
+    MAX_NAME_CHARS, MAX_STATUS_MS, MAX_TOPIC_CHARS, MAX_UNREAD_COUNTED, Message, Person, Reaction,
+    Replies, SearchQuery, ServerMsg, Status, TYPING_EVERY_MS, TYPING_FOR_MS, Unread, channel_name,
     find_links, find_mentions, is_broadcast, link_url, parse_search, search_matches, tidy_bio,
     tidy_status, tidy_topic, visible,
 };
@@ -42,6 +42,7 @@ actions!(
 );
 
 use crate::ToggleNetwork;
+use crate::agents;
 use crate::api::{self, Api};
 use crate::devtools;
 use crate::emoji;
@@ -308,6 +309,8 @@ struct Profile {
     removed: bool,
     /// What they say they're up to, until it's over.
     status: Option<Status>,
+    /// For an agent: whose it is, and what kind.
+    agent: Option<Agent>,
 }
 
 /// When a status you set clears itself.
@@ -591,6 +594,10 @@ enum Pane {
     Pins,
     /// The messages you've saved for later, from every channel.
     Saved,
+    /// Adding an agent that runs on this computer.
+    NewAgent,
+    /// Renaming an agent of yours, or changing its picture.
+    EditAgent,
 }
 
 /// What a message's hover bar offers, from what's true of the message.
@@ -855,6 +862,19 @@ pub struct Chat {
     typing_said: HashMap<(String, Option<i64>), Instant>,
     /// Whether a task is watching for typing that's run out.
     typing_watched: bool,
+    /// The name of the agent being added, and its kind.
+    agent_name_input: Entity<TextInput>,
+    agent_runtime: Option<&'static str>,
+    /// Which kinds of agent are installed here, once that's known.
+    installed: Option<Vec<(&'static str, bool)>>,
+    /// The agents this window runs, as it told the server.
+    hosting: Vec<String>,
+    /// Those this computer runs in the workspace, as of the last hello.
+    local_agents: HashSet<String>,
+    /// The agent whose removal is waiting to be confirmed, on its card.
+    removing_agent: Option<String>,
+    /// The agent of yours being renamed, in its own pane.
+    editing_agent: Option<String>,
 }
 
 impl Chat {
@@ -952,6 +972,26 @@ impl Chat {
             chat.save_profile(window, cx)
         })
         .detach();
+        let agent_name_input = cx.new(|cx| TextInput::new("Claude", input_colors(), cx));
+        cx.subscribe_in(
+            &agent_name_input,
+            window,
+            |chat, _, _: &Submitted, window, cx| {
+                if chat.pane == Pane::EditAgent {
+                    chat.save_agent(window, cx)
+                } else {
+                    chat.add_agent(window, cx)
+                }
+            },
+        )
+        .detach();
+        // Another window may run your agents once this one's gone, and
+        // this one takes over those another lets go.
+        let this_window = cx.entity_id();
+        cx.on_release(move |_, cx| agents::release(this_window, cx))
+            .detach();
+        cx.observe_global::<agents::Claims>(|chat, cx| chat.host_agents(cx))
+            .detach();
         let status_input = cx.new(|cx| TextInput::new("What’s your status?", input_colors(), cx));
         cx.subscribe_in(
             &status_input,
@@ -1186,6 +1226,13 @@ impl Chat {
             typing: HashMap::new(),
             typing_said: HashMap::new(),
             typing_watched: false,
+            agent_name_input,
+            agent_runtime: None,
+            installed: None,
+            hosting: Vec::new(),
+            local_agents: HashSet::new(),
+            removing_agent: None,
+            editing_agent: None,
         }
     }
 
@@ -1287,11 +1334,21 @@ impl Chat {
                     }
                     keep
                 });
+                // A new connection runs nothing until it's told.
+                self.hosting.clear();
                 self.people.clear();
                 self.profiles.clear();
+                self.local_agents = agents::hosted_in(self.api.base(), &self.workspace_id)
+                    .into_iter()
+                    .map(|hosted| hosted.agent_id)
+                    .collect();
                 for person in people {
                     self.know(person, window, cx);
                 }
+                // Said even if another window runs them all, in case this
+                // one's socket was told otherwise before it dropped.
+                let anything_here = !self.local_agents.is_empty();
+                self.tell_hosting(anything_here, cx);
                 // Anything could have been said while disconnected: reload.
                 self.messages.clear();
                 self.history.clear();
@@ -5317,6 +5374,280 @@ impl Chat {
         );
     }
 
+    // --- Agents ---
+
+    /// Whose agent `user_id` is, and what kind, if it's an agent.
+    fn agent_of(&self, user_id: &str) -> Option<&Agent> {
+        self.profiles
+            .get(user_id)
+            .and_then(|profile| profile.agent.as_ref())
+    }
+
+    fn is_agent(&self, user_id: &str) -> bool {
+        self.agent_of(user_id).is_some()
+    }
+
+    /// Whether `user_id` is an agent of yours.
+    fn is_my_agent(&self, user_id: &str) -> bool {
+        self.agent_of(user_id)
+            .is_some_and(|agent| Some(agent.owner_id.as_str()) == self.me.as_deref())
+    }
+
+    /// Your agents still in the workspace, by name.
+    fn my_agents(&self) -> Vec<String> {
+        let mut mine: Vec<String> = self
+            .profiles
+            .keys()
+            .filter(|id| self.is_my_agent(id) && !self.is_removed(id))
+            .cloned()
+            .collect();
+        mine.sort_by_key(|id| self.name(id).to_lowercase());
+        mine
+    }
+
+    /// Tells the server which agents this window runs, if that's changed:
+    /// those of yours this computer runs in the workspace, but not any
+    /// another window runs.
+    fn host_agents(&mut self, cx: &mut Context<Self>) {
+        self.tell_hosting(false, cx);
+    }
+
+    /// As [`Self::host_agents`], saying so even if nothing's changed when
+    /// `always`.
+    fn tell_hosting(&mut self, always: bool, cx: &mut Context<Self>) {
+        if !self.connected || self.me.is_none() {
+            return;
+        }
+        let mine = self.my_agents();
+        let here: Vec<String> = self
+            .local_agents
+            .iter()
+            .filter(|id| mine.contains(id))
+            .cloned()
+            .collect();
+        let claimed = agents::claim(&here, cx.entity_id(), cx);
+        if claimed == self.hosting && !always {
+            return;
+        }
+        self.hosting = claimed.clone();
+        let _ = self
+            .outgoing
+            .try_send(ClientMsg::Host { agent_ids: claimed });
+    }
+
+    /// Starts the form for adding an agent afresh, and looks for which
+    /// kinds are installed, choosing the first.
+    fn start_adding_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.agent_runtime = None;
+        self.installed = None;
+        self.agent_name_input.update(cx, |input, cx| {
+            input.take_text(window, cx);
+        });
+        window.focus(&self.agent_name_input.focus_handle(cx), cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let installed = cx
+                .background_executor()
+                .spawn(async { agents::installed() })
+                .await;
+            this.update_in(cx, |chat, window, cx| {
+                let first = installed.iter().find(|(_, here)| *here).map(|(id, _)| *id);
+                chat.installed = Some(installed);
+                // Not if the form's gone, as the box is the edit pane's too.
+                if chat.pane == Pane::NewAgent
+                    && chat.agent_runtime.is_none()
+                    && let Some(first) = first
+                {
+                    chat.choose_runtime(first, window, cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Chooses a kind of agent to add, naming it after that kind unless a
+    /// name of your own is typed.
+    fn choose_runtime(&mut self, id: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        self.agent_runtime = Some(id);
+        let typed = self.agent_name_input.read(cx).text().trim().to_string();
+        let defaults: Vec<String> = agents::RUNTIMES
+            .iter()
+            .flat_map(|runtime| self.agent_names(runtime))
+            .collect();
+        if typed.is_empty() || defaults.contains(&typed) {
+            let name = agents::runtime(id)
+                .and_then(|runtime| {
+                    self.agent_names(runtime)
+                        .into_iter()
+                        .find(|name| !self.name_taken(name))
+                })
+                .unwrap_or_default();
+            self.agent_name_input
+                .update(cx, |input, cx| input.set_text(name, window, cx));
+        }
+        cx.notify();
+    }
+
+    /// Names an agent of this kind could have, best first: "Claude", then
+    /// "Ana's Claude", then "Claude 2" and on.
+    fn agent_names(&self, runtime: &agents::Runtime) -> Vec<String> {
+        let short = runtime.short;
+        let first_name = self
+            .me
+            .as_deref()
+            .map(|me| self.name(me))
+            .and_then(|name| name.split_whitespace().next().map(str::to_string))
+            .unwrap_or_default();
+        let mut names = vec![short.to_string()];
+        if !first_name.is_empty() {
+            names.push(format!("{first_name}’s {short}"));
+        }
+        names.extend((2..=9).map(|n| format!("{short} {n}")));
+        names
+    }
+
+    /// Whether someone still here is called `name`, in any case.
+    fn name_taken(&self, name: &str) -> bool {
+        let name = name.to_lowercase();
+        self.people
+            .iter()
+            .any(|(id, known)| !self.is_removed(id) && known.to_lowercase() == name)
+    }
+
+    /// Adds the agent the form describes, to run on this computer, and
+    /// opens a conversation with it.
+    fn add_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(runtime) = self.agent_runtime else {
+            self.problem = Some("Choose which agent to add.".to_string());
+            cx.notify();
+            return;
+        };
+        let name = self.agent_name_input.read(cx).text().trim().to_string();
+        if name.is_empty() {
+            self.problem = Some("Give it a name, to mention it by.".to_string());
+            cx.notify();
+            return;
+        }
+        if name.chars().count() > MAX_NAME_CHARS {
+            self.problem = Some(format!("A name can be up to {MAX_NAME_CHARS} characters."));
+            cx.notify();
+            return;
+        }
+        self.run(
+            window,
+            cx,
+            move |api, workspace| api.create_agent(&workspace, &name, runtime),
+            move |chat, agent, window, cx| {
+                agents::remember(agents::Hosted {
+                    server: chat.api.base().to_string(),
+                    workspace: chat.workspace_id.clone(),
+                    agent_id: agent.user_id.clone(),
+                    runtime: runtime.to_string(),
+                });
+                chat.local_agents.insert(agent.user_id.clone());
+                let id = agent.user_id.clone();
+                chat.know(agent, window, cx);
+                chat.host_agents(cx);
+                chat.agent_name_input.update(cx, |input, cx| {
+                    input.take_text(window, cx);
+                });
+                chat.open_agent(id, window, cx);
+            },
+        );
+    }
+
+    /// Opens your conversation with one of your agents.
+    fn open_agent(&mut self, agent_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        match self.agent_conversation(&agent_id) {
+            Some(channel_id) => {
+                self.show(Pane::Messages, window, cx);
+                self.select(channel_id, window, cx);
+            }
+            None => self.open_direct(vec![agent_id], window, cx),
+        }
+    }
+
+    /// Your direct message with an agent of yours, if you've started one.
+    fn agent_conversation(&self, agent_id: &str) -> Option<String> {
+        let me = self.me.as_deref()?;
+        self.channels
+            .iter()
+            .find(|channel| {
+                channel.kind == ChannelKind::Direct
+                    && !Self::is_group(channel)
+                    && channel.member_ids.iter().any(|id| id == agent_id)
+                    && channel.member_ids.iter().any(|id| id == me)
+            })
+            .map(|channel| channel.id.clone())
+    }
+
+    /// Removes an agent: yours, or anyone's as an owner or admin.
+    fn remove_agent(&mut self, agent_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.run(
+            window,
+            cx,
+            {
+                let agent_id = agent_id.clone();
+                move |api, workspace| api.remove_agent(&workspace, &agent_id)
+            },
+            move |chat, (), window, cx| {
+                // The server says so to everyone; this computer stops now.
+                agents::forget(chat.api.base(), &agent_id);
+                chat.local_agents.remove(&agent_id);
+                chat.removing_agent = None;
+                chat.host_agents(cx);
+                chat.close_profile(window, cx);
+            },
+        );
+    }
+
+    /// Opens an agent of yours for renaming and a new picture.
+    fn edit_agent(&mut self, agent_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_profile(window, cx);
+        let name = self.name(&agent_id);
+        self.want_large(&agent_id, window, cx);
+        self.editing_agent = Some(agent_id);
+        self.show(Pane::EditAgent, window, cx);
+        self.agent_name_input
+            .update(cx, |input, cx| input.set_text(name, window, cx));
+        window.focus(&self.agent_name_input.focus_handle(cx), cx);
+    }
+
+    /// Saves the new name of the agent being edited, if it has one.
+    fn save_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(agent_id) = self.editing_agent.clone() else {
+            return;
+        };
+        let name = self.agent_name_input.read(cx).text().trim().to_string();
+        if name.is_empty() {
+            self.problem = Some("Give it a name, to mention it by.".to_string());
+            cx.notify();
+            return;
+        }
+        if name.chars().count() > MAX_NAME_CHARS {
+            self.problem = Some(format!("A name can be up to {MAX_NAME_CHARS} characters."));
+            cx.notify();
+            return;
+        }
+        if name == self.name(&agent_id) {
+            self.open_agent(agent_id, window, cx);
+            return;
+        }
+        self.run(
+            window,
+            cx,
+            {
+                let agent_id = agent_id.clone();
+                move |api, workspace| api.rename_agent(&workspace, &agent_id, &name)
+            },
+            move |chat, agent, window, cx| {
+                chat.know(agent, window, cx);
+                chat.open_agent(agent_id, window, cx);
+            },
+        );
+    }
+
     // --- Inviting people ---
 
     /// Fetches who's in the workspace and who's invited. Not through
@@ -5703,6 +6034,9 @@ impl Chat {
         if pane == Pane::NewChannel {
             window.focus(&self.channel_name_input.focus_handle(cx), cx);
         }
+        if pane == Pane::NewAgent && self.pane != Pane::NewAgent {
+            self.start_adding_agent(window, cx);
+        }
         if pane == Pane::Invite && self.pane != Pane::Invite {
             window.focus(&self.invite_input.focus_handle(cx), cx);
             self.invited.clear();
@@ -5728,6 +6062,7 @@ impl Chat {
             role,
             removed,
             status,
+            agent,
         } = person;
         let old = self
             .profiles
@@ -5786,6 +6121,19 @@ impl Chat {
         if removed {
             self.direct_picks.retain(|id| *id != user_id);
         }
+        // An agent removed isn't run here any more.
+        let retired = agent.is_some() && removed;
+        if retired && self.local_agents.remove(&user_id) {
+            agents::forget(self.api.base(), &user_id);
+        }
+        if retired {
+            if self.removing_agent.as_ref() == Some(&user_id) {
+                self.removing_agent = None;
+            }
+            if self.pane == Pane::EditAgent && self.editing_agent.as_ref() == Some(&user_id) {
+                self.back_to_messages(window, cx);
+            }
+        }
         self.people.insert(user_id.clone(), name);
         self.profiles.insert(
             user_id.clone(),
@@ -5795,8 +6143,12 @@ impl Chat {
                 role,
                 removed,
                 status,
+                agent,
             },
         );
+        if retired && self.hosting.contains(&user_id) {
+            self.host_agents(cx);
+        }
         self.watch_status(cx);
         // Shown big right now: the card's, or yours as you change it.
         let big = self.profile_card.as_ref() == Some(&user_id)
@@ -5913,6 +6265,9 @@ impl Chat {
                 .rounded(px(size * 0.26))
                 .object_fit(ObjectFit::Cover)
                 .into_any_element(),
+            None if let Some(agent) = self.agent_of(user_id) => {
+                crate::theme::agent_avatar(user_id, &agent.runtime, size).into_any_element()
+            }
             None => crate::theme::avatar(user_id, size).into_any_element(),
         }
     }
@@ -6106,7 +6461,13 @@ impl Chat {
     }
 
     /// Asks for a picture of you, and sends it.
-    fn choose_picture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Asks for a picture for you, or with `agent` an agent of yours.
+    fn choose_picture(
+        &mut self,
+        agent: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.picture_busy {
             return;
         }
@@ -6120,15 +6481,24 @@ impl Chat {
             if let Ok(Ok(Some(paths))) = picked.await
                 && let Some(path) = paths.into_iter().next()
             {
-                this.update_in(cx, |chat, window, cx| chat.send_picture(path, window, cx))
-                    .ok();
+                this.update_in(cx, |chat, window, cx| {
+                    chat.send_picture(path, agent, window, cx)
+                })
+                .ok();
             }
         })
         .detach();
     }
 
-    /// Makes the middle square of the image at `path` your picture.
-    fn send_picture(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    /// Makes the middle square of the image at `path` your picture, or with
+    /// `agent` that of an agent of yours.
+    fn send_picture(
+        &mut self,
+        path: PathBuf,
+        agent: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.picture_busy = true;
         self.problem = None;
         cx.notify();
@@ -6139,7 +6509,7 @@ impl Chat {
                 .background_executor()
                 .spawn(async move {
                     let upload = images::picture_from_path(&path)?;
-                    api.upload_picture(&workspace, &upload)
+                    api.upload_picture(&workspace, &upload, agent.as_deref())
                 })
                 .await;
             this.update(cx, |chat, cx| {
@@ -6154,12 +6524,18 @@ impl Chat {
         .detach();
     }
 
-    /// Goes back to the figure in your colours.
-    fn remove_picture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Goes back to the figure in your colours, or for an agent of yours,
+    /// its kind's logo.
+    fn remove_picture(
+        &mut self,
+        agent: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.run(
             window,
             cx,
-            |api, workspace| api.remove_picture(&workspace).map(drop),
+            move |api, workspace| api.remove_picture(&workspace, agent.as_deref()).map(drop),
             |_, (), _, _| {},
         );
     }
@@ -6344,10 +6720,18 @@ impl Chat {
             .filter(|channel| !channel.archived && !self.left.contains(&channel.id))
             .collect();
         rooms.sort_by(|a, b| a.name.cmp(&b.name));
+        let agents = self.my_agents();
         let mut directs: Vec<&Channel> = self
             .channels
             .iter()
             .filter(|channel| channel.kind == ChannelKind::Direct)
+            // Those with your agents are under Agents.
+            .filter(|channel| {
+                Self::is_group(channel)
+                    || !self
+                        .other_person(channel)
+                        .is_some_and(|other| agents.contains(&other))
+            })
             .collect();
         directs.sort_by_key(|channel| self.title(channel).to_lowercase());
 
@@ -6386,6 +6770,9 @@ impl Chat {
                             .into_iter()
                             .map(|channel| self.sidebar_row(channel, cx)),
                     )
+                    .child(self.section_heading("Agents", "new-agent", Pane::NewAgent, cx))
+                    .children(agents.iter().map(|agent| self.agent_row(agent, cx)))
+                    .when(agents.is_empty(), |list| list.child(self.add_agent_row(cx)))
                     .when(self.can_invite(), |list| list.child(self.invite_row(cx))),
             )
             .when(!me.is_empty(), |sidebar| {
@@ -6724,6 +7111,72 @@ impl Chat {
                         }),
                 )
             })
+    }
+
+    /// One of your agents, under Agents: its conversation with you, as a
+    /// direct message's row, or a row that starts it.
+    fn agent_row(&self, agent_id: &str, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(channel) = self
+            .agent_conversation(agent_id)
+            .and_then(|id| self.channel(&id))
+        {
+            return self.sidebar_row(channel, cx).into_any_element();
+        }
+        let id = agent_id.to_string();
+        div()
+            .id(ElementId::Name(format!("agent-{agent_id}").into()))
+            .mx(px(8.))
+            .h(px(26.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .text_color(rgb(INK_SOFT))
+            .hover(|style| style.bg(rgb(SIDEBAR_HOVER)))
+            .active(|style| style.bg(rgb(SIDEBAR_PRESSED)))
+            .on_click(
+                cx.listener(move |chat, _, window, cx| chat.open_agent(id.clone(), window, cx)),
+            )
+            .child(self.avatar_online(agent_id, 20., SIDEBAR))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(self.name(agent_id)),
+            )
+            .into_any_element()
+    }
+
+    /// "Add an agent", under Agents while you have none.
+    fn add_agent_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let chosen = self.pane == Pane::NewAgent;
+        div()
+            .id("add-agent")
+            .mx(px(8.))
+            .h(px(26.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .text_color(rgb(if chosen { BLUE_DEEP } else { INK_SOFT }))
+            .when(chosen, |row| row.bg(rgb(BLUE_WASH)))
+            .hover(|style| style.bg(rgb(SIDEBAR_HOVER)))
+            .active(|style| style.bg(rgb(SIDEBAR_PRESSED)))
+            .on_click(cx.listener(|chat, _, window, cx| chat.show(Pane::NewAgent, window, cx)))
+            .child(
+                div()
+                    .w(px(20.))
+                    .flex_none()
+                    .flex()
+                    .justify_center()
+                    .child(icon("agent", 15.).text_color(rgb(INK_SOFT))),
+            )
+            .child("Add an agent")
     }
 
     /// "Browse channels", under the channels.
@@ -7257,6 +7710,8 @@ impl Chat {
             Pane::Browse => self.render_browse(cx),
             Pane::Pins => self.render_pins(cx),
             Pane::Saved => self.render_saved(cx),
+            Pane::NewAgent => self.render_new_agent(cx),
+            Pane::EditAgent => self.render_edit_agent(cx),
         }
     }
 
@@ -9734,6 +10189,9 @@ impl Chat {
                                         }))
                                         .child(author),
                                 )
+                                .when(self.is_agent(&message.author_id), |line| {
+                                    line.child(agent_badge(10.5))
+                                })
                                 .children(self.status_badge(
                                     &message.author_id,
                                     ElementId::NamedInteger("author-status".into(), id as u64),
@@ -10051,21 +10509,28 @@ impl Chat {
                                             self.name(&user_id)
                                         }),
                                 )
-                                .when(manage && !you && !channel.archived, |row| {
-                                    row.child(
-                                        div()
-                                            .id(ElementId::Name(
-                                                format!("take-out-{user_id}").into(),
-                                            ))
-                                            .text_color(rgb(CORAL))
-                                            .cursor_pointer()
-                                            .hover(|style| style.underline())
-                                            .on_click(cx.listener(move |chat, _, window, cx| {
-                                                chat.take_out(out.clone(), window, cx)
-                                            }))
-                                            .child("Take out"),
-                                    )
-                                })
+                                // Your agent you can take out as you can leave.
+                                .when(
+                                    !you && ((manage && !channel.archived)
+                                        || self.is_my_agent(&user_id)),
+                                    |row| {
+                                        row.child(
+                                            div()
+                                                .id(ElementId::Name(
+                                                    format!("take-out-{user_id}").into(),
+                                                ))
+                                                .text_color(rgb(CORAL))
+                                                .cursor_pointer()
+                                                .hover(|style| style.underline())
+                                                .on_click(cx.listener(
+                                                    move |chat, _, window, cx| {
+                                                        chat.take_out(out.clone(), window, cx)
+                                                    },
+                                                ))
+                                                .child("Take out"),
+                                        )
+                                    },
+                                )
                         })),
                 )
                 .when(!channel.archived, |pane| {
@@ -10582,9 +11047,194 @@ impl Chat {
         }))
     }
 
+    /// Adding an agent: which kind, of those installed here, and its name.
+    fn render_new_agent(&self, cx: &mut Context<Self>) -> AnyElement {
+        let workspace = self.workspace_name.clone();
+        let kinds: AnyElement = match &self.installed {
+            None => div()
+                .text_color(rgb(INK_SOFT))
+                .child("Looking for agents on this computer…")
+                .into_any_element(),
+            Some(installed) if !installed.iter().any(|(_, here)| *here) => div()
+                .px(px(12.))
+                .py(px(10.))
+                .rounded(px(8.))
+                .bg(rgb(SIDEBAR))
+                .child(format!(
+                    "None is installed on this computer. Install one, such as Claude Code \
+                     from {} or Codex from {}, then come back.",
+                    agents::RUNTIMES[0].install,
+                    agents::RUNTIMES[1].install
+                ))
+                .into_any_element(),
+            Some(installed) => div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .children(installed.iter().map(|&(id, here)| {
+                    let chosen = self.agent_runtime == Some(id);
+                    let install = agents::runtime(id).map_or("", |runtime| runtime.install);
+                    if here {
+                        radio_option(id, chosen, runtime_label(id), "Installed".to_string())
+                            .on_click(cx.listener(move |chat, _, window, cx| {
+                                chat.choose_runtime(id, window, cx)
+                            }))
+                    } else {
+                        unavailable_option(
+                            id,
+                            runtime_label(id),
+                            format!("Not installed. It’s at {install}."),
+                        )
+                    }
+                }))
+                .into_any_element(),
+        };
+        self.pane("Add an agent")
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(440.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(div().text_color(rgb(INK_SOFT)).child(format!(
+                        "An agent is an AI assistant, such as Claude Code or Codex, that runs \
+                         on this computer and joins {workspace} as a member. Message it, or \
+                         mention it in a channel; everyone there sees what it says. It works \
+                         while yaklet is open here, signed in to the agent as you are."
+                    )))
+                    .child(div().h(px(6.)))
+                    .child(label("Agent"))
+                    .child(kinds)
+                    .child(div().h(px(6.)))
+                    .child(label("Name"))
+                    .child(field(&self.agent_name_input))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(INK_SOFT))
+                            .child("What people mention it by."),
+                    )
+                    .child(div().h(px(4.)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(16.))
+                            .child(
+                                primary_button(
+                                    "add-agent-button",
+                                    if self.busy { "One sec…" } else { "Add agent" },
+                                )
+                                .on_click(
+                                    cx.listener(|chat, _, window, cx| chat.add_agent(window, cx)),
+                                ),
+                            )
+                            .child(self.cancel_button(cx)),
+                    )
+                    .children(self.problem_note()),
+            )
+            .into_any_element()
+    }
+
+    /// An agent of yours to rename, or give a picture of its own.
+    fn render_edit_agent(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(agent_id) = self.editing_agent.clone() else {
+            return div().into_any_element();
+        };
+        let has_picture = self
+            .profiles
+            .get(&agent_id)
+            .is_some_and(|profile| profile.picture.is_some());
+        let kind = self
+            .agent_of(&agent_id)
+            .map_or("its kind", |agent| runtime_label(&agent.runtime));
+        let (to_choose, to_reset) = (agent_id.clone(), agent_id.clone());
+        let picture = div()
+            .flex()
+            .items_center()
+            .gap(px(16.))
+            .pb(px(8.))
+            .child(self.avatar(&agent_id, 88.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(if self.picture_busy {
+                        div()
+                            .text_color(rgb(INK_SOFT))
+                            .child("Sending its picture…")
+                            .into_any_element()
+                    } else {
+                        link_button("agent-picture-choose", "Choose a picture…")
+                            .on_click(cx.listener(move |chat, _, window, cx| {
+                                chat.choose_picture(Some(to_choose.clone()), window, cx)
+                            }))
+                            .into_any_element()
+                    })
+                    .when(has_picture && !self.picture_busy, |links| {
+                        links.child(
+                            link_button("agent-picture-remove", format!("Use the {kind} logo"))
+                                .on_click(cx.listener(move |chat, _, window, cx| {
+                                    chat.remove_picture(Some(to_reset.clone()), window, cx)
+                                })),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(INK_SOFT))
+                            .child("A photo or a logo: its middle square is used."),
+                    ),
+            );
+        self.pane(format!("Edit {}", self.name(&agent_id)))
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(440.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(picture)
+                    .child(label("Name"))
+                    .child(field(&self.agent_name_input))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(INK_SOFT))
+                            .child("What people mention it by. Its messages show the new name."),
+                    )
+                    .child(div().h(px(4.)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(16.))
+                            .child(
+                                primary_button(
+                                    "save-agent",
+                                    if self.busy { "One sec…" } else { "Save" },
+                                )
+                                .on_click(
+                                    cx.listener(|chat, _, window, cx| chat.save_agent(window, cx)),
+                                ),
+                            )
+                            .child(self.cancel_button(cx)),
+                    )
+                    .children(self.problem_note()),
+            )
+            .into_any_element()
+    }
+
     /// Picking whom to message: one person, or several for a group.
     fn render_new_direct(&self, cx: &mut Context<Self>) -> AnyElement {
-        let others = self.others();
+        // Agents aren't for groups; yours are under Agents.
+        let others: Vec<(String, String)> = self
+            .others()
+            .into_iter()
+            .filter(|(id, _)| !self.is_agent(id))
+            .collect();
         let pane = self.pane("Message someone");
         if others.is_empty() {
             return pane
@@ -10701,11 +11351,44 @@ impl Chat {
             .map_or((Role::Member, false), |profile| {
                 (profile.role, profile.removed)
             });
+        let agent = self.agent_of(&user_id).cloned();
+        let mine = self.is_my_agent(&user_id);
         let button = if removed {
             div()
                 .id("profile-removed")
                 .text_color(rgb(INK_SOFT))
                 .child(format!("No longer in {}.", self.workspace_name))
+        } else if let Some(agent) = &agent
+            && !mine
+        {
+            div()
+                .id("profile-agent-owner")
+                .text_size(px(13.))
+                .text_color(rgb(INK_SOFT))
+                .child(format!(
+                    "Only {} can message {name} for now.",
+                    self.name(&agent.owner_id)
+                ))
+        } else if mine {
+            let (to_message, to_edit) = (user_id.clone(), user_id.clone());
+            div()
+                .id("profile-agent-actions")
+                .flex()
+                .items_center()
+                .gap(px(16.))
+                .child(
+                    primary_button("profile-message", format!("Message {name}")).on_click(
+                        cx.listener(move |chat, _, window, cx| {
+                            chat.close_profile(window, cx);
+                            chat.open_agent(to_message.clone(), window, cx);
+                        }),
+                    ),
+                )
+                .child(
+                    link_button("profile-edit-agent", "Edit").on_click(cx.listener(
+                        move |chat, _, window, cx| chat.edit_agent(to_edit.clone(), window, cx),
+                    )),
+                )
         } else if you {
             primary_button("profile-edit", "Edit profile").on_click(cx.listener(
                 |chat, _, window, cx| {
@@ -10750,8 +11433,9 @@ impl Chat {
                                 .flex()
                                 .items_center()
                                 .gap(px(8.))
-                                .child(heading_text(20.).text_center().child(name))
-                                .when(!role.is_member() && !removed, |line| {
+                                .child(heading_text(20.).text_center().child(name.clone()))
+                                .when(agent.is_some(), |line| line.child(agent_badge(12.)))
+                                .when(!role.is_member() && !removed && agent.is_none(), |line| {
                                     line.child(role_badge(role))
                                 }),
                         )
@@ -10769,30 +11453,60 @@ impl Chat {
                                         dot.border_1().border_color(rgb(FIELD))
                                     }
                                 }))
-                                .child(match (online, you) {
-                                    (true, true) => "Online · you",
-                                    (true, false) => "Online now",
-                                    (false, true) => "Offline · you",
-                                    (false, false) => "Offline",
+                                .child(match (&agent, online, you) {
+                                    (Some(agent), true, _) if agents::runs_here(&user_id, cx) => {
+                                        format!(
+                                            "{} · running on this computer",
+                                            runtime_label(&agent.runtime)
+                                        )
+                                    }
+                                    (Some(agent), true, _) => format!(
+                                        "{} · running on {}’s computer",
+                                        runtime_label(&agent.runtime),
+                                        self.name(&agent.owner_id)
+                                    ),
+                                    (Some(agent), false, _) => {
+                                        format!("{} · not running", runtime_label(&agent.runtime))
+                                    }
+                                    (None, true, true) => "Online · you".to_string(),
+                                    (None, true, false) => "Online now".to_string(),
+                                    (None, false, true) => "Offline · you".to_string(),
+                                    (None, false, false) => "Offline".to_string(),
                                 }),
                         )
                         .children(self.status_of(&user_id).map(|status| {
                             div().pt(px(4.)).text_center().child(status_line(status))
                         })),
                 )
-                .child(if bio.is_empty() {
-                    div()
+                .child(match &agent {
+                    Some(agent) => div()
+                        .w_full()
+                        .text_center()
+                        .text_size(px(13.))
+                        .text_color(rgb(INK_SOFT))
+                        .child(if mine {
+                            "An AI assistant of yours. It works while yaklet is open on the \
+                             computer that runs it."
+                                .to_string()
+                        } else {
+                            format!(
+                                "An AI assistant of {}’s. It works while yaklet is open on \
+                                 their computer.",
+                                self.name(&agent.owner_id)
+                            )
+                        }),
+                    None if bio.is_empty() => div()
                         .text_size(px(13.))
                         .text_color(rgb(INK_SOFT))
                         .child(if you {
                             "You haven’t written anything about yourself yet."
                         } else {
                             "Nothing written here yet."
-                        })
-                } else {
-                    div().w_full().text_center().child(bio)
+                        }),
+                    None => div().w_full().text_center().child(bio),
                 })
-                .child(div().pt(px(4.)).child(button));
+                .child(div().pt(px(4.)).child(button))
+                .children(self.remove_agent_control(&user_id, &name, removed, cx));
         Some(
             div()
                 .id("profile-backdrop")
@@ -10819,6 +11533,85 @@ impl Chat {
                 .items_center()
                 .justify_center()
                 .child(card)
+                .into_any_element(),
+        )
+    }
+
+    /// On an agent's card: removing it, for its owner and for owners and
+    /// admins, once confirmed.
+    fn remove_agent_control(
+        &self,
+        user_id: &str,
+        name: &str,
+        removed: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let mine = self.is_my_agent(user_id);
+        if removed || !self.is_agent(user_id) || !(mine || self.role.manages_people()) {
+            return None;
+        }
+        let agent_id = user_id.to_string();
+        if self.removing_agent.as_deref() != Some(user_id) {
+            return Some(
+                link_button("remove-agent", "Remove agent")
+                    .text_color(rgb(CORAL))
+                    .on_click(cx.listener(move |chat, _, _, cx| {
+                        chat.removing_agent = Some(agent_id.clone());
+                        chat.problem = None;
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            );
+        }
+        Some(
+            div()
+                .w_full()
+                .px(px(12.))
+                .py(px(10.))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .rounded(px(8.))
+                .bg(rgb(CORAL_WASH))
+                .child(format!(
+                    "Remove {name}? It stops working for good. What it’s said stays."
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(16.))
+                        .child(
+                            div()
+                                .id("confirm-remove-agent")
+                                .h(px(30.))
+                                .px(px(12.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(8.))
+                                .bg(rgb(CORAL))
+                                .text_color(rgb(PAPER))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |chat, _, window, cx| {
+                                    chat.remove_agent(agent_id.clone(), window, cx)
+                                }))
+                                .child(if self.busy {
+                                    "One sec…".to_string()
+                                } else {
+                                    format!("Remove {name}")
+                                }),
+                        )
+                        .child(
+                            link_button("cancel-remove-agent", "Cancel").on_click(cx.listener(
+                                |chat, _, _, cx| {
+                                    chat.removing_agent = None;
+                                    cx.notify();
+                                },
+                            )),
+                        ),
+                )
+                .children(self.problem_note())
                 .into_any_element(),
         )
     }
@@ -11006,14 +11799,16 @@ impl Chat {
                             .into_any_element()
                     } else {
                         link_button("picture-choose", "Choose a picture…")
-                            .on_click(
-                                cx.listener(|chat, _, window, cx| chat.choose_picture(window, cx)),
-                            )
+                            .on_click(cx.listener(|chat, _, window, cx| {
+                                chat.choose_picture(None, window, cx)
+                            }))
                             .into_any_element()
                     })
                     .when(has_picture && !self.picture_busy, |links| {
                         links.child(link_button("picture-remove", "Remove picture").on_click(
-                            cx.listener(|chat, _, window, cx| chat.remove_picture(window, cx)),
+                            cx.listener(|chat, _, window, cx| {
+                                chat.remove_picture(None, window, cx)
+                            }),
                         ))
                     })
                     .child(
@@ -11135,10 +11930,12 @@ impl Chat {
         let members: Vec<String> = channel.member_ids.clone();
         let mut names: Vec<String> = members.iter().map(|id| self.name(id)).collect();
         names.sort_by_key(|name| name.to_lowercase());
+        // Agents only by their owners.
         let addable: Vec<(String, String)> = self
             .others()
             .into_iter()
             .filter(|(id, _)| !members.contains(id))
+            .filter(|(id, _)| !self.is_agent(id) || self.is_my_agent(id))
             .collect();
 
         let pane = self.pane(format!("Add people to #{}", channel.name)).child(
@@ -11960,6 +12757,17 @@ fn radio_option(
     title: &'static str,
     text: String,
 ) -> Stateful<Div> {
+    radio_row(id, chosen, title, text)
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(BLUE_TINT)))
+}
+
+/// A choice that can't be made now, faded, as [`radio_option`] draws one.
+fn unavailable_option(id: &'static str, title: &'static str, text: String) -> Stateful<Div> {
+    radio_row(id, false, title, text).opacity(0.55)
+}
+
+fn radio_row(id: &'static str, chosen: bool, title: &'static str, text: String) -> Stateful<Div> {
     div()
         .id(id)
         .px(px(10.))
@@ -11967,9 +12775,7 @@ fn radio_option(
         .flex()
         .gap(px(10.))
         .rounded(px(8.))
-        .cursor_pointer()
         .bg(rgb(if chosen { BLUE_TINT } else { PAPER }))
-        .hover(|style| style.bg(rgb(BLUE_TINT)))
         .child(
             div()
                 .mt(px(2.))
@@ -11997,6 +12803,27 @@ fn radio_option(
                         .child(text),
                 ),
         )
+}
+
+/// What a kind of agent is called, as in `AGENT_RUNTIMES`.
+fn runtime_label(id: &str) -> &'static str {
+    AGENT_RUNTIMES
+        .iter()
+        .find(|(known, _)| *known == id)
+        .map_or("An agent", |(_, name)| name)
+}
+
+/// "Agent", in a pill beside an agent's name.
+fn agent_badge(size: f32) -> impl IntoElement {
+    div()
+        .flex_none()
+        .px(px(size * 0.45))
+        .rounded(px(4.))
+        .bg(rgb(SIDEBAR_PRESSED))
+        .text_size(px(size))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(INK_SOFT))
+        .child("Agent")
 }
 
 fn role_name(role: Role) -> &'static str {
