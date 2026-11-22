@@ -14,6 +14,8 @@ import {
 import { env } from "cloudflare:workers";
 import { SOMETHING_WRONG, UNREACHABLE } from "#/lib/messages";
 import type {
+  Channel,
+  GuestInvite,
   Invite,
   Me,
   Member,
@@ -196,11 +198,12 @@ export const getWorkspace = createServerFn({ method: "GET" })
       invites: Invite[];
       vault: Secret[] | null;
       sites: Sites | null;
+      channels: Channel[];
     } | null> => {
       const id = encodeURIComponent(data.workspaceId);
       // All at once: the sites can take a few seconds when Cloudflare's
       // asked afresh.
-      const [members, invites, vault, sites] = await Promise.all([
+      const [members, invites, vault, sites, channels] = await Promise.all([
         read<Member[]>(`/workspaces/${id}/members`),
         // Only owners and admins may list invites; everyone else is refused.
         read<Invite[]>(`/workspaces/${id}/invites`),
@@ -208,6 +211,8 @@ export const getWorkspace = createServerFn({ method: "GET" })
         read<Secret[]>(`/workspaces/${id}/vault`).catch(() => null),
         // Read with the vault's token: none without a vault.
         read<Sites>(`/workspaces/${id}/sites`).catch(() => null),
+        // Where a guest can be invited to.
+        read<Channel[]>(`/workspaces/${id}/channels`).catch(() => null),
       ]);
       if (!members.ok) return null;
       return {
@@ -215,6 +220,14 @@ export const getWorkspace = createServerFn({ method: "GET" })
         invites: invites.ok ? invites.value : [],
         vault: vault?.ok ? vault.value : null,
         sites: vault?.ok && sites?.ok ? sites.value : null,
+        // Only what a guest can be invited into, and only what the form shows.
+        channels: channels?.ok
+          ? channels.value
+              .filter(
+                (channel) => channel.kind !== "direct" && !channel.archived,
+              )
+              .map(({ id, kind, name }) => ({ id, kind, name }))
+          : [],
       };
     },
   );
@@ -242,7 +255,12 @@ export const setSecret = createServerFn({ method: "POST" })
       "PUT",
       `/workspaces/${encodeURIComponent(data.workspaceId)}/vault/${encodeURIComponent(data.name)}`,
       data.add
-        ? { value: data.value, note: data.add.note, agents: "admins", only_new: true }
+        ? {
+            value: data.value,
+            note: data.add.note,
+            agents: "admins",
+            only_new: true,
+          }
         : { value: data.value },
     ),
   );
@@ -261,16 +279,31 @@ export const removeSecret = createServerFn({ method: "POST" })
   );
 
 export const createInvite = createServerFn({ method: "POST" })
-  .validator((data: { workspaceId: string; email: string }) => ({
-    workspaceId: text(data?.workspaceId),
-    email: text(data?.email),
-  }))
+  .validator(
+    (data: { workspaceId: string; email: string; guest?: GuestInvite }) => ({
+      workspaceId: text(data?.workspaceId),
+      email: text(data?.email),
+      guest: data?.guest
+        ? {
+            channel_ids: Array.isArray(data.guest.channel_ids)
+              ? data.guest.channel_ids.map(text)
+              : [],
+            single_channel: data.guest.single_channel === true,
+            until_ms:
+              typeof data.guest.until_ms === "number"
+                ? data.guest.until_ms
+                : undefined,
+          }
+        : undefined,
+    }),
+  )
   .handler(({ data }) =>
     api<Invite>(
       "POST",
       `/workspaces/${encodeURIComponent(data.workspaceId)}/invites`,
       {
         email: data.email,
+        guest: data.guest,
       },
     ),
   );

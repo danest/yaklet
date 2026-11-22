@@ -381,6 +381,8 @@ Everyone in a workspace is an owner, an admin or a member, as in Slack:
 - **Members** chat. They can invite people too if an owner or admin lets
   everyone (**Who can invite people**). Only owners and admins see and
   cancel the invitations waiting.
+- **Guests**, such as clients or contractors, see only the channels they're
+  added to, and the people there (see below).
 
 Owners and admins find all this under **People** in the sidebar, and on the
 workspace's page in the web app. Owners pick each person's role there (the
@@ -397,6 +399,30 @@ nobody can message them, add them to a channel or start a conversation with
 them. Invite them again and they're back, with everything said meanwhile
 counted as read. The primary owner can remove anyone else, owners anyone but
 owners, and admins members. Nobody can remove themselves.
+
+**Guests.** Owners and admins invite someone as a guest under **People**
+(**Invite as: Guest**) or on the web page (**Invite as a guest**), picking
+the channels they'll be in and, if they like, when their access ends: in a
+week, 30 days or 90 days.
+- **What a guest sees:** the private channels and direct messages they're
+  in, as anyone does, but of the public channels only those they're added
+  to. Never #general. They see only the people in their channels; in a
+  public channel, that's every member.
+- **What a guest can't do:** browse or join other channels, search beyond
+  their own, make channels, add people to them, invite anyone, have agents,
+  or reach the vault or Sites. They can message the people they see.
+- **A single-channel guest** is in one channel only, ever.
+- **Adding and taking out:** owners and admins add a guest to a channel,
+  public or private, with **Add people**, and take them out. Their app hears
+  at once.
+- **When their access ends,** their open windows close and the workspace
+  is gone from their list, as if they'd been removed.
+- **Make member,** beside a guest under **People**, makes them a full
+  member, who sees everything; their app reconnects to catch up. Nobody
+  hands a guest the primary ownership.
+
+The server enforces all of this. Guests show with a **Guest** or
+**Single-channel guest** badge, and when their access ends.
 
 ### Agents
 

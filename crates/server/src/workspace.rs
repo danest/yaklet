@@ -34,6 +34,7 @@ use yaklet_protocol::{
     tidy_work, visible,
 };
 
+mod guests;
 mod sites;
 mod vault;
 
@@ -154,6 +155,12 @@ const SCHEMA: &str = "
         channel_id TEXT NOT NULL REFERENCES channels (id),
         PRIMARY KEY (user_id, channel_id)
     );
+    -- The public channels each guest is in: a guest sees no others.
+    CREATE TABLE IF NOT EXISTS guest_channels (
+        user_id TEXT NOT NULL,
+        channel_id TEXT NOT NULL REFERENCES channels (id),
+        PRIMARY KEY (user_id, channel_id)
+    );
     CREATE TABLE IF NOT EXISTS messages (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         channel_id TEXT NOT NULL REFERENCES channels (id),
@@ -236,7 +243,9 @@ const SCHEMA: &str = "
 const CHANNEL_COLUMNS: &str = "
     SELECT c.id, c.kind, c.name, c.topic, c.archived_at_ms, c.created_by, c.direct_key,
         (SELECT group_concat(m.user_id) FROM channel_members m WHERE m.channel_id = c.id)
-            AS member_ids
+            AS member_ids,
+        (SELECT group_concat(g.user_id) FROM guest_channels g WHERE g.channel_id = c.id)
+            AS guest_ids
     FROM channels c";
 
 const MESSAGE_COLUMNS: &str =
@@ -299,7 +308,7 @@ enum Page {
 
 /// Changes to tables made by earlier versions, run after [`SCHEMA`]. Each
 /// runs once: it's skipped when what it adds is already there.
-const MIGRATIONS: [(&str, &str, &str); 23] = [
+const MIGRATIONS: [(&str, &str, &str); 24] = [
     (
         "messages",
         "client_id",
@@ -433,6 +442,12 @@ const MIGRATIONS: [(&str, &str, &str); 23] = [
         "people",
         "agent_model",
         "ALTER TABLE people ADD COLUMN agent_model TEXT",
+    ),
+    // For a guest, what they may reach: a GuestAccess, as JSON.
+    (
+        "people",
+        "guest",
+        "ALTER TABLE people ADD COLUMN guest TEXT",
     ),
     // When a secret's value last changed, as its note can change alone.
     (
@@ -594,6 +609,9 @@ struct ChannelRow {
     /// a group of their own.
     direct_key: Option<String>,
     member_ids: Option<String>,
+    /// For a public channel, the guests in it.
+    #[serde(default)]
+    guest_ids: Option<String>,
 }
 
 impl From<ChannelRow> for Channel {
@@ -604,8 +622,12 @@ impl From<ChannelRow> for Channel {
             name: row.name,
             member_ids: row
                 .member_ids
-                .map(|ids| ids.split(',').map(str::to_string).collect())
-                .unwrap_or_default(),
+                .iter()
+                .chain(row.guest_ids.iter())
+                .flat_map(|ids| ids.split(','))
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+                .collect(),
             topic: row.topic.unwrap_or_default(),
             archived: row.archived_at_ms.is_some(),
             created_by: row.created_by.unwrap_or_default(),
@@ -639,6 +661,7 @@ struct PersonRow {
     agent_owner: Option<String>,
     agent_runtime: Option<String>,
     agent_model: Option<String>,
+    guest: Option<String>,
 }
 
 impl PersonRow {
@@ -676,12 +699,15 @@ impl From<PersonRow> for Person {
                 runtime: row.agent_runtime.unwrap_or_default(),
                 model: row.agent_model,
             }),
+            guest: row
+                .guest
+                .map(|guest| serde_json::from_str(&guest).unwrap_or_default()),
         }
     }
 }
 
 const PERSON_COLUMNS: &str = "user_id, name, bio, picture, role, removed_at_ms, joined_at_ms,
-    status_emoji, status_text, status_until_ms, agent_owner, agent_runtime, agent_model";
+    status_emoji, status_text, status_until_ms, agent_owner, agent_runtime, agent_model, guest";
 
 #[derive(Deserialize)]
 struct PictureRow {
@@ -1131,6 +1157,12 @@ impl Workspace {
                     Some(person.role),
                     news.joined_at_ms,
                 )?;
+                self.set_guest(&person.user_id, person.guest.as_ref())?;
+                self.welcome_guest(
+                    &person.user_id,
+                    &news.guest_channels,
+                    news.guest_invited_by.as_deref(),
+                )?;
                 return no_content();
             }
             ["internal", "remove-person"] => {
@@ -1194,6 +1226,10 @@ impl Workspace {
         {
             return fail(404, "No such workspace.");
         }
+        self.note_guest(&caller.user_id, caller.guest)?;
+        if self.guest_refused(&caller, &segments) {
+            return fail(403, "Guests can’t do that here.");
+        }
 
         match (req.method(), segments.as_slice()) {
             (Method::Get, ["ws"]) => self.open_socket(&req, caller),
@@ -1204,6 +1240,8 @@ impl Workspace {
                 };
                 self.export_page(&caller, channel, after)
             }
+            // The channels you can see, as the web page lists them.
+            (Method::Get, ["channels"]) => json(&self.visible_channels(&caller.user_id)?),
             (Method::Post, ["channels"]) => {
                 let body: CreateChannel = body(&mut req).await?;
                 self.create_channel(&caller, body)
@@ -1339,6 +1377,13 @@ impl Workspace {
             .cloned()
             .collect();
         let saved = self.saved_ids(&caller.user_id, &channels)?;
+        // A guest meets only the people in their channels.
+        let people = self.people_for(&caller.user_id)?;
+        let mut online = self.online();
+        if self.is_guest(&caller.user_id)? {
+            let seen: HashSet<&str> = people.iter().map(|p| p.user_id.as_str()).collect();
+            online.retain(|id| seen.contains(id.as_str()));
+        }
         let hello = ServerMsg::Hello {
             unread: self.unread(&caller.user_id, &followed)?,
             channels,
@@ -1346,9 +1391,9 @@ impl Workspace {
             muted: self.muted_channels(&caller.user_id)?,
             paused_until: self.paused_until(&caller.user_id)?,
             saved,
-            people: self.people()?,
+            people,
             search: true,
-            online: self.online(),
+            online,
             members_can_invite: self.members_can_invite()?,
             user_id: caller.user_id.clone(),
         };
@@ -1362,6 +1407,9 @@ impl Workspace {
     // --- Channels ---
 
     fn create_channel(&self, caller: &Identity, body: CreateChannel) -> Api<Response> {
+        if caller.guest {
+            return fail(403, "Guests can’t make channels.");
+        }
         let name = match channel_name(&body.name) {
             Ok(name) => name,
             Err(problem) => return fail(400, problem),
@@ -1406,11 +1454,18 @@ impl Workspace {
             self.tell_joined(&caller.user_id, &channel.id, true);
             return json(&channel);
         }
-        if channel.kind != ChannelKind::Private {
-            return fail(400, "Only private channels have people to add.");
+        if caller.guest {
+            return fail(403, "Guests can’t add people to channels.");
         }
         if !self.is_person(&body.user_id)? {
             return fail(404, "That person isn’t in this workspace.");
+        }
+        // A guest, by an owner or admin, to a public channel as well.
+        if self.is_guest(&body.user_id)? && channel.kind != ChannelKind::Direct {
+            return json(&self.add_guest(caller, &channel, &body.user_id)?);
+        }
+        if channel.kind != ChannelKind::Private {
+            return fail(400, "Only private channels have people to add.");
         }
         // It sees what it's added to on its owner's computer, so it's
         // theirs to add, to a channel they're in.
@@ -1543,6 +1598,9 @@ impl Workspace {
         // Your agent you can take out as you can leave.
         let yours = self.owner_of(user_id)?.as_deref() == Some(caller.user_id.as_str());
         match channel.kind {
+            ChannelKind::Public if !you && self.is_guest(user_id)? => {
+                return self.take_guest_out(caller, &channel, user_id);
+            }
             ChannelKind::Public if you => {
                 self.sql.exec(
                     "INSERT OR IGNORE INTO left_channels (user_id, channel_id) VALUES (?, ?)",
@@ -2034,6 +2092,7 @@ impl Workspace {
             Ok(found) => found,
             Err(problem) => return fail(400, &problem),
         };
+        self.guest_may_message(&caller.user_id, &people)?;
         for id in &people {
             if !self.is_person(id)? {
                 return fail(404, "That person isn’t in this workspace.");
@@ -2177,7 +2236,7 @@ impl Workspace {
     /// that does not exist and one the user is not in.
     fn visible_channel(&self, id: &str, user_id: &str) -> Api<Channel> {
         let channel = self.channel(id)?;
-        if channel.visible_to(user_id) {
+        if self.sees(&channel, user_id)? {
             Ok(channel)
         } else {
             fail(404, "No such channel.")
@@ -2198,12 +2257,13 @@ impl Workspace {
     /// channels and direct messages they're in, but not someone else's
     /// group they haven't written in yet.
     fn visible_channels(&self, user_id: &str) -> Api<Vec<Channel>> {
+        let public = self.public_seen(user_id)?;
         let rows: Vec<ChannelRow> = self
             .sql
             .exec(
                 &format!(
                     "{CHANNEL_COLUMNS}
-                     WHERE c.kind = 'public'
+                     WHERE {public}
                         OR (c.id IN (SELECT channel_id FROM channel_members WHERE user_id = ?1)
                             AND NOT (c.kind = 'direct' AND c.created_by != ?1
                                 AND (c.direct_key IS NULL OR c.direct_key LIKE '%:%:%')
@@ -2696,14 +2756,27 @@ impl Workspace {
             }
             None => sql.push_str("messages m WHERE "),
         }
-        sql.push_str(
-            "m.id < ? AND m.channel_id IN (
-                 SELECT id FROM channels WHERE kind = 'public'
-                 UNION SELECT channel_id FROM channel_members WHERE user_id = ?
-             )",
-        );
-        bindings.push(before.into());
-        bindings.push(user_id.into());
+        // A guest finds only what's in their own channels.
+        if self.is_guest(user_id)? {
+            sql.push_str(
+                "m.id < ? AND m.channel_id IN (
+                     SELECT channel_id FROM guest_channels WHERE user_id = ?
+                     UNION SELECT channel_id FROM channel_members WHERE user_id = ?
+                 )",
+            );
+            bindings.push(before.into());
+            bindings.push(user_id.into());
+            bindings.push(user_id.into());
+        } else {
+            sql.push_str(
+                "m.id < ? AND m.channel_id IN (
+                     SELECT id FROM channels WHERE kind = 'public'
+                     UNION SELECT channel_id FROM channel_members WHERE user_id = ?
+                 )",
+            );
+            bindings.push(before.into());
+            bindings.push(user_id.into());
+        }
         // A word of someone's name starting with what was typed.
         let named = |typed: &str| format!("% {}%", like_escaped(typed));
         if let Some(channel) = &query.channel {
@@ -3054,6 +3127,7 @@ impl Workspace {
             return Ok(Vec::new());
         }
         let people = self.people()?;
+        let guests = self.guests()?;
         // Nobody can mention someone removed.
         let mut named: Vec<(&str, &str)> = people
             .iter()
@@ -3068,7 +3142,7 @@ impl Workspace {
         let mut mentioned: Vec<String> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         let mut add = |id: &str| {
-            if id != author_id && channel.visible_to(id) && seen.insert(id.to_string()) {
+            if id != author_id && guests.sees(channel, id) && seen.insert(id.to_string()) {
                 mentioned.push(id.to_string());
             }
         };
@@ -3122,6 +3196,7 @@ impl Workspace {
         online_only: bool,
     ) -> Api<Vec<String>> {
         let people = self.people()?;
+        let guests = self.guests()?;
         // Agents aren't told of everything said to everyone.
         let removed: HashSet<&str> = people
             .iter()
@@ -3146,7 +3221,7 @@ impl Workspace {
         };
         Ok(candidates
             .into_iter()
-            .filter(|id| channel.visible_to(id) && !removed.contains(id.as_str()))
+            .filter(|id| guests.sees(channel, id) && !removed.contains(id.as_str()))
             .filter(|id| !quiet.contains(id))
             .filter(|id| !online_only || online.contains(id))
             .collect())
@@ -4326,7 +4401,20 @@ impl Workspace {
                 .flat_map(|user_id| self.state.get_websockets_with_tag(user_id))
                 .collect(),
         };
-        self.live(sockets)
+        let live = self.live(sockets);
+        if channel.kind != ChannelKind::Public {
+            return live;
+        }
+        // Not to guests who aren't in it. If who they are can't be read,
+        // nothing goes to any guest.
+        let guests = self.guests().ok();
+        live.into_iter()
+            .filter(|(_, identity)| match (&guests, identity) {
+                (Some(guests), Some(identity)) => guests.sees(channel, &identity.user_id),
+                (None, Some(identity)) => !identity.guest,
+                (_, None) => false,
+            })
+            .collect()
     }
 
     /// `sockets` with who each is, closing and leaving out those whose
@@ -4465,7 +4553,7 @@ impl Workspace {
             online,
         }
         .to_json();
-        let sockets = self.live(self.state.get_websockets());
+        let sockets = self.sockets_seeing(self.live(self.state.get_websockets()), user_id);
         self.trace_sending(&sockets, &frame);
         for (socket, _) in sockets {
             let _ = socket.send_with_str(&frame);
@@ -4646,6 +4734,7 @@ impl Workspace {
         // What they saved goes with them; their sockets are about to close.
         self.sql
             .exec("DELETE FROM saved WHERE user_id = ?", vec![user_id.into()])?;
+        self.forget_guest_channels(user_id)?;
         let private: Vec<IdRow> = self
             .sql
             .exec(
@@ -4799,7 +4888,8 @@ impl Workspace {
 
     fn tell(&self, person: &Person) {
         let frame = ServerMsg::Person(person.clone()).to_json();
-        for (socket, _) in self.live(self.state.get_websockets()) {
+        let sockets = self.live(self.state.get_websockets());
+        for (socket, _) in self.sockets_seeing(sockets, &person.user_id) {
             let _ = socket.send_with_str(&frame);
         }
     }

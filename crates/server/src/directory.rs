@@ -10,15 +10,15 @@ use sha2::{Digest, Sha256};
 use worker::wasm_bindgen::JsValue;
 use worker::*;
 use yaklet_protocol::api::{
-    ApiError, CreateInvite, CreateWorkspace, DEV_PEOPLE, DevSignIn, Invite, Me, Member,
-    RequestCode, Role, ServerInfo, Session, TransferOwnership, UpdateMe, UpdateMember,
-    UpdateWorkspace, User, VerifyCode, Workspace,
+    ApiError, CreateInvite, CreateWorkspace, DEV_PEOPLE, DevSignIn, GuestAccess, GuestInvite,
+    Invite, MAX_GUEST_CHANNELS, Me, Member, RequestCode, Role, ServerInfo, Session,
+    TransferOwnership, UpdateMe, UpdateMember, UpdateWorkspace, User, VerifyCode, Workspace,
 };
 use yaklet_protocol::{MAX_NAME_CHARS, Person, is_broadcast_name, is_invisible, visible};
 
 use crate::http::*;
 use crate::mail;
-use crate::{DevSeed, Identity, MissedNews, PersonNews, Removal, SeedChannel, dev_tools};
+use crate::{DevSeed, Identity, MissedNews, PersonNews, Removal, SeedChannel, dev_tools, plain};
 
 /// The workspace the [`DEV_PEOPLE`] share on a development server.
 const DEV_WORKSPACE_ID: &str = "dev-team";
@@ -118,7 +118,7 @@ const SCHEMA: &str = "
 
 /// Changes to tables made by earlier versions, run after [`SCHEMA`], each
 /// once: skipped when what it adds is already there.
-const MIGRATIONS: [(&str, &str, &str); 3] = [
+const MIGRATIONS: [(&str, &str, &str); 5] = [
     // 1 when every member may invite people, not only owners and admins.
     (
         "workspaces",
@@ -136,6 +136,18 @@ const MIGRATIONS: [(&str, &str, &str); 3] = [
         "workspaces",
         "primary_owner",
         "ALTER TABLE workspaces ADD COLUMN primary_owner TEXT",
+    ),
+    // For a guest, what they may reach: a GuestAccess, as JSON.
+    (
+        "members",
+        "guest",
+        "ALTER TABLE members ADD COLUMN guest TEXT",
+    ),
+    // For an invitation as a guest, where to: a GuestInvite, as JSON.
+    (
+        "invites",
+        "guest",
+        "ALTER TABLE invites ADD COLUMN guest TEXT",
     ),
 ];
 
@@ -267,6 +279,32 @@ struct WorkspaceRoleRow {
     role: Role,
 }
 
+/// Someone in a workspace, as the directory keeps them.
+#[derive(Deserialize)]
+struct MemberRow {
+    user_id: String,
+    email: String,
+    name: String,
+    role: Role,
+    guest: Option<String>,
+}
+
+impl MemberRow {
+    fn into_member(self, primary: Option<&str>) -> Member {
+        Member {
+            primary: primary == Some(self.user_id.as_str()),
+            guest: self
+                .guest
+                .as_deref()
+                .and_then(|guest| serde_json::from_str(guest).ok()),
+            user_id: self.user_id,
+            email: self.email,
+            name: self.name,
+            role: self.role,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct MembershipRow {
     role: Role,
@@ -295,6 +333,9 @@ struct WorkspaceRow {
     name: String,
     role: Role,
     members_can_invite: i64,
+    /// For a guest: a GuestAccess, as JSON.
+    #[serde(default)]
+    guest: Option<String>,
 }
 
 impl From<WorkspaceRow> for Workspace {
@@ -305,6 +346,10 @@ impl From<WorkspaceRow> for Workspace {
             role: row.role,
             members_can_invite: row.members_can_invite != 0,
             primary_owner_id: None,
+            guest: row
+                .guest
+                .as_deref()
+                .and_then(|guest| serde_json::from_str(guest).ok()),
         }
     }
 }
@@ -442,7 +487,9 @@ impl Directory {
                 self.revoke_invite(&req, workspace, invite)
             }
             (Method::Post, ["invites", invite, "accept"]) => self.accept_invite(&req, invite).await,
-            (Method::Get, ["internal", "authorize", workspace]) => self.authorize(&req, workspace),
+            (Method::Get, ["internal", "authorize", workspace]) => {
+                self.authorize(&req, workspace).await
+            }
             // A workspace, about messages someone hasn't read.
             (Method::Post, ["internal", "email-missed"]) => {
                 let news: MissedNews = body(&mut req).await?;
@@ -674,7 +721,7 @@ impl Directory {
         let workspaces = self
             .sql
             .exec(
-                "SELECT w.id, w.name, m.role, w.members_can_invite FROM members m
+                "SELECT w.id, w.name, m.role, w.members_can_invite, m.guest FROM members m
                  JOIN workspaces w ON w.id = m.workspace_id
                  WHERE m.user_id = ? ORDER BY m.joined_at_ms",
                 vec![user.id.clone().into()],
@@ -682,6 +729,13 @@ impl Directory {
             .to_array::<WorkspaceRow>()?
             .into_iter()
             .map(Workspace::from)
+            // Where their time as a guest is up, not any more.
+            .filter(|workspace| {
+                !workspace
+                    .guest
+                    .as_ref()
+                    .is_some_and(|guest| guest.ended(now_ms()))
+            })
             .collect::<Vec<_>>();
         let mut workspaces = workspaces;
         for workspace in &mut workspaces {
@@ -815,6 +869,7 @@ impl Directory {
             role: Role::Owner,
             members_can_invite: false,
             primary_owner_id: Some(user.id.clone()),
+            guest: None,
         };
         // Whoever makes it is its primary owner.
         self.sql.exec(
@@ -841,19 +896,24 @@ impl Directory {
     fn members(&self, req: &Request, workspace: &str) -> Api<Response> {
         let user = self.user(req)?;
         self.role(workspace, &user.id)?;
+        // Guests see who's in their channels, not the workspace's list.
+        if self.guest_of(workspace, &user.id)?.is_some() {
+            return fail(403, "Guests see only the people in their channels.");
+        }
         let primary = self.primary_owner(workspace)?;
-        let mut members: Vec<Member> = self
+        let rows: Vec<MemberRow> = self
             .sql
             .exec(
-                "SELECT u.id AS user_id, u.email, u.name, m.role FROM members m
+                "SELECT u.id AS user_id, u.email, u.name, m.role, m.guest FROM members m
                  JOIN users u ON u.id = m.user_id
                  WHERE m.workspace_id = ? ORDER BY m.joined_at_ms",
                 vec![workspace.into()],
             )?
             .to_array()?;
-        for member in &mut members {
-            member.primary = primary.as_deref() == Some(member.user_id.as_str());
-        }
+        let members: Vec<Member> = rows
+            .into_iter()
+            .map(|row| row.into_member(primary.as_deref()))
+            .collect();
         json(&members)
     }
 
@@ -867,12 +927,39 @@ impl Directory {
         body: UpdateMember,
     ) -> Api<Response> {
         let caller = self.user(req)?;
-        if self.role(workspace, &caller.id)? != Role::Owner {
-            return fail(403, "Only the workspace’s owners can change roles.");
-        }
+        let mine = self.role(workspace, &caller.id)?;
         let Some(theirs) = self.member_role(workspace, user_id)? else {
             return fail(404, "That person isn’t in this workspace.");
         };
+        // A guest given a role is a full member: owners and admins do that,
+        // to member, an owner to admin too, the primary owner to owner.
+        if self.guest_of(workspace, user_id)?.is_some() {
+            let primary = self.primary_owner(workspace)?;
+            let allowed = match body.role {
+                Role::Member => mine.manages_people(),
+                Role::Admin => mine == Role::Owner,
+                Role::Owner => primary.as_deref() == Some(caller.id.as_str()),
+            };
+            if !allowed {
+                return fail(403, "You can’t give a guest that role.");
+            }
+            self.sql.exec(
+                "UPDATE members SET role = ?, guest = NULL WHERE workspace_id = ? AND user_id = ?",
+                vec![body.role.as_str().into(), workspace.into(), user_id.into()],
+            )?;
+            let member = self.member(workspace, user_id)?;
+            let user = User {
+                id: member.user_id.clone(),
+                email: member.email.clone(),
+                name: member.name.clone(),
+            };
+            self.tell_workspace(workspace, &user, member.role, None)
+                .await;
+            return json(&member);
+        }
+        if mine != Role::Owner {
+            return fail(403, "Only the workspace’s owners can change roles.");
+        }
         let primary = self.primary_owner(workspace)?;
         if primary.as_deref() == Some(user_id) {
             return fail(
@@ -963,6 +1050,9 @@ impl Directory {
         }
         if body.user_id == caller.id {
             return fail(400, "You’re its primary owner already.");
+        }
+        if self.guest_of(workspace, &body.user_id)?.is_some() {
+            return fail(409, "Make them a full member first.");
         }
         let Some(theirs) = self.member_role(workspace, &body.user_id)? else {
             return fail(404, "That person isn’t in this workspace.");
@@ -1070,7 +1160,7 @@ impl Directory {
                 vec![workspace.into()],
             )?
             .to_array()?;
-        json(&invites)
+        json(&self.with_guests(invites)?)
     }
 
     async fn create_invite(
@@ -1081,9 +1171,50 @@ impl Directory {
     ) -> Api<Response> {
         let inviter = self.user(req)?;
         let role = self.role(workspace, &inviter.id)?;
+        if self.guest_of(workspace, &inviter.id)?.is_some() {
+            return fail(403, "Guests can’t invite people.");
+        }
         if !role.may_invite(self.members_can_invite(workspace)?) {
             return fail(403, "Only owners and admins can invite people here.");
         }
+        // As a guest: where to, checked, and owners and admins only.
+        let guest = match body.guest {
+            Some(guest) => {
+                if !role.manages_people() {
+                    return fail(403, "Only owners and admins can invite guests.");
+                }
+                let mut channels: Vec<String> = Vec::new();
+                for id in guest.channel_ids {
+                    if !plain(&id) {
+                        return fail(400, "That channel can’t be named.");
+                    }
+                    if !channels.contains(&id) {
+                        channels.push(id);
+                    }
+                }
+                if channels.is_empty() || channels.len() > MAX_GUEST_CHANNELS {
+                    return fail(
+                        400,
+                        &format!(
+                            "A guest is invited into one channel or more, up to \
+                             {MAX_GUEST_CHANNELS}."
+                        ),
+                    );
+                }
+                if guest.single_channel && channels.len() != 1 {
+                    return fail(400, "A single-channel guest is invited into one channel.");
+                }
+                if guest.until_ms.is_some_and(|until| until <= now_ms()) {
+                    return fail(400, "A guest’s access ends later than now.");
+                }
+                Some(GuestInvite {
+                    channel_ids: channels,
+                    single_channel: guest.single_channel,
+                    until_ms: guest.until_ms,
+                })
+            }
+            None => None,
+        };
         let email = clean_email(&body.email)?;
         let too_many = "That's a lot of invitations. Try again later.";
         if !self.allow(
@@ -1112,15 +1243,22 @@ impl Directory {
         }
 
         // Inviting the same address twice keeps the first invitation.
+        let guest_json = guest
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|error| Failure(500, error.to_string()))?;
         self.sql.exec(
-            "INSERT OR IGNORE INTO invites (id, workspace_id, email, invited_by, created_at_ms)
-             VALUES (?, ?, ?, ?, ?)",
+            "INSERT OR IGNORE INTO invites (id, workspace_id, email, invited_by, created_at_ms,
+                 guest)
+             VALUES (?, ?, ?, ?, ?, ?)",
             vec![
                 random_hex(8)?.into(),
                 workspace.into(),
                 email.clone().into(),
                 inviter.id.into(),
                 now_ms().into(),
+                guest_json.into(),
             ],
         )?;
         let mut invite: Invite = self
@@ -1130,6 +1268,7 @@ impl Directory {
                 vec![workspace.into(), email.clone().into()],
             )?
             .one()?;
+        invite.guest = self.invite_guest(&invite.id)?;
 
         let site = self.site_name(req);
         let link = self.web_app(req).map(|mut app| {
@@ -1200,17 +1339,44 @@ impl Directory {
         else {
             return fail(404, "That invitation no longer exists.");
         };
+        let guest = self.invite_guest(&invite.id)?;
+        let invited_by = self.invited_by(&invite.id)?;
+        let new = self.membership(&invite.workspace_id, &user.id)?.is_none();
         self.add_member(&invite.workspace_id, &user.id, Role::Member)?;
+        // Someone already in it keeps their role; someone new invited as a
+        // guest is one.
+        let channels = match (&guest, new) {
+            (Some(guest), true) => {
+                let access = GuestAccess {
+                    single_channel: guest.single_channel,
+                    until_ms: guest.until_ms,
+                };
+                self.sql.exec(
+                    "UPDATE members SET guest = ? WHERE workspace_id = ? AND user_id = ?",
+                    vec![
+                        serde_json::to_string(&access)
+                            .map_err(|error| Failure(500, error.to_string()))?
+                            .into(),
+                        invite.workspace_id.clone().into(),
+                        user.id.clone().into(),
+                    ],
+                )?;
+                guest.channel_ids.clone()
+            }
+            _ => Vec::new(),
+        };
         self.sql
             .exec("DELETE FROM invites WHERE id = ?", vec![invite.id.into()])?;
-        // Someone already in it keeps their role.
         let workspace = self.workspace_for(&invite.workspace_id, &user.id)?;
         let joined = self.membership(&invite.workspace_id, &user.id)?;
-        self.tell_workspace(
+        let invited_by = (!channels.is_empty()).then_some(invited_by).flatten();
+        self.tell_workspace_joining(
             &invite.workspace_id,
             &user,
             workspace.role,
             joined.map(|m| m.joined_at_ms),
+            channels,
+            invited_by,
         )
         .await;
         json(&workspace)
@@ -1287,17 +1453,40 @@ impl Directory {
 
     // --- Called by the Worker ---
 
-    /// Tells the Worker who is opening a WebSocket, if they belong to `workspace`.
-    fn authorize(&self, req: &Request, workspace: &str) -> Api<Response> {
+    /// Tells the Worker who is calling, if they belong to `workspace`.
+    async fn authorize(&self, req: &Request, workspace: &str) -> Api<Response> {
         let (user, session) = self.session(req)?;
         let Some(membership) = self.membership(workspace, &user.id)? else {
             return fail(404, "No such workspace.");
         };
+        let guest = self.guest_of(workspace, &user.id)?;
+        // A guest whose time is up is taken out, as if removed, the first
+        // time they come back; their app then forgets the workspace.
+        if guest.as_ref().is_some_and(|guest| guest.ended(now_ms())) {
+            self.sql.exec(
+                "DELETE FROM members WHERE workspace_id = ? AND user_id = ?",
+                vec![workspace.into(), user.id.clone().into()],
+            )?;
+            let removal = Removal {
+                user_id: user.id.clone(),
+                name: user.name.clone(),
+                removed_at_ms: now_ms(),
+            };
+            self.tell(workspace, "remove-person", &removal).await;
+            return fail(404, "Your access to this workspace as a guest has ended.");
+        }
+        // A guest's sockets close when their time is up, as when a session
+        // runs out.
+        let expires = match guest.as_ref().and_then(|guest| guest.until_ms) {
+            Some(until) => session.expires_at_ms.min(until),
+            None => session.expires_at_ms,
+        };
         json(&Identity {
+            guest: guest.is_some(),
             user_id: user.id,
             name: user.name,
             session: Some(session.id),
-            expires_at_ms: Some(session.expires_at_ms),
+            expires_at_ms: Some(expires),
             role: Some(membership.role),
             joined_at_ms: Some(membership.joined_at_ms),
             hosting: Vec::new(),
@@ -1409,17 +1598,77 @@ impl Directory {
     }
 
     fn member(&self, workspace: &str, user_id: &str) -> Api<Member> {
-        let mut member: Member = self
+        let row: MemberRow = self
             .sql
             .exec(
-                "SELECT u.id AS user_id, u.email, u.name, m.role FROM members m
+                "SELECT u.id AS user_id, u.email, u.name, m.role, m.guest FROM members m
                  JOIN users u ON u.id = m.user_id
                  WHERE m.workspace_id = ? AND m.user_id = ?",
                 vec![workspace.into(), user_id.into()],
             )?
             .one()?;
-        member.primary = self.primary_owner(workspace)?.as_deref() == Some(user_id);
-        Ok(member)
+        Ok(row.into_member(self.primary_owner(workspace)?.as_deref()))
+    }
+
+    /// What a guest may reach, or `None` for a member.
+    fn guest_of(&self, workspace: &str, user_id: &str) -> Api<Option<GuestAccess>> {
+        #[derive(Deserialize)]
+        struct GuestRow {
+            guest: Option<String>,
+        }
+        Ok(self
+            .sql
+            .exec(
+                "SELECT guest FROM members WHERE workspace_id = ? AND user_id = ?",
+                vec![workspace.into(), user_id.into()],
+            )?
+            .to_array::<GuestRow>()?
+            .pop()
+            .and_then(|row| row.guest)
+            .and_then(|guest| serde_json::from_str(&guest).ok()))
+    }
+
+    /// Where an invitation as a guest is to, if it's one.
+    fn invite_guest(&self, invite: &str) -> Api<Option<GuestInvite>> {
+        #[derive(Deserialize)]
+        struct GuestRow {
+            guest: Option<String>,
+        }
+        Ok(self
+            .sql
+            .exec(
+                "SELECT guest FROM invites WHERE id = ?",
+                vec![invite.into()],
+            )?
+            .to_array::<GuestRow>()?
+            .pop()
+            .and_then(|row| row.guest)
+            .and_then(|guest| serde_json::from_str(&guest).ok()))
+    }
+
+    /// Who sent an invitation, by id.
+    fn invited_by(&self, invite: &str) -> Api<Option<String>> {
+        #[derive(Deserialize)]
+        struct ByRow {
+            invited_by: String,
+        }
+        Ok(self
+            .sql
+            .exec(
+                "SELECT invited_by FROM invites WHERE id = ?",
+                vec![invite.into()],
+            )?
+            .to_array::<ByRow>()?
+            .pop()
+            .map(|row| row.invited_by))
+    }
+
+    /// `invites`, each saying where to if it's as a guest.
+    fn with_guests(&self, mut invites: Vec<Invite>) -> Api<Vec<Invite>> {
+        for invite in &mut invites {
+            invite.guest = self.invite_guest(&invite.id)?;
+        }
+        Ok(invites)
     }
 
     fn members_can_invite(&self, workspace: &str) -> Api<bool> {
@@ -1434,7 +1683,7 @@ impl Directory {
         let row: WorkspaceRow = self
             .sql
             .exec(
-                "SELECT w.id, w.name, m.role, w.members_can_invite FROM members m
+                "SELECT w.id, w.name, m.role, w.members_can_invite, m.guest FROM members m
                  JOIN workspaces w ON w.id = m.workspace_id
                  WHERE m.workspace_id = ? AND m.user_id = ?",
                 vec![workspace.into(), user_id.into()],
@@ -1455,14 +1704,33 @@ impl Directory {
         role: Role,
         joined_at_ms: Option<i64>,
     ) {
+        self.tell_workspace_joining(workspace, user, role, joined_at_ms, Vec::new(), None)
+            .await;
+    }
+
+    /// As [`Self::tell_workspace`], for a guest just joined: with the
+    /// channels they were invited into.
+    async fn tell_workspace_joining(
+        &self,
+        workspace: &str,
+        user: &User,
+        role: Role,
+        joined_at_ms: Option<i64>,
+        guest_channels: Vec<String>,
+        guest_invited_by: Option<String>,
+    ) {
+        let guest = self.guest_of(workspace, &user.id).unwrap_or(None);
         let news = PersonNews {
             person: Person {
                 user_id: user.id.clone(),
                 name: user.name.clone(),
                 role,
+                guest,
                 ..Person::default()
             },
             joined_at_ms,
+            guest_channels,
+            guest_invited_by,
         };
         self.tell(workspace, "person", &news).await;
     }

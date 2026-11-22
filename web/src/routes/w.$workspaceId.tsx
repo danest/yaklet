@@ -10,7 +10,15 @@ import type { FormEvent } from "react";
 import { Avatar } from "#/components/Avatar";
 import { Button, Card, Field, Page, Problem } from "#/components/ui";
 import { SOMETHING_WRONG } from "#/lib/messages";
-import type { Invite, Member, Role, Secret, Sites } from "#/lib/types";
+import type {
+  Channel,
+  GuestAccess,
+  Invite,
+  Member,
+  Role,
+  Secret,
+  Sites,
+} from "#/lib/types";
 import {
   createInvite,
   getWorkspace,
@@ -31,6 +39,25 @@ const ROLE_NAMES: Record<Role, string> = {
 
 const managesPeople = (role: Role) => role === "owner" || role === "admin";
 
+/** "guest" or "single-channel guest", with when their access ends. */
+function guestKind(access: GuestAccess) {
+  const kind = access.single_channel ? "single-channel guest" : "guest";
+  if (access.until_ms === undefined) return kind;
+  const until = new Date(access.until_ms).toLocaleDateString(undefined, {
+    month: "short",
+    day: "numeric",
+  });
+  return `${kind} until ${until}`;
+}
+
+/** How long a guest's access lasts, in days, if it ends. */
+const GUEST_LENGTHS: [number | null, string][] = [
+  [null, "No end"],
+  [7, "1 week"],
+  [30, "30 days"],
+  [90, "90 days"],
+];
+
 /**
  * Whether `mine` may remove someone with `theirs`: owners anyone else but
  * owners, whom only the primary owner removes; admins only members.
@@ -49,7 +76,17 @@ export const Route = createFileRoute("/w/$workspaceId")({
     if (!workspace) throw notFound();
     return { me: context.me, workspace };
   },
-  loader: async ({ params }) => {
+  loader: async ({ params, context }) => {
+    // A guest has none of this to see.
+    if (context.workspace.guest) {
+      return {
+        members: [],
+        invites: [],
+        vault: null,
+        sites: null,
+        channels: [],
+      };
+    }
     const data = await getWorkspace({
       data: { workspaceId: params.workspaceId },
     });
@@ -61,9 +98,33 @@ export const Route = createFileRoute("/w/$workspaceId")({
 
 function WorkspacePage() {
   const { me, workspace } = Route.useRouteContext();
-  const { members, invites, vault, sites } = Route.useLoaderData();
+  const { members, invites, vault, sites, channels } = Route.useLoaderData();
   const manager = managesPeople(workspace.role);
   const canInvite = manager || workspace.members_can_invite === true;
+
+  if (workspace.guest) {
+    return (
+      <Page>
+        <div className="space-y-3">
+          <Link
+            to="/"
+            className="text-sm font-medium text-blue no-underline hover:underline"
+          >
+            ← All workspaces
+          </Link>
+          <Card>
+            <h1 className="text-[22px] font-bold break-words">
+              {workspace.name}
+            </h1>
+            <p className="mt-1 text-sm text-ink-soft">
+              You’re a {guestKind(workspace.guest)} here: you see only the
+              channels you’re in, and the people there. Open yaklet to talk.
+            </p>
+          </Card>
+        </div>
+      </Page>
+    );
+  }
 
   return (
     <Page>
@@ -85,6 +146,7 @@ function WorkspacePage() {
             workspaceId={workspace.id}
             invites={invites}
             canCancel={manager}
+            channels={manager ? channels : []}
           />
         )}
 
@@ -163,6 +225,7 @@ function MemberRow({
   const changeable =
     mine === "owner" &&
     !member.primary &&
+    !member.guest &&
     (member.role !== "owner" || primary);
 
   async function handOver() {
@@ -225,7 +288,22 @@ function MemberRow({
             {member.email}
           </div>
         </div>
-        {member.primary ? (
+        {member.guest ? (
+          <>
+            <span className="shrink-0 rounded-full bg-sidebar px-2 py-0.5 text-xs font-semibold text-ink-soft first-letter:uppercase">
+              {guestKind(member.guest)}
+            </span>
+            {managesPeople(mine) && (
+              <button
+                type="button"
+                className="min-h-6 shrink-0 cursor-pointer text-sm text-blue underline-offset-4 hover:underline"
+                onClick={() => change("member")}
+              >
+                Make member
+              </button>
+            )}
+          </>
+        ) : member.primary ? (
           <span className="shrink-0 rounded-full bg-blue-wash px-2 py-0.5 text-xs font-semibold text-blue-deep">
             Primary owner
           </span>
@@ -260,7 +338,7 @@ function MemberRow({
           </button>
         )}
       </div>
-      {primary && !you && !handingOver && (
+      {primary && !you && !member.guest && !handingOver && (
         <button
           type="button"
           className="mt-0.5 ml-11 min-h-6 cursor-pointer text-[13px] text-blue underline-offset-4 hover:underline"
@@ -367,9 +445,13 @@ function SitesCard({ sites }: { sites: Sites }) {
                 className="block text-[12px] text-ink-soft"
                 suppressHydrationWarning
               >
-                {site.updated_at_ms ? `Deployed ${when(site.updated_at_ms)}` : ""}
+                {site.updated_at_ms
+                  ? `Deployed ${when(site.updated_at_ms)}`
+                  : ""}
                 {site.from ? " · from an agent’s answer in yaklet" : ""}
-                {(site.urls ?? []).length === 0 ? " · no address of its own" : ""}
+                {(site.urls ?? []).length === 0
+                  ? " · no address of its own"
+                  : ""}
               </span>
             </li>
           ))}
@@ -513,7 +595,9 @@ function Vault({
                       aria-label={`Replace ${secret.name}`}
                       aria-expanded={replacing === secret.name}
                       onClick={() => {
-                        setReplacing(replacing === secret.name ? "" : secret.name);
+                        setReplacing(
+                          replacing === secret.name ? "" : secret.name,
+                        );
                         setNewValue("");
                         setRemoving("");
                       }}
@@ -525,7 +609,9 @@ function Vault({
                       aria-label={`Remove ${secret.name}`}
                       aria-expanded={removing === secret.name}
                       onClick={() => {
-                        setRemoving(removing === secret.name ? "" : secret.name);
+                        setRemoving(
+                          removing === secret.name ? "" : secret.name,
+                        );
                         setReplacing("");
                       }}
                     >
@@ -565,8 +651,8 @@ function Vault({
               {removing === secret.name && (
                 <div className="mt-2 flex flex-wrap items-center gap-3 rounded-lg bg-coral-wash px-3 py-2">
                   <span>
-                    Remove {secret.name}? Agents started after this won’t
-                    have it.
+                    Remove {secret.name}? Agents started after this won’t have
+                    it.
                   </span>
                   <Button
                     busy={changing === secret.name}
@@ -596,7 +682,9 @@ function Vault({
             required
             value={name}
             onChange={(event) =>
-              setName(event.target.value.toUpperCase().replace(/[^A-Z0-9_]/g, "_"))
+              setName(
+                event.target.value.toUpperCase().replace(/[^A-Z0-9_]/g, "_"),
+              )
             }
           />
           <Field
@@ -701,14 +789,29 @@ function InvitePeople({
   workspaceId,
   invites,
   canCancel,
+  channels,
 }: {
   workspaceId: string;
   invites: Invite[];
   /** Owners and admins see who's waiting to join, and can cancel. */
   canCancel: boolean;
+  /** Where a guest can be invited to; none for those who can't. */
+  channels: Channel[];
 }) {
   const router = useRouter();
   const [email, setEmail] = useState("");
+  const [asGuest, setAsGuest] = useState(false);
+  const [guestChannels, setGuestChannels] = useState<string[]>([]);
+  const [single, setSingle] = useState(false);
+  const [days, setDays] = useState<number | null>(null);
+  const guestable = channels
+    .filter(
+      (channel) =>
+        channel.kind !== "direct" &&
+        !channel.archived &&
+        !(channel.kind === "public" && channel.name === "general"),
+    )
+    .sort((a, b) => a.name.localeCompare(b.name));
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState("");
   const [sentTo, setSentTo] = useState("");
@@ -720,8 +823,22 @@ function InvitePeople({
     setProblem("");
     setSentTo("");
     setNotEmailed(false);
+    if (asGuest && guestChannels.length === 0) {
+      setBusy(false);
+      return setProblem("Pick the channels they’ll be in.");
+    }
+    const guest = asGuest
+      ? {
+          channel_ids: guestChannels,
+          single_channel: single && guestChannels.length === 1,
+          until_ms:
+            days === null ? undefined : Date.now() + days * 24 * 60 * 60 * 1000,
+        }
+      : undefined;
     try {
-      const result = await createInvite({ data: { workspaceId, email } });
+      const result = await createInvite({
+        data: { workspaceId, email, guest },
+      });
       if (!result.ok) return setProblem(result.error);
       setSentTo(result.value.email);
       setNotEmailed(result.value.emailed === false);
@@ -766,6 +883,71 @@ function InvitePeople({
         <Button type="submit" busy={busy}>
           Send invite
         </Button>
+        {guestable.length > 0 && (
+          <fieldset className="mt-1 w-full space-y-2 text-sm">
+            <label className="flex cursor-pointer items-center gap-2">
+              <input
+                type="checkbox"
+                checked={asGuest}
+                onChange={(event) => setAsGuest(event.target.checked)}
+              />
+              Invite as a guest, who sees only the channels they’re in
+            </label>
+            {asGuest && (
+              <div className="ml-6 space-y-2">
+                <div className="flex flex-wrap gap-x-4 gap-y-1">
+                  {guestable.map((channel) => (
+                    <label
+                      key={channel.id}
+                      className="flex cursor-pointer items-center gap-1.5"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={guestChannels.includes(channel.id)}
+                        onChange={(event) =>
+                          setGuestChannels((chosen) =>
+                            event.target.checked
+                              ? [...chosen, channel.id]
+                              : chosen.filter((id) => id !== channel.id),
+                          )
+                        }
+                      />
+                      #{channel.name}
+                    </label>
+                  ))}
+                </div>
+                {guestChannels.length === 1 && (
+                  <label className="flex cursor-pointer items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={single}
+                      onChange={(event) => setSingle(event.target.checked)}
+                    />
+                    Single-channel guest: never in more than this one
+                  </label>
+                )}
+                <label className="flex items-center gap-2">
+                  Their access ends
+                  <select
+                    className="min-h-8 cursor-pointer rounded-lg border border-field bg-paper px-2"
+                    value={days ?? ""}
+                    onChange={(event) =>
+                      setDays(
+                        event.target.value ? Number(event.target.value) : null,
+                      )
+                    }
+                  >
+                    {GUEST_LENGTHS.map(([length, name]) => (
+                      <option key={name} value={length ?? ""}>
+                        {name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+            )}
+          </fieldset>
+        )}
       </form>
       <Problem>{problem}</Problem>
       {sentTo && (

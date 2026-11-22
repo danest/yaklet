@@ -11,9 +11,10 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 use yaklet_protocol::api::{
     AddToChannel, AgentSecrets, ApiError, CreateChannel, CreateInvite, CreateWorkspace, DevSignIn,
-    ExportPage, ExportStart, Invite, Me, Member, NewAgent, OpenDirect, RequestCode, Role, Secret,
-    ServerInfo, Session, SetSecret, SetStatus, TransferOwnership, UpdateAgent, UpdateChannel,
-    UpdateMe, UpdateMember, UpdateProfile, UpdateWorkspace, User, VerifyCode, Workspace,
+    ExportPage, ExportStart, GuestInvite, Invite, Me, Member, NewAgent, OpenDirect, RequestCode,
+    Role, Secret, ServerInfo, Session, SetSecret, SetStatus, TransferOwnership, UpdateAgent,
+    UpdateChannel, UpdateMe, UpdateMember, UpdateProfile, UpdateWorkspace, User, VerifyCode,
+    Workspace,
 };
 use yaklet_protocol::{Channel, FileInfo, ImageInfo, MAX_FILE_BYTES, MAX_IMAGE_BYTES, Person};
 
@@ -317,9 +318,16 @@ impl Api {
 
     /// Invites `email` to the workspace, which emails them. Owners and
     /// admins, or anyone if the workspace lets every member.
-    pub fn create_invite(&self, workspace: &str, email: &str) -> Result<Invite> {
+    /// As a guest, with `guest`: owners and admins only.
+    pub fn create_invite(
+        &self,
+        workspace: &str,
+        email: &str,
+        guest: Option<GuestInvite>,
+    ) -> Result<Invite> {
         let body = CreateInvite {
             email: email.to_string(),
+            guest,
         };
         json(self.send(
             "POST",
