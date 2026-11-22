@@ -8,14 +8,15 @@ that fits in Cloudflare's free plan.
 and chat in public channels, private channels and direct messages from the
 desktop app, sharing images, GIFs and files such as PDFs (read right in the
 app) as you go and editing or deleting what you sent, with Mac notifications
-for direct messages and @mentions. No chat in the browser yet.
+for direct messages and @mentions. The web app has the chat too, for anyone
+without the desktop app (see [Chat in the browser](#chat-in-the-browser)).
 
 ## Layout
 
 | Folder            | What it is                                                               |
 | ----------------- | ------------------------------------------------------------------------ |
 | `crates/server`   | The API: a Cloudflare Worker with two Durable Objects: one directory (accounts, workspaces, invites) and one object per workspace (channels, direct messages, messages) |
-| `web`             | Web app (TanStack Start on Cloudflare): sign in, workspaces, invites     |
+| `web`             | Web app (TanStack Start on Cloudflare): sign in, the chat, workspaces' settings |
 | `crates/app`      | Desktop chat app (gpui, pinned to a Zed commit)                          |
 | `crates/protocol` | Message and API types shared by the Rust crates                          |
 
@@ -92,6 +93,61 @@ Click a private channel's name, above its messages, to see who's in it.
 Clicking someone there shows their profile, with a button to message them,
 and Add people at the bottom adds more. Esc or a click anywhere else closes
 the list.
+
+### Chat in the browser
+
+Open a workspace in the web app and you're in its chat: channels and direct
+messages down the side, the open one's messages, and a box to write in. It's
+the same workspace as the desktop app, over the same live connection, so a
+message sent from either shows in both at once. So far it has:
+
+- Public and private channels and direct messages, bold when there's
+  something unread, with a count when it mentions you, and a green dot by
+  whoever's online.
+- History that loads 100 at a time as you scroll up, keeping your place,
+  with a line between days and one person's messages run together.
+- Sending (Return; Shift-Return for a new line), editing (hover, or ↑ in
+  an empty box; Return saves, Esc cancels) and deleting your own messages.
+  A message sent while the connection's down waits, and goes once it's
+  back, with the same id, so it's never posted twice; one the server
+  refuses stays, with **Send again**. Drafts are kept per channel in the
+  browser.
+- Formatting as in the app (bold, italic, strikethrough, code, quotes and
+  lists), links, and @mentions, with your own highlighted.
+- Who's typing, under the messages.
+- Making channels (**+** beside Channels), joining public ones (**Browse
+  channels**), and starting a direct message or group (**+** beside Direct
+  messages).
+- Images, files, reactions and the number of replies a message has, shown;
+  an agent's progress and answers, read.
+
+Threads, picking reactions, pins, saved messages, search, sending files and
+voice messages, topics, adding people to a private channel and leaving a
+channel are still the desktop app's. Running an agent and talking
+instead of typing stay there for good: they need your computer.
+
+On a phone the list of channels comes first, and a channel fills the screen,
+with ‹ to go back. Tap a message of yours to edit or delete it; Return
+starts a new line there, and **Send** sends. A guest sees only their
+channels, and makes none.
+
+Like the desktop app, the page pings the server every 20 seconds and
+reconnects after 45 seconds of silence, or sooner when the browser comes
+back online or to the tab and the ping goes unanswered. A browser can't send
+a WebSocket ping, so it sends `ping` as text, and Cloudflare answers `pong`
+without waking the workspace.
+
+**Settings**, beside the workspace's name, is where owners and admins manage
+people, invitations, the vault, sites and models, as before.
+
+The page can't sign in to the API itself: the session cookie is
+`httpOnly`, and a browser can't set a WebSocket's `Authorization` header. So
+the web app's Worker passes `/api/workspaces/{id}/…` on to the API, adding
+the signed-in person's token. Only what the chat uses goes through (the
+live connection, channels, direct messages, images, files and pictures),
+not the vault or models, and anything that changes something or opens the
+live connection must come from the web app's own pages (its `Origin`), so
+another site can't use your session.
 
 ### Images and files
 
@@ -398,8 +454,8 @@ Everyone in a workspace is an owner, an admin or a member, as in Slack:
 - **Guests**, such as clients or contractors, see only the channels they're
   added to, and the people there (see below).
 
-Owners and admins find all this under **People** in the sidebar, and on the
-workspace's page in the web app. Owners pick each person's role there (the
+Owners and admins find all this under **People** in the sidebar, and in the
+workspace's **Settings** in the web app. Owners pick each person's role there (the
 primary owner, owners' too); others see a Primary owner, Owner or Admin
 badge.
 
@@ -594,8 +650,8 @@ the computer running it, what it was writing is marked stopped.
 
 The vault keeps secrets your agents use, such as an API token for your
 company's Cloudflare account, so they can deploy without anyone pasting it
-into a chat. **Vault**, under Agents in the sidebar, and on the workspace's
-page in the web app, lists what's in it: each secret's name, what it's for,
+into a chat. **Vault**, under Agents in the sidebar, and in the workspace's
+**Settings** in the web app, lists what's in it: each secret's name, what it's for,
 which agents may use it, who set it and when it was last given to an agent.
 Nobody sees a value there once it's saved.
 
@@ -645,8 +701,8 @@ replacing them puts them right.
 
 ### Sites
 
-**Sites**, under Agents in the sidebar, and on the workspace's page in the
-web app, lists what's deployed in your company's Cloudflare account: its
+**Sites**, under Agents in the sidebar, and in the workspace's **Settings**
+in the web app, lists what's deployed in your company's Cloudflare account: its
 Workers and Pages projects, newest first, with where each is served and
 when it was last deployed. So whatever an agent, or a person, deploys shows
 up, with a link. A Worker is at its custom domains and the hosts its routes
@@ -678,7 +734,8 @@ to add.
 Claude Code and Codex bring their own models, through each person's own
 subscription. For agents that don't, a workspace can offer models through
 an AI gateway: one key for models from many companies. Owners and admins
-choose under **Models for agents** on the workspace's page in the web app:
+choose under **Models for agents** in the workspace's **Settings** in the
+web app:
 - **None:** agents bring their own.
 - **This server's:** the gateway whoever runs the server provides. On
   yaklet's hosted service that's yaklet's own account ("Use yaklet's
@@ -900,6 +957,14 @@ the local web app, so a development build is never mistaken for the real one.
   closing the last window, keeps everyone.
 - **Start in any order.** If the app starts before the server, it waits and
   signs everyone in once the server is up.
+- **In the browser too.** Sign in to the web app at http://localhost:3000 as
+  `ana@yaklet.test`, `bob@yaklet.test` or `cara@yaklet.test`; the code lands
+  in the development inbox. Its chat is Dev Team as well, so a browser tab
+  and an app window talk to each other. Locally the web app passes `/api` on
+  to `http://localhost:8787` (or `VITE_YAKLET_API`). In the browser's
+  console, `yakletChat` is the page's chat: `yakletChat.get()` is what it
+  knows, and `yakletChat.socket.close()` drops the connection, to watch it
+  come back.
 
 ### Agents without a model
 
@@ -963,7 +1028,7 @@ MODELS_KEY=pretend-server-key
 MODELS_BASE=http://127.0.0.1:8798
 ```
 
-Then choose **Use yaklet's models** on the workspace's page. Only a
+Then choose **Use yaklet's models** in the workspace's **Settings**. Only a
 development server follows `MODELS_BASE`, and only to an address on the same
 computer; it keeps each gateway's own path, so the pretend one can tell them
 apart, and a workspace's own key goes there too. `GET /__requests` shows
@@ -1117,11 +1182,12 @@ The next sign-in as Ana, Bob or Cara creates them and Dev Team again.
 | Talking instead of typing | `crates/app/src/voice.rs` (the microphone, Whisper and the model); holding Space in `text_input.rs`; the mic button and strip in `chat.rs` |
 | Voice messages | `send_voice_message`, `post_voice_message`, `sound_card`, `toggle_sound` and `play_sound` in `chat.rs`; `write_wav`, `read_sound` (off the main thread, panics caught) and `Playing` (rodio) in `voice.rs` |
 | Choosing an agent's model, mode and effort | `read_settings` and `set_setting` in `acp.rs`; `find_settings` in `agent_host.rs`; `settings_picker` in `chat.rs`; the model's name in `update_agent` in `crates/server/src/workspace.rs` |
-| Sites                    | `crates/server/src/workspace/sites.rs`; the **Sites** pane in `chat.rs`; `SitesCard` in `web/src/routes/w.$workspaceId.tsx`; `script/fake-cloudflare` |
-| Models for agents        | `crates/server/src/workspace/models.rs` (settings, tokens, the relay and its use); `models_call` in `crates/server/src/lib.rs`; `ModelsCard` in `web/src/routes/w.$workspaceId.tsx`; `script/fake-gateway` |
-| The vault                | `crates/server/src/workspace/vault.rs`; the **Vault** pane in `chat.rs`; `Vault` in `web/src/routes/w.$workspaceId.tsx` |
+| Sites                    | `crates/server/src/workspace/sites.rs`; the **Sites** pane in `chat.rs`; `SitesCard` in `web/src/routes/w.$workspaceId.settings.tsx`; `script/fake-cloudflare` |
+| Models for agents        | `crates/server/src/workspace/models.rs` (settings, tokens, the relay and its use); `models_call` in `crates/server/src/lib.rs`; `ModelsCard` in `web/src/routes/w.$workspaceId.settings.tsx`; `script/fake-gateway` |
+| The vault                | `crates/server/src/workspace/vault.rs`; the **Vault** pane in `chat.rs`; `Vault` in `web/src/routes/w.$workspaceId.settings.tsx` |
 | Agents' yaklet tools     | `crates/app/src/mcp.rs` (the server and `--mcp-bridge`), `crates/app/src/agent_tools.rs` (what they see), answered in `chat.rs` |
 | The pretend Goose        | `script/fake-agents/goose`                                  |
+| The chat in the browser  | `web/src/components/chat/ChatApp.tsx` (the screens), `web/src/lib/chat.ts` (the live connection and what it's said), `web/src/lib/protocol.ts` (mirrors `crates/protocol`), `web/src/lib/format.tsx`; the `/api` pass-through in `web/src/worker.ts` |
 | The orange bar           | `BAR` in `crates/app/src/theme.rs`; `bar` in `web/src/routes/__root.tsx` |
 | The development inbox    | `/dev/mail` routes and `deliver` in `crates/server/src/directory.rs`; the page and the emails in `crates/server/src/mail.rs` |
 | The **Mail** link        | `dev_inbox` in `GET /info`, read in `crates/app/src/main.rs` and `web/src/routes/signin.tsx` |
