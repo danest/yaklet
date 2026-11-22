@@ -313,6 +313,8 @@ impl From<WorkspaceRow> for Workspace {
 #[derive(serde::Serialize)]
 struct Settings {
     members_can_invite: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    primary_owner_id: Option<String>,
 }
 
 #[durable_object]
@@ -680,7 +682,11 @@ impl Directory {
             .to_array::<WorkspaceRow>()?
             .into_iter()
             .map(Workspace::from)
-            .collect();
+            .collect::<Vec<_>>();
+        let mut workspaces = workspaces;
+        for workspace in &mut workspaces {
+            workspace.primary_owner_id = self.primary_owner(&workspace.id)?;
+        }
         let invites = self
             .sql
             .exec(
@@ -979,6 +985,12 @@ impl Directory {
             self.tell_workspace(workspace, &user, Role::Owner, None)
                 .await;
         }
+        // Everyone's apps learn who it is now.
+        let settings = Settings {
+            members_can_invite: self.members_can_invite(workspace)?,
+            primary_owner_id: Some(body.user_id.clone()),
+        };
+        self.tell(workspace, "settings", &settings).await;
         json(&self.workspace_for(workspace, &caller.id)?)
     }
 
@@ -1041,6 +1053,7 @@ impl Directory {
         )?;
         let settings = Settings {
             members_can_invite: body.members_can_invite,
+            primary_owner_id: None,
         };
         self.tell(workspace, "settings", &settings).await;
         json(&self.workspace_for(workspace, &caller.id)?)

@@ -251,7 +251,10 @@ function MemberRow({
           <button
             type="button"
             className="min-h-6 shrink-0 cursor-pointer text-sm font-semibold text-coral underline-offset-4 hover:underline"
-            onClick={() => setConfirming(true)}
+            onClick={() => {
+              setConfirming(true);
+              setHandingOver(false);
+            }}
           >
             Remove
           </button>

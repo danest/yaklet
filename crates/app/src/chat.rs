@@ -1415,8 +1415,26 @@ impl Chat {
             }
             NetEvent::SignedOut => cx.emit(SignOut),
             NetEvent::Removed => cx.emit(LeftWorkspace),
-            NetEvent::Server(ServerMsg::Settings { members_can_invite }) => {
+            NetEvent::Server(ServerMsg::Settings {
+                members_can_invite,
+                primary_owner_id,
+            }) => {
                 self.members_can_invite = members_can_invite;
+                // Handed to someone: the people list says who, now.
+                if let Some(primary) = primary_owner_id {
+                    if let Some(roster) = &mut self.roster {
+                        for member in &mut roster.members {
+                            member.primary = member.user_id == primary;
+                            if member.primary {
+                                member.role = Role::Owner;
+                            }
+                        }
+                    }
+                    self.handing_over = None;
+                    if self.pane == Pane::Invite {
+                        self.load_roster(window, cx);
+                    }
+                }
                 // Someone who may no longer invite isn't left inviting.
                 if self.pane == Pane::Invite && !self.can_invite() {
                     self.back_to_messages(window, cx);
@@ -7770,6 +7788,7 @@ impl Chat {
     fn show(&mut self, pane: Pane, window: &mut Window, cx: &mut Context<Self>) {
         if pane != Pane::Invite {
             self.removing = None;
+            self.handing_over = None;
         }
         if pane == Pane::NewDirect && self.pane != Pane::NewDirect {
             self.direct_picks.clear();
@@ -9417,6 +9436,7 @@ impl Chat {
                                 .hover(|style| style.underline())
                                 .on_click(cx.listener(move |chat, _, _, cx| {
                                     chat.removing = Some(user_id.clone());
+                                    chat.handing_over = None;
                                     chat.problem = None;
                                     cx.notify();
                                 }))
@@ -9429,7 +9449,8 @@ impl Chat {
         let row = if primary && !you {
             let handing = member.user_id.clone();
             div().flex().flex_col().gap(px(2.)).child(row).child(
-                div().ml(px(38.)).child(
+                // Only as wide as its words.
+                div().ml(px(38.)).flex().child(
                     link_button(
                         ElementId::Name(format!("hand-over-{}", member.user_id).into()),
                         "Make primary owner…",
@@ -9446,7 +9467,7 @@ impl Chat {
         } else {
             div().child(row)
         };
-        if self.handing_over.as_ref() == Some(&member.user_id) {
+        if primary && self.handing_over.as_ref() == Some(&member.user_id) {
             let to = member.user_id.clone();
             return div()
                 .flex()
