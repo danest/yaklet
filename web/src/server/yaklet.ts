@@ -198,23 +198,23 @@ export const getWorkspace = createServerFn({ method: "GET" })
       sites: Sites | null;
     } | null> => {
       const id = encodeURIComponent(data.workspaceId);
-      const members = await read<Member[]>(`/workspaces/${id}/members`);
+      // All at once: the sites can take a few seconds when Cloudflare's
+      // asked afresh.
+      const [members, invites, vault, sites] = await Promise.all([
+        read<Member[]>(`/workspaces/${id}/members`),
+        // Only owners and admins may list invites; everyone else is refused.
+        read<Invite[]>(`/workspaces/${id}/invites`),
+        // A server without a vault key, or from before vaults, has none.
+        read<Secret[]>(`/workspaces/${id}/vault`).catch(() => null),
+        // Read with the vault's token: none without a vault.
+        read<Sites>(`/workspaces/${id}/sites`).catch(() => null),
+      ]);
       if (!members.ok) return null;
-      // Only owners and admins may list invites; everyone else is refused.
-      const invites = await read<Invite[]>(`/workspaces/${id}/invites`);
-      // A server without a vault key, or from before vaults, has none.
-      const vault = await read<Secret[]>(`/workspaces/${id}/vault`).catch(
-        () => null,
-      );
-      // Read with the vault's token, if there's a vault.
-      const sites = vault?.ok
-        ? await read<Sites>(`/workspaces/${id}/sites`).catch(() => null)
-        : null;
       return {
         members: members.value,
         invites: invites.ok ? invites.value : [],
         vault: vault?.ok ? vault.value : null,
-        sites: sites?.ok ? sites.value : null,
+        sites: vault?.ok && sites?.ok ? sites.value : null,
       };
     },
   );

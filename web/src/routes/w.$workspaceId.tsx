@@ -260,9 +260,8 @@ function SitesCard({ sites }: { sites: Sites }) {
     <Card>
       <h2 className="text-[15px] font-semibold">Sites</h2>
       <p className="mt-0.5 text-sm text-ink-soft">
-        What’s deployed in{" "}
-        {sites.account ? `${sites.account}’s` : "your company’s"} Cloudflare
-        account, by people and agents.
+        What’s deployed in your company’s Cloudflare account
+        {sites.account ? `, ${sites.account}` : ""}, by people and agents.
       </p>
       {sites.problem && (
         <p className="mt-2 rounded-lg bg-blue-tint px-3 py-2 text-sm">
@@ -299,6 +298,7 @@ function SitesCard({ sites }: { sites: Sites }) {
               >
                 {site.updated_at_ms ? `Deployed ${when(site.updated_at_ms)}` : ""}
                 {site.from ? " · from an agent’s answer in yaklet" : ""}
+                {(site.urls ?? []).length === 0 ? " · no address of its own" : ""}
               </span>
             </li>
           ))}

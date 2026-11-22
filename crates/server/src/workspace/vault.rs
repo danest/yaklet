@@ -289,13 +289,16 @@ impl Workspace {
             )?
             .to_array()?
             .pop();
-        row.map(|row| self.unseal(&row.sealed)).transpose()
+        match row {
+            Some(row) => Ok(Some(open(&self.vault_cipher()?, &row.name, &row.sealed)?)),
+            None => Ok(None),
+        }
     }
 
     /// Tells everyone connected what's in the vault now. The sites are read
     /// again next time, as the token may have changed.
     fn tell_vault(&self) -> Api<()> {
-        *self.sites_kept.borrow_mut() = None;
+        self.forget_sites();
         let frame = ServerMsg::Vault {
             secrets: self.secrets()?,
         }

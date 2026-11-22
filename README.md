@@ -526,18 +526,31 @@ replacing them puts them right.
 
 **Sites**, under Agents in the sidebar, and on the workspace's page in the
 web app, lists what's deployed in your company's Cloudflare account: its
-Workers and Pages projects, newest first, with where each is served (custom
-domains, then its `workers.dev` or `pages.dev` address) and when it was
-last deployed. So whatever an agent, or a person, deploys shows up, with a
-link. When an agent's finished answer links to a site, the site says it
-came from that answer, and clicking it opens it there; only those who can
-see the answer see that.
+Workers and Pages projects, newest first, with where each is served and
+when it was last deployed. So whatever an agent, or a person, deploys shows
+up, with a link. A Worker is at its custom domains and the hosts its routes
+name; as wrangler deploys by default, it's on `workers.dev` only if it has
+neither, and one that only runs on a schedule has no address. A Pages
+project is at its domains, then its `pages.dev` address.
+
+When an agent's finished answer links to a site, the site says it came
+from that answer, and clicking it opens it there: the first answer to link
+to it since it was last deployed, as the one that deployed it, or failing
+that the latest before. A link to a Pages deployment's own address
+(`<hash>.<project>.pages.dev`) or a Worker's preview counts as the site's.
+Each person sees only answers they can see, and deleting an answer falls
+back to the next.
 
 The server reads them with the vault's `CLOUDFLARE_API_TOKEN`, which needs
 permission to read the account's Workers and Pages (add
 `CLOUDFLARE_ACCOUNT_ID` if the token reaches more than one account). It
-asks Cloudflare at most once a minute, unless you press **Look again** or
-the vault changes. Without a token, it says what to add.
+asks Cloudflare at most once a minute, or every 15 seconds when you press
+**Look again**, and requests at the same moment share one answer: the
+token's owner has 1,200 API calls in 5 minutes, everywhere, so nobody can
+use them up from here. Each call gets 8 seconds. A change to the vault
+reads them afresh. An account still named after its owner's email address,
+as Cloudflare names them, isn't named here. Without a token, it says what
+to add.
 
 ### Exporting a workspace
 
@@ -725,7 +738,12 @@ It needs Node.js. Each agent's folder is under `~/yaklet-agents`.
 couple of Workers and a Pages project. Run it, then put two secrets in the
 vault: `CLOUDFLARE_API_TOKEN` (any value) and `CLOUDFLARE_API_BASE` set to
 `http://localhost:8799`. Only a development server follows
-`CLOUDFLARE_API_BASE`; a deployed one always asks Cloudflare.
+`CLOUDFLARE_API_BASE`, and only to an address on the same computer; a
+deployed one always asks Cloudflare. Keep it set while the token is a
+pretend one, or the server sends it to the real Cloudflare, which refuses
+it. Besides a Worker on a custom domain, one on a route, one on
+`workers.dev`, one that only runs on a schedule and a Pages project, it
+counts the calls it answers, at `/__count`.
 
 ### Notifications
 

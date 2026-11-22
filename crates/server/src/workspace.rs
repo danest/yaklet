@@ -120,17 +120,18 @@ const SCHEMA: &str = "
         used_by TEXT,
         used_at_ms INTEGER
     );
-    -- The address an agent's answer last linked to, by its host, so a site
-    -- deployed there can say where it came from (see sites.rs).
-    CREATE TABLE IF NOT EXISTS site_mentions (
-        host TEXT PRIMARY KEY,
-        channel_id TEXT NOT NULL,
+    -- The addresses agents' answers linked to, by host, so a site deployed
+    -- there can say where it came from (see sites.rs).
+    CREATE TABLE IF NOT EXISTS site_links (
+        host TEXT NOT NULL,
         message_id INTEGER NOT NULL,
+        channel_id TEXT NOT NULL,
         parent_id INTEGER,
         agent_id TEXT NOT NULL,
-        at_ms INTEGER NOT NULL
+        at_ms INTEGER NOT NULL,
+        PRIMARY KEY (host, message_id)
     );
-    CREATE INDEX IF NOT EXISTS site_mentions_by_message ON site_mentions (message_id);
+    CREATE INDEX IF NOT EXISTS site_links_by_message ON site_links (message_id);
     -- Messages people saved for later, each for themselves.
     CREATE TABLE IF NOT EXISTS saved (
         user_id TEXT NOT NULL,
@@ -784,6 +785,10 @@ pub struct Workspace {
     hosts_passed: RefCell<HashMap<String, (i64, u32)>>,
     /// The company's sites, as last read from Cloudflare, and when.
     sites_kept: RefCell<Option<(i64, yaklet_protocol::api::Sites)>>,
+    /// Cloudflare's being asked for them just now.
+    sites_fetching: Cell<bool>,
+    /// Counts changes to the vault, so a list read before one isn't kept.
+    sites_generation: Cell<u64>,
     /// Log every socket message, on a development server.
     trace: bool,
 }
@@ -846,6 +851,8 @@ impl DurableObject for Workspace {
             typing_passed: RefCell::default(),
             hosts_passed: RefCell::default(),
             sites_kept: RefCell::default(),
+            sites_fetching: Cell::default(),
+            sites_generation: Cell::default(),
         };
         if workspace.ensure_general().is_err() {
             console_error!("could not create #general");
@@ -3527,7 +3534,7 @@ impl Workspace {
             vec![message_id.into()],
         )?;
         self.forget_previews(message_id)?;
-        for table in ["reactions", "mentions", "pins", "saved", "site_mentions"] {
+        for table in ["reactions", "mentions", "pins", "saved", "site_links"] {
             self.sql.exec(
                 &format!("DELETE FROM {table} WHERE message_id = ?"),
                 vec![message_id.into()],

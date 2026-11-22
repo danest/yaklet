@@ -2109,6 +2109,10 @@ impl Chat {
                 self.vault = Some(secrets);
                 self.agent_host
                     .update(cx, |host, _| host.vault_changed(vault));
+                // The token may have changed: the server reads them again.
+                if self.pane == Pane::Sites {
+                    self.load_sites(false, cx);
+                }
             }
         }
         cx.notify();
@@ -6703,7 +6707,9 @@ impl Chat {
                 .child(
                     match self.sites.as_ref().and_then(|sites| sites.account.clone()) {
                         Some(account) => {
-                            format!("What’s deployed in {account}’s Cloudflare account.")
+                            format!(
+                                "What’s deployed in your company’s Cloudflare account, {account}."
+                            )
                         }
                         None => "What’s deployed in your company’s Cloudflare account.".to_string(),
                     },
@@ -6763,24 +6769,24 @@ impl Chat {
                 )
                 .on_click(move |_, _, cx| cx.open_url(&open))
             });
-            let from = site.from.clone().map(|from| {
-                let place = self
-                    .channel(&from.channel_id)
-                    .map(|channel| {
-                        if channel.kind == ChannelKind::Direct {
-                            "a direct message".to_string()
-                        } else {
-                            format!("#{}", channel.name)
-                        }
-                    })
-                    .unwrap_or_default();
-                link_button(
-                    ElementId::Name(format!("site-from-{n}").into()),
-                    format!("from {}’s answer in {place}", self.name(&from.agent_id)),
+            // Only where this app can open it.
+            let from = site.from.clone().and_then(|from| {
+                let place = self.channel(&from.channel_id).map(|channel| {
+                    if channel.kind == ChannelKind::Direct {
+                        "a direct message".to_string()
+                    } else {
+                        format!("#{}", channel.name)
+                    }
+                })?;
+                Some(
+                    link_button(
+                        ElementId::Name(format!("site-from-{n}").into()),
+                        format!("from {}’s answer in {place}", self.name(&from.agent_id)),
+                    )
+                    .on_click(cx.listener(move |chat, _, window, cx| {
+                        chat.open_site_from(from.clone(), window, cx)
+                    })),
                 )
-                .on_click(cx.listener(move |chat, _, window, cx| {
-                    chat.open_site_from(from.clone(), window, cx)
-                }))
             });
             div()
                 .py(px(9.))
@@ -6809,7 +6815,16 @@ impl Chat {
                                 .child(kind),
                         ),
                 )
-                .child(div().flex().flex_wrap().gap(px(12.)).children(links))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(12.))
+                        .children(links)
+                        .when(site.urls.is_empty(), |row| {
+                            row.text_color(rgb(INK_SOFT)).child("No address of its own")
+                        }),
+                )
                 .child(
                     div()
                         .flex()
@@ -7714,7 +7729,7 @@ impl Chat {
             self.vault_replacing = None;
             self.load_vault(cx);
         }
-        if pane == Pane::Sites && self.pane != Pane::Sites {
+        if pane == Pane::Sites && self.pane != Pane::Sites && !self.sites_loading {
             self.load_sites(false, cx);
         }
         if pane == Pane::Invite && self.pane != Pane::Invite {
