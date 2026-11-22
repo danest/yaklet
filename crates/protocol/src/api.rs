@@ -636,11 +636,16 @@ pub struct SiteFrom {
     pub at_ms: i64,
 }
 
-/// Renames an agent of yours.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Changes an agent of yours. What's left out stays as it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateAgent {
-    /// As in [`NewAgent`].
-    pub name: String,
+    /// Its name, as in [`NewAgent`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The model it uses, by name, for everyone to see: empty for none
+    /// said. Up to [`crate::MAX_MODEL_CHARS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 /// Opens the direct message with someone, or with several people at once,

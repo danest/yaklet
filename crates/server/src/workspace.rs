@@ -299,7 +299,7 @@ enum Page {
 
 /// Changes to tables made by earlier versions, run after [`SCHEMA`]. Each
 /// runs once: it's skipped when what it adds is already there.
-const MIGRATIONS: [(&str, &str, &str); 22] = [
+const MIGRATIONS: [(&str, &str, &str); 23] = [
     (
         "messages",
         "client_id",
@@ -427,6 +427,12 @@ const MIGRATIONS: [(&str, &str, &str); 22] = [
         "messages",
         "agent_work",
         "ALTER TABLE messages ADD COLUMN agent_work TEXT",
+    ),
+    // The model an agent uses, by name, as its owner's app says.
+    (
+        "people",
+        "agent_model",
+        "ALTER TABLE people ADD COLUMN agent_model TEXT",
     ),
     // When a secret's value last changed, as its note can change alone.
     (
@@ -630,6 +636,7 @@ struct PersonRow {
     status_until_ms: Option<i64>,
     agent_owner: Option<String>,
     agent_runtime: Option<String>,
+    agent_model: Option<String>,
 }
 
 impl PersonRow {
@@ -665,13 +672,14 @@ impl From<PersonRow> for Person {
             agent: row.agent_owner.map(|owner_id| Agent {
                 owner_id,
                 runtime: row.agent_runtime.unwrap_or_default(),
+                model: row.agent_model,
             }),
         }
     }
 }
 
 const PERSON_COLUMNS: &str = "user_id, name, bio, picture, role, removed_at_ms, joined_at_ms,
-    status_emoji, status_text, status_until_ms, agent_owner, agent_runtime";
+    status_emoji, status_text, status_until_ms, agent_owner, agent_runtime, agent_model";
 
 #[derive(Deserialize)]
 struct PictureRow {
@@ -1220,7 +1228,7 @@ impl Workspace {
             }
             (Method::Patch, ["agents", agent]) => {
                 let body: UpdateAgent = body(&mut req).await?;
-                json(&self.rename_agent(&caller, agent, &body.name)?)
+                json(&self.update_agent(&caller, agent, body)?)
             }
             (Method::Delete, ["agents", agent]) => {
                 self.remove_agent(&caller, agent)?;
@@ -5057,13 +5065,44 @@ impl Workspace {
 
     /// Renames an agent of `caller`'s, and tells everyone connected, whose
     /// apps show its messages under the new name.
-    fn rename_agent(&self, caller: &Identity, agent_id: &str, typed: &str) -> Api<Person> {
+    fn update_agent(&self, caller: &Identity, agent_id: &str, update: UpdateAgent) -> Api<Person> {
         self.own_agent(caller, agent_id)?;
-        let name = self.agent_name(typed, Some(agent_id))?;
-        self.sql.exec(
-            "UPDATE people SET name = ? WHERE user_id = ?",
-            vec![name.into(), agent_id.into()],
-        )?;
+        // Both checked before either's changed.
+        let name = match &update.name {
+            Some(typed) => Some(self.agent_name(typed, Some(agent_id))?),
+            None => None,
+        };
+        let model = match &update.model {
+            Some(model) => {
+                let model = visible(model)
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if model.chars().count() > yaklet_protocol::MAX_MODEL_CHARS {
+                    return fail(
+                        400,
+                        &format!(
+                            "A model's name can be up to {} characters.",
+                            yaklet_protocol::MAX_MODEL_CHARS
+                        ),
+                    );
+                }
+                Some(model)
+            }
+            None => None,
+        };
+        if let Some(name) = name {
+            self.sql.exec(
+                "UPDATE people SET name = ? WHERE user_id = ?",
+                vec![name.into(), agent_id.into()],
+            )?;
+        }
+        if let Some(model) = model {
+            self.sql.exec(
+                "UPDATE people SET agent_model = ? WHERE user_id = ?",
+                vec![(!model.is_empty()).then_some(model).into(), agent_id.into()],
+            )?;
+        }
         self.tell_about(agent_id)?;
         self.person(agent_id)?
             .map_or_else(|| fail(404, "No such agent."), Ok)

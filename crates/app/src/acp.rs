@@ -8,7 +8,7 @@
 //! to do something (`session/request_permission`). It offers the agent no
 //! files or terminal of its own: an agent uses its own, in its folder.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_channel::{Receiver, Sender};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use yaklet_protocol::StepStatus;
 
@@ -41,6 +42,9 @@ pub enum Event {
     },
     /// It stopped, saying this last on its standard error, if anything.
     Exited(String),
+    /// Everything it said before this has been heard: answered when it is
+    /// (see [`Agent::heard_all`]).
+    Heard(Sender<()>),
 }
 
 /// What an agent asks permission for, and the answers it offers.
@@ -83,7 +87,7 @@ impl Failure {
         self.code == LOCAL
     }
 
-    fn local(message: impl Into<String>) -> Self {
+    pub fn local(message: impl Into<String>) -> Self {
         Failure {
             code: LOCAL,
             message: message.into(),
@@ -106,6 +110,8 @@ pub struct Agent {
     killed: AtomicBool,
     next_id: AtomicU64,
     pub events: Receiver<Event>,
+    /// For [`Event::Heard`], which goes after whatever it's said.
+    events_in: Sender<Event>,
 }
 
 impl Agent {
@@ -167,6 +173,7 @@ impl Agent {
         let stdin = to_stdin;
         let pending: Pending = Arc::default();
         let (events_tx, events) = async_channel::unbounded();
+        let events_in = events_tx.clone();
 
         let said = Arc::new(Mutex::new(String::new()));
         let kept = said.clone();
@@ -219,7 +226,17 @@ impl Agent {
             killed: AtomicBool::new(false),
             next_id: AtomicU64::new(0),
             events,
+            events_in,
         })
+    }
+
+    /// Answers once everything the agent has said so far has been heard:
+    /// its answers come one way, what it writes another, so what it wrote
+    /// before saying it's done is heard before that's acted on.
+    pub fn heard_all(&self) -> Receiver<()> {
+        let (heard, all) = async_channel::bounded(1);
+        let _ = self.events_in.try_send(Event::Heard(heard));
+        all
     }
 
     /// Asks the agent `method`, waiting for its answer.
@@ -282,18 +299,49 @@ impl Agent {
         .await
     }
 
-    /// Opens a session working in `folder`, with these MCP servers.
-    pub async fn new_session(&self, folder: &Path, mcp: Vec<Value>) -> Result<String, Failure> {
+    /// Opens a session working in `folder`, with these MCP servers: its
+    /// id, and the settings it has (its model, mode and so on), if it says.
+    pub async fn new_session(
+        &self,
+        folder: &Path,
+        mcp: Vec<Value>,
+    ) -> Result<(String, Option<Settings>), Failure> {
         let answer = self
             .request(
                 "session/new",
                 json!({ "cwd": folder.to_string_lossy(), "mcpServers": mcp }),
             )
             .await?;
-        answer["sessionId"]
+        let session = answer["sessionId"]
             .as_str()
             .map(str::to_string)
-            .ok_or_else(|| Failure::local("The agent didn’t start a session."))
+            .ok_or_else(|| Failure::local("The agent didn’t start a session."))?;
+        Ok((session, read_settings(&answer)))
+    }
+
+    /// Sets one of a session's settings to `value`, one it offers: the
+    /// settings as they are now, if it says.
+    pub async fn set_setting(
+        &self,
+        session: &str,
+        setting: &Setting,
+        value: &str,
+    ) -> Result<Option<Settings>, Failure> {
+        if setting.legacy {
+            self.request(
+                "session/set_model",
+                json!({ "sessionId": session, "modelId": value }),
+            )
+            .await?;
+            return Ok(None);
+        }
+        let answer = self
+            .request(
+                "session/set_config_option",
+                json!({ "sessionId": session, "configId": setting.id, "value": value }),
+            )
+            .await?;
+        Ok(read_settings(&answer))
     }
 
     /// Sends `text` to a session, waiting till the agent's done with it.
@@ -488,6 +536,217 @@ fn last_line(text: &str) -> String {
         .to_string()
 }
 
+/// Most values listed for one of an agent's settings: OpenCode lists every
+/// provider's models.
+const MAX_SETTING_VALUES: usize = 2000;
+
+/// One of the values a choice offers, as one model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingValue {
+    /// What the agent calls it, to choose it.
+    pub value: String,
+    /// What to show.
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// The group it's listed in, as a provider, if any.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
+}
+
+/// A setting an agent's sessions have, as its model, its mode
+/// or how hard it thinks: one of ACP's session config options that's a
+/// `select`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Setting {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// What it's for, as ACP says: "model", "mode", "thought_level",
+    /// "model_config", or none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub category: String,
+    #[serde(default)]
+    pub current: String,
+    #[serde(default)]
+    pub values: Vec<SettingValue>,
+    /// Set with the older `session/set_model`, by an agent from before
+    /// config options.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub legacy: bool,
+}
+
+impl Setting {
+    pub fn offers(&self, value: &str) -> bool {
+        self.values.iter().any(|offered| offered.value == value)
+    }
+
+    pub fn name_of(&self, value: &str) -> Option<&str> {
+        self.values
+            .iter()
+            .find(|offered| offered.value == value)
+            .map(|offered| offered.name.as_str())
+    }
+
+    pub fn is_model(&self) -> bool {
+        self.category == "model"
+    }
+}
+
+/// The choices a session has, in the order the agent gives them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Settings(pub Vec<Setting>);
+
+impl Settings {
+    /// These, with the model of `before` if it was set the older way and
+    /// these say nothing of it: an agent from before config options says
+    /// its models only as a session starts.
+    pub fn keeping_older_model(mut self, before: Option<&Settings>) -> Settings {
+        if !self.0.iter().any(Setting::is_model)
+            && let Some(older) = before
+                .into_iter()
+                .flat_map(|before| before.0.iter())
+                .find(|setting| setting.is_model() && setting.legacy)
+        {
+            self.0.insert(0, older.clone());
+        }
+        self
+    }
+
+    /// The same, but saying nothing of what each is set to: what's offered.
+    pub fn offered(&self) -> Vec<Setting> {
+        self.0
+            .iter()
+            .map(|setting| Setting {
+                current: String::new(),
+                ..setting.clone()
+            })
+            .collect()
+    }
+
+    /// The one that chooses its model.
+    #[cfg(test)]
+    pub fn model(&self) -> Option<&Setting> {
+        self.0.iter().find(|choice| choice.is_model())
+    }
+
+    #[cfg(test)]
+    pub fn get(&self, id: &str) -> Option<&Setting> {
+        self.0.iter().find(|choice| choice.id == id)
+    }
+
+    /// What each is set to, by its id.
+    pub fn current(&self) -> BTreeMap<String, String> {
+        self.0
+            .iter()
+            .map(|choice| (choice.id.clone(), choice.current.clone()))
+            .collect()
+    }
+}
+
+/// The choices a session's setup (or a change to it) says it has: its
+/// config options that are a `select`, and, from an agent before config
+/// options, its `models`. `None` if it says none.
+pub fn read_settings(answer: &Value) -> Option<Settings> {
+    let mut choices: Vec<Setting> = Vec::new();
+    for option in answer["configOptions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|option| option["type"] == "select")
+    {
+        let Some(id) = option["id"].as_str() else {
+            continue;
+        };
+        let mut values: Vec<SettingValue> = Vec::new();
+        let mut add = |offered: &Value, group: &str| {
+            if let Some(value) = offered["value"].as_str() {
+                values.push(SettingValue {
+                    value: value.to_string(),
+                    name: offered["name"].as_str().unwrap_or(value).to_string(),
+                    description: offered["description"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                    group: group.to_string(),
+                });
+            }
+        };
+        for item in option["options"].as_array().into_iter().flatten() {
+            match item["options"].as_array() {
+                // A group of them.
+                Some(grouped) => {
+                    let group = item["name"].as_str().unwrap_or_default();
+                    grouped.iter().for_each(|offered| add(offered, group));
+                }
+                None => add(item, ""),
+            }
+        }
+        values.truncate(MAX_SETTING_VALUES);
+        choices.push(Setting {
+            id: id.to_string(),
+            name: option["name"].as_str().unwrap_or(id).to_string(),
+            description: option["description"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+            category: option["category"].as_str().unwrap_or_default().to_string(),
+            current: option["currentValue"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+            values,
+            legacy: false,
+        });
+    }
+    // A chooser called "model" with no category is the model's.
+    if !choices.iter().any(Setting::is_model)
+        && let Some(named) = choices
+            .iter_mut()
+            .find(|choice| choice.id == "model" && choice.category.is_empty())
+    {
+        named.category = "model".to_string();
+    }
+    if !choices.iter().any(Setting::is_model)
+        && let Some(older) = older_models(answer)
+    {
+        choices.insert(0, older);
+    }
+    (!choices.is_empty()).then_some(Settings(choices))
+}
+
+/// The models of an agent from before config options, as a choice.
+fn older_models(answer: &Value) -> Option<Setting> {
+    let models = &answer["models"];
+    let mut values: Vec<SettingValue> = models["availableModels"]
+        .as_array()?
+        .iter()
+        .filter_map(|model| {
+            let value = model["modelId"].as_str()?;
+            Some(SettingValue {
+                value: value.to_string(),
+                name: model["name"].as_str().unwrap_or(value).to_string(),
+                description: model["description"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+                group: String::new(),
+            })
+        })
+        .collect();
+    values.truncate(MAX_SETTING_VALUES);
+    Some(Setting {
+        id: "model".to_string(),
+        name: "Model".to_string(),
+        description: String::new(),
+        category: "model".to_string(),
+        current: models["currentModelId"].as_str()?.to_string(),
+        values,
+        legacy: true,
+    })
+}
+
 /// What a `session/update` says, as far as the app shows it.
 #[derive(Debug, PartialEq)]
 pub enum Update {
@@ -583,6 +842,106 @@ fn tools_run(update: &Value) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_settings_an_agent_offers_are_read() {
+        let setup = json!({ "sessionId": "s1", "configOptions": [
+            { "id": "mode", "name": "Mode", "category": "mode", "type": "select",
+              "currentValue": "auto",
+              "options": [{ "value": "auto", "name": "Auto" },
+                          { "value": "plan", "name": "Plan", "description": "Plans first" }] },
+            { "id": "model", "name": "Model", "category": "model", "type": "select",
+              "currentValue": "sonnet",
+              "options": [
+                { "group": "anthropic", "name": "Anthropic", "options": [
+                    { "value": "sonnet", "name": "Sonnet" },
+                    { "value": "opus", "name": "Opus", "description": "Most capable" }] },
+                { "group": "openai", "name": "OpenAI", "options": [
+                    { "value": "gpt", "name": "GPT" }] } ] },
+            { "id": "brave", "name": "Brave", "type": "boolean", "currentValue": false } ] });
+        let choices = read_settings(&setup).unwrap();
+        assert_eq!(
+            choices
+                .0
+                .iter()
+                .map(|choice| choice.id.as_str())
+                .collect::<Vec<_>>(),
+            ["mode", "model"],
+            "in the agent's order, and only selects"
+        );
+        let model = choices.model().unwrap();
+        assert_eq!(model.current, "sonnet");
+        assert_eq!(
+            model
+                .values
+                .iter()
+                .map(|value| (value.value.as_str(), value.group.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("sonnet", "Anthropic"),
+                ("opus", "Anthropic"),
+                ("gpt", "OpenAI")
+            ]
+        );
+        assert_eq!(model.name_of("opus"), Some("Opus"));
+        assert!(!model.offers("haiku"));
+        assert_eq!(
+            choices.get("mode").unwrap().values[1].description,
+            "Plans first"
+        );
+        assert_eq!(
+            choices.current().get("mode").map(String::as_str),
+            Some("auto")
+        );
+        // From before config options.
+        let older = json!({ "sessionId": "s1", "models": { "currentModelId": "m1",
+            "availableModels": [{ "modelId": "m1", "name": "Model One" }, { "modelId": "m2" }] } });
+        let model = read_settings(&older).unwrap().model().cloned().unwrap();
+        assert!(model.legacy);
+        assert_eq!(model.name_of("m2"), Some("m2"));
+        // A chooser called "model", without a category, is the model's.
+        let plain = json!({ "configOptions": [{ "id": "model", "type": "select",
+            "currentValue": "a", "options": [{ "value": "a", "name": "A" }] }] });
+        assert!(read_settings(&plain).unwrap().model().is_some());
+        // One called "model" but for something else isn't the model's.
+        let other = json!({ "configOptions": [{ "id": "model", "category": "_flavour",
+            "type": "select", "currentValue": "a", "options": [{ "value": "a", "name": "A" }] }] });
+        assert!(read_settings(&other).unwrap().model().is_none());
+        // None said.
+        assert_eq!(read_settings(&json!({ "sessionId": "s1" })), None);
+    }
+
+    #[test]
+    fn an_older_model_is_kept_when_other_settings_change() {
+        let setup = json!({ "configOptions": [{ "id": "mode", "category": "mode",
+                "type": "select", "currentValue": "ask",
+                "options": [{ "value": "ask", "name": "Ask" }, { "value": "code", "name": "Code" }] }],
+            "models": { "currentModelId": "m2",
+                "availableModels": [{ "modelId": "m1" }, { "modelId": "m2" }] } });
+        let before = read_settings(&setup).unwrap();
+        // Setting its mode answers with config options alone.
+        let reply = json!({ "configOptions": [{ "id": "mode", "category": "mode",
+            "type": "select", "currentValue": "code",
+            "options": [{ "value": "ask", "name": "Ask" }, { "value": "code", "name": "Code" }] }] });
+        let after = read_settings(&reply)
+            .unwrap()
+            .keeping_older_model(Some(&before));
+        assert_eq!(
+            after.model().map(|model| model.current.as_str()),
+            Some("m2")
+        );
+        assert_eq!(
+            after.current().get("mode").map(String::as_str),
+            Some("code")
+        );
+        // What's offered says nothing of what each is set to.
+        assert!(
+            after
+                .offered()
+                .iter()
+                .all(|setting| setting.current.is_empty())
+        );
+    }
 
     #[test]
     fn looking_for_a_tool_says_so() {
@@ -695,15 +1054,23 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             agent.initialize().await.unwrap();
-            let session = agent.new_session(&folder, Vec::new()).await.unwrap();
+            let (session, settings) = agent.new_session(&folder, Vec::new()).await.unwrap();
             assert_eq!(session, "s1");
+            assert_eq!(settings, None);
             let stop = agent.prompt(&session, "hi").await.unwrap();
             assert_eq!(stop, "end_turn");
+            // Asked once it's said it's done: after what it wrote before.
+            let all = agent.heard_all();
             let Ok(Event::Update { session, update }) = agent.events.recv().await else {
                 panic!("no update");
             };
             assert_eq!(session, "s1");
             assert_eq!(read_update(&update), Update::Text("hello".into()));
+            let Ok(Event::Heard(heard)) = agent.events.recv().await else {
+                panic!("not heard after what it wrote");
+            };
+            heard.try_send(()).unwrap();
+            all.recv().await.unwrap();
             let Ok(Event::Exited(said)) = agent.events.recv().await else {
                 panic!("didn't hear it stop");
             };

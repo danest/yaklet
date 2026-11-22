@@ -238,7 +238,14 @@ pub struct Agent {
     /// What kind it is: one of [`AGENT_RUNTIMES`], or something
     /// [`is_runtime_id`] allows.
     pub runtime: String,
+    /// The model it uses, by name, as its owner's app says: up to
+    /// [`MAX_MODEL_CHARS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
+
+/// Longest an agent's model's name can be, in characters.
+pub const MAX_MODEL_CHARS: usize = 60;
 
 /// What someone says they're up to, beside their name: an emoji and a few
 /// words, as "📅 In a meeting", until a time or until they change it.
@@ -1987,7 +1994,8 @@ mod tests {
             person.agent,
             Some(Agent {
                 owner_id: "u1".into(),
-                runtime: "claude-code".into()
+                runtime: "claude-code".into(),
+                model: None,
             })
         );
         // A person is no agent, and says nothing about it.

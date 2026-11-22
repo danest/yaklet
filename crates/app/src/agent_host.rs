@@ -42,6 +42,19 @@ pub struct Setup {
     pub name: String,
     pub runtime: String,
     pub folder: PathBuf,
+    /// What its owner chose for its settings (its model, mode, effort…),
+    /// by each setting's id: one left out is the agent's own default.
+    pub chosen: Values,
+}
+
+/// Values for an agent's settings, by each setting's id.
+pub type Values = std::collections::BTreeMap<String, String>;
+
+/// The settings an agent offers, now known: learned from one of its
+/// sessions, or by [`AgentHost::find_settings`].
+pub struct SettingsKnown {
+    pub agent_id: String,
+    pub settings: acp::Settings,
 }
 
 /// Something to ask an agent.
@@ -92,6 +105,15 @@ struct Runner {
     /// What it may use in the vault changed while it was busy or starting:
     /// it starts again, with what's in it now, once it isn't.
     stale: bool,
+    /// The settings it offers, as its latest session said.
+    settings: Option<acp::Settings>,
+    /// What a new session of it starts with, as its latest new session
+    /// said: shown as its defaults.
+    defaults: Values,
+    /// What its latest question was answered with, as the agent said.
+    in_use: Values,
+    /// Its settings are to be found out once it's started.
+    looking: bool,
     _events: Option<Task<()>>,
 }
 
@@ -108,6 +130,10 @@ impl Runner {
             turns: 0,
             vault: Vault::new(),
             stale: false,
+            settings: None,
+            defaults: Values::new(),
+            in_use: Values::new(),
+            looking: false,
             _events: None,
         }
     }
@@ -154,6 +180,13 @@ struct Conversation {
     queue: VecDeque<Ask>,
     /// The turn it was last used in.
     used: u64,
+    /// The settings its session offers, as it last said.
+    settings: Option<acp::Settings>,
+    /// What its session's settings are set to, if known.
+    current: Values,
+    /// What they started as: what each goes back to when nothing's chosen
+    /// for it, or what's chosen isn't offered.
+    started: Values,
 }
 
 /// An answer being written.
@@ -297,6 +330,43 @@ pub struct AgentHost {
     hidden: Vec<(String, String)>,
     /// What each agent run here may use in the vault, as it last said.
     vault: HashMap<String, Vault>,
+    /// The agents whose models are being found out.
+    finding: HashSet<String>,
+    /// Why finding an agent's models didn't work, the last time.
+    find_problems: HashMap<String, String>,
+}
+
+/// What a session's settings are set to, and, for a new one, what they
+/// started as.
+struct SessionSettings {
+    settings: Option<acp::Settings>,
+    current: Values,
+    started: Values,
+}
+
+/// Most settings set before one question, as a change to one can bring
+/// others.
+const MAX_SETTINGS_SET: usize = 32;
+
+/// Longest an agent is waited for as it starts.
+const START_WAIT: Duration = Duration::from_secs(90);
+/// Longest an agent is waited for to start a session to say its settings,
+/// or to change one of a session's.
+const SETTING_WAIT: Duration = Duration::from_secs(45);
+
+/// What `asked` answers, unless it takes longer than `wait`.
+async fn within<T>(
+    cx: &gpui::AsyncApp,
+    wait: Duration,
+    asked: impl std::future::Future<Output = Result<T, acp::Failure>>,
+) -> Result<T, acp::Failure> {
+    let late = cx.background_executor().timer(wait);
+    match futures_util::future::select(std::pin::pin!(asked), std::pin::pin!(late)).await {
+        futures_util::future::Either::Left((answer, _)) => answer,
+        futures_util::future::Either::Right(_) => {
+            Err(acp::Failure::local("It took too long to answer."))
+        }
+    }
 }
 
 /// What an agent may use in the vault: each secret's name, and when its
@@ -304,6 +374,7 @@ pub struct AgentHost {
 pub type Vault = Vec<(String, i64)>;
 
 impl EventEmitter<HeadsUp> for AgentHost {}
+impl EventEmitter<SettingsKnown> for AgentHost {}
 
 impl AgentHost {
     pub fn new(outgoing: Sender<ClientMsg>, api: Api, workspace: String) -> Self {
@@ -320,7 +391,164 @@ impl AgentHost {
             declines: HashSet::new(),
             hidden: Vec::new(),
             vault: HashMap::new(),
+            finding: HashSet::new(),
+            find_problems: HashMap::new(),
         }
+    }
+
+    /// The settings `agent_id` offers, if they're known.
+    pub fn settings(&self, agent_id: &str) -> Option<&acp::Settings> {
+        self.runners.get(agent_id)?.settings.as_ref()
+    }
+
+    /// What one of its settings is unless told otherwise, if known.
+    pub fn default_of(&self, agent_id: &str, choice: &str) -> Option<String> {
+        self.runners.get(agent_id)?.defaults.get(choice).cloned()
+    }
+
+    /// What one of its settings was when it last answered, as it said.
+    pub fn in_use(&self, agent_id: &str, choice: &str) -> Option<String> {
+        self.runners.get(agent_id)?.in_use.get(choice).cloned()
+    }
+
+    /// Whether its settings are being found out.
+    pub fn finding_settings(&self, agent_id: &str) -> bool {
+        self.finding.contains(agent_id)
+    }
+
+    /// Why finding its settings didn't work, the last time, if it didn't.
+    pub fn find_problem(&self, agent_id: &str) -> Option<&str> {
+        self.find_problems.get(agent_id).map(String::as_str)
+    }
+
+    /// Finds out the settings an agent offers (its models, modes and so on),
+    /// without asking it anything: it starts (as it would to answer, with
+    /// the vault's secrets) and starts a session, which says them, then
+    /// closes it. That costs no tokens, as nothing goes to a model.
+    pub fn find_settings(&mut self, agent_id: &str, cx: &mut Context<Self>) {
+        let Some(runner) = self.runners.get_mut(agent_id) else {
+            return;
+        };
+        if let Some(settings) = runner.settings.clone() {
+            cx.emit(SettingsKnown {
+                agent_id: agent_id.to_string(),
+                settings,
+            });
+            return;
+        }
+        if !self.finding.insert(agent_id.to_string()) {
+            return;
+        }
+        self.find_problems.remove(agent_id);
+        let running = runner.agent.clone().filter(|agent| !agent.stopped());
+        match running {
+            Some(agent) => self.look_up_settings(agent_id, agent, cx),
+            None => {
+                runner.looking = true;
+                if !runner.starting {
+                    self.start(agent_id.to_string(), cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Has `agent` start a session in its folder, to say which settings it
+    /// offers, and closes it.
+    fn look_up_settings(&mut self, agent_id: &str, agent: Rc<acp::Agent>, cx: &mut Context<Self>) {
+        let Some(runner) = self.runners.get(agent_id) else {
+            return;
+        };
+        let (folder, closes) = (runner.setup.folder.clone(), runner.closes_sessions);
+        let id = agent_id.to_string();
+        cx.spawn(async move |this, cx| {
+            let found = within(cx, SETTING_WAIT, agent.new_session(&folder, Vec::new())).await;
+            if let Ok((session, _)) = &found
+                && closes
+            {
+                agent.close(session);
+            }
+            this.update(cx, |host, cx| {
+                host.finding.remove(&id);
+                match found {
+                    Ok((_, Some(settings))) => {
+                        if let Some(runner) = host.runners.get_mut(&id) {
+                            runner.defaults = settings.current();
+                        }
+                        host.learned(&id, settings, cx);
+                    }
+                    Ok((_, None)) => {
+                        host.find_problems.insert(
+                            id.clone(),
+                            "It doesn’t say which models or modes it offers.".to_string(),
+                        );
+                    }
+                    Err(failure) => {
+                        eprintln!("finding {id}'s settings: {}", failure.message);
+                        host.find_problems.insert(
+                            id.clone(),
+                            format!("Its models couldn’t be found: {}", failure.message),
+                        );
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// An agent says one of its sessions' settings changed, as when it falls
+    /// back to another model.
+    fn settings_changed(
+        &mut self,
+        agent_id: &str,
+        session: &str,
+        settings: acp::Settings,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(runner) = self.runners.get_mut(agent_id) else {
+            return;
+        };
+        let generation = runner.generation;
+        let mut settings = settings;
+        if let Some(conversation) = runner.conversations.values_mut().find(|conversation| {
+            conversation.session.as_ref() == Some(&(generation, session.to_string()))
+        }) {
+            settings = settings.keeping_older_model(conversation.settings.as_ref());
+            conversation.current = settings.current();
+            conversation.settings = Some(settings.clone());
+        }
+        let changed = runner.in_use != settings.current();
+        runner.in_use = settings.current();
+        let news = self.learned(agent_id, settings.clone(), cx);
+        if changed && !news {
+            cx.emit(SettingsKnown {
+                agent_id: agent_id.to_string(),
+                settings,
+            });
+        }
+    }
+
+    /// Knows the settings an agent offers now, and says so if that's news.
+    /// Whether it was news: what's offered changed, not only what each is
+    /// set to.
+    fn learned(&mut self, agent_id: &str, settings: acp::Settings, cx: &mut Context<Self>) -> bool {
+        let Some(runner) = self.runners.get_mut(agent_id) else {
+            return false;
+        };
+        let news = runner
+            .settings
+            .as_ref()
+            .is_none_or(|known| known.offered() != settings.offered());
+        runner.settings = Some(settings.clone());
+        if news {
+            cx.emit(SettingsKnown {
+                agent_id: agent_id.to_string(),
+                settings,
+            });
+        }
+        news
     }
 
     /// `text` with every value from the vault an agent's been given here
@@ -561,7 +789,7 @@ impl AgentHost {
     }
 
     /// What one of its answers is waiting for permission to do, with the
-    /// choices, if it's waiting.
+    /// settings, if it's waiting.
     pub fn asking(&self, message_id: i64) -> Option<&acp::Asking> {
         self.reply(message_id)?
             .asking
@@ -677,15 +905,26 @@ impl AgentHost {
             .clone()
             .filter(|(of, _)| *of == generation)
             .map(|(_, session)| session);
+        let current = conversation.current.clone();
+        let started = conversation.started.clone();
         let folder = runner.setup.folder.clone();
+        let chosen = runner.setup.chosen.clone();
+        // Its own session's, not whichever reported last.
+        let known = conversation.settings.clone();
         let tools = ask.tools.clone();
         let client_id = self.post(&ask, cx);
         let agent_id = ask.agent_id.clone();
         cx.spawn(async move |this, cx| {
-            let (session, fresh) = match session {
-                Some(session) => (session, false),
+            let (session, fresh, mut settings, mut current, mut started) = match session {
+                Some(session) => (session, false, known, current, started),
                 None => match agent.new_session(&folder, tools).await {
-                    Ok(session) => (session, true),
+                    Ok((session, settings)) => {
+                        let now = settings
+                            .as_ref()
+                            .map(acp::Settings::current)
+                            .unwrap_or_default();
+                        (session, true, settings, now.clone(), now)
+                    }
                     Err(failure) => {
                         this.update(cx, |host, cx| {
                             host.finish(&client_id, &agent_id, &key, Err(failure), cx)
@@ -695,9 +934,139 @@ impl AgentHost {
                     }
                 },
             };
+            // Each setting as its owner chose, if it's offered; otherwise as
+            // the session started, its default. In the agent's order, as
+            // one can change what another offers (a model, its efforts),
+            // and any a change brings are set too.
+            let mut visited: HashSet<String> = HashSet::new();
+            // What the agent's said just now, rather than lately.
+            let mut said_now = fresh;
+            let mut not_set: Vec<String> = Vec::new();
+            while let Some(setting) = settings.as_ref().and_then(|settings| {
+                settings
+                    .0
+                    .iter()
+                    .find(|setting| !visited.contains(&setting.id))
+                    .cloned()
+            }) {
+                visited.insert(setting.id.clone());
+                if visited.len() > MAX_SETTINGS_SET {
+                    break;
+                }
+                // One that's only now appeared starts as it is.
+                started
+                    .entry(setting.id.clone())
+                    .or_insert_with(|| setting.current.clone());
+                let id = setting.id.clone();
+                let Some(target) = chosen
+                    .get(&id)
+                    .filter(|value| setting.offers(value))
+                    .or_else(|| started.get(&id))
+                    .cloned()
+                else {
+                    continue;
+                };
+                if current.get(&id) == Some(&target) || !setting.offers(&target) {
+                    continue;
+                }
+                // Stopped meanwhile: no more of this.
+                let stopping = this
+                    .update(cx, |host, _| {
+                        host.reply_mut(&client_id)
+                            .is_none_or(|reply| reply.stopping)
+                    })
+                    .unwrap_or(true);
+                if stopping {
+                    break;
+                }
+                match within(
+                    cx,
+                    SETTING_WAIT,
+                    agent.set_setting(&session, &setting, &target),
+                )
+                .await
+                {
+                    Ok(Some(now)) => {
+                        let now = now.keeping_older_model(settings.as_ref());
+                        current = now.current();
+                        settings = Some(now);
+                        said_now = true;
+                    }
+                    Ok(None) => {
+                        current.insert(id.clone(), target.clone());
+                        if let Some(older) = settings
+                            .as_mut()
+                            .and_then(|settings| settings.0.iter_mut().find(|known| known.id == id))
+                        {
+                            older.current = target.clone();
+                        }
+                    }
+                    Err(failure) => {
+                        eprintln!("setting {id} to {target}: {}", failure.message);
+                        let value = setting.name_of(&target).unwrap_or(&target);
+                        not_set.push(if setting.is_model() {
+                            format!("Couldn’t switch to {value}")
+                        } else {
+                            format!("Couldn’t set {} to {value}", setting.name)
+                        });
+                    }
+                }
+            }
             let go = this
-                .update(cx, |host, _| {
-                    host.began(&client_id, &agent_id, &key, generation, &session)
+                .update(cx, |host, cx| {
+                    let mut changed = None;
+                    if let Some(runner) = host.runners.get_mut(&agent_id) {
+                        if fresh {
+                            runner.defaults = started.clone();
+                        }
+                        if runner.in_use != current {
+                            changed = runner.settings.clone();
+                        }
+                        runner.in_use = current.clone();
+                    }
+                    match (said_now, settings.clone()) {
+                        (true, Some(settings)) => {
+                            // What's in use changed, if not what's offered:
+                            // told either way.
+                            if !host.learned(&agent_id, settings, cx)
+                                && let Some(settings) = changed
+                            {
+                                cx.emit(SettingsKnown {
+                                    agent_id: agent_id.clone(),
+                                    settings,
+                                });
+                            }
+                        }
+                        // What it uses changed without a new list (as with
+                        // `session/set_model`): the window tells everyone.
+                        _ => {
+                            if let Some(settings) = changed {
+                                cx.emit(SettingsKnown {
+                                    agent_id: agent_id.clone(),
+                                    settings,
+                                });
+                            }
+                        }
+                    }
+                    // Its answer says so, as its owner chose otherwise.
+                    if let Some(reply) = host.reply_mut(&client_id) {
+                        for (n, title) in not_set.into_iter().enumerate() {
+                            reply.steps.push((
+                                format!("choice-{n}"),
+                                Step {
+                                    title,
+                                    status: StepStatus::Failed,
+                                },
+                            ));
+                            reply.dirty = true;
+                        }
+                    }
+                    let set = SessionSettings {
+                        settings,
+                        current,
+                        started,
+                    };
+                    host.began(&client_id, &agent_id, &key, generation, &session, set)
                 })
                 .unwrap_or(false);
             let result = if go {
@@ -706,7 +1075,13 @@ impl AgentHost {
                 } else {
                     ask.text
                 };
-                agent.prompt(&session, &text).await
+                let result = agent.prompt(&session, &text).await;
+                // What it wrote before it said it's done is heard first.
+                let heard = agent.heard_all();
+                let late = cx.background_executor().timer(Duration::from_secs(2));
+                futures_util::future::select(std::pin::pin!(heard.recv()), std::pin::pin!(late))
+                    .await;
+                result
             } else {
                 Ok("cancelled".to_string())
             };
@@ -742,6 +1117,7 @@ impl AgentHost {
         key: &Key,
         generation: u64,
         session: &str,
+        set: SessionSettings,
     ) -> bool {
         if let Some(runner) = self.runners.get_mut(agent_id)
             && runner.generation == generation
@@ -749,6 +1125,9 @@ impl AgentHost {
             && let Some(conversation) = runner.conversations.get_mut(key)
         {
             conversation.session = Some((generation, session.to_string()));
+            conversation.settings = set.settings;
+            conversation.current = set.current;
+            conversation.started = set.started;
         }
         let Some(reply) = self.reply_mut(client_id) else {
             return false;
@@ -903,7 +1282,7 @@ impl AgentHost {
             let started = match started {
                 Ok((agent, secrets, vault)) => {
                     let agent = Rc::new(agent);
-                    match agent.initialize().await {
+                    match within(cx, START_WAIT, agent.initialize()).await {
                         Ok(hello) => Ok((agent, hello, secrets, vault)),
                         Err(failure) => {
                             agent.kill();
@@ -951,19 +1330,28 @@ impl AgentHost {
                 runner.generation += 1;
                 runner.closes_sessions =
                     hello["agentCapabilities"]["sessionCapabilities"]["close"].is_object();
-                runner.agent = Some(agent);
+                runner.agent = Some(agent.clone());
+                let look = std::mem::take(&mut runner.looking);
                 // Nothing waiting: it starts again when it's next asked.
-                if runner.stale && waiting.is_empty() {
+                if runner.stale && waiting.is_empty() && !look {
                     runner.stop();
                 }
                 // What it's given is never posted, by any agent here.
                 self.hide(&secrets);
+                if look {
+                    self.look_up_settings(agent_id, agent, cx);
+                }
                 for ask in waiting {
                     self.ask(ask, cx);
                 }
             }
             Err(problem) => {
                 let note = format!("Couldn’t start {}: {problem}", runner.name());
+                if std::mem::take(&mut runner.looking) {
+                    self.finding.remove(agent_id);
+                    self.find_problems
+                        .insert(agent_id.to_string(), note.clone());
+                }
                 for ask in waiting {
                     let client_id = self.post(&ask, cx);
                     if let Some(reply) = self.reply_mut(&client_id) {
@@ -982,6 +1370,14 @@ impl AgentHost {
     fn on_event(&mut self, agent_id: &str, event: acp::Event, cx: &mut Context<Self>) {
         match event {
             acp::Event::Update { session, update } => {
+                // It changed a session's model itself, as when it falls
+                // back on a rate limit.
+                if update["sessionUpdate"] == "config_option_update" {
+                    if let Some(settings) = acp::read_settings(&update) {
+                        self.settings_changed(agent_id, &session, settings, cx);
+                    }
+                    return;
+                }
                 let Some(reply) = self.answering(agent_id, &session) else {
                     return;
                 };
@@ -1035,6 +1431,9 @@ impl AgentHost {
                 self.tell(&client_id, title, body, cx);
                 self.flush(cx);
                 cx.notify();
+            }
+            acp::Event::Heard(heard) => {
+                let _ = heard.try_send(());
             }
             acp::Event::Exited(said) => {
                 let Some(runner) = self.runners.get_mut(agent_id) else {

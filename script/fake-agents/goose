@@ -7,24 +7,88 @@
 // "quick" it doesn't ask; with "crash" it dies halfway; with "env:NAME"
 // it says that environment variable's value, a few characters at a time,
 // and its process id, to see the vault's secrets arrive and stay hidden,
-// and whether it started again. It exits when yaklet does. See "Agents without a
+// and whether it started again. It offers three pretend models, a mode
+// and an effort, and a speed only with Goose Deep; "which model" says what
+// it's using, and a .goose-model file in its folder sets the model a
+// session starts with. It exits when yaklet does. See "Agents without a
 // model" in the README.
 const readline = require("node:readline");
 const send = (m) => process.stdout.write(JSON.stringify(m) + "\n");
 const lines = readline.createInterface({ input: process.stdin });
 let waiting = null; let sessions = 0; let cancelled = new Set();
+// The models it offers, in two groups, and the one each session uses.
+const MODELS = [
+  { value: "goose-quick", name: "Goose Quick", group: "Pretend" },
+  { value: "goose-deep", name: "Goose Deep", group: "Pretend" },
+  { value: "goose-local", name: "Goose Local", group: "On this computer" },
+];
+const models = new Map();
+// Its other settings, as Claude Code's adapter offers: a mode, and how
+// hard it thinks.
+const OTHERS = {
+  mode: { name: "Mode", category: "mode", start: "ask", values: [
+    { value: "ask", name: "Ask", description: "Asks before it runs anything" },
+    { value: "auto", name: "Auto", description: "Runs what it thinks is safe" },
+    { value: "plan", name: "Plan", description: "Only plans, changing nothing" } ] },
+  effort: { name: "Effort", category: "thought_level", start: "medium", values: [
+    { value: "low", name: "Low" }, { value: "medium", name: "Medium" }, { value: "high", name: "High" } ] },
+  // Only Goose Deep has a speed, as some models alone have a fast mode.
+  speed: { name: "Speed", category: "model_config", start: "normal", values: [
+    { value: "normal", name: "Normal" }, { value: "fast", name: "Fast" } ] },
+};
+const set = new Map();
+const value = (sessionId, id) => set.get(`${sessionId}/${id}`) ?? OTHERS[id].start;
+const options = (sessionId) => [
+  { id: "mode", name: "Mode", category: "mode", type: "select", currentValue: value(sessionId, "mode"),
+    options: OTHERS.mode.values },
+  { id: "model", name: "Model", category: "model", type: "select", currentValue: models.get(sessionId),
+    options: [...new Set(MODELS.map((model) => model.group))].map((group) => ({ group, name: group,
+      options: MODELS.filter((model) => model.group === group).map(({ value, name }) => ({ value, name })) })) },
+  { id: "effort", name: "Effort", category: "thought_level", type: "select", currentValue: value(sessionId, "effort"),
+    options: OTHERS.effort.values },
+  ...(models.get(sessionId) === "goose-deep"
+    ? [{ id: "speed", name: "Speed", category: "model_config", type: "select", currentValue: value(sessionId, "speed"),
+         options: OTHERS.speed.values }]
+    : []),
+];
 const update = (sessionId, u) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: u } });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 lines.on("line", async (line) => {
   const m = JSON.parse(line);
   if (m.method === "initialize") return send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: {} } });
-  if (m.method === "session/new") return send({ jsonrpc: "2.0", id: m.id, result: { sessionId: `fake-${++sessions}` } });
+  if (m.method === "session/new") {
+    const sessionId = `fake-${++sessions}`;
+    // Its default is Goose Quick, unless the folder's .goose-model says
+    // otherwise, as a project's settings can.
+    let start = "goose-quick";
+    try { start = require("node:fs").readFileSync(require("node:path").join(m.params.cwd, ".goose-model"), "utf8").trim() || start; } catch {}
+    models.set(sessionId, start);
+    return send({ jsonrpc: "2.0", id: m.id, result: { sessionId, configOptions: options(sessionId) } });
+  }
+  if (m.method === "session/set_config_option") {
+    const { sessionId, configId, value: to } = m.params;
+    if (configId === "model" && MODELS.some((model) => model.value === to)) {
+      models.set(sessionId, to);
+    } else if (OTHERS[configId]?.values.some((one) => one.value === to)
+               && (configId !== "speed" || models.get(sessionId) === "goose-deep")) {
+      set.set(`${sessionId}/${configId}`, to);
+    } else {
+      return send({ jsonrpc: "2.0", id: m.id, error: { code: -32602, message: `No such value: ${configId} ${to}` } });
+    }
+    return send({ jsonrpc: "2.0", id: m.id, result: { configOptions: options(sessionId) } });
+  }
   if (m.method === "session/cancel") { cancelled.add(m.params.sessionId); return; }
   if (m.method === undefined && waiting && m.id === waiting.id) { waiting.resolve(m.result.outcome); return; }
   if (m.method === "session/prompt") {
     const s = m.params.sessionId; const text = m.params.prompt[0].text;
     process.stderr.write(`prompt: ${text.slice(-80)}\n`);
     update(s, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Let me look at the folder." } });
+    if (text.includes("which model")) {
+      const model = MODELS.find((one) => one.value === models.get(s));
+      const named = (id) => OTHERS[id].values.find((one) => one.value === value(s, id))?.name;
+      update(s, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: ` I'm using ${model?.name ?? "no model"}${model?.value === "goose-deep" ? ` (${named("speed")})` : ""}, in ${named("mode")} mode, with ${named("effort")} effort.` } });
+      return send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    }
     // Said a few characters at a time, as a model writes, and which
     // process said it, to see the agent start again or not.
     const asked = text.match(/env:([A-Z0-9_]+)/);

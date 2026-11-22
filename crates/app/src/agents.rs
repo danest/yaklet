@@ -303,6 +303,14 @@ pub struct Hosted {
     /// work in [`default_folder`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<PathBuf>,
+    /// What's chosen for its settings (its model, mode, effort…), by each
+    /// setting's id: one left out is its own default.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub chosen: crate::agent_host::Values,
+    /// The settings it offered last, to choose from before it's next
+    /// started.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offered: Vec<crate::acp::Setting>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -359,6 +367,29 @@ pub fn remember(hosted: Hosted) {
 
 /// Changes the folder an agent this computer runs works in.
 pub fn set_folder(server: &str, agent_id: &str, folder: PathBuf) {
+    change(server, agent_id, |hosted| hosted.folder = Some(folder));
+}
+
+/// Chooses one of the settings of an agent this computer runs, as its
+/// model: `None` for its default.
+pub fn choose(server: &str, agent_id: &str, setting: &str, value: Option<String>) {
+    change(server, agent_id, |hosted| match value {
+        Some(value) => {
+            hosted.chosen.insert(setting.to_string(), value);
+        }
+        None => {
+            hosted.chosen.remove(setting);
+        }
+    });
+}
+
+/// Keeps the settings an agent offers, to choose from later.
+pub fn keep_offered(server: &str, agent_id: &str, offered: Vec<crate::acp::Setting>) {
+    change(server, agent_id, |hosted| hosted.offered = offered);
+}
+
+/// Changes what's saved of an agent this computer runs.
+fn change(server: &str, agent_id: &str, how: impl FnOnce(&mut Hosted)) {
     let Some(mut saved) = load() else { return };
     let Some(hosted) = saved
         .agents
@@ -367,7 +398,7 @@ pub fn set_folder(server: &str, agent_id: &str, folder: PathBuf) {
     else {
         return;
     };
-    hosted.folder = Some(folder);
+    how(hosted);
     save(&saved);
 }
 
