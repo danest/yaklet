@@ -313,6 +313,7 @@ impl Logger {
                     count => format!(" · mentions {count}"),
                 }
             ),
+            Ok(ServerMsg::ChannelGone { channel_id }) => format!("channel gone · {channel_id}"),
             Ok(ServerMsg::Channel(channel)) if channel.name.is_empty() => {
                 "channel · direct message".to_string()
             }

@@ -139,8 +139,9 @@ pub struct Channel {
     pub kind: ChannelKind,
     /// Empty for a direct message, which is shown under the other person's name.
     pub name: String,
-    /// Who belongs to a private channel or direct message. Empty for a public
-    /// channel, which everyone in the workspace can see.
+    /// Who belongs to a private channel or direct message. For a public
+    /// channel, which every member of the workspace can see, the guests
+    /// added to it (see [`api::GuestAccess`]).
     pub member_ids: Vec<String>,
     /// What it's for, shown beside its name. Empty if nothing.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -224,6 +225,9 @@ pub struct Person {
     /// For an agent, rather than a person: whose it is, and what kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<Agent>,
+    /// For a guest: they see only the channels they're added to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest: Option<api::GuestAccess>,
 }
 
 /// An AI agent someone runs on their own computer, such as Claude Code or
@@ -997,6 +1001,9 @@ pub enum ServerMsg {
     /// archiving changed. A private channel that no longer lists you is one
     /// you've left or been taken out of.
     Channel(Channel),
+    /// A channel you can no longer see, such as one a guest was taken out
+    /// of.
+    ChannelGone { channel_id: String },
     /// Someone joined the workspace, changed their name, profile or role,
     /// or was removed.
     Person(Person),

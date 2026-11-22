@@ -10,7 +10,15 @@ import type { FormEvent } from "react";
 import { Avatar } from "#/components/Avatar";
 import { Button, Card, Field, Page, Problem } from "#/components/ui";
 import { SOMETHING_WRONG } from "#/lib/messages";
-import type { Invite, Member, Role, Secret, Sites } from "#/lib/types";
+import type {
+  Channel,
+  GuestAccess,
+  Invite,
+  Member,
+  Role,
+  Secret,
+  Sites,
+} from "#/lib/types";
 import {
   createInvite,
   getWorkspace,
@@ -31,6 +39,45 @@ const ROLE_NAMES: Record<Role, string> = {
 
 const managesPeople = (role: Role) => role === "owner" || role === "admin";
 
+/** "guest" or "single-channel guest", with when their access ends. */
+function guestKind(access: GuestAccess) {
+  const kind = access.single_channel ? "single-channel guest" : "guest";
+  if (access.until_ms === undefined) return kind;
+  const until = new Date(access.until_ms).toLocaleDateString(undefined, {
+    month: "short",
+    day: "numeric",
+  });
+  return `${kind} until ${until}`;
+}
+
+/** A channel's mark before its name: # for public, a lock for private. */
+function ChannelMark({ kind }: { kind: Channel["kind"] }) {
+  if (kind !== "private") return <span aria-hidden="true">#</span>;
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 16 16"
+      width="12"
+      height="12"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+    >
+      <rect x="3" y="7" width="10" height="7" rx="1.5" />
+      <path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2" />
+    </svg>
+  );
+}
+
+/** How long a guest's access lasts, in days, if it ends. */
+const GUEST_LENGTHS: [number | null, string][] = [
+  [null, "No end"],
+  [7, "1 week"],
+  [30, "30 days"],
+  [90, "90 days"],
+];
+
 /**
  * Whether `mine` may remove someone with `theirs`: owners anyone else but
  * owners, whom only the primary owner removes; admins only members.
@@ -49,7 +96,17 @@ export const Route = createFileRoute("/w/$workspaceId")({
     if (!workspace) throw notFound();
     return { me: context.me, workspace };
   },
-  loader: async ({ params }) => {
+  loader: async ({ params, context }) => {
+    // A guest has none of this to see.
+    if (context.workspace.guest) {
+      return {
+        members: [],
+        invites: [],
+        vault: null,
+        sites: null,
+        channels: [],
+      };
+    }
     const data = await getWorkspace({
       data: { workspaceId: params.workspaceId },
     });
@@ -61,9 +118,33 @@ export const Route = createFileRoute("/w/$workspaceId")({
 
 function WorkspacePage() {
   const { me, workspace } = Route.useRouteContext();
-  const { members, invites, vault, sites } = Route.useLoaderData();
+  const { members, invites, vault, sites, channels } = Route.useLoaderData();
   const manager = managesPeople(workspace.role);
   const canInvite = manager || workspace.members_can_invite === true;
+
+  if (workspace.guest) {
+    return (
+      <Page>
+        <div className="space-y-3">
+          <Link
+            to="/"
+            className="text-sm font-medium text-blue no-underline hover:underline"
+          >
+            ← All workspaces
+          </Link>
+          <Card>
+            <h1 className="text-[22px] font-bold break-words">
+              {workspace.name}
+            </h1>
+            <p className="mt-1 text-sm text-ink-soft">
+              You’re a {guestKind(workspace.guest)} here: you see only the
+              channels you’re in, and the people there. Open yaklet to talk.
+            </p>
+          </Card>
+        </div>
+      </Page>
+    );
+  }
 
   return (
     <Page>
@@ -85,6 +166,7 @@ function WorkspacePage() {
             workspaceId={workspace.id}
             invites={invites}
             canCancel={manager}
+            channels={manager ? channels : []}
           />
         )}
 
@@ -163,6 +245,7 @@ function MemberRow({
   const changeable =
     mine === "owner" &&
     !member.primary &&
+    !member.guest &&
     (member.role !== "owner" || primary);
 
   async function handOver() {
@@ -225,7 +308,22 @@ function MemberRow({
             {member.email}
           </div>
         </div>
-        {member.primary ? (
+        {member.guest ? (
+          <>
+            <span className="shrink-0 rounded-full bg-sidebar px-2 py-0.5 text-xs font-semibold text-ink-soft first-letter:uppercase">
+              {guestKind(member.guest)}
+            </span>
+            {managesPeople(mine) && (
+              <button
+                type="button"
+                className="min-h-6 shrink-0 cursor-pointer text-sm text-blue underline-offset-4 hover:underline"
+                onClick={() => change("member")}
+              >
+                Make member
+              </button>
+            )}
+          </>
+        ) : member.primary ? (
           <span className="shrink-0 rounded-full bg-blue-wash px-2 py-0.5 text-xs font-semibold text-blue-deep">
             Primary owner
           </span>
@@ -260,7 +358,7 @@ function MemberRow({
           </button>
         )}
       </div>
-      {primary && !you && !handingOver && (
+      {primary && !you && !member.guest && !handingOver && (
         <button
           type="button"
           className="mt-0.5 ml-11 min-h-6 cursor-pointer text-[13px] text-blue underline-offset-4 hover:underline"
@@ -367,9 +465,13 @@ function SitesCard({ sites }: { sites: Sites }) {
                 className="block text-[12px] text-ink-soft"
                 suppressHydrationWarning
               >
-                {site.updated_at_ms ? `Deployed ${when(site.updated_at_ms)}` : ""}
+                {site.updated_at_ms
+                  ? `Deployed ${when(site.updated_at_ms)}`
+                  : ""}
                 {site.from ? " · from an agent’s answer in yaklet" : ""}
-                {(site.urls ?? []).length === 0 ? " · no address of its own" : ""}
+                {(site.urls ?? []).length === 0
+                  ? " · no address of its own"
+                  : ""}
               </span>
             </li>
           ))}
@@ -513,7 +615,9 @@ function Vault({
                       aria-label={`Replace ${secret.name}`}
                       aria-expanded={replacing === secret.name}
                       onClick={() => {
-                        setReplacing(replacing === secret.name ? "" : secret.name);
+                        setReplacing(
+                          replacing === secret.name ? "" : secret.name,
+                        );
                         setNewValue("");
                         setRemoving("");
                       }}
@@ -525,7 +629,9 @@ function Vault({
                       aria-label={`Remove ${secret.name}`}
                       aria-expanded={removing === secret.name}
                       onClick={() => {
-                        setRemoving(removing === secret.name ? "" : secret.name);
+                        setRemoving(
+                          removing === secret.name ? "" : secret.name,
+                        );
                         setReplacing("");
                       }}
                     >
@@ -565,8 +671,8 @@ function Vault({
               {removing === secret.name && (
                 <div className="mt-2 flex flex-wrap items-center gap-3 rounded-lg bg-coral-wash px-3 py-2">
                   <span>
-                    Remove {secret.name}? Agents started after this won’t
-                    have it.
+                    Remove {secret.name}? Agents started after this won’t have
+                    it.
                   </span>
                   <Button
                     busy={changing === secret.name}
@@ -596,7 +702,9 @@ function Vault({
             required
             value={name}
             onChange={(event) =>
-              setName(event.target.value.toUpperCase().replace(/[^A-Z0-9_]/g, "_"))
+              setName(
+                event.target.value.toUpperCase().replace(/[^A-Z0-9_]/g, "_"),
+              )
             }
           />
           <Field
@@ -701,14 +809,49 @@ function InvitePeople({
   workspaceId,
   invites,
   canCancel,
+  channels,
 }: {
   workspaceId: string;
   invites: Invite[];
   /** Owners and admins see who's waiting to join, and can cancel. */
   canCancel: boolean;
+  /** Where a guest can be invited to; none for those who can't. */
+  channels: Channel[];
 }) {
   const router = useRouter();
   const [email, setEmail] = useState("");
+  const [inviteAs, setInviteAs] = useState<"member" | "multi" | "single">(
+    "member",
+  );
+  const asGuest = inviteAs !== "member";
+  const single = inviteAs === "single";
+  const [guestChannels, setGuestChannels] = useState<string[]>([]);
+  const [search, setSearch] = useState("");
+  const [days, setDays] = useState<number | null>(null);
+  const guestable = channels
+    .filter(
+      (channel) =>
+        channel.kind !== "direct" &&
+        !channel.archived &&
+        !(channel.kind === "public" && channel.name === "general"),
+    )
+    .sort((a, b) => a.name.localeCompare(b.name));
+  const typed = search.trim().toLowerCase().replace(/^#/, "");
+  const found = guestable.filter(
+    (channel) => !typed || channel.name.includes(typed),
+  );
+  const picked = guestChannels
+    .map((id) => guestable.find((channel) => channel.id === id))
+    .filter((channel) => channel !== undefined);
+  function pick(id: string) {
+    setGuestChannels((chosen) =>
+      single
+        ? [id]
+        : chosen.includes(id)
+          ? chosen.filter((one) => one !== id)
+          : [...chosen, id],
+    );
+  }
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState("");
   const [sentTo, setSentTo] = useState("");
@@ -720,8 +863,26 @@ function InvitePeople({
     setProblem("");
     setSentTo("");
     setNotEmailed(false);
+    if (asGuest && guestChannels.length === 0) {
+      setBusy(false);
+      return setProblem(
+        single
+          ? "Pick the channel they’ll be in."
+          : "Pick the channels they’ll be in.",
+      );
+    }
+    const guest = asGuest
+      ? {
+          channel_ids: single ? guestChannels.slice(0, 1) : guestChannels,
+          single_channel: single,
+          until_ms:
+            days === null ? undefined : Date.now() + days * 24 * 60 * 60 * 1000,
+        }
+      : undefined;
     try {
-      const result = await createInvite({ data: { workspaceId, email } });
+      const result = await createInvite({
+        data: { workspaceId, email, guest },
+      });
       if (!result.ok) return setProblem(result.error);
       setSentTo(result.value.email);
       setNotEmailed(result.value.emailed === false);
@@ -766,6 +927,133 @@ function InvitePeople({
         <Button type="submit" busy={busy}>
           Send invite
         </Button>
+        {guestable.length > 0 && (
+          <fieldset className="mt-1 w-full space-y-2 text-sm">
+            <label className="flex items-center gap-2">
+              <span className="font-semibold">Invite as</span>
+              <select
+                className="min-h-8 cursor-pointer rounded-lg border border-field bg-paper px-2"
+                value={inviteAs}
+                onChange={(event) => {
+                  const kind = event.target.value as typeof inviteAs;
+                  setInviteAs(kind);
+                  // One channel only: the first picked stays.
+                  if (kind === "single")
+                    setGuestChannels((chosen) => chosen.slice(0, 1));
+                }}
+              >
+                <option value="member">Member</option>
+                <option value="multi">Multi-channel guest</option>
+                <option value="single">Single-channel guest</option>
+              </select>
+            </label>
+            {asGuest && (
+              <div className="space-y-2">
+                <p className="text-ink-soft">
+                  {single
+                    ? "A single-channel guest is in one channel only, and sees only the people there."
+                    : "A guest sees only the channels they’re in, and the people there."}{" "}
+                  They can’t have agents or invite anyone.
+                </p>
+                <div className="font-semibold">
+                  {single ? "Add to a channel" : "Add to channels"}
+                </div>
+                {picked.length > 0 && (
+                  <ul className="flex flex-wrap gap-1.5">
+                    {picked.map((channel) => (
+                      <li
+                        key={channel.id}
+                        className="flex items-center gap-1 rounded-md bg-blue-wash py-0.5 pr-1 pl-2 font-semibold text-blue-deep"
+                      >
+                        <ChannelMark kind={channel.kind} />
+                        {channel.name}
+                        <button
+                          type="button"
+                          aria-label={`Take #${channel.name} off`}
+                          className="ml-0.5 cursor-pointer rounded px-1 hover:bg-blue-tint"
+                          onClick={() =>
+                            setGuestChannels((chosen) =>
+                              chosen.filter((id) => id !== channel.id),
+                            )
+                          }
+                        >
+                          ×
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                <input
+                  type="search"
+                  aria-label="Search for a channel"
+                  placeholder="Search for a channel"
+                  className="min-h-9 w-full rounded-lg border border-field bg-paper px-3"
+                  value={search}
+                  onChange={(event) => setSearch(event.target.value)}
+                />
+                <ul
+                  role="listbox"
+                  aria-multiselectable={!single}
+                  aria-label="Channels"
+                  className="max-h-52 overflow-y-auto rounded-lg border border-line bg-paper py-1"
+                >
+                  {found.map((channel) => {
+                    const chosen = guestChannels.includes(channel.id);
+                    return (
+                      <li
+                        key={channel.id}
+                        role="option"
+                        aria-selected={chosen}
+                        tabIndex={0}
+                        className={`flex cursor-pointer items-center gap-2 px-3 py-1.5 hover:bg-blue-tint ${chosen ? "bg-blue-wash" : ""}`}
+                        onClick={() => pick(channel.id)}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter" || event.key === " ") {
+                            event.preventDefault();
+                            pick(channel.id);
+                          }
+                        }}
+                      >
+                        <span className="flex w-4 justify-center text-ink-soft">
+                          <ChannelMark kind={channel.kind} />
+                        </span>
+                        <span className="font-semibold">{channel.name}</span>
+                        {chosen && (
+                          <span className="ml-auto font-semibold text-blue-deep">
+                            ✓
+                          </span>
+                        )}
+                      </li>
+                    );
+                  })}
+                  {found.length === 0 && (
+                    <li className="px-3 py-1.5 text-ink-soft">
+                      No channel by that name.
+                    </li>
+                  )}
+                </ul>
+                <label className="flex items-center gap-2">
+                  <span className="font-semibold">Their access ends</span>
+                  <select
+                    className="min-h-8 cursor-pointer rounded-lg border border-field bg-paper px-2"
+                    value={days ?? ""}
+                    onChange={(event) =>
+                      setDays(
+                        event.target.value ? Number(event.target.value) : null,
+                      )
+                    }
+                  >
+                    {GUEST_LENGTHS.map(([length, name]) => (
+                      <option key={name} value={length ?? ""}>
+                        {name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+            )}
+          </fieldset>
+        )}
       </form>
       <Problem>{problem}</Problem>
       {sentTo && (

@@ -25,8 +25,8 @@ use gpui::{
     ease_out_quint, img, list, point, prelude::*, px, relative, rgb, rgba,
 };
 use yaklet_protocol::api::{
-    Invite, Member, Role, Secret, SecretFor, SetSecret, SiteFrom, Sites, UpdateAgent,
-    UpdateChannel, Workspace,
+    GuestAccess, GuestInvite, Invite, Member, Role, Secret, SecretFor, SetSecret, SiteFrom, Sites,
+    UpdateAgent, UpdateChannel, Workspace,
 };
 use yaklet_protocol::{
     AGENT_RUNTIMES, Agent, BROADCASTS, Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo,
@@ -320,6 +320,28 @@ struct Profile {
     status: Option<Status>,
     /// For an agent: whose it is, and what kind.
     agent: Option<Agent>,
+    /// For a guest: what they may reach.
+    guest: Option<GuestAccess>,
+}
+
+/// Who an invitation is for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum InviteAs {
+    Member,
+    /// A guest in the channels picked.
+    MultiGuest,
+    /// A guest in one channel, ever.
+    SingleGuest,
+}
+
+impl InviteAs {
+    fn id(self) -> &'static str {
+        match self {
+            InviteAs::Member => "member",
+            InviteAs::MultiGuest => "multi-guest",
+            InviteAs::SingleGuest => "single-guest",
+        }
+    }
 }
 
 /// When a status you set clears itself.
@@ -643,6 +665,16 @@ pub struct Chat {
     role: Role,
     /// Whether everyone may invite people, not only owners and admins.
     members_can_invite: bool,
+    /// Whether you're a guest here, who sees only the channels they're in.
+    guest: bool,
+    /// The invitation being written: for a member, or a guest of either
+    /// kind.
+    invite_as: InviteAs,
+    /// Its guest's channels, by id, and the box searching for them.
+    guest_channels: Vec<String>,
+    guest_search: Entity<TextInput>,
+    /// How many days its guest's access lasts, if it ends.
+    guest_days: Option<u32>,
     /// Whose removal from the workspace is waiting to be confirmed.
     removing: Option<String>,
     /// The person primary ownership is being handed to, waiting to be
@@ -999,6 +1031,7 @@ impl Chat {
             name: workspace_name,
             role,
             members_can_invite,
+            guest,
             ..
         } = workspace;
         // Shift-Return starts a new line; the box grows to ten before it
@@ -1058,6 +1091,8 @@ impl Chat {
             cx.observe(input, |_, _, cx| cx.notify()).detach();
         }
         let invite_input = cx.new(|cx| TextInput::new("name@company.com", input_colors(), cx));
+        let guest_search = cx.new(|cx| TextInput::new("Search for a channel", input_colors(), cx));
+        cx.observe(&guest_search, |_, _, cx| cx.notify()).detach();
         // The button says "Send invites" once there are several addresses.
         cx.observe(&invite_input, |_, _, cx| cx.notify()).detach();
         cx.subscribe_in(
@@ -1307,6 +1342,11 @@ impl Chat {
             workspace_name,
             role,
             members_can_invite,
+            guest: guest.is_some(),
+            invite_as: InviteAs::Member,
+            guest_channels: Vec::new(),
+            guest_search,
+            guest_days: None,
             removing: None,
             handing_over: None,
             dev_inbox,
@@ -2143,6 +2183,10 @@ impl Chat {
                     self.search.more = more;
                     self.search.loading = false;
                 }
+            }
+            NetEvent::Server(ServerMsg::ChannelGone { channel_id }) => {
+                self.channels.retain(|channel| channel.id != channel_id);
+                self.let_go_of_channels(window, cx);
             }
             NetEvent::Server(ServerMsg::Channel(channel)) => {
                 let open = self.selected.as_ref() == Some(&channel.id);
@@ -8487,6 +8531,30 @@ impl Chat {
             cx.notify();
             return;
         }
+        let guest = if self.invite_as != InviteAs::Member && self.role.manages_people() {
+            if self.guest_channels.is_empty() {
+                self.problem = Some(
+                    if self.invite_as == InviteAs::SingleGuest {
+                        "Pick the channel they’ll be in."
+                    } else {
+                        "Pick the channels they’ll be in."
+                    }
+                    .to_string(),
+                );
+                cx.notify();
+                return;
+            }
+            let single = self.invite_as == InviteAs::SingleGuest;
+            Some(GuestInvite {
+                channel_ids: self.guest_channels.clone(),
+                single_channel: single,
+                until_ms: self
+                    .guest_days
+                    .map(|days| now_ms() + i64::from(days) * 24 * 60 * 60 * 1000),
+            })
+        } else {
+            None
+        };
         self.run(
             window,
             cx,
@@ -8494,7 +8562,7 @@ impl Chat {
                 let results: Vec<(String, api::Result<Invite>)> = addresses
                     .into_iter()
                     .map(|address| {
-                        let result = api.create_invite(&workspace, &address);
+                        let result = api.create_invite(&workspace, &address, guest.clone());
                         (address, result)
                     })
                     .collect();
@@ -8886,6 +8954,7 @@ impl Chat {
             removed,
             status,
             agent,
+            guest,
         } = person;
         let old = self
             .profiles
@@ -8912,6 +8981,7 @@ impl Chat {
         if self.me.as_deref() == Some(user_id.as_str()) {
             // Tells your windows apart, as main.rs names them.
             window.set_window_title(&format!("yaklet · {name}"));
+            self.guest = guest.is_some();
             if self.role != role {
                 self.role = role;
                 // What you can see of the people pane changes with it.
@@ -8967,6 +9037,7 @@ impl Chat {
                 removed,
                 status,
                 agent,
+                guest,
             },
         );
         if retired && self.hosting.contains(&user_id) {
@@ -9430,6 +9501,20 @@ impl Chat {
     }
 
     /// Whether you may invite people here.
+    /// Whether `user_id` is a guest here.
+    fn is_guest(&self, user_id: &str) -> bool {
+        self.profiles
+            .get(user_id)
+            .is_some_and(|profile| profile.guest.is_some() && !profile.removed)
+    }
+
+    /// Whether the workspace has guests.
+    fn has_guests(&self) -> bool {
+        self.profiles
+            .values()
+            .any(|profile| profile.guest.is_some() && !profile.removed)
+    }
+
     fn can_invite(&self) -> bool {
         self.role.may_invite(self.members_can_invite)
     }
@@ -9593,12 +9678,17 @@ impl Chat {
                             .into_iter()
                             .map(|channel| self.sidebar_row(channel, cx)),
                     )
-                    .child(self.section_heading("Agents", "new-agent", Pane::NewAgent, cx))
-                    .children(agents.iter().map(|agent| self.agent_row(agent, cx)))
-                    .when(agents.is_empty(), |list| list.child(self.add_agent_row(cx)))
-                    .child(self.vault_row(cx))
-                    .child(self.sites_row(cx))
-                    .when(self.can_invite(), |list| list.child(self.invite_row(cx))),
+                    // A guest has none of these.
+                    .when(!self.guest, |list| {
+                        list.child(self.section_heading("Agents", "new-agent", Pane::NewAgent, cx))
+                            .children(agents.iter().map(|agent| self.agent_row(agent, cx)))
+                            .when(agents.is_empty(), |list| list.child(self.add_agent_row(cx)))
+                            .child(self.vault_row(cx))
+                            .child(self.sites_row(cx))
+                    })
+                    .when(self.can_invite() && !self.guest, |list| {
+                        list.child(self.invite_row(cx))
+                    }),
             )
             .when(!me.is_empty(), |sidebar| {
                 sidebar.child(
@@ -10169,6 +10259,247 @@ impl Chat {
             })
     }
 
+    /// Inviting as a member or as a guest, and for a guest, where to and
+    /// for how long: as Slack has it, the kind of invitation first, then
+    /// the channels, searched for and picked from a list.
+    fn guest_choice(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let kinds = [
+            (InviteAs::Member, "Member"),
+            (InviteAs::MultiGuest, "Multi-channel guest"),
+            (InviteAs::SingleGuest, "Single-channel guest"),
+        ];
+        let part =
+            div()
+                .pt(px(6.))
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(label("Invite as"))
+                .child(div().flex().child(pills().children(kinds.into_iter().map(
+                    |(kind, text)| {
+                        let chosen = self.invite_as == kind;
+                        pill(
+                            ElementId::Name(format!("invite-as-{}", kind.id()).into()),
+                            text,
+                            chosen,
+                        )
+                        .when(!chosen, |pill| {
+                            pill.on_click(cx.listener(move |chat, _, _, cx| {
+                                chat.invite_as = kind;
+                                // One channel only: the first picked stays.
+                                if kind == InviteAs::SingleGuest {
+                                    chat.guest_channels.truncate(1);
+                                }
+                                cx.notify();
+                            }))
+                        })
+                    },
+                ))));
+        let single = match self.invite_as {
+            InviteAs::Member => return part,
+            InviteAs::MultiGuest => false,
+            InviteAs::SingleGuest => true,
+        };
+        let lengths: [(Option<u32>, &str); 4] = [
+            (None, "No end"),
+            (Some(7), "1 week"),
+            (Some(30), "30 days"),
+            (Some(90), "90 days"),
+        ];
+        part.child(
+            div()
+                .text_size(px(12.))
+                .text_color(rgb(INK_SOFT))
+                .child(if single {
+                    "A single-channel guest is in one channel only, and sees only the people \
+                     there. They can’t have agents or invite anyone."
+                } else {
+                    "A guest sees only the channels they’re in, and the people there. They \
+                     can’t have agents or invite anyone."
+                }),
+        )
+        .child(label(if single {
+            "Add to a channel"
+        } else {
+            "Add to channels"
+        }))
+        .child(self.guest_channel_picker(single, cx))
+        .child(label("Their access ends"))
+        .child(
+            div()
+                .flex()
+                .child(pills().children(lengths.into_iter().map(|(days, text)| {
+                    let chosen = self.guest_days == days;
+                    pill(
+                        ElementId::Name(format!("guest-days-{}", days.unwrap_or(0)).into()),
+                        text,
+                        chosen,
+                    )
+                    .when(!chosen, |pill| {
+                        pill.on_click(cx.listener(move |chat, _, _, cx| {
+                            chat.guest_days = days;
+                            cx.notify();
+                        }))
+                    })
+                }))),
+        )
+    }
+
+    /// The channels a guest is invited into: those picked, each with an ×,
+    /// then a box to search with and the channels it finds, to pick from.
+    /// Channels a guest may be in are those you can see, but not #general,
+    /// archived ones or direct messages.
+    fn guest_channel_picker(&self, single: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let typed = self.guest_search.read(cx).text().trim().to_lowercase();
+        let typed = typed.trim_start_matches('#');
+        let mut channels: Vec<&Channel> = self
+            .channels
+            .iter()
+            .filter(|channel| channel.kind != ChannelKind::Direct)
+            .filter(|channel| !channel.archived && !channel.is_general())
+            .collect();
+        channels.sort_by(|a, b| a.name.cmp(&b.name));
+        let picked: Vec<&Channel> = self
+            .guest_channels
+            .iter()
+            .filter_map(|id| channels.iter().find(|channel| channel.id == *id).copied())
+            .collect();
+        let found: Vec<&Channel> = channels
+            .iter()
+            .filter(|channel| typed.is_empty() || channel.name.contains(typed))
+            .copied()
+            .collect();
+        let channel_icon = |channel: &Channel, size: f32| {
+            icon(
+                if channel.kind == ChannelKind::Private {
+                    "lock"
+                } else {
+                    "hash"
+                },
+                size,
+            )
+        };
+        let tokens = div()
+            .flex()
+            .flex_wrap()
+            .gap(px(6.))
+            .children(picked.iter().map(|channel| {
+                let id = channel.id.clone();
+                div()
+                    .id(ElementId::Name(
+                        format!("guest-picked-{}", channel.id).into(),
+                    ))
+                    .pl(px(8.))
+                    .pr(px(4.))
+                    .py(px(2.))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .rounded(px(6.))
+                    .bg(rgb(BLUE_WASH))
+                    .text_color(rgb(BLUE_DEEP))
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(channel_icon(channel, 12.).text_color(rgb(BLUE_DEEP)))
+                    .child(channel.name.clone())
+                    .child(
+                        div()
+                            .id(ElementId::Name(
+                                format!("guest-unpick-{}", channel.id).into(),
+                            ))
+                            .size(px(18.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(BLUE_TINT)))
+                            .tooltip(|_, cx| Tip::view("Take it off".into(), cx))
+                            .on_click(cx.listener(move |chat, _, _, cx| {
+                                chat.guest_channels.retain(|picked| *picked != id);
+                                cx.notify();
+                            }))
+                            .child(icon("close", 10.).text_color(rgb(BLUE_DEEP))),
+                    )
+            }));
+        let rows = found.iter().map(|channel| {
+            let id = channel.id.clone();
+            let chosen = self.guest_channels.contains(&channel.id);
+            div()
+                .id(ElementId::Name(
+                    format!("guest-channel-{}", channel.id).into(),
+                ))
+                .h(px(32.))
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(BLUE_TINT)))
+                .when(chosen, |row| row.bg(rgb(BLUE_WASH)))
+                .on_click(cx.listener(move |chat, _, _, cx| {
+                    if single {
+                        chat.guest_channels = vec![id.clone()];
+                    } else if let Some(at) = chat.guest_channels.iter().position(|c| *c == id) {
+                        chat.guest_channels.remove(at);
+                    } else {
+                        chat.guest_channels.push(id.clone());
+                    }
+                    cx.notify();
+                }))
+                .child(channel_icon(channel, 14.).text_color(rgb(INK_SOFT)))
+                .child(
+                    div()
+                        .flex_none()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(channel.name.clone()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.))
+                        .text_color(rgb(INK_SOFT))
+                        .child(channel.topic.clone()),
+                )
+                .when(chosen, |row| {
+                    row.child(icon("check", 14.).text_color(rgb(BLUE_DEEP)))
+                })
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .when(!picked.is_empty(), |picker| picker.child(tokens))
+            .child(field(&self.guest_search))
+            .child(
+                div()
+                    .id("guest-channel-list")
+                    .max_h(px(200.))
+                    .overflow_y_scroll()
+                    .py(px(4.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .bg(rgb(PAPER))
+                    .children(rows)
+                    .when(found.is_empty(), |list| {
+                        list.child(
+                            div()
+                                .px(px(10.))
+                                .py(px(6.))
+                                .text_color(rgb(INK_SOFT))
+                                .child(if channels.is_empty() {
+                                    "There are no channels to invite a guest into yet."
+                                } else {
+                                    "No channel by that name."
+                                }),
+                        )
+                    }),
+            )
+    }
+
     fn render_invite(&self, cx: &mut Context<Self>) -> AnyElement {
         let workspace = self.workspace_name.clone();
         let several = addresses_in(self.invite_input.read(cx).text()).len() > 1;
@@ -10209,6 +10540,9 @@ impl Chat {
                             .text_color(rgb(INK_SOFT))
                             .child("Separate several with commas or spaces."),
                     )
+                    .when(self.role.manages_people(), |form| {
+                        form.child(self.guest_choice(cx))
+                    })
                     .child(
                         div()
                             .pt(px(4.))
@@ -10444,8 +10778,29 @@ impl Chat {
                     ),
             )
             // Who may change their role picks it; everyone else sees it.
+            // A guest's says so, and owners and admins can make them a
+            // member.
             .map(|row| {
-                if member.primary {
+                if let Some(access) = &member.guest {
+                    let user_id = member.user_id.clone();
+                    row.child(guest_badge(access))
+                        .when(self.role.manages_people(), |row| {
+                            row.child(
+                                link_button(
+                                    ElementId::Name(
+                                        format!("make-member-{}", member.user_id).into(),
+                                    ),
+                                    "Make member",
+                                )
+                                .text_size(px(12.))
+                                .on_click(cx.listener(
+                                    move |chat, _, window, cx| {
+                                        chat.change_role(user_id.clone(), Role::Member, window, cx)
+                                    },
+                                )),
+                            )
+                        })
+                } else if member.primary {
                     row.child(primary_badge())
                 } else if changeable {
                     row.child(self.role_picker(member, primary, cx))
@@ -10479,8 +10834,9 @@ impl Chat {
                     },
                 ))
             });
-        // The primary owner can hand the workspace to anyone else.
-        let row = if primary && !you {
+        // The primary owner can hand the workspace to anyone else but a
+        // guest.
+        let row = if primary && !you && member.guest.is_none() {
             let handing = member.user_id.clone();
             div().flex().flex_col().gap(px(2.)).child(row).child(
                 // Only as wide as its words.
@@ -11074,11 +11430,24 @@ impl Chat {
                     .text_color(rgb(INK_SOFT))
                     .child(channel.topic.clone()),
             )
-            .when(private && !channel.archived, |header| {
+            .when(private && !channel.archived && !self.guest, |header| {
                 header.child(link_button("add-people", "Add people").on_click(
                     cx.listener(|chat, _, window, cx| chat.show(Pane::AddPeople, window, cx)),
                 ))
             })
+            // Owners and admins add guests to a public channel.
+            .when(
+                channel.kind == ChannelKind::Public
+                    && !channel.archived
+                    && !channel.is_general()
+                    && self.role.manages_people()
+                    && self.has_guests(),
+                |header| {
+                    header.child(link_button("add-guests", "Add guests").on_click(
+                        cx.listener(|chat, _, window, cx| chat.show(Pane::AddPeople, window, cx)),
+                    ))
+                },
+            )
             .child(
                 div()
                     .id("channel-pins")
@@ -11852,7 +12221,7 @@ impl Chat {
             )
             // A group direct message is always the same people: another
             // group is a new one.
-            .when(channel.kind != ChannelKind::Direct, |list| {
+            .when(channel.kind != ChannelKind::Direct && !self.guest, |list| {
                 list.child(
                     div()
                         .flex_none()
@@ -13668,12 +14037,19 @@ impl Chat {
             .child(form)
             .children(self.problem_note());
 
-        // Who's in a private channel, and taking them out.
-        if channel.kind == ChannelKind::Private {
+        // Who's in a private channel, or the guests in a public one, and
+        // taking them out.
+        let public_guests = channel.kind == ChannelKind::Public && !channel.member_ids.is_empty();
+        if channel.kind == ChannelKind::Private || public_guests {
             let mut people: Vec<String> = channel.member_ids.clone();
             people.sort_by_key(|id| self.name(id).to_lowercase());
+            let heading = if public_guests {
+                format!("Guests in #{name} · {}", people.len())
+            } else {
+                format!("In #{name} · {}", people.len())
+            };
             pane = pane
-                .child(section_title(format!("In #{name} · {}", people.len())))
+                .child(section_title(heading))
                 .child(
                     div()
                         .w_full()
@@ -13725,11 +14101,26 @@ impl Chat {
                                 )
                         })),
                 )
-                .when(!channel.archived, |pane| {
-                    pane.child(link_button("details-add-people", "Add people").on_click(
-                        cx.listener(|chat, _, window, cx| chat.show(Pane::AddPeople, window, cx)),
-                    ))
-                });
+                .when(
+                    !channel.archived
+                        && !self.guest
+                        && (!public_guests || self.role.manages_people()),
+                    |pane| {
+                        pane.child(
+                            link_button(
+                                "details-add-people",
+                                if public_guests {
+                                    "Add guests"
+                                } else {
+                                    "Add people"
+                                },
+                            )
+                            .on_click(cx.listener(
+                                |chat, _, window, cx| chat.show(Pane::AddPeople, window, cx),
+                            )),
+                        )
+                    },
+                );
         }
 
         // Leaving, and archiving.
@@ -15004,6 +15395,10 @@ impl Chat {
             .map_or((Role::Member, false), |profile| {
                 (profile.role, profile.removed)
             });
+        let guest = self
+            .profiles
+            .get(&user_id)
+            .and_then(|profile| profile.guest.clone());
         let agent = self.agent_of(&user_id).cloned();
         let mine = self.is_my_agent(&user_id);
         let button = if removed {
@@ -15090,6 +15485,9 @@ impl Chat {
                                 .when(agent.is_some(), |line| line.child(agent_badge(12.)))
                                 .when(!role.is_member() && !removed && agent.is_none(), |line| {
                                     line.child(role_badge(role))
+                                })
+                                .when_some(guest.filter(|_| !removed), |line, access| {
+                                    line.child(guest_badge(&access))
                                 }),
                         )
                         .child(
@@ -15580,21 +15978,45 @@ impl Chat {
         let members: Vec<String> = channel.member_ids.clone();
         let mut names: Vec<String> = members.iter().map(|id| self.name(id)).collect();
         names.sort_by_key(|name| name.to_lowercase());
+        // Every member is in a public channel already: only guests are
+        // added to one.
+        let public = channel.kind == ChannelKind::Public;
         // Agents only by their owners.
         let addable: Vec<(String, String)> = self
             .others()
             .into_iter()
             .filter(|(id, _)| !members.contains(id))
             .filter(|(id, _)| !self.is_agent(id) || self.is_my_agent(id))
+            .filter(|(id, _)| !public || self.is_guest(id))
+            // Only owners and admins add guests.
+            .filter(|(id, _)| self.role.manages_people() || !self.is_guest(id))
             .collect();
 
-        let pane = self.pane(format!("Add people to #{}", channel.name)).child(
-            div()
-                .text_color(rgb(INK_SOFT))
-                .child(format!("In this channel: {}.", names.join(", "))),
-        );
+        let (title, intro, nobody) = if public {
+            (
+                format!("Add guests to #{}", channel.name),
+                if names.is_empty() {
+                    "Every member is in this channel. No guests yet.".to_string()
+                } else {
+                    format!(
+                        "Every member is in this channel, and these guests: {}.",
+                        names.join(", ")
+                    )
+                },
+                "Every guest is already here.",
+            )
+        } else {
+            (
+                format!("Add people to #{}", channel.name),
+                format!("In this channel: {}.", names.join(", ")),
+                "Everyone in the workspace is already here.",
+            )
+        };
+        let pane = self
+            .pane(title)
+            .child(div().text_color(rgb(INK_SOFT)).child(intro));
         let pane = if addable.is_empty() {
-            pane.child(div().child("Everyone in the workspace is already here."))
+            pane.child(div().child(nobody))
         } else {
             pane.child(div().w_full().max_w(px(400.)).flex().flex_col().children(
                 addable.into_iter().map(|(user_id, name)| {
@@ -16614,6 +17036,67 @@ fn primary_badge() -> impl IntoElement {
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(BLUE_DEEP))
         .child("Primary owner")
+}
+
+/// "Guest", or "Single-channel guest", in a pill beside a name, with when
+/// their access ends.
+fn guest_badge(access: &GuestAccess) -> impl IntoElement {
+    let kind = if access.single_channel {
+        "Single-channel guest"
+    } else {
+        "Guest"
+    };
+    let until = access.until_ms.and_then(|until| {
+        Local
+            .timestamp_millis_opt(until)
+            .single()
+            .map(|day| format!(" · until {}", day.format("%b %-d")))
+    });
+    div()
+        .flex_none()
+        .px(px(8.))
+        .py(px(2.))
+        .rounded_full()
+        .bg(rgb(SIDEBAR))
+        .text_size(px(12.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(INK_SOFT))
+        .child(format!("{kind}{}", until.unwrap_or_default()))
+}
+
+/// One choice of several side by side, as the role picker shows them.
+fn pill(id: impl Into<ElementId>, text: impl Into<SharedString>, chosen: bool) -> Stateful<Div> {
+    div()
+        .id(id.into())
+        .px(px(8.))
+        .py(px(2.))
+        .rounded(px(6.))
+        .text_size(px(12.))
+        .map(|pill| {
+            if chosen {
+                pill.bg(rgb(PAPER))
+                    .text_color(rgb(BLUE_DEEP))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .shadow_sm()
+            } else {
+                pill.text_color(rgb(INK_SOFT))
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(rgb(INK)))
+            }
+        })
+        .child(text.into())
+}
+
+/// Where [`pill`]s go.
+fn pills() -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .flex_wrap()
+        .p(px(2.))
+        .gap(px(2.))
+        .rounded(px(8.))
+        .bg(rgb(SIDEBAR))
 }
 
 /// "Owner" or "Admin", in a pill beside a name.
