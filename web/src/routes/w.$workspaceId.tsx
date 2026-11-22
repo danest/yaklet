@@ -10,7 +10,7 @@ import type { FormEvent } from "react";
 import { Avatar } from "#/components/Avatar";
 import { Button, Card, Field, Page, Problem } from "#/components/ui";
 import { SOMETHING_WRONG } from "#/lib/messages";
-import type { Invite, Member, Role, Secret } from "#/lib/types";
+import type { Invite, Member, Role, Secret, Sites } from "#/lib/types";
 import {
   createInvite,
   getWorkspace,
@@ -56,7 +56,7 @@ export const Route = createFileRoute("/w/$workspaceId")({
 
 function WorkspacePage() {
   const { me, workspace } = Route.useRouteContext();
-  const { members, invites, vault } = Route.useLoaderData();
+  const { members, invites, vault, sites } = Route.useLoaderData();
   const manager = managesPeople(workspace.role);
   const canInvite = manager || workspace.members_can_invite === true;
 
@@ -89,6 +89,8 @@ function WorkspacePage() {
             everyone={workspace.members_can_invite === true}
           />
         )}
+
+        {sites && <SitesCard sites={sites} />}
 
         {vault && (
           <Vault
@@ -251,6 +253,60 @@ const when = (ms: number) =>
     hour: "numeric",
     minute: "2-digit",
   });
+
+/** What's deployed in the company's Cloudflare account, with its addresses. */
+function SitesCard({ sites }: { sites: Sites }) {
+  return (
+    <Card>
+      <h2 className="text-[15px] font-semibold">Sites</h2>
+      <p className="mt-0.5 text-sm text-ink-soft">
+        What’s deployed in{" "}
+        {sites.account ? `${sites.account}’s` : "your company’s"} Cloudflare
+        account, by people and agents.
+      </p>
+      {sites.problem && (
+        <p className="mt-2 rounded-lg bg-blue-tint px-3 py-2 text-sm">
+          {sites.problem}
+        </p>
+      )}
+      {sites.sites.length === 0 && !sites.problem && (
+        <p className="mt-2 text-sm text-ink-soft">Nothing’s deployed yet.</p>
+      )}
+      {sites.sites.length > 0 && (
+        <ul className="mt-3 divide-y divide-line">
+          {sites.sites.map((site) => (
+            <li key={`${site.kind}-${site.name}`} className="py-2 text-sm">
+              <span className="font-semibold">{site.name}</span>{" "}
+              <span className="rounded bg-line px-1.5 text-[11px] text-ink-soft">
+                {site.kind === "pages" ? "Pages" : "Worker"}
+              </span>
+              <span className="mt-0.5 flex flex-wrap gap-x-3">
+                {(site.urls ?? []).map((url) => (
+                  <a
+                    key={url}
+                    href={url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-blue"
+                  >
+                    {url.replace(/^https:\/\//, "")}
+                  </a>
+                ))}
+              </span>
+              <span
+                className="block text-[12px] text-ink-soft"
+                suppressHydrationWarning
+              >
+                {site.updated_at_ms ? `Deployed ${when(site.updated_at_ms)}` : ""}
+                {site.from ? " · from an agent’s answer in yaklet" : ""}
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </Card>
+  );
+}
 
 /**
  * The vault: secrets the workspace's agents use. Everyone sees what's in it,

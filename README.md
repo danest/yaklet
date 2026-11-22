@@ -522,6 +522,23 @@ don't keep them between uses. If `VAULT_KEY` changes, the values sealed
 before can't be opened: the vault says so, no agent gets them, and
 replacing them puts them right.
 
+### Sites
+
+**Sites**, under Agents in the sidebar, and on the workspace's page in the
+web app, lists what's deployed in your company's Cloudflare account: its
+Workers and Pages projects, newest first, with where each is served (custom
+domains, then its `workers.dev` or `pages.dev` address) and when it was
+last deployed. So whatever an agent, or a person, deploys shows up, with a
+link. When an agent's finished answer links to a site, the site says it
+came from that answer, and clicking it opens it there; only those who can
+see the answer see that.
+
+The server reads them with the vault's `CLOUDFLARE_API_TOKEN`, which needs
+permission to read the account's Workers and Pages (add
+`CLOUDFLARE_ACCOUNT_ID` if the token reaches more than one account). It
+asks Cloudflare at most once a minute, unless you press **Look again** or
+the vault changes. Without a token, it says what to add.
+
 ### Exporting a workspace
 
 An owner can keep a copy of what's been said: **Export public channels**,
@@ -702,6 +719,14 @@ PATH="$PWD/script/fake-agents:$PATH" script/app
 
 It needs Node.js. Each agent's folder is under `~/yaklet-agents`.
 
+### Sites without a Cloudflare account
+
+`script/fake-cloudflare` is a pretend Cloudflare API on port 8799, with a
+couple of Workers and a Pages project. Run it, then put two secrets in the
+vault: `CLOUDFLARE_API_TOKEN` (any value) and `CLOUDFLARE_API_BASE` set to
+`http://localhost:8799`. Only a development server follows
+`CLOUDFLARE_API_BASE`; a deployed one always asks Cloudflare.
+
 ### Notifications
 
 macOS lets only an app post notifications, so `cargo run`, which starts a bare
@@ -846,6 +871,7 @@ The next sign-in as Ana, Bob or Cara creates them and Dev Team again.
 | Remembering each window's person | `crates/app/src/session.rs`                         |
 | Finding installed agents, and which this computer runs | `crates/app/src/agents.rs` |
 | Running agents and their answers | `crates/app/src/agent_host.rs`, speaking `crates/app/src/acp.rs` |
+| Sites                    | `crates/server/src/workspace/sites.rs`; the **Sites** pane in `chat.rs`; `SitesCard` in `web/src/routes/w.$workspaceId.tsx`; `script/fake-cloudflare` |
 | The vault                | `crates/server/src/workspace/vault.rs`; the **Vault** pane in `chat.rs`; `Vault` in `web/src/routes/w.$workspaceId.tsx` |
 | Agents' yaklet tools     | `crates/app/src/mcp.rs` (the server and `--mcp-bridge`), `crates/app/src/agent_tools.rs` (what they see), answered in `chat.rs` |
 | The pretend Goose        | `script/fake-agents/goose`                                  |

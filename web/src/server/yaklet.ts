@@ -20,6 +20,7 @@ import type {
   Result,
   Role,
   Secret,
+  Sites,
   ServerInfo,
   User,
   Workspace,
@@ -194,6 +195,7 @@ export const getWorkspace = createServerFn({ method: "GET" })
       members: Member[];
       invites: Invite[];
       vault: Secret[] | null;
+      sites: Sites | null;
     } | null> => {
       const id = encodeURIComponent(data.workspaceId);
       const members = await read<Member[]>(`/workspaces/${id}/members`);
@@ -204,10 +206,15 @@ export const getWorkspace = createServerFn({ method: "GET" })
       const vault = await read<Secret[]>(`/workspaces/${id}/vault`).catch(
         () => null,
       );
+      // Read with the vault's token, if there's a vault.
+      const sites = vault?.ok
+        ? await read<Sites>(`/workspaces/${id}/sites`).catch(() => null)
+        : null;
       return {
         members: members.value,
         invites: invites.ok ? invites.value : [],
         vault: vault?.ok ? vault.value : null,
+        sites: sites?.ok ? sites.value : null,
       };
     },
   );

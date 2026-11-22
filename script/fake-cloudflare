@@ -1,0 +1,31 @@
+#!/usr/bin/env node
+// A pretend Cloudflare API, for trying Sites on a development server
+// without an account: a few Workers and a Pages project, on
+// http://localhost:8799. Put CLOUDFLARE_API_TOKEN (any value) and
+// CLOUDFLARE_API_BASE=http://localhost:8799 in the vault. See "Sites
+// without a Cloudflare account" in the README.
+const http = require("node:http");
+const day = 24 * 60 * 60 * 1000;
+const ago = (days) => new Date(Date.now() - days * day).toISOString();
+const answers = {
+  "/accounts": [{ id: "acc1", name: "Dev Co" }],
+  "/accounts/acc1": { id: "acc1", name: "Dev Co" },
+  "/accounts/acc1/workers/subdomain": { subdomain: "devco" },
+  "/accounts/acc1/workers/domains": [{ hostname: "stats.devco.example", service: "stats-dashboard" }],
+  "/accounts/acc1/workers/scripts": [
+    { id: "stats-dashboard", modified_on: ago(0.1) },
+    { id: "orders-api", modified_on: ago(6) },
+  ],
+  "/accounts/acc1/pages/projects": [
+    { name: "landing", subdomain: "landing-4cu.pages.dev", domains: ["landing-4cu.pages.dev", "www.devco.example"], latest_deployment: { created_on: ago(2) } },
+  ],
+};
+http
+  .createServer((req, res) => {
+    const path = req.url.split("?")[0];
+    const result = answers[path];
+    const ok = Boolean(req.headers.authorization) && result !== undefined;
+    res.writeHead(ok ? 200 : 404, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(ok ? { success: true, errors: [], result } : { success: false, errors: [{ message: "No such thing here." }], result: null }));
+  })
+  .listen(8799, () => console.log("pretend Cloudflare API on http://localhost:8799"));

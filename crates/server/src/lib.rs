@@ -168,6 +168,7 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
                         | &"dms"
                         | &"agents"
                         | &"vault"
+                        | &"sites"
                         | &"profile"
                         | &"status"
                         | &"export"
