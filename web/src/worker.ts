@@ -1,23 +1,42 @@
 /**
  * The web app's Worker. Everything goes to TanStack Start, except `/api/…`,
  * which it passes on to the yaklet API as whoever's signed in here: the
- * chat in the browser opens its live connection there, and sends and fetches
- * files. The browser can't set the API's Authorization header itself (not on
- * a WebSocket), and the session cookie is httpOnly, so it never sees the
- * token; this adds it.
+ * chat in the browser opens its live connection there, and fetches images
+ * and files. The browser can't set the API's Authorization header itself
+ * (not on a WebSocket), and the session cookie is httpOnly, so it never sees
+ * the token; this adds it.
  */
 import {
+  createServerEntry,
   createStartHandler,
   defaultStreamHandler,
 } from "@tanstack/react-start/server";
 import { env } from "cloudflare:workers";
 
-const start = createStartHandler(defaultStreamHandler);
+// As TanStack Start's own entry: errors become its error page.
+const start = createServerEntry({
+  fetch: createStartHandler(defaultStreamHandler),
+});
 
 const COOKIE = "yaklet_session";
 
-/** What the browser may reach through `/api`: a workspace's routes. */
-const ALLOWED = /^\/workspaces\/[A-Za-z0-9_-]+\/(ws|channels|dms|images|files|pictures|profile|status|models|vault|sites)(\/|$)/;
+/**
+ * What the chat may reach through `/api`, and how: only what it uses, so a
+ * script that somehow ran on these pages couldn't reach the vault, models
+ * or anything else the session can. Each a workspace's route.
+ */
+const ALLOWED: [RegExp, string[]][] = [
+  // The live connection.
+  [/^\/workspaces\/[A-Za-z0-9_-]+\/ws$/, ["GET"]],
+  // Whether you're still in it, and making a channel.
+  [/^\/workspaces\/[A-Za-z0-9_-]+\/channels$/, ["GET", "POST"]],
+  // Joining a channel.
+  [/^\/workspaces\/[A-Za-z0-9_-]+\/channels\/[A-Za-z0-9_-]+\/members$/, ["POST"]],
+  // Starting a direct message.
+  [/^\/workspaces\/[A-Za-z0-9_-]+\/dms$/, ["POST"]],
+  // Images, files and profile pictures.
+  [/^\/workspaces\/[A-Za-z0-9_-]+\/(images|files|pictures)\/[A-Za-z0-9_-]+$/, ["GET", "HEAD"]],
+];
 
 /** The most a body passed on can be, as the largest upload. */
 const MAX_BODY = 110 * 1024 * 1024;
@@ -26,7 +45,7 @@ export default {
   async fetch(request: Request, ...rest: unknown[]): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname.startsWith("/api/")) return pass(request, url);
-    return (start as (request: Request, ...rest: unknown[]) => Promise<Response>)(
+    return (start.fetch as (request: Request, ...rest: unknown[]) => Promise<Response>)(
       request,
       ...rest,
     );
@@ -36,7 +55,9 @@ export default {
 /** Passes `/api/{path}` on to the API, signed in as the cookie says. */
 async function pass(request: Request, url: URL): Promise<Response> {
   const path = url.pathname.slice("/api".length);
-  if (!ALLOWED.test(path)) return problem(404, "Not here.");
+  const route = ALLOWED.find(([pattern]) => pattern.test(path));
+  if (!route) return problem(404, "Not here.");
+  if (!route[1].includes(request.method)) return problem(405, "Not that way.");
   const token = cookie(request.headers.get("Cookie"), COOKIE);
   if (!token) return problem(401, "Sign in first.");
   // Only this site's pages, not another's: the cookie is sent with any

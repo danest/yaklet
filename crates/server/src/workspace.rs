@@ -30,8 +30,8 @@ use yaklet_protocol::{
     tidy_status, tidy_topic,
 };
 use yaklet_protocol::{
-    MAX_AGENT_BODY_CHARS, MAX_AGENTS_EACH, MAX_NAME_CHARS, Work, is_broadcast_name, is_runtime_id,
-    tidy_work, visible,
+    MAX_AGENT_BODY_CHARS, MAX_AGENTS_EACH, MAX_NAME_CHARS, PING, PONG, Work, is_broadcast_name,
+    is_runtime_id, tidy_work, visible,
 };
 
 mod guests;
@@ -1424,6 +1424,12 @@ impl Workspace {
         // messages while Cloudflare keeps the sockets open. The tag and the
         // attachment both survive that.
         let session = format!("session:{}", caller.session.as_deref().unwrap_or_default());
+        // A browser can't send a ping frame, so the web chat sends "ping" as
+        // text to find out whether the link still works; Cloudflare answers
+        // "pong" itself, without waking the object.
+        if let Ok(answer) = worker_sys::WebSocketRequestResponsePair::new(PING, PONG) {
+            self.state.set_websocket_auto_response(&answer);
+        }
         self.state
             .accept_websocket_with_tags(&pair.server, &[&caller.user_id, &session]);
         pair.server.serialize_attachment(&caller)?;

@@ -3,6 +3,8 @@
 // server has said over it. React reads it with useChat.
 import { useSyncExternalStore } from "react";
 import {
+  PING,
+  PONG,
   TYPING_EVERY_MS,
   TYPING_FOR_MS,
 } from "#/lib/protocol";
@@ -17,13 +19,17 @@ import type {
 
 export type Connection = "connecting" | "open" | "reconnecting" | "signed-out" | "removed";
 
-/** A message sent and not yet back from the server. */
+/**
+ * A message sent and not yet back from the server. It goes again, with the
+ * same id, each time the connection comes back, so it's never lost and the
+ * server never posts it twice.
+ */
 export interface Pending {
   client_id: string;
   channel_id: string;
   body: string;
   sent_at_ms: number;
-  /** Why it couldn't be sent, if the server said. */
+  /** Why the server refused it, if it did: then it waits for you. */
   failed?: string;
 }
 
@@ -73,6 +79,18 @@ const EMPTY: ChatState = {
 /** The shortest and longest waits before connecting again. */
 const RETRY_FIRST_MS = 1000;
 const RETRY_MOST_MS = 30_000;
+/** How long connecting may take. */
+const CONNECT_TIMEOUT_MS = 10_000;
+/** How often to ping, and how long to go without hearing anything before
+ * the connection counts as dead, as the desktop app does (net.rs): after a
+ * laptop sleeps or changes network, it can look open while nothing gets
+ * through. */
+const PING_EVERY_MS = 20_000;
+const SILENCE_LIMIT_MS = 45_000;
+/** How soon a ping must be answered after coming back online or to the tab. */
+const WAKE_ANSWER_MS = 10_000;
+/** How often the connection's health is checked. */
+const CHECK_EVERY_MS = 5_000;
 
 export class Chat {
   readonly workspaceId: string;
@@ -81,12 +99,20 @@ export class Chat {
   private socket?: WebSocket;
   private retryMs = RETRY_FIRST_MS;
   private retryTimer?: ReturnType<typeof setTimeout>;
+  private checkTimer?: ReturnType<typeof setInterval>;
   private closed = false;
-  private sends = 0;
   private typingSaid: Record<string, number> = {};
   private readSaid: Record<string, number> = {};
+  /** The newest message heard of in each channel, replies too, so reading
+   * the channel covers them. */
+  private newestHeard: Record<string, number> = {};
   /** The channel open on screen, read as messages come while it's seen. */
   private opened?: string;
+  private openedAt = 0;
+  private lastHeard = 0;
+  private lastPinged = 0;
+  /** When a ping sent on waking must have been answered by. */
+  private answerBy?: number;
 
   constructor(workspaceId: string) {
     this.workspaceId = workspaceId;
@@ -106,14 +132,35 @@ export class Chat {
 
   // --- The connection ---
 
-  connect() {
+  /** Opens the connection, and keeps it open until close(). */
+  start() {
     this.closed = false;
+    this.connect();
+    clearInterval(this.checkTimer);
+    this.checkTimer = setInterval(() => this.check(), CHECK_EVERY_MS);
+    window.addEventListener("online", this.wake);
+    document.addEventListener("visibilitychange", this.wake);
+  }
+
+  private connect() {
+    if (this.closed) return;
+    clearTimeout(this.retryTimer);
     const scheme = location.protocol === "https:" ? "wss" : "ws";
     const socket = new WebSocket(
       `${scheme}://${location.host}/api/workspaces/${encodeURIComponent(this.workspaceId)}/ws`,
     );
     this.socket = socket;
+    this.openedAt = Date.now();
+    this.answerBy = undefined;
+    socket.onopen = () => {
+      this.lastHeard = Date.now();
+      this.lastPinged = Date.now();
+    };
     socket.onmessage = (event) => {
+      if (this.socket !== socket) return;
+      this.lastHeard = Date.now();
+      this.answerBy = undefined;
+      if (event.data === PONG) return;
       try {
         this.hear(JSON.parse(event.data) as ServerMsg);
       } catch (error) {
@@ -121,17 +168,72 @@ export class Chat {
       }
     };
     socket.onclose = () => {
-      if (this.socket !== socket || this.closed) return;
-      this.set({ connection: "reconnecting" });
-      void this.retry();
+      if (this.socket !== socket) return;
+      this.dropped();
     };
   }
+
+  /** The connection's gone, or given up on: connect again, after a wait. */
+  private dropped() {
+    const socket = this.socket;
+    this.socket = undefined;
+    if (socket && socket.readyState !== WebSocket.CLOSED) {
+      socket.onclose = null;
+      socket.close();
+    }
+    if (this.closed) return;
+    this.set({ connection: "reconnecting" });
+    void this.retry();
+  }
+
+  /** Gives up on a connection that's stopped answering, and pings. */
+  private check() {
+    const socket = this.socket;
+    if (this.closed || !socket) return;
+    const now = Date.now();
+    if (socket.readyState === WebSocket.CONNECTING) {
+      if (now - this.openedAt > CONNECT_TIMEOUT_MS) this.dropped();
+      return;
+    }
+    if (socket.readyState !== WebSocket.OPEN) return;
+    if (now - this.lastHeard > SILENCE_LIMIT_MS || (this.answerBy !== undefined && now > this.answerBy)) {
+      this.dropped();
+      return;
+    }
+    if (now - this.lastPinged >= PING_EVERY_MS) {
+      socket.send(PING);
+      this.lastPinged = now;
+    }
+  }
+
+  /** Back online, or back to the tab: find out soon whether the connection
+   * still works, or connect now rather than at the end of a long wait. */
+  private wake = () => {
+    if (this.closed || document.visibilityState !== "visible") return;
+    const socket = this.socket;
+    if (socket?.readyState === WebSocket.OPEN) {
+      if (this.answerBy === undefined) {
+        socket.send(PING);
+        this.lastPinged = Date.now();
+        this.answerBy = Date.now() + WAKE_ANSWER_MS;
+      }
+    } else if (!socket && this.state.connection === "reconnecting") {
+      this.retryMs = RETRY_FIRST_MS;
+      this.connect();
+    }
+  };
 
   /** Closes the connection for good, as the page is left. */
   close() {
     this.closed = true;
+    this.opened = undefined;
     clearTimeout(this.retryTimer);
-    this.socket?.close();
+    clearInterval(this.checkTimer);
+    window.removeEventListener("online", this.wake);
+    document.removeEventListener("visibilitychange", this.wake);
+    const socket = this.socket;
+    this.socket = undefined;
+    socket?.close();
   }
 
   /** Waits, then connects again, unless signed out or removed meanwhile. */
@@ -139,11 +241,13 @@ export class Chat {
     // A refused connection doesn't say why in a browser: ask.
     try {
       const answer = await fetch(`/api/workspaces/${encodeURIComponent(this.workspaceId)}/channels`);
+      if (this.closed) return;
       if (answer.status === 401) return this.set({ connection: "signed-out" });
       if (answer.status === 404) return this.set({ connection: "removed" });
     } catch {
       // Offline: try again later.
     }
+    if (this.closed) return;
     clearTimeout(this.retryTimer);
     this.retryTimer = setTimeout(() => this.connect(), this.retryMs);
     this.retryMs = Math.min(this.retryMs * 2, RETRY_MOST_MS);
@@ -185,6 +289,11 @@ export class Chat {
           loading: {},
         });
         this.readSaid = {};
+        // What was sent and never heard back goes again; the server answers
+        // with the one it has, if it got it.
+        for (const pending of s.pending) {
+          if (!pending.failed) this.sendPending(pending);
+        }
         if (this.opened) this.loadHistory(this.opened);
         return;
       }
@@ -192,7 +301,10 @@ export class Chat {
         if (msg.request) return;
         const known = s.messages[msg.channel_id] ?? [];
         const merged = mergeMessages(known, msg.messages.filter((m) => !m.parent_id));
+        // Yours that arrived while the connection was down.
+        const arrived = new Set(msg.messages.map((m) => m.client_id).filter(Boolean));
         this.set({
+          pending: arrived.size ? s.pending.filter((p) => !arrived.has(p.client_id)) : s.pending,
           messages: { ...s.messages, [msg.channel_id]: merged },
           older: msg.before !== undefined || !known.length
             ? { ...s.older, [msg.channel_id]: msg.more }
@@ -211,13 +323,17 @@ export class Chat {
           : s.pending;
         // Someone's typing ends when what they typed arrives.
         const typing = withoutTyping(s.typing, message.channel_id, message.author_id);
-        if (message.parent_id) return this.set({ pending, typing });
+        this.newestHeard[message.channel_id] = Math.max(this.newestHeard[message.channel_id] ?? 0, message.id);
         const loaded = s.messages[message.channel_id];
+        const mine = message.author_id === s.me;
         // Unread where it isn't being looked at, unless it's yours or the
-        // channel's one you've left.
+        // channel's one you've left; a reply only if it's for you: in a
+        // thread you're in, or mentioning you.
         const seen = this.opened === message.channel_id && document.visibilityState === "visible";
-        const counts = message.author_id !== s.me && !seen && !s.left.has(message.channel_id);
+        const forMe = !message.parent_id ||
+          (!!s.me && (!!message.mentions?.includes(s.me) || !!message.thread_people?.includes(s.me)));
         const before = s.unread[message.channel_id];
+        const counts = !mine && !seen && !s.left.has(message.channel_id) && forMe && message.id > (before?.newest ?? 0);
         const unread = counts
           ? {
               ...s.unread,
@@ -234,11 +350,11 @@ export class Chat {
           pending,
           typing,
           unread,
-          messages: loaded
+          messages: loaded && !message.parent_id
             ? { ...s.messages, [message.channel_id]: mergeMessages(loaded, [message]) }
             : s.messages,
         });
-        if (seen) this.read(message.channel_id);
+        if (seen && !mine) this.read(message.channel_id);
         return;
       }
       case "edited": {
@@ -356,38 +472,43 @@ export class Chat {
 
   // --- Doing things ---
 
-  /** Loads a channel's newest messages, if they aren't, or older ones. */
-  loadHistory(channelId: string, older = false) {
+  /** Loads a channel's newest messages, if they aren't, or older ones.
+   * Whether it asked. */
+  loadHistory(channelId: string, older = false): boolean {
     const s = this.state;
-    if (s.loading[channelId]) return;
+    if (s.loading[channelId]) return false;
     const loaded = s.messages[channelId];
-    if (loaded && !older) return;
-    if (older && (!loaded?.length || !s.older[channelId])) return;
+    if (loaded && !older) return false;
+    if (older && (!loaded?.length || !s.older[channelId])) return false;
     const before = older ? loaded?.[0]?.id : undefined;
-    if (this.say({ type: "load_history", channel_id: channelId, before })) {
-      this.set({ loading: { ...s.loading, [channelId]: true } });
-    }
+    if (!this.say({ type: "load_history", channel_id: channelId, before })) return false;
+    this.set({ loading: { ...s.loading, [channelId]: true } });
+    return true;
   }
 
+  /** Sends a message: now if connected, or as soon as it is. */
   send(channelId: string, body: string): boolean {
     const text = body.trim();
     if (!text) return false;
-    this.sends += 1;
-    const client_id = `web-${Date.now().toString(36)}-${this.sends}`;
+    const client_id = `web-${crypto.randomUUID()}`;
     const pending: Pending = { client_id, channel_id: channelId, body: text, sent_at_ms: Date.now() };
-    if (!this.say({ type: "send", channel_id: channelId, body: text, client_id })) {
-      pending.failed = "You're offline. It'll go when you send it again.";
-    }
+    this.sendPending(pending);
     delete this.typingSaid[channelId];
     this.set({ pending: [...this.state.pending, pending] });
     return true;
   }
 
-  /** Sends a message that didn't go again, or forgets it. */
+  private sendPending(pending: Pending) {
+    this.say({ type: "send", channel_id: pending.channel_id, body: pending.body, client_id: pending.client_id });
+  }
+
+  /** Sends a message the server refused again, as it was. */
   resend(clientId: string) {
     const pending = this.state.pending.find((p) => p.client_id === clientId);
-    this.forget(clientId);
-    if (pending) this.send(pending.channel_id, pending.body);
+    if (!pending) return;
+    const again = { ...pending, failed: undefined };
+    this.set({ pending: this.state.pending.map((p) => (p.client_id === clientId ? again : p)) });
+    this.sendPending(again);
   }
 
   forget(clientId: string) {
@@ -414,9 +535,14 @@ export class Chat {
     this.say({ type: "typing", channel_id: channelId });
   }
 
-  /** Marks a channel read up to its newest loaded message. */
+  /** Marks a channel read up to its newest message: loaded, unread or
+   * heard of, replies and all. */
   read(channelId: string) {
-    const newest = this.state.messages[channelId]?.at(-1)?.id;
+    const newest = Math.max(
+      this.state.messages[channelId]?.at(-1)?.id ?? 0,
+      this.state.unread[channelId]?.newest ?? 0,
+      this.newestHeard[channelId] ?? 0,
+    );
     if (!newest || (this.readSaid[channelId] ?? 0) >= newest) return;
     if (!this.say({ type: "read", channel_id: channelId, message_id: newest })) return;
     this.readSaid[channelId] = newest;

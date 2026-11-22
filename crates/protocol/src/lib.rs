@@ -482,6 +482,12 @@ pub const TYPING_EVERY_MS: u64 = 3000;
 /// doesn't make it flicker.
 pub const TYPING_FOR_MS: u64 = 6000;
 
+/// What a browser sends, as text, to check its connection still works, and
+/// what comes back. A browser can't send a WebSocket ping frame; Cloudflare
+/// answers this one without waking the workspace.
+pub const PING: &str = "ping";
+pub const PONG: &str = "pong";
+
 /// Most people listed as having replied to a message.
 pub const MAX_REPLIERS: usize = 50;
 /// Most replies a thread's history holds: its oldest past this aren't

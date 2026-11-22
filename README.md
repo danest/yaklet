@@ -108,8 +108,10 @@ message sent from either shows in both at once. So far it has:
   with a line between days and one person's messages run together.
 - Sending (Return; Shift-Return for a new line), editing (hover, or ↑ in
   an empty box; Return saves, Esc cancels) and deleting your own messages.
-  A message that couldn't go stays, with **Send again**. Drafts are kept
-  per channel in the browser.
+  A message sent while the connection's down waits, and goes once it's
+  back, with the same id, so it's never posted twice; one the server
+  refuses stays, with **Send again**. Drafts are kept per channel in the
+  browser.
 - Formatting as in the app (bold, italic, strikethrough, code, quotes and
   lists), links, and @mentions, with your own highlighted.
 - Who's typing, under the messages.
@@ -120,11 +122,20 @@ message sent from either shows in both at once. So far it has:
   an agent's progress and answers, read.
 
 Threads, picking reactions, pins, saved messages, search, sending files and
-voice messages are still the desktop app's. Running an agent and talking
+voice messages, topics, adding people to a private channel and leaving a
+channel are still the desktop app's. Running an agent and talking
 instead of typing stay there for good: they need your computer.
 
 On a phone the list of channels comes first, and a channel fills the screen,
-with ‹ to go back. A guest sees only their channels, and makes none.
+with ‹ to go back. Tap a message of yours to edit or delete it; Return
+starts a new line there, and **Send** sends. A guest sees only their
+channels, and makes none.
+
+Like the desktop app, the page pings the server every 20 seconds and
+reconnects after 45 seconds of silence, or sooner when the browser comes
+back online or to the tab and the ping goes unanswered. A browser can't send
+a WebSocket ping, so it sends `ping` as text, and Cloudflare answers `pong`
+without waking the workspace.
 
 **Settings**, beside the workspace's name, is where owners and admins manage
 people, invitations, the vault, sites and models, as before.
@@ -132,10 +143,11 @@ people, invitations, the vault, sites and models, as before.
 The page can't sign in to the API itself: the session cookie is
 `httpOnly`, and a browser can't set a WebSocket's `Authorization` header. So
 the web app's Worker passes `/api/workspaces/{id}/…` on to the API, adding
-the signed-in person's token. Only a workspace's own routes go through, and
-anything that changes something or opens the live connection must come from
-the web app's own pages (its `Origin`), so another site can't use your
-session.
+the signed-in person's token. Only what the chat uses goes through (the
+live connection, channels, direct messages, images, files and pictures),
+not the vault or models, and anything that changes something or opens the
+live connection must come from the web app's own pages (its `Origin`), so
+another site can't use your session.
 
 ### Images and files
 
@@ -949,7 +961,10 @@ the local web app, so a development build is never mistaken for the real one.
   `ana@yaklet.test`, `bob@yaklet.test` or `cara@yaklet.test`; the code lands
   in the development inbox. Its chat is Dev Team as well, so a browser tab
   and an app window talk to each other. Locally the web app passes `/api` on
-  to `http://localhost:8787` (or `VITE_YAKLET_API`).
+  to `http://localhost:8787` (or `VITE_YAKLET_API`). In the browser's
+  console, `yakletChat` is the page's chat: `yakletChat.get()` is what it
+  knows, and `yakletChat.socket.close()` drops the connection, to watch it
+  come back.
 
 ### Agents without a model
 

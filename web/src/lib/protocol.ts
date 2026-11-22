@@ -11,10 +11,13 @@ export const TYPING_FOR_MS = 6000;
 export const MAX_BODY_CHARS = 4000;
 /** The longest topic (MAX_TOPIC_CHARS). */
 export const MAX_TOPIC_CHARS = 250;
-/** The most people in a direct message, besides you (MAX_DIRECT_PEOPLE). */
+/** The most people in a direct message, you included (MAX_DIRECT_PEOPLE). */
 export const MAX_DIRECT_PEOPLE = 9;
 /** The longest channel name (MAX_CHANNEL_NAME_CHARS). */
 export const MAX_CHANNEL_NAME_CHARS = 40;
+/** Sent as text to check the connection works, and what comes back (PING, PONG). */
+export const PING = "ping";
+export const PONG = "pong";
 
 export type ChannelKind = "public" | "private" | "direct";
 
@@ -23,10 +26,11 @@ export interface Channel {
   kind: ChannelKind;
   name: string;
   member_ids: string[];
-  topic: string;
-  archived: boolean;
-  created_by: string;
-  group: boolean;
+  // Left out when empty or false.
+  topic?: string;
+  archived?: boolean;
+  created_by?: string;
+  group?: boolean;
 }
 
 export interface ImageInfo {
@@ -223,7 +227,9 @@ export type ServerMsg =
 export function channelName(typed: string): string | { problem: string } {
   let name = "";
   for (const letter of typed.trim().replace(/^#+/, "")) {
-    if (/[\p{L}\p{N}]/u.test(letter)) name += letter.toLowerCase();
+    // As Rust's is_alphanumeric: letters, the marks that count as letters
+    // (vowel signs in Hindi or Thai), and numbers.
+    if (/[\p{Alphabetic}\p{N}]/u.test(letter)) name += letter.toLowerCase();
     else if (name && !name.endsWith("-")) name += "-";
   }
   name = [...name.replace(/-+$/, "")].slice(0, MAX_CHANNEL_NAME_CHARS).join("").replace(/-+$/, "");

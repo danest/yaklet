@@ -16,13 +16,30 @@ type Pane = { kind: "channel"; id: string } | { kind: "browse" } | { kind: "new-
 /** Messages from one person within this long show as one group. */
 const GROUP_MS = 5 * 60 * 1000;
 
+/** A touch screen, with nothing to hover with and no Shift-Return: there a
+ * tap on your message shows what you can do with it, and Return in the box
+ * starts a new line, leaving sending to the Send button. */
+function isTouch(): boolean {
+  return typeof window !== "undefined" && window.matchMedia("(hover: none)").matches;
+}
+
+/** Whether a key press is part of typing with an input method (Japanese,
+ * Chinese…): Safari ends the composition before the Return that confirms
+ * it arrives, flagging it only with keyCode 229. */
+function composing(event: KeyboardEvent<HTMLTextAreaElement>): boolean {
+  return event.nativeEvent.isComposing || event.keyCode === 229;
+}
+
 export function ChatApp({ workspaceId, workspaceName, guest }: { workspaceId: string; workspaceName: string; guest: boolean }) {
   const chat = useMemo(() => new Chat(workspaceId), [workspaceId]);
   const state = useChat(chat);
   const [pane, setPane] = useState<Pane>({ kind: "none" });
 
   useEffect(() => {
-    chat.connect();
+    chat.start();
+    // In development, to poke at from the console (and drop the connection
+    // on purpose, to see what happens).
+    if (import.meta.env.DEV) (window as { yakletChat?: Chat }).yakletChat = chat;
     return () => chat.close();
   }, [chat]);
 
@@ -310,6 +327,11 @@ function ChannelView({ chat, state, channel, back, workspaceId }: { chat: Chat; 
     [state.people],
   );
   const lastMine = [...(messages ?? [])].reverse().find((m) => m.author_id === state.me && !m.work);
+  // Nobody can message someone who's been removed: in a group, once
+  // everyone else has been (as the server decides, removed_from_direct).
+  const others = channel.member_ids.filter((id) => id !== state.me);
+  const gone = channel.kind === "direct" && others.every((id) => state.people[id]?.removed);
+  const goneName = others.length === 1 ? state.people[others[0]]?.name : undefined;
 
   return (
     <>
@@ -344,6 +366,10 @@ function ChannelView({ chat, state, channel, back, workspaceId }: { chat: Chat; 
       </div>
       {channel.archived ? (
         <p className="border-t border-line px-4 py-3 text-center text-[14px] text-ink-soft">#{channel.name} is archived: nothing in it can change.</p>
+      ) : gone ? (
+        <p className="border-t border-line px-4 py-3 text-center text-[14px] text-ink-soft">
+          {goneName ? `${goneName} is no longer in this workspace.` : "Everyone else has left this conversation."}
+        </p>
       ) : left ? (
         <div className="flex items-center justify-center gap-3 border-t border-line px-4 py-3 text-[14px]">
           You left #{channel.name}.
@@ -393,31 +419,34 @@ function MessageList({
 }) {
   const box = useRef<HTMLDivElement>(null);
   const atBottom = useRef(true);
-  const heightBefore = useRef<number | undefined>(undefined);
+  /** How far the top of what's shown is from the bottom of the list. */
+  const fromBottom = useRef(0);
+  const shownFirst = useRef<number | undefined>(undefined);
   const count = messages?.length ?? 0;
   const firstId = messages?.[0]?.id;
 
   // Older messages arriving at the top keep what's on screen in place; new
-  // ones at the bottom are followed if you were at the bottom.
+  // ones at the bottom are followed if you were at the bottom. The
+  // browser's own anchoring is off (overflow-anchor), so it's done once.
   useLayoutEffect(() => {
     const el = box.current;
     if (!el) return;
-    if (heightBefore.current !== undefined) {
-      el.scrollTop += el.scrollHeight - heightBefore.current;
-      heightBefore.current = undefined;
+    const before = shownFirst.current;
+    if (before !== undefined && firstId !== undefined && firstId < before) {
+      el.scrollTop = el.scrollHeight - fromBottom.current;
     } else if (atBottom.current) {
       el.scrollTop = el.scrollHeight;
     }
+    shownFirst.current = firstId;
+    fromBottom.current = el.scrollHeight - el.scrollTop;
   }, [count, firstId, pending.length]);
 
   function scrolled() {
     const el = box.current;
     if (!el) return;
     atBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
-    if (el.scrollTop < 300 && state.older[channel.id] && !state.loading[channel.id]) {
-      heightBefore.current = el.scrollHeight;
-      chat.loadHistory(channel.id, true);
-    }
+    fromBottom.current = el.scrollHeight - el.scrollTop;
+    if (el.scrollTop < 300) chat.loadHistory(channel.id, true);
   }
 
   const items: ReactNode[] = [];
@@ -457,7 +486,7 @@ function MessageList({
   }
 
   return (
-    <div ref={box} onScroll={scrolled} className="min-h-0 flex-1 overflow-y-auto py-2">
+    <div ref={box} onScroll={scrolled} className="min-h-0 flex-1 overflow-y-auto py-2 [overflow-anchor:none]">
       {!messages && <p className="px-4 py-6 text-center text-[14px] text-ink-soft">Loading…</p>}
       {messages && !state.older[channel.id] && (
         <p className="px-4 pt-4 pb-2 text-[14px] text-ink-soft">
@@ -468,13 +497,15 @@ function MessageList({
       {items}
       {pending.map((p) => (
         <div key={p.client_id} className="px-4 py-0.5 pl-[60px] md:pl-[64px]">
-          <div className={p.failed ? "text-coral" : "text-ink-soft"}>{p.body}</div>
-          {p.failed && (
-            <div className="flex gap-3 text-[12px]">
-              <span>{p.failed}</span>
-              <button type="button" className="cursor-pointer font-semibold text-blue" onClick={() => chat.resend(p.client_id)}>
-                Send again
-              </button>
+          <div className={`break-words whitespace-pre-wrap ${p.failed ? "text-coral" : "text-ink-soft"}`}>{p.body}</div>
+          {(p.failed || state.connection !== "open") && (
+            <div className="flex flex-wrap gap-x-3 text-[12px]">
+              <span className={p.failed ? "text-coral" : "text-ink-soft"}>{p.failed ?? "It goes once you're connected again."}</span>
+              {p.failed && (
+                <button type="button" className="cursor-pointer font-semibold text-blue" onClick={() => chat.resend(p.client_id)}>
+                  Send again
+                </button>
+              )}
               <button type="button" className="cursor-pointer text-ink-soft" onClick={() => chat.forget(p.client_id)}>
                 Discard
               </button>
@@ -508,10 +539,18 @@ function MessageItem({
   const author = state.people[message.author_id];
   const mine = message.author_id === state.me;
   const [confirming, setConfirming] = useState(false);
+  const [chosen, setChosen] = useState(false);
   const mentionsMe = !!state.me && !!message.mentions?.includes(state.me);
   const big = onlyEmoji(message.body);
+  const actions = mine && !editing && !message.work;
   return (
-    <div className={`group relative flex gap-2.5 px-4 hover:bg-[#f7f9fc] ${grouped ? "py-0.5" : "pt-2 pb-0.5"} ${mentionsMe ? "bg-[#fffaeb]" : ""}`}>
+    <div
+      onClick={(event) => {
+        if (!actions || !isTouch() || (event.target as HTMLElement).closest("a, button, textarea")) return;
+        setChosen((was) => !was);
+      }}
+      className={`group relative flex gap-2.5 px-4 hover:bg-[#f7f9fc] ${grouped ? "py-0.5" : "pt-2 pb-0.5"} ${mentionsMe ? "bg-[#fffaeb]" : ""} ${chosen && actions ? "bg-[#f7f9fc]" : ""}`}
+    >
       <div className="w-9 shrink-0">
         {!grouped && <PersonPicture person={author} workspaceId={workspaceId} size={36} />}
       </div>
@@ -582,12 +621,28 @@ function MessageItem({
           </div>
         )}
       </div>
-      {mine && !editing && !message.work && (
-        <div className="absolute top-0 right-4 hidden -translate-y-1/2 gap-0.5 rounded-md border border-line bg-paper p-0.5 shadow-sm group-hover:flex">
-          <button type="button" className="cursor-pointer rounded px-2 py-0.5 text-[12px] hover:bg-blue-tint" onClick={() => setEditing(message.id)}>
+      {actions && (
+        <div
+          className={`absolute top-0 right-4 -translate-y-1/2 gap-0.5 rounded-md border border-line bg-paper p-0.5 shadow-sm group-hover:flex ${chosen ? "flex" : "hidden"}`}
+        >
+          <button
+            type="button"
+            className="min-h-7 cursor-pointer rounded px-2 py-0.5 text-[12px] hover:bg-blue-tint"
+            onClick={() => {
+              setChosen(false);
+              setEditing(message.id);
+            }}
+          >
             Edit
           </button>
-          <button type="button" className="cursor-pointer rounded px-2 py-0.5 text-[12px] text-coral hover:bg-coral-wash" onClick={() => setConfirming(true)}>
+          <button
+            type="button"
+            className="min-h-7 cursor-pointer rounded px-2 py-0.5 text-[12px] text-coral hover:bg-coral-wash"
+            onClick={() => {
+              setChosen(false);
+              setConfirming(true);
+            }}
+          >
             Delete
           </button>
         </div>
@@ -692,7 +747,7 @@ function Composer({ chat, channel, placeholder, editLast }: { chat: Chat; channe
     if (chat.send(channel.id, text)) setText("");
   }
   function keyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
-    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+    if (event.key === "Enter" && !event.shiftKey && !composing(event) && !isTouch()) {
       event.preventDefault();
       submit();
     } else if (event.key === "ArrowUp" && !text) {
@@ -706,6 +761,7 @@ function Composer({ chat, channel, placeholder, editLast }: { chat: Chat; channe
         <textarea
           ref={box}
           rows={1}
+          enterKeyHint={isTouch() ? "enter" : "send"}
           value={text}
           placeholder={placeholder}
           onChange={(event) => {
@@ -713,7 +769,10 @@ function Composer({ chat, channel, placeholder, editLast }: { chat: Chat; channe
             if (event.target.value) chat.typing(channel.id);
           }}
           onKeyDown={keyDown}
-          className="max-h-60 min-h-6 flex-1 resize-none border-0 bg-transparent text-base outline-none focus-visible:outline-none md:text-[15px]"
+          className="max-h-60 min-h-6 flex-1 resize-none border-0 bg-transparent text-base md:text-[15px]"
+          // The box round it shows it's focused; the site's focus outline
+          // (styles.css, outside Tailwind's layers) would draw a second.
+          style={{ outline: "none" }}
         />
         <button
           type="button"
@@ -742,20 +801,24 @@ function EditBox({ initial, save, cancel }: { initial: string; save: (body: stri
         value={text}
         onChange={(event) => setText(event.target.value)}
         onKeyDown={(event) => {
-          if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+          if (event.key === "Enter" && !event.shiftKey && !composing(event) && !isTouch()) {
             event.preventDefault();
             save(text);
-          } else if (event.key === "Escape") {
+          } else if (event.key === "Escape" && !composing(event)) {
             cancel();
           }
         }}
-        className="w-full resize-y rounded-md border border-blue bg-paper px-2 py-1 text-base ring-1 ring-blue focus-visible:outline-none md:text-[15px]"
+        className="w-full resize-y rounded-md border border-blue bg-paper px-2 py-1 text-base ring-1 ring-blue md:text-[15px]"
+        style={{ outline: "none" }}
         rows={Math.min(8, text.split("\n").length + 1)}
       />
       <div className="flex gap-3 text-[12px] text-ink-soft">
-        Return to save, Esc to cancel
+        {isTouch() ? "" : "Return to save, Esc to cancel"}
         <button type="button" className="cursor-pointer font-semibold text-blue" onClick={() => save(text)}>
           Save
+        </button>
+        <button type="button" className="cursor-pointer" onClick={cancel}>
+          Cancel
         </button>
       </div>
     </div>
@@ -768,7 +831,7 @@ function Browse({ chat, state, show }: { chat: Chat; state: ChatState; show: (pa
   const [problem, setProblem] = useState("");
   const publics = state.channels
     .filter((c) => c.kind === "public")
-    .sort((a, b) => Number(a.archived) - Number(b.archived) || a.name.localeCompare(b.name));
+    .sort((a, b) => Number(!!a.archived) - Number(!!b.archived) || a.name.localeCompare(b.name));
   return (
     <PaneFrame title="Browse channels" back={() => show({ kind: "none" })}>
       {problem && <p className="mb-2 text-[14px] text-coral">{problem}</p>}
@@ -811,7 +874,8 @@ function NewChannel({ chat, show }: { chat: Chat; show: (pane: Pane) => void }) 
     setBusy(true);
     setProblem("");
     try {
-      const channel = await chat.createChannel(tidied, isPrivate);
+      // What was typed: the server tidies it the same way, and has the last word.
+      const channel = await chat.createChannel(name, isPrivate);
       show({ kind: "channel", id: channel.id });
     } catch (error) {
       setProblem((error as Error).message);
@@ -853,10 +917,18 @@ function NewDirect({ chat, state, show }: { chat: Chat; state: ChatState; show: 
   const [search, setSearch] = useState("");
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState("");
+  // An agent takes messages from its owner alone, one to one, as the server
+  // has it (open_direct); other people's agents aren't listed.
   const people = Object.values(state.people)
     .filter((p) => p.user_id !== state.me && !p.removed)
+    .filter((p) => !p.agent || p.agent.owner_id === state.me)
     .filter((p) => !search.trim() || p.name.toLowerCase().includes(search.trim().toLowerCase()))
     .sort((a, b) => a.name.localeCompare(b.name));
+  const agentChosen = chosen.some((id) => state.people[id]?.agent);
+  /** Whether `person` can join those chosen: up to MAX_DIRECT_PEOPLE with
+   * you, and an agent only alone. */
+  const allowed = (person: Person) =>
+    chosen.length === 0 || (!agentChosen && !person.agent && chosen.length < MAX_DIRECT_PEOPLE - 1);
   async function open() {
     if (!chosen.length) return;
     setBusy(true);
@@ -899,7 +971,7 @@ function NewDirect({ chat, state, show }: { chat: Chat; state: ChatState; show: 
               <li key={p.user_id}>
                 <button
                   type="button"
-                  disabled={!on && chosen.length >= MAX_DIRECT_PEOPLE}
+                  disabled={!on && !allowed(p)}
                   onClick={() => setChosen(on ? chosen.filter((c) => c !== p.user_id) : [...chosen, p.user_id])}
                   className={`flex w-full cursor-pointer items-center gap-2.5 px-3 py-1.5 text-left hover:bg-blue-tint disabled:opacity-40 ${on ? "bg-blue-wash" : ""}`}
                 >
