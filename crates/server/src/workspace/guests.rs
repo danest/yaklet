@@ -217,14 +217,14 @@ impl Workspace {
     }
 
     /// Whether `caller`, a guest, is kept from what they asked: making
-    /// channels, agents, the vault, Sites, and exports.
+    /// channels, agents, the vault, Sites, models, and exports.
     pub(super) fn guest_refused(&self, caller: &Identity, route: &[&str]) -> bool {
         if !caller.guest {
             return false;
         }
         matches!(
             route,
-            ["agents", ..] | ["vault", ..] | ["sites", ..] | ["export", ..]
+            ["agents", ..] | ["vault", ..] | ["sites", ..] | ["models", ..] | ["export", ..]
         )
     }
 

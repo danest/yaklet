@@ -91,6 +91,37 @@ export interface Secret {
   used_at_ms?: number;
 }
 
+/** A gateway agents reach AI models through. */
+export type ModelGateway = "open_router" | "vercel" | "cloudflare";
+
+export const GATEWAY_NAMES: Record<ModelGateway, string> = {
+  open_router: "OpenRouter",
+  vercel: "Vercel AI Gateway",
+  cloudflare: "Cloudflare AI Gateway",
+};
+
+/** Where a workspace's agents get AI models. */
+export type ModelSource = "off" | "provided" | "own";
+
+/** A workspace's models; only owners and admins get `usage`. */
+export interface Models {
+  source: ModelSource;
+  gateway?: ModelGateway;
+  /** The gateway this server provides, if it does. */
+  provided?: ModelGateway;
+  account?: string;
+  gateway_id?: string;
+  key_set_at_ms?: number;
+  key_set_by?: string;
+  /** The workspace's own monthly limit, if it set one. */
+  monthly_tokens?: number;
+  /** The server's monthly limit for its models, if it provides them. */
+  server_monthly_tokens?: number;
+  used_tokens: number;
+  used_cost: number;
+  usage?: { user_id: string; tokens: number; cost: number; calls: number }[];
+}
+
 /** What's deployed in the company's Cloudflare account. */
 export interface Sites {
   account?: string;

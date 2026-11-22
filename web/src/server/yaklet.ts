@@ -18,6 +18,9 @@ import type {
   GuestInvite,
   Invite,
   Me,
+  ModelGateway,
+  ModelSource,
+  Models,
   Member,
   Result,
   Role,
@@ -198,28 +201,36 @@ export const getWorkspace = createServerFn({ method: "GET" })
       invites: Invite[];
       vault: Secret[] | null;
       sites: Sites | null;
+      models: Models | null;
+      hosted: boolean;
       channels: Channel[];
     } | null> => {
       const id = encodeURIComponent(data.workspaceId);
       // All at once: the sites can take a few seconds when Cloudflare's
       // asked afresh.
-      const [members, invites, vault, sites, channels] = await Promise.all([
-        read<Member[]>(`/workspaces/${id}/members`),
-        // Only owners and admins may list invites; everyone else is refused.
-        read<Invite[]>(`/workspaces/${id}/invites`),
-        // A server without a vault key, or from before vaults, has none.
-        read<Secret[]>(`/workspaces/${id}/vault`).catch(() => null),
-        // Read with the vault's token: none without a vault.
-        read<Sites>(`/workspaces/${id}/sites`).catch(() => null),
-        // Where a guest can be invited to.
-        read<Channel[]>(`/workspaces/${id}/channels`).catch(() => null),
-      ]);
+      const [members, invites, vault, sites, models, info, channels] =
+        await Promise.all([
+          read<Member[]>(`/workspaces/${id}/members`),
+          // Only owners and admins may list invites; everyone else is refused.
+          read<Invite[]>(`/workspaces/${id}/invites`),
+          // A server without a vault key, or from before vaults, has none.
+          read<Secret[]>(`/workspaces/${id}/vault`).catch(() => null),
+          // Read with the vault's token: none without a vault.
+          read<Sites>(`/workspaces/${id}/sites`).catch(() => null),
+          // Where its agents get models: none from a server before models.
+          read<Models>(`/workspaces/${id}/models`).catch(() => null),
+          read<ServerInfo>("/info").catch(() => null),
+          // Where a guest can be invited to.
+          read<Channel[]>(`/workspaces/${id}/channels`).catch(() => null),
+        ]);
       if (!members.ok) return null;
       return {
         members: members.value,
         invites: invites.ok ? invites.value : [],
         vault: vault?.ok ? vault.value : null,
         sites: vault?.ok && sites?.ok ? sites.value : null,
+        models: models?.ok ? models.value : null,
+        hosted: info?.ok ? info.value.hosted : false,
         // Only what a guest can be invited into, and only what the form shows.
         channels: channels?.ok
           ? channels.value
@@ -230,6 +241,53 @@ export const getWorkspace = createServerFn({ method: "GET" })
           : [],
       };
     },
+  );
+
+/** Changes where the workspace's agents get models. Owners and admins only. */
+export const setModels = createServerFn({ method: "POST" })
+  .validator(
+    (data: {
+      workspaceId: string;
+      source: ModelSource;
+      gateway?: ModelGateway;
+      key?: string;
+      account?: string;
+      gatewayId?: string;
+      monthlyTokens?: number;
+    }) => ({
+      workspaceId: text(data?.workspaceId),
+      source: (["off", "provided", "own"] as const).includes(data?.source)
+        ? data.source
+        : "off",
+      gateway: (["open_router", "vercel", "cloudflare"] as const).includes(
+        data?.gateway as ModelGateway,
+      )
+        ? data.gateway
+        : undefined,
+      key: data?.key ? text(data.key) : undefined,
+      account: data?.account ? text(data.account) : undefined,
+      gatewayId: data?.gatewayId ? text(data.gatewayId) : undefined,
+      monthlyTokens:
+        typeof data?.monthlyTokens === "number" &&
+        Number.isFinite(data.monthlyTokens) &&
+        data.monthlyTokens >= 0
+          ? Math.floor(data.monthlyTokens)
+          : undefined,
+    }),
+  )
+  .handler(({ data }) =>
+    api<Models>(
+      "PUT",
+      `/workspaces/${encodeURIComponent(data.workspaceId)}/models`,
+      {
+        source: data.source,
+        gateway: data.gateway,
+        key: data.key,
+        account: data.account,
+        gateway_id: data.gatewayId,
+        monthly_tokens: data.monthlyTokens,
+      },
+    ),
   );
 
 /** Adds a secret to the vault or changes one. Owners and admins only. */

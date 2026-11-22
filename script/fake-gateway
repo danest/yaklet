@@ -1,0 +1,144 @@
+#!/usr/bin/env node
+// A pretend AI gateway, for trying the workspace's models on a development
+// server without an account or a key, on http://127.0.0.1:8798. It answers
+// OpenAI-style chat completions on any path ending in /chat/completions,
+// streamed or not, with what they used, and lists two models on any path
+// ending in /models. See "Models without a gateway account" in the README.
+//
+// What it answers, from the last message:
+//   - from a tool: "The tool said: …"
+//   - "[tool:NAME {json}]", when NAME is one of the tools offered: a call to it
+//   - anything else: "You said: …"
+//
+// GET /__requests says what the last calls were sent, headers and all, so
+// tests can check what the server added; POST /__clear forgets them.
+const http = require("node:http");
+
+const PORT = Number(process.env.PORT ?? 8798);
+const seen = [];
+
+function answerFor(body) {
+  const messages = Array.isArray(body.messages) ? body.messages : [];
+  const last = messages[messages.length - 1] ?? {};
+  const text = typeof last.content === "string" ? last.content : JSON.stringify(last.content ?? "");
+  if (last.role === "tool") return { text: `The tool said: ${text.slice(0, 200)}` };
+  const asked = /\[tool:([\w.-]+)\s*(\{.*\})?\]/s.exec(text);
+  const tools = Array.isArray(body.tools) ? body.tools.map((tool) => tool.function?.name) : [];
+  if (asked && tools.includes(asked[1])) {
+    return { call: { id: `call_${Date.now().toString(36)}`, name: asked[1], arguments: asked[2] ?? "{}" } };
+  }
+  return { text: `You said: ${text}` };
+}
+
+function usageFor(body, answer, path) {
+  const prompt = Math.ceil(JSON.stringify(body.messages ?? []).length / 4);
+  const completion = answer.text ? answer.text.split(/\s+/).length : 12;
+  const usage = { prompt_tokens: prompt, completion_tokens: completion, total_tokens: prompt + completion };
+  // As OpenRouter does, when asked.
+  if (path.includes("/api/v1") && body.usage?.include) usage.cost = 0.000001 * (prompt + completion);
+  return usage;
+}
+
+function send(res, status, value) {
+  res.writeHead(status, { "Content-Type": "application/json" });
+  res.end(JSON.stringify(value));
+}
+
+http
+  .createServer((req, res) => {
+    const url = new URL(req.url, "http://localhost");
+    if (url.pathname === "/__requests") return send(res, 200, seen);
+    if (url.pathname === "/__clear") {
+      seen.length = 0;
+      return send(res, 200, {});
+    }
+    const auth = req.headers.authorization ?? req.headers["cf-aig-authorization"];
+    let raw = "";
+    req.on("data", (chunk) => (raw += chunk));
+    req.on("end", () => {
+      let body = {};
+      try {
+        body = raw ? JSON.parse(raw) : {};
+      } catch {
+        return send(res, 400, { error: { message: "not JSON" } });
+      }
+      seen.push({
+        method: req.method,
+        path: url.pathname,
+        headers: {
+          authorization: req.headers.authorization,
+          "cf-aig-authorization": req.headers["cf-aig-authorization"],
+          "http-referer": req.headers["http-referer"],
+          "x-title": req.headers["x-title"],
+        },
+        body,
+      });
+      if (seen.length > 50) seen.shift();
+      if (!auth || auth === "Bearer bad-key") return send(res, 401, { error: { message: "No such key." } });
+
+      if (req.method === "GET" && url.pathname.endsWith("/models")) {
+        return send(res, 200, {
+          object: "list",
+          data: [
+            { id: "pretend/fast", object: "model", supported_parameters: ["tools"] },
+            { id: "pretend/smart", object: "model", supported_parameters: ["tools", "reasoning"] },
+          ],
+        });
+      }
+      if (req.method !== "POST" || !url.pathname.endsWith("/chat/completions")) {
+        return send(res, 404, { error: { message: "Not here." } });
+      }
+
+      const answer = answerFor(body);
+      const usage = usageFor(body, answer, url.pathname);
+      const id = `chatcmpl-${Date.now().toString(36)}`;
+      const model = body.model ?? "pretend/fast";
+      const created = Math.floor(Date.now() / 1000);
+      const toolCalls = answer.call && [
+        { index: 0, id: answer.call.id, type: "function", function: { name: answer.call.name, arguments: answer.call.arguments } },
+      ];
+
+      if (!body.stream) {
+        return send(res, 200, {
+          id,
+          object: "chat.completion",
+          created,
+          model,
+          choices: [
+            {
+              index: 0,
+              message: { role: "assistant", content: answer.text ?? null, ...(toolCalls ? { tool_calls: toolCalls } : {}) },
+              finish_reason: answer.call ? "tool_calls" : "stop",
+            },
+          ],
+          usage,
+        });
+      }
+
+      res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+      const chunk = (delta, finish = null, extra = {}) =>
+        `data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta, finish_reason: finish }], ...extra })}\n\n`;
+      const parts = [chunk({ role: "assistant", content: "" })];
+      if (answer.text) {
+        for (const word of answer.text.split(/(?<= )/)) parts.push(chunk({ content: word }));
+        parts.push(chunk({}, "stop"));
+      } else {
+        parts.push(chunk({ tool_calls: toolCalls }));
+        parts.push(chunk({}, "tool_calls"));
+      }
+      if (body.stream_options?.include_usage) {
+        parts.push(`data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model, choices: [], usage })}\n\n`);
+      }
+      parts.push("data: [DONE]\n\n");
+      // A word every 20ms, as a real one streams.
+      let i = 0;
+      const next = () => {
+        if (i >= parts.length) return res.end();
+        res.write(parts[i++]);
+        setTimeout(next, 20);
+      };
+      next();
+    });
+  })
+  // On this computer only: what it shows at /__requests includes keys.
+  .listen(PORT, "127.0.0.1", () => console.log(`pretend gateway on http://127.0.0.1:${PORT}`));

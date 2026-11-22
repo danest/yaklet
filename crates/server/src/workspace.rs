@@ -16,8 +16,8 @@ use std::collections::{HashMap, HashSet};
 use serde::Deserialize;
 use worker::*;
 use yaklet_protocol::api::{
-    AddToChannel, CreateChannel, EXPORT_PAGE, ExportPage, ExportStart, NewAgent, OpenDirect, Role,
-    SetSecret, SetStatus, UpdateAgent, UpdateChannel, UpdateProfile,
+    AddToChannel, CreateChannel, EXPORT_PAGE, ExportPage, ExportStart, NewAgent, NewModelToken,
+    OpenDirect, Role, SetModels, SetSecret, SetStatus, UpdateAgent, UpdateChannel, UpdateProfile,
 };
 use yaklet_protocol::{
     Agent, BROADCASTS, Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, LinkPreview,
@@ -36,6 +36,7 @@ use yaklet_protocol::{
 
 mod guests;
 use guests::Guestness;
+mod models;
 mod sites;
 mod vault;
 
@@ -110,6 +111,38 @@ const SCHEMA: &str = "
         pinned_at_ms INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS pins_by_channel ON pins (channel_id, pinned_at_ms);
+    -- Where the workspace's agents get AI models (see models.rs): one row.
+    CREATE TABLE IF NOT EXISTS models (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        source TEXT NOT NULL DEFAULT 'off',
+        gateway TEXT,
+        account TEXT,
+        gateway_id TEXT,
+        key_sealed TEXT,
+        key_set_at_ms INTEGER,
+        key_set_by TEXT,
+        monthly_tokens INTEGER
+    );
+    -- Tokens agents make model calls with, by a hash of each.
+    CREATE TABLE IF NOT EXISTS model_tokens (
+        hash TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        agent_id TEXT,
+        expires_at_ms INTEGER NOT NULL
+    );
+    -- What each model call used.
+    CREATE TABLE IF NOT EXISTS model_use (
+        id INTEGER PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        agent_id TEXT,
+        model TEXT NOT NULL,
+        prompt_tokens INTEGER NOT NULL,
+        completion_tokens INTEGER NOT NULL,
+        cost REAL NOT NULL DEFAULT 0,
+        at_ms INTEGER NOT NULL,
+        settled INTEGER NOT NULL DEFAULT 1
+    );
+    CREATE INDEX IF NOT EXISTS model_use_by_time ON model_use (at_ms);
     -- Secrets the workspace's agents use, each value sealed (see vault.rs).
     CREATE TABLE IF NOT EXISTS vault (
         name TEXT PRIMARY KEY,
@@ -309,7 +342,7 @@ enum Page {
 
 /// Changes to tables made by earlier versions, run after [`SCHEMA`]. Each
 /// runs once: it's skipped when what it adds is already there.
-const MIGRATIONS: [(&str, &str, &str); 24] = [
+const MIGRATIONS: [(&str, &str, &str); 25] = [
     (
         "messages",
         "client_id",
@@ -449,6 +482,13 @@ const MIGRATIONS: [(&str, &str, &str); 24] = [
         "people",
         "guest",
         "ALTER TABLE people ADD COLUMN guest TEXT",
+    ),
+    // Whether a model call's use is what it used, or what it might while
+    // it's under way (see models.rs).
+    (
+        "model_use",
+        "settled",
+        "ALTER TABLE model_use ADD COLUMN settled INTEGER NOT NULL DEFAULT 1",
     ),
     // When a secret's value last changed, as its note can change alone.
     (
@@ -826,6 +866,9 @@ pub struct Workspace {
     sites_fetching: Cell<bool>,
     /// Counts changes to the vault, so a list read before one isn't kept.
     sites_generation: Cell<u64>,
+    /// The gateway's list of models, as last read, with when and from
+    /// where (see models.rs).
+    models_list: RefCell<Option<(i64, String, String)>>,
     /// Log every socket message, on a development server.
     trace: bool,
 }
@@ -890,6 +933,7 @@ impl DurableObject for Workspace {
             sites_kept: RefCell::default(),
             sites_fetching: Cell::default(),
             sites_generation: Cell::default(),
+            models_list: RefCell::default(),
         };
         if workspace.ensure_general().is_err() {
             console_error!("could not create #general");
@@ -1149,6 +1193,13 @@ impl Workspace {
         // new role or is removed, and when it sets up the development
         // workspace.
         match segments.as_slice() {
+            // An agent's model call, from the Worker, with a model token
+            // this checks.
+            ["internal", "models", rest @ ..] => {
+                let rest: Vec<String> = rest.iter().map(|s| s.to_string()).collect();
+                let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+                return self.model_call(req, &rest).await;
+            }
             ["internal", "person"] => {
                 let news: PersonNews = body(&mut req).await?;
                 let person = news.person;
@@ -1276,6 +1327,15 @@ impl Workspace {
                 no_content()
             }
             (Method::Get, ["vault"]) => json(&self.secrets()?),
+            (Method::Get, ["models"]) => json(&self.models(&caller)?),
+            (Method::Put, ["models"]) => {
+                let body: SetModels = body(&mut req).await?;
+                json(&self.set_models(&caller, body)?)
+            }
+            (Method::Post, ["models", "tokens"]) => {
+                let body: NewModelToken = body(&mut req).await?;
+                json(&self.model_token(&caller, body)?)
+            }
             (Method::Get, ["sites"]) => json(&self.sites(&caller, false).await?),
             // Asks Cloudflare again now, rather than for what it said lately.
             (Method::Get, ["sites", "fresh"]) => json(&self.sites(&caller, true).await?),

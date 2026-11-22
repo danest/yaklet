@@ -10,11 +10,15 @@ import type { FormEvent } from "react";
 import { Avatar } from "#/components/Avatar";
 import { Button, Card, Field, Page, Problem } from "#/components/ui";
 import { SOMETHING_WRONG } from "#/lib/messages";
+import { GATEWAY_NAMES } from "#/lib/types";
 import type {
   Channel,
   GuestAccess,
   Invite,
   Member,
+  ModelGateway,
+  ModelSource,
+  Models,
   Role,
   Secret,
   Sites,
@@ -26,6 +30,7 @@ import {
   transferOwnership,
   removeSecret,
   revokeInvite,
+  setModels,
   setSecret,
   updateMember,
   updateWorkspace,
@@ -104,6 +109,8 @@ export const Route = createFileRoute("/w/$workspaceId")({
         invites: [],
         vault: null,
         sites: null,
+        models: null,
+        hosted: false,
         channels: [],
       };
     }
@@ -118,7 +125,8 @@ export const Route = createFileRoute("/w/$workspaceId")({
 
 function WorkspacePage() {
   const { me, workspace } = Route.useRouteContext();
-  const { members, invites, vault, sites, channels } = Route.useLoaderData();
+  const { members, invites, vault, sites, models, hosted, channels } =
+    Route.useLoaderData();
   const manager = managesPeople(workspace.role);
   const canInvite = manager || workspace.members_can_invite === true;
 
@@ -174,6 +182,18 @@ function WorkspacePage() {
           <WhoCanInvite
             workspaceId={workspace.id}
             everyone={workspace.members_can_invite === true}
+          />
+        )}
+
+        {models && (
+          <ModelsCard
+            workspaceId={workspace.id}
+            models={models}
+            manager={manager}
+            hosted={hosted}
+            names={Object.fromEntries(
+              members.map((member) => [member.user_id, member.name]),
+            )}
           />
         )}
 
@@ -422,6 +442,270 @@ const when = (ms: number) =>
     hour: "numeric",
     minute: "2-digit",
   });
+
+/** Dollars as people read them, with "under $0.01" for less. */
+function dollars(n: number) {
+  return n < 0.01 ? "under $0.01" : `$${n.toFixed(2)}`;
+}
+
+/** Tokens as people read them: 1.2M, 340k, 900. */
+function tokens(n: number) {
+  if (n >= 1_000_000)
+    return `${(n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1)}M`;
+  if (n >= 1_000) return `${Math.round(n / 1_000)}k`;
+  return String(n);
+}
+
+/**
+ * Where the workspace's agents get AI models: this server's gateway, the
+ * workspace's own, or none. Owners and admins choose, and see who used how
+ * much this month; everyone else sees where they come from.
+ */
+function ModelsCard({
+  workspaceId,
+  models,
+  manager,
+  hosted,
+  names,
+}: {
+  workspaceId: string;
+  models: Models;
+  manager: boolean;
+  /** On the hosted service, what the server provides is yaklet's. */
+  hosted: boolean;
+  names: Record<string, string>;
+}) {
+  const router = useRouter();
+  const [source, setSource] = useState<ModelSource>(models.source);
+  const [gateway, setGateway] = useState<ModelGateway>(
+    models.source === "own" && models.gateway ? models.gateway : "open_router",
+  );
+  const [key, setKey] = useState("");
+  const [account, setAccount] = useState(models.account ?? "");
+  const [gatewayId, setGatewayId] = useState(models.gateway_id ?? "");
+  const [limit, setLimit] = useState(
+    models.monthly_tokens === undefined ? "" : String(models.monthly_tokens),
+  );
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState("");
+  const [saved, setSaved] = useState(false);
+  const providedName = models.provided ? GATEWAY_NAMES[models.provided] : "";
+  const whose = hosted ? "yaklet’s" : "this server’s";
+  const keyKept =
+    models.source === "own" &&
+    models.gateway === gateway &&
+    models.key_set_at_ms;
+
+  const where =
+    models.source === "off"
+      ? "Agents here bring their own models, as Claude Code and Codex do."
+      : models.source === "provided"
+        ? `Agents here can use ${whose} models, through ${providedName}.`
+        : `Agents here can use the workspace’s own ${models.gateway ? GATEWAY_NAMES[models.gateway] : "gateway"}.`;
+  // With the server's models, its limit applies too: whichever is less.
+  const limits = [
+    models.monthly_tokens,
+    models.source === "provided" ? models.server_monthly_tokens : undefined,
+  ].filter((one): one is number => one !== undefined);
+  const effective = limits.length ? Math.min(...limits) : undefined;
+  const used =
+    models.source === "off"
+      ? ""
+      : ` ${tokens(models.used_tokens)} tokens used this month${
+          effective !== undefined ? ` of ${tokens(effective)}` : ""
+        }${models.used_cost > 0 ? `, about ${dollars(models.used_cost)}` : ""}.`;
+
+  async function save(event: FormEvent) {
+    event.preventDefault();
+    setBusy(true);
+    setProblem("");
+    setSaved(false);
+    const monthly =
+      limit.trim() === "" ? undefined : Number(limit.replace(/[,_\s]/g, ""));
+    if (monthly !== undefined && !(Number.isFinite(monthly) && monthly >= 0)) {
+      setBusy(false);
+      return setProblem(
+        "The monthly limit is a number of tokens, or empty for none.",
+      );
+    }
+    try {
+      const result = await setModels({
+        data: {
+          workspaceId,
+          source,
+          gateway: source === "own" ? gateway : undefined,
+          key: source === "own" && key ? key : undefined,
+          account:
+            source === "own" && gateway === "cloudflare" ? account : undefined,
+          gatewayId:
+            source === "own" && gateway === "cloudflare"
+              ? gatewayId
+              : undefined,
+          monthlyTokens: monthly,
+        },
+      });
+      if (!result.ok) return setProblem(result.error);
+      setKey("");
+      setSaved(true);
+      await router.invalidate();
+    } catch {
+      setProblem(SOMETHING_WRONG);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Card>
+      <h2 className="text-[15px] font-semibold">Models for agents</h2>
+      <p className="mt-0.5 text-sm text-ink-soft">
+        {where}
+        {used} Agents get a token that only works for model calls; the key stays
+        on the server.
+      </p>
+      {manager && (
+        <form onSubmit={save} className="mt-3 space-y-3 text-sm">
+          <fieldset className="space-y-1.5">
+            <label className="flex cursor-pointer items-center gap-2">
+              <input
+                type="radio"
+                name="models-source"
+                checked={source === "off"}
+                onChange={() => setSource("off")}
+              />
+              None: agents bring their own
+            </label>
+            {models.provided && (
+              <label className="flex cursor-pointer items-center gap-2">
+                <input
+                  type="radio"
+                  name="models-source"
+                  checked={source === "provided"}
+                  onChange={() => setSource("provided")}
+                />
+                Use {whose} models, through {providedName}
+              </label>
+            )}
+            <label className="flex cursor-pointer items-center gap-2">
+              <input
+                type="radio"
+                name="models-source"
+                checked={source === "own"}
+                onChange={() => setSource("own")}
+              />
+              Use the workspace’s own gateway key
+            </label>
+          </fieldset>
+          {source === "own" && (
+            <div className="space-y-2 rounded-lg bg-blue-tint p-3">
+              <label className="flex items-center gap-2">
+                <span className="font-semibold">Gateway</span>
+                <select
+                  className="min-h-8 cursor-pointer rounded-lg border border-field bg-paper px-2"
+                  value={gateway}
+                  onChange={(event) =>
+                    setGateway(event.target.value as ModelGateway)
+                  }
+                >
+                  {(Object.keys(GATEWAY_NAMES) as ModelGateway[]).map((one) => (
+                    <option key={one} value={one}>
+                      {GATEWAY_NAMES[one]}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <Field
+                label={gateway === "cloudflare" ? "API token" : "API key"}
+                type="password"
+                autoComplete="off"
+                placeholder={
+                  keyKept
+                    ? `Set ${new Date(models.key_set_at_ms ?? 0).toLocaleDateString()}${
+                        models.key_set_by && names[models.key_set_by]
+                          ? ` by ${names[models.key_set_by]}`
+                          : ""
+                      }; paste a new one to change it`
+                    : `Paste the ${GATEWAY_NAMES[gateway]} key`
+                }
+                value={key}
+                onChange={(event) => setKey(event.target.value)}
+              />
+              {gateway === "cloudflare" && (
+                <div className="flex flex-wrap gap-2">
+                  <div className="min-w-40 flex-1">
+                    <Field
+                      label="Account ID"
+                      value={account}
+                      onChange={(event) => setAccount(event.target.value)}
+                    />
+                  </div>
+                  <div className="min-w-40 flex-1">
+                    <Field
+                      label="Gateway ID"
+                      value={gatewayId}
+                      onChange={(event) => setGatewayId(event.target.value)}
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+          {source !== "off" && (
+            <Field
+              label="Most tokens a month, for the whole workspace"
+              inputMode="numeric"
+              placeholder={
+                source === "provided" &&
+                models.server_monthly_tokens !== undefined
+                  ? `None of its own: ${whose} limit, ${tokens(models.server_monthly_tokens)}, applies`
+                  : "No limit"
+              }
+              value={limit}
+              onChange={(event) => setLimit(event.target.value)}
+            />
+          )}
+          {models.source === "own" && source !== "own" && (
+            <p className="text-ink-soft">
+              Saving this removes the workspace’s key from the server.
+            </p>
+          )}
+          <div className="flex items-center gap-3">
+            <Button type="submit" busy={busy}>
+              Save
+            </Button>
+            {saved && <span className="text-mint">Saved.</span>}
+          </div>
+          <Problem>{problem}</Problem>
+        </form>
+      )}
+      {manager && models.usage && models.usage.length > 0 && (
+        <>
+          <h3 className="mt-4 text-[13px] font-semibold text-ink-soft">
+            This month
+          </h3>
+          <ul className="mt-1 divide-y divide-line text-sm">
+            {models.usage.map((one) => (
+              <li key={one.user_id} className="flex items-center gap-3 py-1">
+                <span className="min-w-0 flex-1 truncate">
+                  {names[one.user_id] ?? "Someone who left"}
+                </span>
+                <span className="text-ink-soft">
+                  {one.calls} {one.calls === 1 ? "call" : "calls"}
+                </span>
+                <span className="w-14 text-right">{tokens(one.tokens)}</span>
+                {one.cost > 0 && (
+                  <span className="w-16 text-right text-ink-soft">
+                    {dollars(one.cost)}
+                  </span>
+                )}
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+    </Card>
+  );
+}
 
 /** What's deployed in the company's Cloudflare account, with its addresses. */
 function SitesCard({ sites }: { sites: Sites }) {
