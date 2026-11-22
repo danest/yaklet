@@ -17,7 +17,7 @@ use serde::Deserialize;
 use worker::*;
 use yaklet_protocol::api::{
     AddToChannel, CreateChannel, EXPORT_PAGE, ExportPage, ExportStart, NewAgent, OpenDirect, Role,
-    SetStatus, UpdateChannel, UpdateProfile,
+    SetStatus, UpdateAgent, UpdateChannel, UpdateProfile,
 };
 use yaklet_protocol::{
     Agent, BROADCASTS, Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, LinkPreview,
@@ -1103,6 +1103,10 @@ impl Workspace {
                 let body: NewAgent = body(&mut req).await?;
                 json(&self.create_agent(&caller, body)?)
             }
+            (Method::Patch, ["agents", agent]) => {
+                let body: UpdateAgent = body(&mut req).await?;
+                json(&self.rename_agent(&caller, agent, &body.name)?)
+            }
             (Method::Delete, ["agents", agent]) => {
                 self.remove_agent(&caller, agent)?;
                 no_content()
@@ -1119,9 +1123,19 @@ impl Workspace {
             // to the default figure.
             (Method::Post, ["pictures"]) => {
                 let picture: ImageInfo = body(&mut req).await?;
-                json(&self.set_picture(&caller, Some(picture)).await?)
+                json(&self.set_picture(&caller.user_id, Some(picture)).await?)
             }
-            (Method::Delete, ["pictures"]) => json(&self.set_picture(&caller, None).await?),
+            (Method::Delete, ["pictures"]) => json(&self.set_picture(&caller.user_id, None).await?),
+            // An agent's, by its owner.
+            (Method::Post, ["pictures", "agents", agent]) => {
+                let picture: ImageInfo = body(&mut req).await?;
+                self.own_agent(&caller, agent)?;
+                json(&self.set_picture(agent, Some(picture)).await?)
+            }
+            (Method::Delete, ["pictures", "agents", agent]) => {
+                self.own_agent(&caller, agent)?;
+                json(&self.set_picture(agent, None).await?)
+            }
             // The Worker, before it hands out a picture's bytes.
             (Method::Get, ["pictures", id]) => json(&self.picture_for(id)?),
             // The Worker, once it has stored an image's bytes.
@@ -4624,10 +4638,10 @@ impl Workspace {
             .map_or_else(|| fail(404, "You aren't in this workspace."), Ok)
     }
 
-    /// Makes `picture`, whose bytes the Worker has just stored, `caller`'s
+    /// Makes `picture`, whose bytes the Worker has just stored, `user_id`'s
     /// picture, or with `None` goes back to the default figure. The one
     /// before is deleted, bytes and all.
-    async fn set_picture(&self, caller: &Identity, picture: Option<ImageInfo>) -> Api<Person> {
+    async fn set_picture(&self, user_id: &str, picture: Option<ImageInfo>) -> Api<Person> {
         if let Some(picture) = &picture {
             let sensible = PICTURE_TYPES.contains(&picture.content_type.as_str())
                 && (1..=MAX_PICTURE_SIDE).contains(&picture.width)
@@ -4637,7 +4651,7 @@ impl Workspace {
                 return fail(400, "That picture can’t be used.");
             }
         }
-        let Some(before) = self.person(&caller.user_id)? else {
+        let Some(before) = self.person(user_id)? else {
             return fail(404, "You aren't in this workspace.");
         };
         let stored = picture
@@ -4647,7 +4661,7 @@ impl Workspace {
             .map_err(|error| Failure(500, error.to_string()))?;
         self.sql.exec(
             "UPDATE people SET picture = ? WHERE user_id = ?",
-            vec![stored.into(), caller.user_id.clone().into()],
+            vec![stored.into(), user_id.into()],
         )?;
         // From here the new picture is set, so nothing may fail the upload:
         // the Worker would delete its bytes. At worst the old one's stay.
@@ -4709,34 +4723,12 @@ impl Workspace {
 
     /// Adds an agent of `caller`'s, and tells everyone connected.
     fn create_agent(&self, caller: &Identity, new: NewAgent) -> Api<Person> {
-        let name: String = visible(&new.name)
-            .trim()
-            .chars()
-            .take(MAX_NAME_CHARS)
-            .collect();
-        let name = name.trim().to_string();
-        if name.is_empty() {
-            return fail(400, "An agent needs a name.");
-        }
-        if is_broadcast_name(&name) {
-            return fail(
-                400,
-                &format!("@{name} means everyone, so an agent can’t be called that."),
-            );
-        }
+        let name = self.agent_name(&new.name, None)?;
         if !is_runtime_id(&new.runtime) {
             return fail(400, "That isn’t a kind of agent.");
         }
         if self.owner_of(&caller.user_id)?.is_some() {
             return fail(403, "An agent can’t add agents.");
-        }
-        // Mentioning it mustn't mention anyone else too.
-        let taken = self
-            .people()?
-            .into_iter()
-            .any(|person| !person.removed && person.name.to_lowercase() == name.to_lowercase());
-        if taken {
-            return fail(409, &format!("Someone here is already called {name}."));
         }
         if self.agents_of(&caller.user_id)?.len() >= MAX_AGENTS_EACH {
             return fail(
@@ -4763,6 +4755,59 @@ impl Workspace {
         self.tell_about(&id)?;
         self.person(&id)?
             .map_or_else(|| fail(500, "The agent wasn’t saved."), Ok)
+    }
+
+    /// `typed` tidied into a name for an agent, `agent_id` or a new one, as
+    /// a person's is, unless it's no name, means everyone, or is someone
+    /// else's here: mentioning it mustn't mention anyone else too.
+    fn agent_name(&self, typed: &str, agent_id: Option<&str>) -> Api<String> {
+        let name: String = visible(typed).trim().chars().take(MAX_NAME_CHARS).collect();
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return fail(400, "An agent needs a name.");
+        }
+        if is_broadcast_name(&name) {
+            return fail(
+                400,
+                &format!("@{name} means everyone, so an agent can’t be called that."),
+            );
+        }
+        let taken = self.people()?.into_iter().any(|person| {
+            !person.removed
+                && Some(person.user_id.as_str()) != agent_id
+                && person.name.to_lowercase() == name.to_lowercase()
+        });
+        if taken {
+            return fail(409, &format!("Someone here is already called {name}."));
+        }
+        Ok(name)
+    }
+
+    /// `agent_id`, if it's an agent of `caller`'s still here: only they
+    /// change its name and picture.
+    fn own_agent(&self, caller: &Identity, agent_id: &str) -> Api<PersonRow> {
+        match self.person_row(agent_id)? {
+            Some(row) if row.agent_owner.is_none() || row.removed() => fail(404, "No such agent."),
+            Some(row) if row.agent_owner.as_deref() != Some(caller.user_id.as_str()) => {
+                fail(403, "Only whoever added an agent can change it.")
+            }
+            Some(row) => Ok(row),
+            None => fail(404, "No such agent."),
+        }
+    }
+
+    /// Renames an agent of `caller`'s, and tells everyone connected, whose
+    /// apps show its messages under the new name.
+    fn rename_agent(&self, caller: &Identity, agent_id: &str, typed: &str) -> Api<Person> {
+        self.own_agent(caller, agent_id)?;
+        let name = self.agent_name(typed, Some(agent_id))?;
+        self.sql.exec(
+            "UPDATE people SET name = ? WHERE user_id = ?",
+            vec![name.into(), agent_id.into()],
+        )?;
+        self.tell_about(agent_id)?;
+        self.person(agent_id)?
+            .map_or_else(|| fail(404, "No such agent."), Ok)
     }
 
     /// Removes an agent, for its owner or an owner or admin.

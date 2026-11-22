@@ -12,8 +12,8 @@ use serde_json::json;
 use yaklet_protocol::api::{
     AddToChannel, ApiError, CreateChannel, CreateInvite, CreateWorkspace, DevSignIn, ExportPage,
     ExportStart, Invite, Me, Member, NewAgent, OpenDirect, RequestCode, Role, ServerInfo, Session,
-    SetStatus, UpdateChannel, UpdateMe, UpdateMember, UpdateProfile, UpdateWorkspace, User,
-    VerifyCode, Workspace,
+    SetStatus, UpdateAgent, UpdateChannel, UpdateMe, UpdateMember, UpdateProfile, UpdateWorkspace,
+    User, VerifyCode, Workspace,
 };
 use yaklet_protocol::{Channel, FileInfo, ImageInfo, MAX_FILE_BYTES, MAX_IMAGE_BYTES, Person};
 
@@ -184,13 +184,24 @@ impl Api {
     }
 
     /// Makes `upload` your picture in `workspace`, in place of the last.
-    pub fn upload_picture(&self, workspace: &str, upload: &Upload) -> Result<Person> {
+    /// Makes `upload` your picture in `workspace`, or with `agent_id` that
+    /// of an agent of yours.
+    pub fn upload_picture(
+        &self,
+        workspace: &str,
+        upload: &Upload,
+        agent_id: Option<&str>,
+    ) -> Result<Person> {
         let path = format!("/workspaces/{workspace}/pictures");
         let started = Instant::now();
-        let result = self
+        let mut request = self
             .request("POST", &path, IMAGE_TIMEOUT)
             .query("width", &upload.width.to_string())
-            .query("height", &upload.height.to_string())
+            .query("height", &upload.height.to_string());
+        if let Some(agent_id) = agent_id {
+            request = request.query("agent_id", agent_id);
+        }
+        let result = request
             .set("Content-Type", upload.content_type)
             .set("Content-Length", &upload.bytes.len().to_string())
             .send_bytes(&upload.bytes);
@@ -203,9 +214,13 @@ impl Api {
         json(self.finish("POST", &path, started, Some(&note), result)?)
     }
 
-    /// Goes back to the default figure in `workspace`.
-    pub fn remove_picture(&self, workspace: &str) -> Result<Person> {
-        let path = format!("/workspaces/{workspace}/pictures");
+    /// Goes back to the default figure in `workspace`, or for an agent of
+    /// yours to its kind's logo.
+    pub fn remove_picture(&self, workspace: &str, agent_id: Option<&str>) -> Result<Person> {
+        let path = match agent_id {
+            Some(agent_id) => format!("/workspaces/{workspace}/pictures?agent_id={agent_id}"),
+            None => format!("/workspaces/{workspace}/pictures"),
+        };
         json(self.send("DELETE", &path, None::<&()>)?)
     }
 
@@ -376,6 +391,15 @@ impl Api {
             &format!("/workspaces/{workspace}/agents"),
             Some(&body),
         )?)
+    }
+
+    /// Renames an agent of yours.
+    pub fn rename_agent(&self, workspace: &str, agent_id: &str, name: &str) -> Result<Person> {
+        let body = UpdateAgent {
+            name: name.to_string(),
+        };
+        let path = format!("/workspaces/{workspace}/agents/{agent_id}");
+        json(self.send("PATCH", &path, Some(&body))?)
     }
 
     /// Removes an agent: yours, or anyone's as an owner or admin.

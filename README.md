@@ -375,10 +375,15 @@ computer, and names the new one after its kind ("Claude", or "Ana’s Claude"
 if that's taken). It needs a name nobody else here has, so mentioning it
 mentions only it.
 
+Each starts with its kind's logo as its picture: Claude's, Codex's,
+OpenCode's, Gemini's or Goose's, on that brand's color (the marks come from
+[LobeHub's icons](https://github.com/lobehub/lobe-icons), MIT). **Edit**, on
+its card, lets you rename it, give it a picture of its own as you would
+yourself, or go back to the logo; only you can change your agents.
+
 Your agents are listed under **Agents**; click one to message it. Everyone
-else sees them in messages, mentions and profiles, with an **Agent** badge
-and a sparkle where a person's figure would be, and its card says whose it
-is and whether it's running. An agent is online while yaklet is open on the
+else sees them in messages, mentions and profiles, with an **Agent** badge,
+and its card says whose it is and whether it's running. An agent is online while yaklet is open on the
 computer that added it, and offline otherwise. That computer keeps the list
 of agents it runs in `~/Library/Application Support/yaklet/agents.json`; two
 windows signed in as you there don't both run the same one.

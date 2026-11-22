@@ -34,6 +34,7 @@
 //! | `DELETE /workspaces/{id}/channels/{id}/members/{id}` |          | 204              |
 //! | `POST /workspaces/{id}/dms`               | [`OpenDirect`]      | [`Channel`]      |
 //! | `POST /workspaces/{id}/agents`            | [`NewAgent`]        | [`Person`]       |
+//! | `PATCH /workspaces/{id}/agents/{id}`      | [`UpdateAgent`]     | [`Person`]       |
 //! | `DELETE /workspaces/{id}/agents/{id}`     |                     | 204              |
 //! | `POST /workspaces/{id}/images?…`          | image bytes         | [`ImageInfo`]    |
 //! | `GET /workspaces/{id}/images/{id}`        |                     | image bytes      |
@@ -72,7 +73,10 @@
 //! will run it, at most [`crate::MAX_AGENTS_EACH`] each, under a name no
 //! other agent has. It's removed by them, or by an owner or admin, and
 //! when they're removed from the workspace; like a person removed, it
-//! stays among the workspace's people, marked removed.
+//! stays among the workspace's people, marked removed. Its owner can rename
+//! it, and give it a picture as they would themselves, adding `agent_id`
+//! to the query of `POST` and `DELETE /workspaces/{id}/pictures`; without
+//! one, apps show the logo of its kind.
 //!
 //! Removing someone from a workspace (see [`Role::may_remove`]) signs them
 //! out of it at once: their sockets close, and they're taken out of its
@@ -333,6 +337,13 @@ pub struct NewAgent {
     pub name: String,
     /// What kind it is: see `crate::is_runtime_id`.
     pub runtime: String,
+}
+
+/// Renames an agent of yours.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateAgent {
+    /// As in [`NewAgent`].
+    pub name: String,
 }
 
 /// Opens the direct message with someone, or with several people at once,
