@@ -3,7 +3,7 @@
 // kept as a draft until it's sent.
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
-import { typingKey } from "#/lib/chat";
+import { draftKey as keyFor, typingKey } from "#/lib/chat";
 import type { Attachment, Chat, ChatState } from "#/lib/chat";
 import {
   MAX_SUGGESTIONS,
@@ -48,7 +48,7 @@ export function Composer({
   placeholder: string;
   editLast: () => void;
 }) {
-  const draftKey = `yaklet:draft:${chat.workspaceId}:${channel.id}${parentId === undefined ? "" : `:${parentId}`}`;
+  const draftKey = keyFor(chat.workspaceId, state.me ?? "", channel.id, parentId);
   const [text, setText] = useState(() => {
     try {
       return localStorage.getItem(draftKey) ?? "";
@@ -80,6 +80,19 @@ export function Composer({
       // A draft not kept is no great loss.
     }
   }, [text, draftKey]);
+  // A draft moved here, as a deleted thread's reply is: read it again.
+  const moved = state.draftsMoved;
+  useEffect(() => {
+    if (!moved) return;
+    try {
+      const kept = localStorage.getItem(draftKey) ?? "";
+      if (kept !== text) setText(kept);
+    } catch {
+      // Nothing kept, then.
+    }
+    // Only when a draft's moved, not as it's typed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [moved, draftKey]);
   useEffect(() => {
     if (!isTouch()) box.current?.focus();
   }, []);

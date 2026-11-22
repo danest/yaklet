@@ -21,11 +21,14 @@ const start = createServerEntry({
 const COOKIE = "yaklet_session";
 
 /**
- * What the chat may reach through `/api`, and how: only what it uses, so a
- * script that somehow ran on these pages couldn't reach the vault, models
- * or anything else the session can. Each a workspace's route.
+ * What the chat may reach through `/api`, and how: only the routes it uses,
+ * each with its methods and the query it takes, so this door opens on
+ * nothing else the session can do (the vault, models, sites, agents,
+ * export). The settings page reaches what it manages through the web app's
+ * own server functions, as it always has; those check the person's role in
+ * the API as any request does. Each a workspace's route.
  */
-const ALLOWED: [RegExp, string[]][] = [
+const ALLOWED: [RegExp, string[], string[]?][] = [
   // The live connection.
   [/^\/workspaces\/[A-Za-z0-9_-]+\/ws$/, ["GET"]],
   // Whether you're still in it, and making a channel.
@@ -40,10 +43,11 @@ const ALLOWED: [RegExp, string[]][] = [
   [/^\/workspaces\/[A-Za-z0-9_-]+\/dms$/, ["POST"]],
   // What you've written about yourself, and your status.
   [/^\/workspaces\/[A-Za-z0-9_-]+\/(profile|status)$/, ["POST"]],
-  // Your picture: choosing one, and going back to the default figure.
-  [/^\/workspaces\/[A-Za-z0-9_-]+\/pictures$/, ["POST", "DELETE"]],
+  // Your picture: choosing one, and going back to the default figure. Not
+  // an agent's (?agent_id=), which the chat doesn't change.
+  [/^\/workspaces\/[A-Za-z0-9_-]+\/pictures$/, ["POST", "DELETE"], ["width", "height"]],
   // Sharing an image or a file in a message.
-  [/^\/workspaces\/[A-Za-z0-9_-]+\/(images|files)$/, ["POST"]],
+  [/^\/workspaces\/[A-Za-z0-9_-]+\/(images|files)$/, ["POST"], ["channel_id", "name", "width", "height", "preview_id"]],
   // Images, files and profile pictures.
   [/^\/workspaces\/[A-Za-z0-9_-]+\/(images|files|pictures)\/[A-Za-z0-9_-]+$/, ["GET", "HEAD"]],
 ];
@@ -96,7 +100,14 @@ async function pass(request: Request, url: URL): Promise<Response> {
     // A streamed body needs this to be sent on as it comes.
     (init as RequestInit & { duplex?: string }).duplex = "half";
   }
-  const target = `${path}${url.search}`;
+  // Only the query the route takes: anything else could ask the API for
+  // more than the chat does.
+  const query = new URLSearchParams();
+  for (const name of route[2] ?? []) {
+    const value = url.searchParams.get(name);
+    if (value !== null) query.set(name, value);
+  }
+  const target = `${path}${query.size ? `?${query}` : ""}`;
   // Deployed, over the service binding, which never leaves Cloudflare; in
   // development, the API's own address.
   if (import.meta.env.DEV) {

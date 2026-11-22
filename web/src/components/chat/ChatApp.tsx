@@ -553,12 +553,16 @@ function PeopleList({
       const target = event.target as HTMLElement;
       if (!list.current?.contains(target) && !target.closest("header button")) close();
     };
-    const key = (event: KeyboardEvent) => event.key === "Escape" && close();
+    const key = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.stopPropagation();
+      close();
+    };
     document.addEventListener("pointerdown", press);
-    document.addEventListener("keydown", key);
+    document.addEventListener("keydown", key, true);
     return () => {
       document.removeEventListener("pointerdown", press);
-      document.removeEventListener("keydown", key);
+      document.removeEventListener("keydown", key, true);
     };
   }, [close]);
   const members = [...channel.member_ids].sort((a, b) => (state.people[a]?.name ?? "").toLowerCase().localeCompare((state.people[b]?.name ?? "").toLowerCase()));

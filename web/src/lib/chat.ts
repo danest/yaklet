@@ -2,6 +2,7 @@
 // through the web app's /api pass-through (src/worker.ts), and what the
 // server has said over it. React reads it with useChat.
 import { useSyncExternalStore } from "react";
+import { formattedText } from "#/lib/format";
 import { forgetNotices, showNotice } from "#/lib/notify";
 import { MAX_FILES_PER_MESSAGE, MAX_IMAGES_PER_MESSAGE, prepare, upload } from "#/lib/uploads";
 import type { Prepared } from "#/lib/uploads";
@@ -130,6 +131,8 @@ export interface ChatState {
   /** Messages in the open channel after this one are new to you, for
    * lighting up mentions of you, and replies. */
   freshAfter?: number;
+  /** Counts drafts moved between boxes, so the boxes read them again. */
+  draftsMoved?: number;
   /** Something the server said went wrong, to show once. */
   notice?: string;
 }
@@ -200,8 +203,13 @@ export class Chat {
   private lastPinged = 0;
   /** When a ping sent on waking must have been answered by. */
   private answerBy?: number;
-  /** The channel whose pins were asked for last. */
+  /** The channel whose pins are wanted, while they're shown. */
   private pinsFor?: string;
+  /** Whether the saved messages are wanted, while they're shown. */
+  private savedWanted = false;
+  /** What was done while the connection was down, to send once it's back,
+   * in order, as the desktop app queues it. */
+  private outbox: ClientMsg[] = [];
   /** A reply to light up once its thread loads. */
   private threadLight?: number;
   /** Stops each upload going on, by its attachment's key. */
@@ -235,6 +243,7 @@ export class Chat {
     clearInterval(this.checkTimer);
     this.checkTimer = setInterval(() => this.check(), CHECK_EVERY_MS);
     window.addEventListener("online", this.wake);
+    window.addEventListener("focus", this.wake);
     document.addEventListener("visibilitychange", this.wake);
   }
 
@@ -329,6 +338,7 @@ export class Chat {
     clearInterval(this.checkTimer);
     clearTimeout(this.litTimer);
     window.removeEventListener("online", this.wake);
+    window.removeEventListener("focus", this.wake);
     document.removeEventListener("visibilitychange", this.wake);
     const socket = this.socket;
     this.socket = undefined;
@@ -367,8 +377,10 @@ export class Chat {
         this.retryMs = RETRY_FIRST_MS;
         const people: Record<string, Person> = {};
         for (const person of msg.people) people[person.user_id] = person;
+        // Nothing counts unread in a channel you've left or that's archived.
+        const quiet = new Set([...(msg.left ?? []), ...msg.channels.filter((c) => c.archived).map((c) => c.id)]);
         const unread: Record<string, Unread> = {};
-        for (const one of msg.unread ?? []) unread[one.channel_id] = one;
+        for (const one of msg.unread ?? []) if (!quiet.has(one.channel_id)) unread[one.channel_id] = one;
         // Back after being away: what's loaded may have missed things, so
         // channels load afresh as they're opened, and an open thread, the
         // pins and what's saved load again.
@@ -401,8 +413,14 @@ export class Chat {
         }
         if (this.opened) this.loadHistory(this.opened);
         if (s.thread) this.say({ type: "load_thread", channel_id: s.thread.channel_id, parent_id: s.thread.parent_id });
-        if (s.pins) this.say({ type: "load_pins", channel_id: s.pins.channel_id });
-        if (s.savedMessages) this.say({ type: "load_saved" });
+        if (this.pinsFor) this.say({ type: "load_pins", channel_id: this.pinsFor });
+        if (this.savedWanted) this.say({ type: "load_saved" });
+        // A search on its way, or never sent, goes now.
+        if (s.search?.loading) this.say({ type: "search", query: s.search.query });
+        // And what was done meanwhile.
+        const outbox = this.outbox;
+        this.outbox = [];
+        for (const msg of outbox) this.act(msg);
         return;
       }
       case "history":
@@ -440,6 +458,7 @@ export class Chat {
         const gone = (list: Message[]) => list.filter((m) => m.id !== msg.message_id);
         const thread = s.thread;
         const threadGone = thread?.channel_id === msg.channel_id && thread.parent_id === msg.message_id;
+        this.putBackReply(msg.channel_id, msg.message_id);
         const saved = new Set(s.saved);
         saved.delete(msg.message_id);
         this.set({
@@ -474,6 +493,8 @@ export class Chat {
           this.set({
             pins: { ...pins, messages: message ? [{ ...message, pinned_by: msg.pinned_by }, ...others] : others },
           });
+          // Pinned elsewhere, and not known here: the list again.
+          if (msg.pinned_by && !message) this.say({ type: "load_pins", channel_id: msg.channel_id });
         }
         return;
       }
@@ -505,18 +526,20 @@ export class Chat {
         // A private channel or group that no longer lists you is gone.
         const mine = channel.kind === "public" || (s.me ? channel.member_ids.includes(s.me) : true);
         this.set({ channels: mine ? [...others, channel] : others });
-        if (!mine) this.letGo(channel.id);
+        if (!mine) this.letGo(channel.id, true);
+        else if (channel.archived) this.forgetUnread(channel.id);
         return;
       }
       case "channel_gone":
         this.set({ channels: s.channels.filter((c) => c.id !== msg.channel_id) });
-        this.letGo(msg.channel_id);
+        this.letGo(msg.channel_id, true);
         return;
       case "joined": {
         const left = new Set(s.left);
         if (msg.joined) left.delete(msg.channel_id);
         else left.add(msg.channel_id);
         this.set({ left });
+        if (!msg.joined) this.forgetUnread(msg.channel_id);
         return;
       }
       case "person": {
@@ -569,6 +592,8 @@ export class Chat {
         const list = s.savedMessages?.filter((m) => m.id !== msg.message_id);
         const message = msg.saved ? this.find(msg.channel_id, msg.message_id) : undefined;
         this.set({ saved, savedMessages: list && (message ? [message, ...list] : list) });
+        // Saved elsewhere, and not known here: the list again.
+        if (list && msg.saved && !message && this.savedWanted) this.say({ type: "load_saved" });
         return;
       }
       case "settings":
@@ -673,8 +698,9 @@ export class Chat {
     const looking = this.looking(id);
     const change: Partial<ChatState> = { pending, typing };
     if (mine) {
-      // The server counts it read for whoever sent it.
-      this.readSaid[id] = Math.max(this.readSaid[id] ?? 0, message.id);
+      // The server counts a message read for whoever sent it, but not a
+      // reply: that doesn't read the channel.
+      if (!message.parent_id) this.readSaid[id] = Math.max(this.readSaid[id] ?? 0, message.id);
     } else if (!looking) {
       // A reply only if it's for you: in a thread you're in, or
       // mentioning you.
@@ -760,9 +786,12 @@ export class Chat {
   /** Whether you're looking at a channel's newest messages now. */
   private looking(channelId: string): boolean {
     const s = this.state;
+    // In front, as the desktop app's window must be: a tab showing on
+    // another screen while you work elsewhere isn't being read.
     return (
       this.opened === channelId &&
       document.visibilityState === "visible" &&
+      document.hasFocus() &&
       !s.newer[channelId] &&
       s.jump?.channel_id !== channelId
     );
@@ -803,13 +832,48 @@ export class Chat {
     });
   }
 
-  /** Forgets what's open in a channel you can no longer see. */
-  private letGo(channelId: string) {
+  /** Forgets what's open in a channel you've left, or, `gone`, can no
+   * longer see at all, with what's unread in it. */
+  private letGo(channelId: string, gone = false) {
     const s = this.state;
     this.set({
       thread: s.thread?.channel_id === channelId ? undefined : s.thread,
       pins: s.pins?.channel_id === channelId ? undefined : s.pins,
+      savedMessages: gone ? s.savedMessages?.filter((m) => m.channel_id !== channelId) : s.savedMessages,
     });
+    this.forgetUnread(channelId);
+  }
+
+  /** A channel left, archived or gone counts nothing unread, and its
+   * notifications go (let_go_of_channels). */
+  private forgetUnread(channelId: string) {
+    if (this.state.unread[channelId]) {
+      const { [channelId]: _, ...unread } = this.state.unread;
+      this.set({ unread });
+    }
+    forgetNotices(channelId, Number.MAX_SAFE_INTEGER);
+  }
+
+  /** The draft of a reply to a message that was deleted goes in its
+   * channel's box, after what's typed there. */
+  private putBackReply(channelId: string, parentId: number) {
+    const me = this.state.me;
+    if (!me) return;
+    try {
+      const replyKey = draftKey(this.workspaceId, me, channelId, parentId);
+      const reply = localStorage.getItem(replyKey);
+      if (!reply?.trim()) return;
+      const channelKey = draftKey(this.workspaceId, me, channelId);
+      const typed = localStorage.getItem(channelKey) ?? "";
+      localStorage.setItem(channelKey, typed ? `${typed}\n${reply}` : reply);
+      localStorage.removeItem(replyKey);
+      this.set({
+        draftsMoved: (this.state.draftsMoved ?? 0) + 1,
+        notice: "What you were replying to was deleted, so your reply is in the channel's box.",
+      });
+    } catch {
+      // Storage isn't available here: there was no draft kept.
+    }
   }
 
   private lightUp(messageId: number) {
@@ -1058,16 +1122,21 @@ export class Chat {
     });
   }
 
+  /** Says something done, or keeps it to say once connected again. */
+  private act(msg: ClientMsg) {
+    if (!this.say(msg)) this.outbox.push(msg);
+  }
+
   edit(channelId: string, messageId: number, body: string) {
-    this.say({ type: "edit", channel_id: channelId, message_id: messageId, body: body.trim() });
+    this.act({ type: "edit", channel_id: channelId, message_id: messageId, body: body.trim() });
   }
 
   remove(channelId: string, messageId: number) {
-    this.say({ type: "delete", channel_id: channelId, message_id: messageId });
+    this.act({ type: "delete", channel_id: channelId, message_id: messageId });
   }
 
   react(channelId: string, messageId: number, emoji: string, on: boolean) {
-    this.say({ type: "react", channel_id: channelId, message_id: messageId, emoji, on });
+    this.act({ type: "react", channel_id: channelId, message_id: messageId, emoji, on });
   }
 
   /** Reacts with `emoji`, or takes it back if you had. */
@@ -1078,21 +1147,34 @@ export class Chat {
   }
 
   pin(channelId: string, messageId: number, pinned: boolean) {
-    this.say({ type: "pin", channel_id: channelId, message_id: messageId, pinned });
+    this.act({ type: "pin", channel_id: channelId, message_id: messageId, pinned });
   }
 
   save(channelId: string, messageId: number, saved: boolean) {
-    this.say({ type: "save", channel_id: channelId, message_id: messageId, saved });
+    this.act({ type: "save", channel_id: channelId, message_id: messageId, saved });
   }
 
+  /** Asks for a channel's pins, now and each time the connection comes
+   * back, until closePins. */
   loadPins(channelId: string) {
     this.pinsFor = channelId;
     if (this.state.pins?.channel_id !== channelId) this.set({ pins: undefined });
     this.say({ type: "load_pins", channel_id: channelId });
   }
 
+  closePins() {
+    this.pinsFor = undefined;
+  }
+
+  /** Asks for what you've saved, now and each time the connection comes
+   * back, until closeSaved. */
   loadSaved() {
+    this.savedWanted = true;
     this.say({ type: "load_saved" });
+  }
+
+  closeSaved() {
+    this.savedWanted = false;
   }
 
   mute(channelId: string, muted: boolean) {
@@ -1100,13 +1182,13 @@ export class Chat {
     if (muted) set.add(channelId);
     else set.delete(channelId);
     this.set({ muted: set });
-    this.say({ type: "mute", channel_id: channelId, muted });
+    this.act({ type: "mute", channel_id: channelId, muted });
   }
 
   /** Pauses notifications until then, or resumes them. */
   pause(until?: number) {
     this.set({ pausedUntil: until });
-    this.say({ type: "pause", until_ms: until });
+    this.act({ type: "pause", until_ms: until });
   }
 
   /** Says you're typing, in a channel or a thread's box, at most every
@@ -1188,12 +1270,11 @@ export class Chat {
     // What was found before stays until the answer comes, rather than
     // flashing empty with each letter typed.
     const was = this.state.search;
+    // Not connected, it stays asked for, and goes once the connection's back.
     this.set({
       search: { query, parsed, results: was?.results ?? [], more: was?.more ?? false, loading: true },
     });
-    if (!this.say({ type: "search", query, before })) {
-      this.set({ search: { query, parsed, results: was?.results ?? [], more: false, loading: false } });
-    }
+    this.say({ type: "search", query, before });
   }
 
   clearSearch() {
@@ -1267,7 +1348,7 @@ export class Chat {
     } else {
       this.set({ channels: this.state.channels.filter((c) => c.id !== channel.id) });
     }
-    this.letGo(channel.id);
+    this.letGo(channel.id, channel.kind !== "public");
   }
 
   /** Changes a channel's topic, name or whether it's archived. */
@@ -1358,7 +1439,7 @@ const NOTICE_CHARS = 300;
 
 /** What a notification says of a message: its text, or what it shares. */
 export function noticeText(message: Message): string {
-  const body = message.body.trim();
+  const body = formattedText(message.body).trim();
   if (!body) {
     const images = message.images?.length ?? 0;
     const files = message.files ?? [];
@@ -1369,6 +1450,21 @@ export function noticeText(message: Message): string {
   }
   const chars = [...body];
   return chars.length > NOTICE_CHARS ? `${chars.slice(0, NOTICE_CHARS).join("")}…` : body;
+}
+
+/** Where a box's draft is kept in this browser: per person, so someone
+ * signing in after you never sees yours, and per channel or thread. */
+export function draftKey(workspaceId: string, me: string, channelId: string, parentId?: number): string {
+  return `yaklet:draft:${me}:${workspaceId}:${channelId}${parentId === undefined ? "" : `:${parentId}`}`;
+}
+
+/** Forgets every draft kept in this browser, as signing out does. */
+export function forgetDrafts() {
+  try {
+    for (const key of Object.keys(localStorage)) if (key.startsWith("yaklet:draft:")) localStorage.removeItem(key);
+  } catch {
+    // Storage isn't available here: nothing was kept.
+  }
 }
 
 /** The chat's state, re-rendering as it changes. */
