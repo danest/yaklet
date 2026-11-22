@@ -4,8 +4,10 @@ Studied on 2026-11-23, for offering agents that run in the cloud, always on and 
 as well as on each person's computer.
 
 **Sources:**
-- A shallow clone of github.com/diggerhq/opencomputer at commit `40bd39d` (November 23, 2026).
-  The code was read, not built or run. The license is Apache 2.0.
+- A shallow clone of github.com/diggerhq/opencomputer at commit `40bd39d` (committed November 21,
+  and still the latest on November 23, 2026). The code was read, not built or run. The license is
+  Apache 2.0. The part that stores and routes subscriptions in their cloud is not in it: it's an
+  overlay their deploy replaces at build time (`services/managed-agents/src/computer/model-access.ts`).
 - Their site and two posts:
   - [opencomputer.dev](https://opencomputer.dev);
   - [the launch post](https://opencomputer.dev/blog/opencomputer-open-source-devin-alternative)
@@ -14,9 +16,17 @@ as well as on each person's computer.
     (October 30, 2026).
 - What the providers allow:
   - [Claude Code: legal and compliance](https://code.claude.com/docs/en/legal-and-compliance);
-  - the [Agent SDK overview](https://platform.claude.com/docs/en/agent-sdk/overview);
-  - OpenAI's [Sign in with ChatGPT](https://developers.openai.com/siwc/quickstart) docs and its
-    [Codex app-server guide](https://developers.openai.com/siwc/token-sharing-open-source/codex-app-server).
+  - the [Agent SDK overview](https://code.claude.com/docs/en/agent-sdk/overview) and Anthropic's
+    [Consumer Terms](https://www.anthropic.com/legal/consumer-terms);
+  - OpenAI's [Sign in with ChatGPT](https://developers.openai.com/siwc/quickstart) docs, its
+    [open-source overview](https://developers.openai.com/siwc/token-sharing-open-source),
+    [sign-in flow](https://developers.openai.com/siwc/token-sharing-open-source/sign-in),
+    [self-hosted machines](https://developers.openai.com/siwc/token-sharing-open-source/self-hosted-vms)
+    and [Codex app-server guide](https://developers.openai.com/siwc/token-sharing-open-source/codex-app-server);
+  - OpenAI's [Terms of Use](https://openai.com/policies/terms-of-use/), and Codex's
+    [authentication](https://learn.chatgpt.com/docs/auth) and
+    [CI](https://learn.chatgpt.com/docs/auth/ci-cd-auth) guides.
+- A fact-check of this note against the code and those pages, on November 23, 2026.
 
 The product is `@Computer`: mention it in a Slack thread with a task, and it works on the task
 while the thread watches and steers. The result is a pull request. The agent part is called
@@ -33,9 +43,9 @@ Slack ──HTTPS──▶ gateway ◀──WebSocket, dialed out── host age
 ```
 
 - **Gateway.** Slack's endpoint, the table of sessions, secrets, people, and GitHub App tokens.
-  - In their cloud it's a Cloudflare Worker with a Durable Object per organization
-    (`services/managed-agents`). A Node version in `src/gateway/` is the self-hosted and laptop
-    alternative.
+  - It's a Cloudflare Worker with a Durable Object per organization (`services/managed-agents`), in
+    their cloud and in the documented self-hosting. A Node version in `src/gateway/` is what a
+    laptop and their checks use.
   - It keeps nothing a session needs while running, so it can restart at any time.
 - **Host agent**, on a virtual machine: one per organization, sized to its plan.
   - It dials out to the gateway over a WebSocket, so the machine needs no open ports.
@@ -65,7 +75,8 @@ adds is a host that isn't anyone's laptop.
 - **Messages sent while it works steer it:** they're picked up at the next tool step. `!! <text>`
   interrupts it and starts again with that text.
 - **What it's started with:**
-  - its own system prompt, plus a note about the workspace;
+  - Claude Code's own system prompt (`preset: 'claude_code'`) with Calvin's text appended, and the
+    workspace's `AGENTS.md`;
   - `settingSources: ['project']`;
   - the permission mode (`default`, `acceptEdits`, `plan`, `auto` or `bypassPermissions`);
   - `resume` with the SDK's session id, so a restarted runner carries on the same conversation;
@@ -134,26 +145,44 @@ adds is a host that isn't anyone's laptop.
     command (`CLAUDE_ENV_FILE`).
   - Known values are replaced by `[secret:NAME]` in anything posted.
 
+**Telling sessions apart isn't keeping them apart.** The proxy's README says so: "Sessions that run
+as plain units of one user, without containers, can move between each other's units: there this is
+routing, not isolation". `peer.ts` says the same: a session's shell "can move itself into another
+runner's cgroup and then pass this check". So while sessions run as one Unix user, any of them can
+use another's model credential, which may be a teammate's plan or key. It becomes a boundary only
+with a container or a Unix user per session.
+
 This is the same idea as yaklet's model relay (#36): agents get a workspace model token, never
 the gateway's key. OpenComputer adds binding by socket identity, and a profile per upstream.
 
 ## 5. Bringing a subscription, as they do it
 
-Their homepage says "Bring your own subscription: Claude Pro or Max, ChatGPT Plus or Pro". If a
-plan hits its limit, the agent goes on with their tokens at API prices.
+Their homepage says "Bring your own subscription: Claude Pro or Max, ChatGPT Plus or Pro". When a
+plan hits its limit, it offers a choice: "Switch to our tokens" at API prices, or wait for the
+reset.
 
 - **Claude** (`cli/src/computer-connect.ts`):
   - Their CLI runs `claude setup-token` on the person's machine and reads the `sk-ant-oat01-…`
     token off the terminal screen.
   - It sends the token to their server with a one-time code from the dashboard.
-  - It's stored for the organization's computer and used through the `claude-oauth` profile.
+  - There are paste routes too: a dashboard form for the token, and `!claude connect` in Slack.
 - **ChatGPT** (`cli/src/codex-oauth.ts`):
-  - Their CLI runs the Codex CLI's own browser sign-in: the same OAuth client id, the same
-    localhost:1455 callback, and `codex_cli_simplified_flow`.
-  - The resulting tokens go to their gateway, which calls
-    `chatgpt.com/backend-api/codex/responses` with them (`services/managed-agents`).
-- **Either is connected to the organization's computer, not to one person.** A thread's session
-  runs as whoever started it, but everyone in the thread can steer it by default (section 7).
+  - Their CLI re-implements the Codex CLI's browser sign-in. It uses Codex's own OAuth client id
+    (`app_EMoamEEZ73f0CkXaXp7hrann`), its own listener on 127.0.0.1:1455, and
+    `codex_cli_simplified_flow`, and it sets the originator to `codex_cli_rs` or `opencode`.
+  - The result is shaped as Codex's `auth.json`. There's also `!codex connect`, which asks to
+    "paste the auth.json `codex login` wrote".
+- **Whose plan a thread runs on.** In their cloud, a person connects their own plan, and the
+  threads they own run on it (the dashboard's "Agent for your threads"; "the owner's ChatGPT seat"
+  in `model-access.ts`). Teammates who steer those threads, which anyone in the thread can by
+  default (section 8), use that person's plan too. One organization seems to allow one connected
+  subscription ("Another member already connected a subscription for this organization").
+- **Where the ChatGPT calls leave from.** For @Computer, Codex's requests leave from the machine's
+  model proxy ("Calvin never holds a ChatGPT token (the proxy does)", `serve.ts`). Their gateway
+  calls `chatgpt.com/backend-api/codex/responses` itself only for their separate serverless agents.
+- **The Node gateway** uses one pasted setup-token for every thread of every person
+  (`src/gateway/main.ts`). The documented self-hosting uses an Anthropic API key, so it can't
+  connect a subscription at all.
 
 ## 6. What the providers allow
 
@@ -165,37 +194,72 @@ plan hits its limit, the agent goes on with their tokens at API prices.
     Each end user must authenticate with their own Anthropic API key, Claude subscription plan
     credentials, or 3P inference provider credential."
 - **On credentials:** "Developers building products or services … including those using the Agent
-  SDK, should use API key authentication." Anthropic does not permit them "to route requests
-  through Free, Pro, Max, or Ultra plan credentials on behalf of their users", and "developers
-  may not collect, store, or intermediate Claude.ai credentials or session tokens — sign-in to a
-  Claude account must complete through Anthropic's own flow."
+  SDK, should use API key authentication." "Anthropic does not permit third-party developers to
+  offer Claude.ai login into their own applications, or to route requests through Free, Pro, Max,
+  or Ultra plan credentials on behalf of their users. Moreover, developers may not collect, store,
+  or intermediate Claude.ai credentials or session tokens — sign-in to a Claude account must
+  complete through Anthropic's own flow."
 - **What stays allowed:**
   - A company provisioning its own API key "for use by the customer's own authorized users",
     billed to the key's owner.
   - "An end user … signing in to the unmodified Claude Code binary with their own Claude
     subscription, including where a platform hosts Claude Code."
-- **Plan limits** "assume ordinary, individual usage of Claude Code and the Agent SDK".
-- The Agent SDK overview says the same: no claude.ai login or plan limits in third-party
-  products, unless approved.
+- **The Agent SDK overview:** "Unless previously approved, Anthropic does not allow third party
+  developers to offer claude.ai login or rate limits for their products, including agents built on
+  the Claude Agent SDK."
+- **Sharing a plan:** the [Consumer Terms](https://www.anthropic.com/legal/consumer-terms), which
+  cover Free, Pro, Max and Ultra: "You may not share your Account login information, Anthropic API
+  key, or Account credentials with anyone else. You also may not make your Account available to
+  anyone else." Plan limits "assume ordinary, individual usage". Team and Enterprise plans come
+  under the Commercial Terms instead, and the routing ban above names only the consumer plans.
+- **For questions about a use case,** the legal page says to contact sales.
 
-So, as far as these terms go, parts of OpenComputer's subscription model look out of bounds:
-- collecting and storing `setup-token` tokens;
-- driving them through the Agent SDK;
-- one subscription serving a whole team's threads;
-- "use ours at cost" for Claude.
+**OpenAI:**
+- **Accounts aren't to be shared:** "You may not share your account credentials or make your
+  account available to anyone else" ([Terms of Use](https://openai.com/policies/terms-of-use/)).
+- **Automation should use API keys:** "Use API key authentication for programmatic Codex CLI
+  workflows, such as CI/CD jobs" ([authentication](https://learn.chatgpt.com/docs/auth)). The
+  [CI guide](https://learn.chatgpt.com/docs/auth/ci-cd-auth) says "The right way to authenticate
+  automation is with an API key", and its account-login pattern "does not apply to … generic OAuth
+  clients outside Codex".
+- **There's an official route for using a plan in another app,**
+  [Sign in with ChatGPT](https://developers.openai.com/siwc/quickstart):
+  - ChatGPT plan usage is "available to all open-source partners and selected private clients".
+  - But it covers "open-source and locally hosted apps. If you're interested in offering it in a
+    paid or remotely hosted app, complete the interest form"
+    ([overview](https://developers.openai.com/siwc/token-sharing-open-source)).
+  - Each person's first sign-in registers a client for them (`client_id=dynamic_agent_client`,
+    with an `agent_name_hint` and a required `ext_agent_host_id`), "bound to the authenticated user
+    and the workspace" ([sign-in](https://developers.openai.com/siwc/token-sharing-open-source/sign-in)).
+  - The callback must be on 127.0.0.1. For a remote machine, the guide says to "Complete OAuth
+    locally" and copy the credential over, and "Host-specific usage attribution and revocation of
+    ChatGPT plan access for transferred sessions are not yet available"
+    ([self-hosted machines](https://developers.openai.com/siwc/token-sharing-open-source/self-hosted-vms)).
+  - With Codex, the [app-server guide](https://developers.openai.com/siwc/token-sharing-open-source/codex-app-server)
+    starts `codex app-server` with a provider whose key is the person's access token
+    (`ACCESS_TOKEN`, `base_url = "https://api.openai.com/v1"`).
+  - Business plans can take part too: admins allow each app and set how much of each member's
+    allowance it may use ([help](https://learn.chatgpt.com/docs/sign-in-with-chatgpt)).
 
-They may have an agreement with Anthropic; nothing in the repository says so.
+**On a plain reading of these pages, parts of OpenComputer's subscription model look out of bounds:**
+- collecting and storing Claude setup-tokens and ChatGPT `auth.json` files;
+- driving a Claude plan through the Agent SDK;
+- reusing the Codex CLI's own OAuth client, presenting itself as Codex or OpenCode, in a paid,
+  hosted product;
+- teammates steering threads that run on one person's plan;
+- "use ours at cost" for Claude, which runs Claude Opus 5.5 through OpenRouter on their key.
 
-**OpenAI** ([Sign in with ChatGPT](https://developers.openai.com/siwc/quickstart)):
-- **There's an official route for this.** An app registers as a client, the person signs in and
-  consents to Responses API scopes, and eligible Plus and Pro usage counts against their plan.
-- **Who can use it:** it's "available to all open-source partners and selected private clients".
-  yaklet is MIT-licensed.
-- **With Codex:** the [app-server guide](https://developers.openai.com/siwc/token-sharing-open-source/codex-app-server)
-  starts `codex app-server` with a provider whose key is the person's access token (`ACCESS_TOKEN`,
-  `base_url = "https://api.openai.com/v1"`). The app renews the token and restarts app-server with
-  `thread/resume`.
-- **How OpenComputer differs:** it reuses the Codex CLI's own OAuth client instead.
+They may have agreements with Anthropic and OpenAI; nothing in the repository says so.
+
+**The same reading reaches yaklet's desktop app today.** yaklet runs Claude through
+`claude-agent-acp` (`crates/app/src/agents.rs`), an ACP adapter "powered by the Claude Agent SDK",
+and it runs on whatever the person's `claude` is signed in with, which may be a plan. The legal page
+also says it doesn't stop a person signing in to the unmodified binary with their own plan, and the
+SDK runs that binary, so this is a question to put to Anthropic, not a settled answer. Until then,
+the options are:
+- an API key for Claude agents;
+- an adapter that drives the `claude` CLI itself;
+- asking Anthropic.
 
 ## 7. Workspaces, isolation and speed
 
@@ -206,20 +270,23 @@ They may have an agreement with Anthropic; nothing in the repository says so.
   - They recommend allowing outbound traffic only.
 - **Runners:**
   - Today each runner is a `systemd --user` unit, so each has its own cgroup.
-  - Running each session in its own rootless Podman container is being tried out (`SP_LAUNCH=podman`,
-    "for trying out only"). Until each person has their own Unix user, sessions on a host could read
-    each other's environment.
+  - Running each session in its own rootless Podman container is being rolled out: Calvin's README
+    still says "for trying out only", but `provision.sh` has a one-time migration from systemd to
+    Podman, and the main README says "Each session is isolated with rootless Podman". Until then,
+    sessions on a host could read each other's environment.
 - **A workspace per thread:**
   - Each person has clones of the configured repositories.
   - Each thread gets a `git worktree` of each, on branch `sp/<key>`, fetched when the thread
-    starts. No thread waits for a clone: missing ones are cloned in the background, and big ones
-    lazily.
+    starts. No thread waits for a clone: missing ones are cloned in the background, and those
+    marked `"clone": "lazy"` are partly cloned when a thread checks them out.
   - Idle build folders (`node_modules`, `target`) are cleared after a day; idle worktrees with
     nothing unpushed are removed after 14 days.
 - **State is written to disk first, then kept elsewhere:**
-  - Each session's event journal is mirrored up to a Durable Object.
-  - The README says session state is "persisted to a git-backed store", so another machine can
-    pick a session up.
+  - Each session's event journal is mirrored up to a Durable Object per session (`SessionLog`), with
+    large events spilled to R2 (`services/managed-agents/src/computer/session-log.ts`).
+  - The README says state is "persisted to a git-backed store", the homepage that "Another VM can
+    pick up the same session", and the launch post that session files are "backed up to a repo after
+    each turn". No code for a git-backed store was found at this commit.
 - **Why one shared machine, not a sandbox per session** (the launch post):
   - They tried three setups: the agent in a Durable Object with a separate sandbox; agent and
     sandbox together in microVMs; and agent and sandbox together in a durable machine.
@@ -275,18 +342,29 @@ What's missing is a host that's always on and isn't someone's laptop.
      oc-modelproxy does.
    - Allow Anthropic and OpenAI API keys, Bedrock and Vertex, alongside the gateways it relays now.
    - The agent holds only a token that's useless elsewhere.
+   - This keeps a key out of an agent's reach only once each session runs as its own user or in its
+     own container (step 6). Until then, sessions on one machine can use each other's.
 4. **Credentials the providers allow.**
    - **Team agents use the company's own API key**, kept in the workspace's vault and billed to the
-     company. Section 6 allows this for its own people.
-   - **A person's subscription only through the provider's own sign-in, for their own work:**
-     - **Claude:** the person signs in to the unmodified `claude` binary on the cloud machine,
-       through Anthropic's flow. yaklet never sees or stores the token. Since the SDK route asks
-       for API keys, a subscription session should run the CLI itself, and answer only its owner
-       ("ordinary, individual usage").
-     - **Codex:** register yaklet as an open-source Sign in with ChatGPT client, and start
-       `codex app-server` with the person's access token, as OpenAI's guide shows.
-   - **"Use yaklet's" models** stays fine for gateways and open models. For Claude Code, paying for
-     usage on someone's behalf needs an agreement with Anthropic first.
+     company. That's allowed "for use by the customer's own authorized users". A workspace's
+     guests may be from outside the company, so whether a team agent serves guests should be a
+     setting, off by default.
+   - **Personal plans need care:**
+     - **Claude:** the safe route is an API key. A person signing in to the unmodified `claude`
+       binary with their own plan is allowed, but yaklet runs Claude through the Agent SDK (section
+       6), so ask Anthropic before offering plans, on the desktop or in the cloud. If it's done, the
+       sign-in must be the binary's own flow, the credential stays in the binary's own store, which
+       yaklet's code never reads, and it should answer only its owner.
+     - **Codex:** OpenAI's open-source Sign in with ChatGPT flow fits the desktop app, or a machine a
+       company runs itself, once yaklet's source is public (today the repository is private and has
+       no LICENSE file; MIT appears only in `Cargo.toml` and the README). A cloud host that yaklet
+       runs is "remotely hosted" and needs OpenAI's approval through the interest form. Sign-in
+       would happen in the desktop app, then move to the host with its own host id. yaklet runs
+       Codex through `codex-acp` today, not `codex app-server`.
+     - **One person's plan is never shared:** no teammates driving it, on either provider.
+   - **"Use yaklet's" models:** none of the pages cited covers gateways or open models; check each
+     provider's terms. For Claude Code, paying for usage on someone's behalf needs an agreement with
+     Anthropic first.
 5. **Workspaces from git.**
    - A GitHub App for tokens.
    - A worktree per conversation or thread, on its own branch, ending in a push and a pull
@@ -294,8 +372,9 @@ What's missing is a host that's always on and isn't someone's laptop.
    - Repositories cloned ahead, and cleaned up when idle, as section 7 describes.
 6. **Locking the machine down.**
    - Outbound traffic only, and no access to the metadata server.
-   - Each session as its own user or container.
+   - Each session as its own user or container: the boundary step 3 depends on.
    - Secrets in a per-session tmpfs, kept out of what's posted.
 
-Steps 1 to 3 are worth doing first: they make today's agents always on, and shared. Steps 4 to 6
-make it something a company can trust with its repositories and keys.
+Steps 1 to 3 with company API keys are worth doing first: they make today's agents always on, and
+shared. Step 6 has to come with them before a team agent shares a machine with anything that holds
+another credential. Personal plans wait on the providers' answers.
