@@ -2,14 +2,17 @@
 //! to, as Slack's guests do. The directory says who's a guest, with every
 //! request and in its news; this keeps them to it.
 //!
-//! - **Channels:** a guest sees the private channels and direct messages
-//!   they're in, as anyone does, and of the public channels only those
-//!   they're added to, in `guest_channels`. Never #general.
-//! - **People:** a guest sees only the people in their channels.
+//! - **Channels:** a guest sees the private channels they're in, as anyone
+//!   does, and of the public channels only those they're added to, in
+//!   `guest_channels`. Never #general.
+//! - **People:** a guest sees only the people in their channels, and has
+//!   direct messages only with them: one with anyone else, such as from
+//!   before they were a guest, is hidden from them and can't be written in.
 //! - **Doing:** a guest can't make channels, add people to them, have
 //!   agents, or reach the vault or Sites. Only owners and admins add a
 //!   guest to a channel, and a single-channel guest is in one only.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use yaklet_protocol::api::GuestAccess;
@@ -17,21 +20,60 @@ use yaklet_protocol::api::GuestAccess;
 use super::*;
 
 /// Who's a guest, and the public channels each is in. Everyone else sees
-/// every public channel.
-pub(super) struct Guests(HashMap<String, HashSet<String>>);
+/// every public channel. Who each guest can see is worked out when it's
+/// first needed, for direct messages.
+pub(super) struct Guests<'a> {
+    workspace: &'a Workspace,
+    channels: HashMap<String, HashSet<String>>,
+    seen: RefCell<HashMap<String, HashSet<String>>>,
+}
 
-impl Guests {
+impl Guests<'_> {
     pub(super) fn is_guest(&self, user_id: &str) -> bool {
-        self.0.contains_key(user_id)
+        self.channels.contains_key(user_id)
     }
 
     /// Whether `user_id` can see `channel`.
     pub(super) fn sees(&self, channel: &Channel, user_id: &str) -> bool {
-        match (channel.kind, self.0.get(user_id)) {
+        match (channel.kind, self.channels.get(user_id)) {
             (ChannelKind::Public, Some(channels)) => channels.contains(&channel.id),
+            (ChannelKind::Direct, Some(_)) => {
+                channel.visible_to(user_id) && self.sees_everyone_in(channel, user_id)
+            }
             _ => channel.visible_to(user_id),
         }
     }
+
+    /// Whether `guest` can see everyone in `channel`. If who they see can't
+    /// be worked out, nobody.
+    fn sees_everyone_in(&self, channel: &Channel, guest: &str) -> bool {
+        let mut seen = self.seen.borrow_mut();
+        let seen = seen.entry(guest.to_string()).or_insert_with(|| {
+            self.workspace
+                .seen_by_guest(guest)
+                .unwrap_or_else(|_| HashSet::from([guest.to_string()]))
+        });
+        channel.member_ids.iter().all(|id| seen.contains(id))
+    }
+
+    /// The guest in a direct message who can't see everyone else in it,
+    /// if there's one: nothing can be written in it, as they wouldn't hear.
+    pub(super) fn stranger_in(&self, channel: &Channel) -> Option<String> {
+        channel
+            .member_ids
+            .iter()
+            .find(|id| self.is_guest(id) && !self.sees_everyone_in(channel, id))
+            .cloned()
+    }
+}
+
+/// What the directory says about whether someone's a guest.
+pub(super) enum Guestness<'a> {
+    /// In its news: exactly what they may reach, or that they aren't one.
+    Exactly(Option<&'a GuestAccess>),
+    /// With every request: whether they are, though not what they may
+    /// reach.
+    Flag(bool),
 }
 
 #[derive(Deserialize)]
@@ -52,7 +94,7 @@ struct UserRow {
 
 impl Workspace {
     /// Everyone who's a guest, with their public channels.
-    pub(super) fn guests(&self) -> Api<Guests> {
+    pub(super) fn guests(&self) -> Api<Guests<'_>> {
         let rows: Vec<GuestChannelRow> = self
             .sql
             .exec(
@@ -67,7 +109,11 @@ impl Workspace {
             let channels = guests.entry(row.user_id).or_default();
             channels.extend(row.channel_id);
         }
-        Ok(Guests(guests))
+        Ok(Guests {
+            workspace: self,
+            channels: guests,
+            seen: RefCell::new(HashMap::new()),
+        })
     }
 
     /// What a guest may reach, or `None` for anyone else.
@@ -89,15 +135,13 @@ impl Workspace {
     }
 
     /// Whether `user_id` can see `channel`: as [`Channel::visible_to`],
-    /// except that a guest sees only the public channels they're in.
+    /// except that a guest sees only the public channels they're in, and
+    /// direct messages only with people they see.
     pub(super) fn sees(&self, channel: &Channel, user_id: &str) -> Api<bool> {
-        if channel.kind != ChannelKind::Public || !self.is_guest(user_id)? {
+        if !self.is_guest(user_id)? {
             return Ok(channel.visible_to(user_id));
         }
-        Ok(self.count(
-            "SELECT COUNT(*) AS n FROM guest_channels WHERE user_id = ? AND channel_id = ?",
-            vec![user_id.into(), channel.id.clone().into()],
-        )? > 0)
+        Ok(self.guests()?.sees(channel, user_id))
     }
 
     /// The SQL saying which public channels `?1` sees, of `channels c`.
@@ -110,45 +154,66 @@ impl Workspace {
         })
     }
 
-    /// Records what the directory says: that someone's a guest, with what
-    /// they may reach, or that they aren't. Someone made a full member
-    /// leaves their guest channels behind, as they see every public
-    /// channel now, and their sockets close, so their app reconnects and
-    /// finds everything else; so do a new guest's, if they had any.
-    pub(super) fn set_guest(&self, user_id: &str, access: Option<&GuestAccess>) -> Api<()> {
-        let before = self.is_guest(user_id)?;
-        let json = access
+    /// Records what the directory says about whether someone's a guest,
+    /// without telling anyone: whoever records it does, once. Someone made
+    /// a full member leaves their guest channels behind, as they see every
+    /// public channel now, and their sockets close, so their app reconnects
+    /// and finds everything else; so do a new guest's, if they had any.
+    /// Whether anything changed.
+    pub(super) fn store_guest(&self, user_id: &str, guest: Guestness) -> Api<bool> {
+        let before = self.guest_access(user_id)?;
+        let after = match guest {
+            Guestness::Exactly(access) => access.cloned(),
+            Guestness::Flag(true) => Some(before.clone().unwrap_or_default()),
+            Guestness::Flag(false) => None,
+        };
+        if before == after {
+            return Ok(false);
+        }
+        let json = after
+            .as_ref()
             .map(serde_json::to_string)
             .transpose()
             .map_err(|error| Failure(500, error.to_string()))?;
-        let changed = self.guest_access(user_id)?.as_ref() != access;
-        if !changed {
-            return Ok(());
-        }
         self.sql.exec(
             "UPDATE people SET guest = ? WHERE user_id = ?",
             vec![json.into(), user_id.into()],
         )?;
-        if before != access.is_some() {
-            if before {
+        if before.is_some() != after.is_some() {
+            if before.is_some() {
                 self.forget_guest_channels(user_id)?;
             }
             for (socket, _) in self.live(self.state.get_websockets_with_tag(user_id)) {
                 let _ = socket.close(Some(4000), Some("guest access changed"));
             }
         }
-        self.tell_about(user_id)
+        Ok(true)
     }
 
-    /// As [`Self::set_guest`], from who's calling: the directory says with
-    /// every request whether they're a guest, though not what they may
-    /// reach, which its news says.
-    pub(super) fn note_guest(&self, user_id: &str, guest: bool) -> Api<()> {
-        match (guest, self.is_guest(user_id)?) {
-            (true, false) => self.set_guest(user_id, Some(&GuestAccess::default())),
-            (false, true) => self.set_guest(user_id, None),
-            _ => Ok(()),
-        }
+    /// The open sockets of everyone but guests, for what only members
+    /// hear: the vault, and the workspace's settings. If who's a guest
+    /// can't be read, only sockets that don't say they're a guest's.
+    pub(super) fn member_sockets(&self) -> Vec<(WebSocket, Option<Identity>)> {
+        let guests = self.guests().ok();
+        self.live(self.state.get_websockets())
+            .into_iter()
+            .filter(|(_, identity)| match (&guests, identity) {
+                (Some(guests), Some(identity)) => !guests.is_guest(&identity.user_id),
+                (None, Some(identity)) => !identity.guest,
+                (_, None) => false,
+            })
+            .collect()
+    }
+
+    /// Whether `caller` may rename, archive or take people out of
+    /// `channel`: as [`Channel::may_manage`], but never a guest, even one
+    /// who made it before they were a guest.
+    pub(super) fn may_manage(&self, channel: &Channel, caller: &Identity) -> Api<bool> {
+        Ok(
+            channel.may_manage(&caller.user_id, caller.role.unwrap_or_default())
+                && !caller.guest
+                && !self.is_guest(&caller.user_id)?,
+        )
     }
 
     /// Whether `caller`, a guest, is kept from what they asked: making
@@ -223,8 +288,8 @@ impl Workspace {
         if access.single_channel && self.guest_channel_count(user_id)? > 0 {
             return fail(
                 409,
-                "A single-channel guest is in one channel only. Make them a \
-                 multi-channel guest or a member first.",
+                "A single-channel guest is in one channel only. Take them out of it, \
+                 or make them a member, first.",
             );
         }
         self.let_guest_in(user_id, channel)?;
@@ -252,15 +317,48 @@ impl Workspace {
         // Everyone there hears who's in it now, the guest too.
         let channel = self.channel(&channel.id)?;
         self.send_to_channel(&channel, &ServerMsg::Channel(channel.clone()).to_json());
-        // The people there they hadn't met.
-        let people = self.people()?;
+        // The people there they hadn't met, and the other guests there,
+        // them.
         let seen_now = self.seen_by_guest(user_id)?;
-        for person in people
+        let met: Vec<String> = seen_now.difference(&seen_before).cloned().collect();
+        self.introduce(user_id, &met)?;
+        for other in self.guests_in(&channel)? {
+            if other != user_id {
+                self.introduce(&other, &[user_id.to_string()])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The guests in `channel`.
+    pub(super) fn guests_in(&self, channel: &Channel) -> Api<Vec<String>> {
+        let guests = self.guests()?;
+        Ok(channel
+            .member_ids
             .iter()
-            .filter(|person| seen_now.contains(&person.user_id))
-            .filter(|person| !seen_before.contains(&person.user_id))
-        {
-            self.send_to_person(user_id, &ServerMsg::Person(person.clone()).to_json());
+            .filter(|id| guests.is_guest(id))
+            .cloned()
+            .collect())
+    }
+
+    /// Tells `guest`'s app about `people` they've just come to see: who
+    /// they are, and whether they're online.
+    pub(super) fn introduce(&self, guest: &str, people: &[String]) -> Api<()> {
+        if people.is_empty() {
+            return Ok(());
+        }
+        let online = self.online();
+        for id in people {
+            if let Some(person) = self.person(id)? {
+                self.send_to_person(guest, &ServerMsg::Person(person).to_json());
+            }
+            if online.contains(id) {
+                let frame = ServerMsg::Presence {
+                    user_id: id.clone(),
+                    online: true,
+                };
+                self.send_to_person(guest, &frame.to_json());
+            }
         }
         Ok(())
     }
@@ -273,7 +371,7 @@ impl Workspace {
         channel: &Channel,
         user_id: &str,
     ) -> Api<()> {
-        if !channel.may_manage(&caller.user_id, caller.role.unwrap_or_default()) {
+        if !self.may_manage(channel, caller)? {
             return fail(
                 403,
                 &format!(
@@ -286,6 +384,8 @@ impl Workspace {
             "DELETE FROM guest_channels WHERE user_id = ? AND channel_id = ?",
             vec![user_id.into(), channel.id.clone().into()],
         )?;
+        // What they saved there goes, as for anyone taken out.
+        self.forget_saves_in(user_id, &channel.id)?;
         let frame = ServerMsg::ChannelGone {
             channel_id: channel.id.clone(),
         }
@@ -322,19 +422,23 @@ impl Workspace {
         Ok(())
     }
 
-    /// How many channels a guest is in, other than direct messages.
+    /// How many channels a guest is in, other than direct messages and
+    /// archived ones, which nobody can take them out of.
     fn guest_channel_count(&self, user_id: &str) -> Api<i64> {
         self.count(
-            "SELECT (SELECT COUNT(*) FROM guest_channels WHERE user_id = ?1)
+            "SELECT (SELECT COUNT(*) FROM guest_channels g JOIN channels c ON c.id = g.channel_id
+                     WHERE g.user_id = ?1 AND c.archived_at_ms IS NULL)
                   + (SELECT COUNT(*) FROM channel_members m JOIN channels c ON c.id = m.channel_id
-                     WHERE m.user_id = ?1 AND c.kind = 'private') AS n",
+                     WHERE m.user_id = ?1 AND c.kind = 'private'
+                       AND c.archived_at_ms IS NULL) AS n",
             vec![user_id.into()],
         )
     }
 
     /// Everyone `user_id`, a guest, can see: themselves, everyone in their
-    /// private channels and direct messages, and if they're in a public
-    /// channel, every member and the guests in the same ones.
+    /// private channels, and if they're in a public channel, every member
+    /// and the guests in the same ones. Not who they have direct messages
+    /// with: those are only with people they see.
     pub(super) fn seen_by_guest(&self, user_id: &str) -> Api<HashSet<String>> {
         let rows: Vec<UserRow> = self
             .sql
@@ -342,7 +446,9 @@ impl Workspace {
                 "SELECT ?1 AS user_id
                  UNION SELECT m.user_id FROM channel_members m
                      WHERE m.channel_id IN
-                         (SELECT channel_id FROM channel_members WHERE user_id = ?1)
+                         (SELECT n.channel_id FROM channel_members n
+                          JOIN channels c ON c.id = n.channel_id
+                          WHERE n.user_id = ?1 AND c.kind = 'private')
                  UNION SELECT p.user_id FROM people p
                      WHERE p.guest IS NULL
                        AND EXISTS (SELECT 1 FROM guest_channels WHERE user_id = ?1)
@@ -376,15 +482,19 @@ impl Workspace {
         sockets: Vec<(WebSocket, Option<Identity>)>,
         about: &str,
     ) -> Vec<(WebSocket, Option<Identity>)> {
+        // If who's a guest can't be read, not to those who say they are.
         let Ok(guests) = self.guests() else {
-            return sockets;
+            return sockets
+                .into_iter()
+                .filter(|(_, identity)| identity.as_ref().is_some_and(|i| !i.guest))
+                .collect();
         };
         let mut seen: HashMap<String, bool> = HashMap::new();
         sockets
             .into_iter()
             .filter(|(_, identity)| {
                 let Some(identity) = identity else {
-                    return true;
+                    return false;
                 };
                 if !guests.is_guest(&identity.user_id) {
                     return true;
@@ -397,16 +507,24 @@ impl Workspace {
             .collect()
     }
 
-    /// Who may DM whom: a guest only people they can see.
-    pub(super) fn guest_may_message(&self, caller: &str, people: &[&str]) -> Api<()> {
-        if !self.is_guest(caller)? {
-            return Ok(());
+    /// Whether these people may be in a direct message together: a guest
+    /// only with people they see, whoever starts it.
+    pub(super) fn guests_may_meet(&self, caller: &str, everyone: &[&str]) -> Api<()> {
+        let guests = self.guests()?;
+        for guest in everyone.iter().filter(|id| guests.is_guest(id)) {
+            let seen = self.seen_by_guest(guest)?;
+            if everyone.iter().all(|id| seen.contains(*id)) {
+                continue;
+            }
+            if *guest == caller {
+                return fail(404, "That person isn’t in this workspace.");
+            }
+            let name = self.name_of(guest)?.unwrap_or_default();
+            return fail(
+                403,
+                &format!("{name} is a guest, and isn’t in a channel with everyone here."),
+            );
         }
-        let seen = self.seen_by_guest(caller)?;
-        if people.iter().all(|id| seen.contains(*id)) {
-            Ok(())
-        } else {
-            fail(404, "That person isn’t in this workspace.")
-        }
+        Ok(())
     }
 }

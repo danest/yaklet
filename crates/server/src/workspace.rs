@@ -35,6 +35,7 @@ use yaklet_protocol::{
 };
 
 mod guests;
+use guests::Guestness;
 mod sites;
 mod vault;
 
@@ -1156,8 +1157,8 @@ impl Workspace {
                     &person.name,
                     Some(person.role),
                     news.joined_at_ms,
+                    Guestness::Exactly(person.guest.as_ref()),
                 )?;
-                self.set_guest(&person.user_id, person.guest.as_ref())?;
                 self.welcome_guest(
                     &person.user_id,
                     &news.guest_channels,
@@ -1218,6 +1219,7 @@ impl Workspace {
             &caller.name,
             caller.role,
             caller.joined_at_ms,
+            Guestness::Flag(caller.guest),
         )?;
         // Removed after the directory let this through: as if they weren't.
         if self
@@ -1226,7 +1228,6 @@ impl Workspace {
         {
             return fail(404, "No such workspace.");
         }
-        self.note_guest(&caller.user_id, caller.guest)?;
         if self.guest_refused(&caller, &segments) {
             return fail(403, "Guests can’t do that here.");
         }
@@ -1491,6 +1492,12 @@ impl Workspace {
 
         let channel = self.channel(&channel.id)?;
         self.send_to_channel(&channel, &ServerMsg::Channel(channel.clone()).to_json());
+        // The guests there meet whoever was added.
+        for guest in self.guests_in(&channel)? {
+            if guest != body.user_id {
+                self.introduce(&guest, std::slice::from_ref(&body.user_id))?;
+            }
+        }
         json(&channel)
     }
 
@@ -1507,12 +1514,11 @@ impl Workspace {
         if channel.kind == ChannelKind::Direct {
             return fail(400, "A direct message has no name or topic.");
         }
-        let role = caller.role.unwrap_or_default();
         let managing = body.name.is_some() || body.archived.is_some();
         if managing && channel.is_general() {
             return fail(400, "#general keeps its name and can’t be archived.");
         }
-        if managing && !channel.may_manage(&caller.user_id, role) {
+        if managing && !self.may_manage(&channel, caller)? {
             return fail(
                 403,
                 &format!(
@@ -1618,7 +1624,7 @@ impl Workspace {
         if !you && !yours && channel.archived {
             return fail(403, &format!("#{} is archived.", channel.name));
         }
-        if !you && !yours && !channel.may_manage(&caller.user_id, caller.role.unwrap_or_default()) {
+        if !you && !yours && !self.may_manage(&channel, caller)? {
             return fail(
                 403,
                 &format!(
@@ -2092,7 +2098,9 @@ impl Workspace {
             Ok(found) => found,
             Err(problem) => return fail(400, &problem),
         };
-        self.guest_may_message(&caller.user_id, &people)?;
+        let mut together = people.clone();
+        together.push(&caller.user_id);
+        self.guests_may_meet(&caller.user_id, &together)?;
         for id in &people {
             if !self.is_person(id)? {
                 return fail(404, "That person isn’t in this workspace.");
@@ -2250,6 +2258,17 @@ impl Workspace {
         if channel.archived {
             return fail(403, &format!("#{} is archived.", channel.name));
         }
+        // With a guest who no longer sees everyone in it: they wouldn't
+        // hear.
+        if channel.kind == ChannelKind::Direct
+            && let Some(guest) = self.guests()?.stranger_in(&channel)
+        {
+            let name = self.name_of(&guest)?.unwrap_or_default();
+            return fail(
+                403,
+                &format!("{name} is a guest, and isn’t in a channel with everyone here."),
+            );
+        }
         Ok(channel)
     }
 
@@ -2257,6 +2276,7 @@ impl Workspace {
     /// channels and direct messages they're in, but not someone else's
     /// group they haven't written in yet.
     fn visible_channels(&self, user_id: &str) -> Api<Vec<Channel>> {
+        let guest = self.is_guest(user_id)?;
         let public = self.public_seen(user_id)?;
         let rows: Vec<ChannelRow> = self
             .sql
@@ -2274,7 +2294,13 @@ impl Workspace {
                 vec![user_id.into()],
             )?
             .to_array()?;
-        Ok(rows.into_iter().map(Channel::from).collect())
+        let mut channels: Vec<Channel> = rows.into_iter().map(Channel::from).collect();
+        // A guest's direct messages only with people they see.
+        if guest {
+            let guests = self.guests()?;
+            channels.retain(|channel| guests.sees(channel, user_id));
+        }
+        Ok(channels)
     }
 
     // --- Messages ---
@@ -4402,10 +4428,11 @@ impl Workspace {
                 .collect(),
         };
         let live = self.live(sockets);
-        if channel.kind != ChannelKind::Public {
+        if channel.kind == ChannelKind::Private {
             return live;
         }
-        // Not to guests who aren't in it. If who they are can't be read,
+        // Not to guests who aren't in it, or a direct message to one who
+        // doesn't see everyone in it. If who they are can't be read,
         // nothing goes to any guest.
         let guests = self.guests().ok();
         live.into_iter()
@@ -4655,6 +4682,7 @@ impl Workspace {
         name: &str,
         role: Option<Role>,
         joined_at_ms: Option<i64>,
+        guest: Guestness,
     ) -> Api<()> {
         let known = self.person_row(user_id)?;
         let was_removed = known.as_ref().is_some_and(PersonRow::removed);
@@ -4668,6 +4696,11 @@ impl Workspace {
             row.name == name && role.is_none_or(|role| row.role.unwrap_or_default() == role)
         });
         if same && !newer_join {
+            // Whether they're a guest, recorded before anyone's told, so
+            // guests hear of them only if they'd see them.
+            if self.store_guest(user_id, guest)? {
+                self.tell_about(user_id)?;
+            }
             return Ok(());
         }
         let role: Option<String> = role.map(|role| role.as_str().to_string());
@@ -4700,6 +4733,7 @@ impl Workspace {
             self.sql
                 .exec("DELETE FROM reads WHERE user_id = ?", vec![user_id.into()])?;
         }
+        self.store_guest(user_id, guest)?;
         self.tell_about(user_id)
     }
 
@@ -4870,7 +4904,7 @@ impl Workspace {
             primary_owner_id,
         }
         .to_json();
-        let sockets = self.live(self.state.get_websockets());
+        let sockets = self.member_sockets();
         self.trace_sending(&sockets, &frame);
         for (socket, _) in sockets {
             let _ = socket.send_with_str(&frame);

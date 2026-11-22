@@ -15441,6 +15441,8 @@ impl Chat {
             .filter(|(id, _)| !members.contains(id))
             .filter(|(id, _)| !self.is_agent(id) || self.is_my_agent(id))
             .filter(|(id, _)| !public || self.is_guest(id))
+            // Only owners and admins add guests.
+            .filter(|(id, _)| self.role.manages_people() || !self.is_guest(id))
             .collect();
 
         let (title, intro, nobody) = if public {

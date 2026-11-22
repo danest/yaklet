@@ -296,7 +296,7 @@ impl MemberRow {
             guest: self
                 .guest
                 .as_deref()
-                .and_then(|guest| serde_json::from_str(guest).ok()),
+                .map(|guest| serde_json::from_str(guest).unwrap_or_default()),
             user_id: self.user_id,
             email: self.email,
             name: self.name,
@@ -349,7 +349,7 @@ impl From<WorkspaceRow> for Workspace {
             guest: row
                 .guest
                 .as_deref()
-                .and_then(|guest| serde_json::from_str(guest).ok()),
+                .map(|guest| serde_json::from_str(guest).unwrap_or_default()),
         }
     }
 }
@@ -401,6 +401,9 @@ impl DurableObject for Directory {
     async fn alarm(&self) -> Result<Response> {
         if let Err(Failure(_, error)) = self.empty_outbox().await {
             console_error!("emptying the outbox: {error}");
+        }
+        if let Err(Failure(_, error)) = self.end_guests().await {
+            console_error!("ending guests' access: {error}");
         }
         Response::empty()
     }
@@ -810,6 +813,14 @@ impl Directory {
     /// in a workspace, if they're still in it and want these emails.
     fn email_missed(&self, news: MissedNews, req: &Request) -> Api<Response> {
         if news.missed.is_empty() || self.member_role(&news.workspace, &news.user_id)?.is_none() {
+            return no_content();
+        }
+        // A guest whose time is up hears nothing more, even before they're
+        // taken out.
+        if self
+            .guest_of(&news.workspace, &news.user_id)?
+            .is_some_and(|guest| guest.ended(now_ms()))
+        {
             return no_content();
         }
         #[derive(Deserialize)]
@@ -1242,7 +1253,46 @@ impl Directory {
             return fail(409, "That person is already in this workspace.");
         }
 
-        // Inviting the same address twice keeps the first invitation.
+        // Inviting the same address twice keeps the first invitation, unless
+        // it's as something else: an owner or admin changes it to what they
+        // ask for now; anyone else is told it's waiting already.
+        #[derive(Deserialize)]
+        struct WaitingRow {
+            guest: Option<String>,
+        }
+        let waiting = self
+            .sql
+            .exec(
+                "SELECT guest FROM invites WHERE workspace_id = ? AND email = ?",
+                vec![workspace.into(), email.clone().into()],
+            )?
+            .to_array::<WaitingRow>()?
+            .pop();
+        if let Some(waiting) = waiting {
+            let before: Option<GuestInvite> = waiting
+                .guest
+                .as_deref()
+                .map(|guest| serde_json::from_str(guest).unwrap_or_default());
+            if before != guest {
+                if !role.manages_people() {
+                    return fail(409, "That address has an invitation waiting already.");
+                }
+                let json = guest
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()
+                    .map_err(|error| Failure(500, error.to_string()))?;
+                self.sql.exec(
+                    "UPDATE invites SET guest = ?, invited_by = ? WHERE workspace_id = ? AND email = ?",
+                    vec![
+                        json.into(),
+                        inviter.id.clone().into(),
+                        workspace.into(),
+                        email.clone().into(),
+                    ],
+                )?;
+            }
+        }
         let guest_json = guest
             .as_ref()
             .map(serde_json::to_string)
@@ -1369,6 +1419,11 @@ impl Directory {
             .exec("DELETE FROM invites WHERE id = ?", vec![invite.id.into()])?;
         let workspace = self.workspace_for(&invite.workspace_id, &user.id)?;
         let joined = self.membership(&invite.workspace_id, &user.id)?;
+        if let Some(until) = guest.as_ref().and_then(|guest| guest.until_ms)
+            && new
+        {
+            self.wake_by(until).await?;
+        }
         let invited_by = (!channels.is_empty()).then_some(invited_by).flatten();
         self.tell_workspace_joining(
             &invite.workspace_id,
@@ -1463,16 +1518,7 @@ impl Directory {
         // A guest whose time is up is taken out, as if removed, the first
         // time they come back; their app then forgets the workspace.
         if guest.as_ref().is_some_and(|guest| guest.ended(now_ms())) {
-            self.sql.exec(
-                "DELETE FROM members WHERE workspace_id = ? AND user_id = ?",
-                vec![workspace.into(), user.id.clone().into()],
-            )?;
-            let removal = Removal {
-                user_id: user.id.clone(),
-                name: user.name.clone(),
-                removed_at_ms: now_ms(),
-            };
-            self.tell(workspace, "remove-person", &removal).await;
+            self.end_guest(workspace, &user.id, &user.name).await?;
             return fail(404, "Your access to this workspace as a guest has ended.");
         }
         // A guest's sockets close when their time is up, as when a session
@@ -1625,7 +1671,8 @@ impl Directory {
             .to_array::<GuestRow>()?
             .pop()
             .and_then(|row| row.guest)
-            .and_then(|guest| serde_json::from_str(&guest).ok()))
+            // One that can't be read is still a guest, with the least.
+            .map(|guest| serde_json::from_str(&guest).unwrap_or_default()))
     }
 
     /// Where an invitation as a guest is to, if it's one.
@@ -1644,6 +1691,70 @@ impl Directory {
             .pop()
             .and_then(|row| row.guest)
             .and_then(|guest| serde_json::from_str(&guest).ok()))
+    }
+
+    /// Takes a guest whose time is up out of the workspace, as if removed.
+    async fn end_guest(&self, workspace: &str, user_id: &str, name: &str) -> Api<()> {
+        self.sql.exec(
+            "DELETE FROM members WHERE workspace_id = ? AND user_id = ?",
+            vec![workspace.into(), user_id.into()],
+        )?;
+        let removal = Removal {
+            user_id: user_id.to_string(),
+            name: name.to_string(),
+            removed_at_ms: now_ms(),
+        };
+        self.tell(workspace, "remove-person", &removal).await;
+        Ok(())
+    }
+
+    /// Ends every guest's access that's up, then sets the alarm for the
+    /// next to end, so they're gone when it ends, not when they come back:
+    /// out of People, sent no more email, and free to be invited again.
+    async fn end_guests(&self) -> Api<()> {
+        #[derive(Deserialize)]
+        struct GuestRow {
+            workspace_id: String,
+            user_id: String,
+            name: String,
+            guest: String,
+        }
+        let rows: Vec<GuestRow> = self
+            .sql
+            .exec(
+                "SELECT m.workspace_id, m.user_id, u.name, m.guest FROM members m
+                 JOIN users u ON u.id = m.user_id WHERE m.guest IS NOT NULL",
+                None,
+            )?
+            .to_array()?;
+        let now = now_ms();
+        let mut next: Option<i64> = None;
+        for row in rows {
+            let access: GuestAccess = serde_json::from_str(&row.guest).unwrap_or_default();
+            match access.until_ms {
+                Some(until) if until <= now => {
+                    self.end_guest(&row.workspace_id, &row.user_id, &row.name)
+                        .await?;
+                }
+                Some(until) => next = Some(next.map_or(until, |next| next.min(until))),
+                None => {}
+            }
+        }
+        if let Some(until) = next {
+            self.wake_by(until).await?;
+        }
+        Ok(())
+    }
+
+    /// Sets the alarm for `at`, in milliseconds since the Unix epoch, unless
+    /// it's set for sooner already.
+    async fn wake_by(&self, at: i64) -> Api<()> {
+        let storage = self.state.storage();
+        let sooner = storage.get_alarm().await?.is_some_and(|alarm| alarm <= at);
+        if !sooner {
+            storage.set_alarm((at - now_ms()).max(0)).await?;
+        }
+        Ok(())
     }
 
     /// Who sent an invitation, by id.
