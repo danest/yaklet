@@ -693,10 +693,12 @@ Through Cloudflare, calls go to its REST API (`/ai/v1/chat/completions`)
 through the gateway named, and the models listed are Workers AI's, from its
 model search. Workers AI models (`@cf/…`) are billed as Workers AI is; other
 companies' models, such as `anthropic/…`, need AI Gateway credits loaded
-(Unified Billing). Cloudflare says what each answer used in neurons, which
-is counted as its cost. Older Workers AI models, such as Llama 3.3, take
-only plain-text messages, which some agents (OpenCode, for one) don't send;
-newer ones, such as GLM 5.3, take OpenAI's format as it is.
+(Unified Billing). Cloudflare says what Workers AI's answers used in
+neurons, which are counted as their cost; other companies' models through
+it say no cost, so a dollar limit can't limit them. Older Workers AI
+models, such as Llama 3.3, refuse an assistant message whose content is
+null, as agents send alongside a tool call, so the relay sends it empty
+instead.
 
 Either way, the key stays on the server.
 - **Model tokens:** an agent's app asks for one. It works only for model
@@ -713,11 +715,14 @@ Either way, the key stays on the server.
   told so (with the server's own account, without the gateway's words).
 - **Counting:** each call is counted before it's passed on, at the most it
   could use, then settled at what the gateway says it used: tokens, and
-  cost where the gateway says (OpenRouter does). A call cut off, by a stop
-  button or a dropped connection, is settled at an estimate: a token for
-  every four characters asked and answered. Near the month's limit, a call
-  is told its answer may be only what's left. So calls at once can't go
-  past the limit together.
+  cost where the gateway says (OpenRouter and Workers AI do). A call cut
+  off, by a stop button or a dropped connection, is settled at what the
+  gateway said of it so far, or an estimate (a token for every four
+  characters answered), whichever is more. A call the gateway turns down
+  before any model ran counts as nothing; one turned down after, as when a
+  guardrail blocks what the model said, stays counted at the most it could
+  use. Near the month's limit, a call is told its answer may be only what's
+  left. So calls at once can't go past the limit together.
 - **Who sees what:** owners and admins see this month's use by person, and
   can set the most tokens the workspace's agents use a month; past it,
   calls are refused until the 1st (UTC). Everyone else sees where models

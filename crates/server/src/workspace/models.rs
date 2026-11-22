@@ -114,9 +114,17 @@ const DOLLARS_PER_NEURON: f64 = 0.011 / 1000.0;
 struct Meter {
     /// What's come of a line not yet ended.
     partial: String,
-    /// What the gateway said it used, once it has.
+    /// The most the gateway said it used, in any part: the whole, once it
+    /// says the whole.
     usage: Option<(u64, u64)>,
     cost: f64,
+    /// What each part said it used, added up: Workers AI says what each
+    /// part used, the whole only at the end, so for an answer cut off this
+    /// is what it used so far.
+    parts: (u64, u64),
+    parts_cost: f64,
+    /// Whether the answer said it was done (`data: [DONE]`).
+    done: bool,
     model: Option<String>,
     /// Characters of answer seen, to estimate it by if the gateway never
     /// says.
@@ -130,9 +138,12 @@ impl Meter {
         self.partial.push_str(&String::from_utf8_lossy(bytes));
         while let Some(end) = self.partial.find('\n') {
             let line: String = self.partial.drain(..=end).collect();
-            if let Some(data) = line.trim().strip_prefix("data:")
-                && let Ok(value) = serde_json::from_str::<Value>(data.trim())
-            {
+            let Some(data) = line.trim().strip_prefix("data:").map(str::trim) else {
+                continue;
+            };
+            if data == "[DONE]" {
+                self.done = true;
+            } else if let Ok(value) = serde_json::from_str::<Value>(data) {
                 self.read(&value);
             }
         }
@@ -169,26 +180,40 @@ impl Meter {
             let completion = usage["completion_tokens"].as_u64().unwrap_or(0);
             let (seen_prompt, seen_completion) = self.usage.unwrap_or((0, 0));
             self.usage = Some((seen_prompt.max(prompt), seen_completion.max(completion)));
-            if let Some(cost) = usage["cost"].as_f64() {
+            self.parts = (self.parts.0 + prompt, self.parts.1 + completion);
+            let cost = usage["cost"]
+                .as_f64()
+                .or_else(|| usage["neurons"].as_f64().map(|n| n * DOLLARS_PER_NEURON));
+            if let Some(cost) = cost {
                 self.cost = self.cost.max(cost);
-            }
-            if let Some(neurons) = usage["neurons"].as_f64() {
-                self.cost = self.cost.max(neurons * DOLLARS_PER_NEURON);
+                self.parts_cost += cost;
             }
         }
     }
 
-    /// What the call used: what the gateway said, or else an estimate, a
-    /// token for each four characters asked and answered. For an answer cut
-    /// off, whichever is more, as what the gateway said so far may be only
-    /// part of it.
-    fn used(&self, asked_bytes: u64, whole: bool) -> (u64, u64) {
-        let estimate = (asked_bytes / 4, self.answered.div_ceil(4));
+    /// What the call used, and what it cost: what the gateway said, once
+    /// it's said the whole; for an answer cut off, what its parts said so
+    /// far added up, or the estimate (a token for each four characters
+    /// answered), whichever is more. Without a word from the gateway, the
+    /// estimate, a token for each four characters asked too.
+    fn used(&self, asked_bytes: u64, whole: bool) -> ((u64, u64), f64) {
+        let answered = self.answered.div_ceil(4);
         match self.usage {
-            Some(said) if whole => said,
-            Some((prompt, completion)) => (prompt.max(estimate.0), completion.max(estimate.1)),
-            None => estimate,
+            Some(said) if whole => (said, self.cost),
+            Some((prompt, completion)) => {
+                // The prompt as the gateway counted it, if it did.
+                let prompt = if prompt > 0 { prompt } else { asked_bytes / 4 };
+                let completion = completion.max(self.parts.1).max(answered);
+                ((prompt, completion), self.cost.max(self.parts_cost))
+            }
+            None => ((asked_bytes / 4, answered), self.cost),
         }
+    }
+
+    /// Whether the gateway said the answer was done, or what it used in
+    /// full, as one that isn't streamed does.
+    fn whole(&self) -> bool {
+        self.done
     }
 }
 
@@ -203,7 +228,7 @@ impl Settle {
     /// Settles the call at what it used; `whole` if its answer came to its
     /// end.
     fn finish(self, meter: &Meter, whole: bool) {
-        let (prompt, completion) = meter.used(self.asked_bytes, whole);
+        let ((prompt, completion), cost) = meter.used(self.asked_bytes, whole);
         let settled = self.sql.exec(
             "UPDATE model_use SET prompt_tokens = ?, completion_tokens = ?, cost = ?,
                  model = COALESCE(?, model), settled = 1
@@ -211,7 +236,7 @@ impl Settle {
             vec![
                 (prompt.min(i64::MAX as u64) as i64).into(),
                 (completion.min(i64::MAX as u64) as i64).into(),
-                meter.cost.into(),
+                cost.into(),
                 meter.model.clone().into(),
                 self.row.into(),
             ],
@@ -221,8 +246,20 @@ impl Settle {
         }
     }
 
-    /// Forgets a call the gateway never answered, or turned down: it used
-    /// nothing.
+    /// Keeps a call counted at the most it could have used: one the gateway
+    /// turned down after it may have answered, such as a guardrail blocking
+    /// what it said.
+    fn keep(self) {
+        if let Err(error) = self.sql.exec(
+            "UPDATE model_use SET settled = 1 WHERE id = ?",
+            vec![self.row.into()],
+        ) {
+            console_error!("keeping a model call's use: {error}");
+        }
+    }
+
+    /// Forgets a call the gateway never answered, or turned down before
+    /// any model ran: it used nothing.
     fn void(self) {
         if let Err(error) = self
             .sql
@@ -253,8 +290,10 @@ impl Stream for Metered {
                 self.meter.feed(&bytes);
             }
             Poll::Ready(None) => {
+                // Ended, but whole only if the gateway said it was done.
+                let whole = self.meter.whole();
                 if let Some(settle) = self.settle.take() {
-                    settle.finish(&self.meter, true);
+                    settle.finish(&self.meter, whole);
                 }
             }
             Poll::Ready(Some(Err(_))) => {
@@ -506,6 +545,19 @@ impl Workspace {
                     }
                     ModelGateway::Cloudflare => {}
                 }
+                // Older Workers AI models refuse an assistant message whose
+                // content is null, as agents send with tool calls: empty
+                // instead.
+                if upstream.gateway == ModelGateway::Cloudflare
+                    && model.starts_with("@cf/")
+                    && let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut)
+                {
+                    for message in messages {
+                        if message["role"] == "assistant" && message["content"].is_null() {
+                            message["content"] = Value::String(String::new());
+                        }
+                    }
+                }
                 // With the server's account: nothing it pays for beyond the
                 // model asked for, such as fallbacks to others or web search.
                 if upstream.source == ModelSource::Provided {
@@ -671,7 +723,14 @@ impl Workspace {
         headers.set("Cache-Control", "no-store")?;
         if status != 200 {
             let text = answer.text().await.unwrap_or_default();
-            settle.void();
+            // Turned down before any model ran: nothing used. Otherwise it may
+            // have answered first, as when a guardrail blocks what it said, so
+            // it stays counted at the most it could have used.
+            if refused_before_answering(status, &text) {
+                settle.void();
+            } else {
+                settle.keep();
+            }
             return gateway_refused(upstream, status, &text);
         }
         if !streaming {
@@ -680,7 +739,9 @@ impl Workspace {
             if let Ok(value) = serde_json::from_str::<Value>(&text) {
                 meter.read(&value);
             }
-            settle.finish(&meter, true);
+            // An answer that isn't streamed says what it used in full.
+            let whole = meter.usage.is_some();
+            settle.finish(&meter, whole);
             headers.set("Content-Type", "application/json")?;
             return Ok(Response::ok(text)?.with_headers(headers));
         }
@@ -951,6 +1012,18 @@ fn object_at<'a>(body: &'a mut Map<String, Value>, key: &str) -> Api<&'a mut Map
         .ok_or_else(|| Failure(400, format!("{key} should be an object.")))
 }
 
+/// Whether the gateway turned a call down before any model ran: the key,
+/// the rate, or the request itself refused. Not Cloudflare's guardrails or
+/// data loss prevention blocking what the model said (2017, 2030), which
+/// come after it's answered.
+fn refused_before_answering(status: u16, text: &str) -> bool {
+    let code = serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|value| value["errors"][0]["code"].as_u64());
+    let after_answering = matches!(code, Some(2017 | 2030));
+    matches!(status, 400 | 401 | 403 | 404 | 413 | 422 | 429) && !after_answering
+}
+
 /// A refusal, as OpenAI's API words them, so agents' clients can read it.
 fn openai_error(status: u16, message: &str) -> Api<Response> {
     let body = serde_json::json!({
@@ -975,7 +1048,12 @@ fn gateway_refused(upstream: &Upstream, status: u16, text: &str) -> Api<Response
                 .or(value["message"].as_str())
                 .map(str::to_string)
         })
-        .unwrap_or_else(|| text.chars().take(200).collect());
+        // Something else, such as a page of HTML, only with the workspace's
+        // own account: with the server's, it might say things about it.
+        .unwrap_or_else(|| match upstream.source {
+            ModelSource::Provided => "it didn’t say why.".to_string(),
+            _ => text.chars().take(200).collect(),
+        });
     let said: String = said.chars().take(300).collect();
     let account_trouble = matches!(status, 401..=403);
     let (status, message) = match (upstream.source, account_trouble) {
@@ -1101,7 +1179,8 @@ mod tests {
         // Split mid-line, as a stream may be.
         meter.feed(b"data: {\"model\":\"openai/gpt-5\",\"choices\":[{\"delta\":{\"content\":\"Hello there\"}}]}\r\n\r\ndata: {\"cho");
         meter.feed(b"ices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":30,\"cost\":0.0012}}\n\ndata: [DONE]\n\n");
-        assert_eq!(meter.used(0, true), (120, 30));
+        assert!(meter.whole());
+        assert_eq!(meter.used(0, true).0, (120, 30));
         assert!((meter.cost - 0.0012).abs() < 1e-9);
         assert_eq!(meter.model.as_deref(), Some("openai/gpt-5"));
     }
@@ -1111,7 +1190,7 @@ mod tests {
         let mut meter = Meter::default();
         meter.feed(b"data: {\"choices\":[{\"delta\":{\"content\":\"twelve chars\"}}]}\n\n");
         // No usage came: 400 bytes asked is 100 tokens, 12 characters 3.
-        assert_eq!(meter.used(400, false), (100, 3));
+        assert_eq!(meter.used(400, false).0, (100, 3));
     }
 
     #[test]
@@ -1119,12 +1198,18 @@ mod tests {
         let mut meter = Meter::default();
         meter.feed(b"data: {\"choices\":[{\"delta\":{\"content\":\"\"}}],\"usage\":{\"prompt_tokens\":39,\"completion_tokens\":0,\"neurons\":1.04}}\n\n");
         meter.feed(b"data: {\"choices\":[{\"delta\":{\"content\":\" 2,\"}}],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":3,\"neurons\":0.61}}\n\n");
-        // Cut off here: what's been said is only part, so no less than the
-        // estimate, 400 bytes asked being 100 tokens.
-        assert_eq!(meter.used(400, false), (100, 3));
+        meter.feed(b"data: {\"choices\":[{\"delta\":{\"content\":\" 3,\"}}],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":3,\"neurons\":0.61}}\n\n");
+        // Cut off here: the prompt as Workers AI counted it, the parts so far
+        // added up, and their neurons added up too.
+        assert!(!meter.whole());
+        let (tokens, cost) = meter.used(400, false);
+        assert_eq!(tokens, (39, 6));
+        assert!((cost - (1.04 + 0.61 + 0.61) * DOLLARS_PER_NEURON).abs() < 1e-12);
         meter.feed(b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":39,\"completion_tokens\":9,\"neurons\":2.88}}\n\ndata: [DONE]\n\n");
-        assert_eq!(meter.used(400, true), (39, 9));
-        assert!((meter.cost - 2.88 * DOLLARS_PER_NEURON).abs() < 1e-12);
+        assert!(meter.whole());
+        let (tokens, cost) = meter.used(400, true);
+        assert_eq!(tokens, (39, 9));
+        assert!((cost - 2.88 * DOLLARS_PER_NEURON).abs() < 1e-12);
     }
 
     #[test]
@@ -1134,6 +1219,27 @@ mod tests {
         assert!(object_at(&mut body, "stream_options").is_err());
         assert!(object_at(&mut body, "usage").is_ok());
         assert!(object_at(&mut body, "providerOptions").is_ok());
+    }
+
+    #[test]
+    fn only_refusals_before_any_model_ran_count_as_nothing() {
+        assert!(refused_before_answering(401, ""));
+        assert!(refused_before_answering(429, "{}"));
+        assert!(refused_before_answering(
+            400,
+            r#"{"errors":[{"code":5006}]}"#
+        ));
+        // A guardrail or data loss prevention blocking what it said.
+        assert!(!refused_before_answering(
+            424,
+            r#"{"errors":[{"code":2017}]}"#
+        ));
+        assert!(!refused_before_answering(
+            400,
+            r#"{"errors":[{"code":2030}]}"#
+        ));
+        assert!(!refused_before_answering(500, ""));
+        assert!(!refused_before_answering(504, ""));
     }
 
     #[test]
