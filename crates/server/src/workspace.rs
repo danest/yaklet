@@ -239,6 +239,12 @@ const MAX_EMAILED_CHARS: usize = 300;
 /// Most times one person is said to be typing in a second, wherever:
 /// enough for a channel's box and a thread's at once.
 const TYPING_PER_SECOND: u32 = 2;
+/// Most times one person can change which agents their apps run in ten
+/// seconds: each change tells everyone connected.
+const HOSTS_PER_TEN_SECONDS: u32 = 10;
+/// Most agents one person can have added, removed ones that said something
+/// included, which are kept for what they said.
+const MAX_AGENTS_KEPT: i64 = 50;
 
 /// What a [`ClientMsg::Send`] asks to post.
 struct Posting<'a> {
@@ -730,6 +736,9 @@ pub struct Workspace {
     /// to be typing, and how many times in it, so a busy or misbehaving app
     /// can't flood the others.
     typing_passed: RefCell<HashMap<String, (i64, u32)>>,
+    /// Likewise, when ten seconds began in which they last changed which
+    /// agents their apps run, and how many times in them.
+    hosts_passed: RefCell<HashMap<String, (i64, u32)>>,
     /// Log every socket message, on a development server.
     trace: bool,
 }
@@ -775,6 +784,12 @@ impl DurableObject for Workspace {
             None,
         )
         .expect("index replies by who wrote them");
+        // A person's agents.
+        sql.exec(
+            "CREATE INDEX IF NOT EXISTS people_by_agent_owner ON people (agent_owner)",
+            None,
+        )
+        .expect("index agents by owner");
         create_search_index(&sql);
         let workspace = Self {
             state,
@@ -784,6 +799,7 @@ impl DurableObject for Workspace {
             previewing: Cell::new(0),
             ended_sessions: RefCell::default(),
             typing_passed: RefCell::default(),
+            hosts_passed: RefCell::default(),
         };
         if workspace.ensure_general().is_err() {
             console_error!("could not create #general");
@@ -3457,15 +3473,15 @@ impl Workspace {
                 Some(&[]),
             )?,
         };
+        if recipients.is_empty() {
+            return Ok(());
+        }
         // An agent has no inbox; its owner hears from their own app.
         let agents: HashSet<String> = self.agent_ids()?.into_iter().collect();
         let recipients: Vec<String> = recipients
             .into_iter()
             .filter(|id| !agents.contains(id))
             .collect();
-        if recipients.is_empty() {
-            return Ok(());
-        }
         let muted: HashSet<String> = self.muted_by(&channel.id)?.into_iter().collect();
         let due = now_ms() + self.email_after();
         let mut planned = false;
@@ -4730,6 +4746,15 @@ impl Workspace {
         if self.owner_of(&caller.user_id)?.is_some() {
             return fail(403, "An agent can’t add agents.");
         }
+        // Removed ones that said something are kept, so there's a limit to
+        // those too.
+        let kept = self.count(
+            "SELECT COUNT(*) AS n FROM people WHERE agent_owner = ?",
+            vec![caller.user_id.clone().into()],
+        )?;
+        if kept >= MAX_AGENTS_KEPT {
+            return fail(400, "You’ve added as many agents here as one person can.");
+        }
         if self.agents_of(&caller.user_id)?.len() >= MAX_AGENTS_EACH {
             return fail(
                 400,
@@ -4772,13 +4797,31 @@ impl Workspace {
                 &format!("@{name} means everyone, so an agent can’t be called that."),
             );
         }
-        let taken = self.people()?.into_iter().any(|person| {
-            !person.removed
-                && Some(person.user_id.as_str()) != agent_id
-                && person.name.to_lowercase() == name.to_lowercase()
+        // "here." and the like would take @here's place.
+        if let Some((_, word)) = BROADCASTS
+            .iter()
+            .find(|(_, word)| broadcast_lookalike(&name, word))
+        {
+            return fail(
+                400,
+                &format!("@{word} means everyone, so an agent can’t be called that."),
+            );
+        }
+        // Anyone it could be mistaken for in a mention, even someone removed
+        // who could be invited back. Not an agent removed, which can't be.
+        let taken = self.people()?.into_iter().find(|person| {
+            Some(person.user_id.as_str()) != agent_id
+                && !(person.removed && person.agent.is_some())
+                && names_clash(&name, &person.name)
         });
-        if taken {
-            return fail(409, &format!("Someone here is already called {name}."));
+        if let Some(person) = taken {
+            return fail(
+                409,
+                &format!(
+                    "{} is here, and mentions of them and of {name} would get mixed up.",
+                    person.name
+                ),
+            );
         }
         Ok(name)
     }
@@ -4844,12 +4887,49 @@ impl Workspace {
             name: agent.name.clone(),
             // After it was added, however soon.
             removed_at_ms: now_ms().max(agent.joined_at_ms.unwrap_or(0) + 1),
-        })
+        })?;
+        // One that never said anything, in no conversation, is forgotten
+        // altogether, so adding and removing agents leaves nothing behind.
+        let id = agent.user_id.as_str();
+        let said = self.count(
+            "SELECT COUNT(*) AS n FROM messages WHERE author_id = ?",
+            vec![id.into()],
+        )?;
+        let in_any = self.count(
+            "SELECT COUNT(*) AS n FROM channel_members WHERE user_id = ?",
+            vec![id.into()],
+        )?;
+        if said == 0 && in_any == 0 {
+            for table in [
+                "reads",
+                "mentions",
+                "muted_channels",
+                "left_channels",
+                "people",
+            ] {
+                self.sql.exec(
+                    &format!("DELETE FROM {table} WHERE user_id = ?"),
+                    vec![id.into()],
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Makes those of `agent_ids` that are `sender`'s agents the ones `ws`
     /// runs, telling everyone of any that came online or went offline.
     fn host(&self, ws: &WebSocket, sender: &Identity, agent_ids: Vec<String>) -> Api<()> {
+        // A misbehaving app can't make everyone hear of it over and over.
+        let now = now_ms();
+        {
+            let mut passed = self.hosts_passed.borrow_mut();
+            passed.retain(|_, (since, _)| now - *since < 10_000);
+            let (_, times) = passed.entry(sender.user_id.clone()).or_insert((now, 0));
+            if *times >= HOSTS_PER_TEN_SECONDS {
+                return Ok(());
+            }
+            *times += 1;
+        }
         let theirs: HashSet<String> = self
             .agents_of(&sender.user_id)?
             .into_iter()
@@ -5004,6 +5084,52 @@ fn direct_people<'a>(
     Ok((people, everyone.join(":")))
 }
 
+/// `name` with what changes how it looks but not how it's read taken out,
+/// as mentions are matched: lowercase, without the marks that only choose
+/// a character's style or join it to the next, and with every kind of
+/// space as one.
+fn folded(name: &str) -> String {
+    let kept: String = name
+        .chars()
+        .filter(|c| {
+            !matches!(*c as u32,
+                0x034F | 0x180E | 0x200B..=0x200F | 0x2060..=0x2064 | 0xFE00..=0xFE0F | 0xFEFF)
+        })
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .collect();
+    kept.to_lowercase()
+        .split(' ')
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Whether a mention of one name could reach the other: they're the same,
+/// or one starts the other and then a word ends, as "Ana" and "Ana can".
+fn names_clash(a: &str, b: &str) -> bool {
+    let (a, b) = (folded(a), folded(b));
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let starts = |long: &str, short: &str| {
+        long.strip_prefix(short).is_some_and(|rest| {
+            rest.chars()
+                .next()
+                .is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+        })
+    };
+    starts(&a, &b) || starts(&b, &a)
+}
+
+/// Whether `name` is `word`, one of the [`BROADCASTS`], with nothing but
+/// punctuation after it, as "here." is: a mention of it would be taken for
+/// the broadcast's.
+fn broadcast_lookalike(name: &str, word: &str) -> bool {
+    folded(name)
+        .strip_prefix(word)
+        .is_some_and(|rest| !rest.chars().any(char::is_alphanumeric))
+}
+
 /// Makes the search index if there isn't one: every message's text and the
 /// names of the files sent with it, which `post`, `edit` and `delete` keep
 /// up to date. Then adds any messages newer than the newest it has: all of
@@ -5112,6 +5238,23 @@ mod tests {
             Some(r#""say""hi"""*"#.to_string())
         );
         assert_eq!(expression("from:ana in:#sales"), None);
+    }
+
+    #[test]
+    fn names_that_would_mix_up_mentions_clash() {
+        assert!(names_clash("Ana", "ana"));
+        assert!(names_clash("Ana can", "Ana"));
+        assert!(names_clash("Claude\u{FE0F}", "Claude"));
+        assert!(names_clash("Claude\u{034F}", "claude"));
+        assert!(names_clash("Ana\u{00A0}Lopez", "Ana Lopez"));
+        assert!(names_clash("Bob!", "Bob"));
+        assert!(!names_clash("Anabel", "Ana"));
+        assert!(!names_clash("Claude", "Codex"));
+        assert!(broadcast_lookalike("here.", "here"));
+        assert!(broadcast_lookalike("Channel,", "channel"));
+        assert!(broadcast_lookalike("everyone", "everyone"));
+        assert!(!broadcast_lookalike("Here Bot", "here"));
+        assert!(!broadcast_lookalike("Hereford", "here"));
     }
 
     #[test]

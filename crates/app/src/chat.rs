@@ -869,6 +869,8 @@ pub struct Chat {
     installed: Option<Vec<(&'static str, bool)>>,
     /// The agents this window runs, as it told the server.
     hosting: Vec<String>,
+    /// Those this computer runs in the workspace, as of the last hello.
+    local_agents: HashSet<String>,
     /// The agent whose removal is waiting to be confirmed, on its card.
     removing_agent: Option<String>,
     /// The agent of yours being renamed, in its own pane.
@@ -983,9 +985,12 @@ impl Chat {
             },
         )
         .detach();
-        // Another window may run your agents once this one's gone.
+        // Another window may run your agents once this one's gone, and
+        // this one takes over those another lets go.
         let this_window = cx.entity_id();
         cx.on_release(move |_, cx| agents::release(this_window, cx))
+            .detach();
+        cx.observe_global::<agents::Claims>(|chat, cx| chat.host_agents(cx))
             .detach();
         let status_input = cx.new(|cx| TextInput::new("What’s your status?", input_colors(), cx));
         cx.subscribe_in(
@@ -1225,6 +1230,7 @@ impl Chat {
             agent_runtime: None,
             installed: None,
             hosting: Vec::new(),
+            local_agents: HashSet::new(),
             removing_agent: None,
             editing_agent: None,
         }
@@ -1332,10 +1338,17 @@ impl Chat {
                 self.hosting.clear();
                 self.people.clear();
                 self.profiles.clear();
+                self.local_agents = agents::hosted_in(self.api.base(), &self.workspace_id)
+                    .into_iter()
+                    .map(|hosted| hosted.agent_id)
+                    .collect();
                 for person in people {
                     self.know(person, window, cx);
                 }
-                self.host_agents(cx);
+                // Said even if another window runs them all, in case this
+                // one's socket was told otherwise before it dropped.
+                let anything_here = !self.local_agents.is_empty();
+                self.tell_hosting(anything_here, cx);
                 // Anything could have been said while disconnected: reload.
                 self.messages.clear();
                 self.history.clear();
@@ -5392,21 +5405,28 @@ impl Chat {
         mine
     }
 
-    /// Tells the server which agents this window runs: those of yours this
-    /// computer runs in the workspace, but not any another window runs.
+    /// Tells the server which agents this window runs, if that's changed:
+    /// those of yours this computer runs in the workspace, but not any
+    /// another window runs.
     fn host_agents(&mut self, cx: &mut Context<Self>) {
+        self.tell_hosting(false, cx);
+    }
+
+    /// As [`Self::host_agents`], saying so even if nothing's changed when
+    /// `always`.
+    fn tell_hosting(&mut self, always: bool, cx: &mut Context<Self>) {
         if !self.connected || self.me.is_none() {
             return;
         }
         let mine = self.my_agents();
-        let here: Vec<String> = agents::hosted_in(self.api.base(), &self.workspace_id)
-            .into_iter()
-            .map(|hosted| hosted.agent_id)
+        let here: Vec<String> = self
+            .local_agents
+            .iter()
             .filter(|id| mine.contains(id))
+            .cloned()
             .collect();
         let claimed = agents::claim(&here, cx.entity_id(), cx);
-        // Nothing to say if it runs none and ran none.
-        if claimed.is_empty() && self.hosting.is_empty() {
+        if claimed == self.hosting && !always {
             return;
         }
         self.hosting = claimed.clone();
@@ -5432,7 +5452,9 @@ impl Chat {
             this.update_in(cx, |chat, window, cx| {
                 let first = installed.iter().find(|(_, here)| *here).map(|(id, _)| *id);
                 chat.installed = Some(installed);
-                if chat.agent_runtime.is_none()
+                // Not if the form's gone, as the box is the edit pane's too.
+                if chat.pane == Pane::NewAgent
+                    && chat.agent_runtime.is_none()
                     && let Some(first) = first
                 {
                     chat.choose_runtime(first, window, cx);
@@ -5523,6 +5545,7 @@ impl Chat {
                     agent_id: agent.user_id.clone(),
                     runtime: runtime.to_string(),
                 });
+                chat.local_agents.insert(agent.user_id.clone());
                 let id = agent.user_id.clone();
                 chat.know(agent, window, cx);
                 chat.host_agents(cx);
@@ -5571,6 +5594,7 @@ impl Chat {
             move |chat, (), window, cx| {
                 // The server says so to everyone; this computer stops now.
                 agents::forget(chat.api.base(), &agent_id);
+                chat.local_agents.remove(&agent_id);
                 chat.removing_agent = None;
                 chat.host_agents(cx);
                 chat.close_profile(window, cx);
@@ -6099,8 +6123,10 @@ impl Chat {
         }
         // An agent removed isn't run here any more.
         let retired = agent.is_some() && removed;
-        if retired {
+        if retired && self.local_agents.remove(&user_id) {
             agents::forget(self.api.base(), &user_id);
+        }
+        if retired {
             if self.removing_agent.as_ref() == Some(&user_id) {
                 self.removing_agent = None;
             }
@@ -10483,21 +10509,28 @@ impl Chat {
                                             self.name(&user_id)
                                         }),
                                 )
-                                .when(manage && !you && !channel.archived, |row| {
-                                    row.child(
-                                        div()
-                                            .id(ElementId::Name(
-                                                format!("take-out-{user_id}").into(),
-                                            ))
-                                            .text_color(rgb(CORAL))
-                                            .cursor_pointer()
-                                            .hover(|style| style.underline())
-                                            .on_click(cx.listener(move |chat, _, window, cx| {
-                                                chat.take_out(out.clone(), window, cx)
-                                            }))
-                                            .child("Take out"),
-                                    )
-                                })
+                                // Your agent you can take out as you can leave.
+                                .when(
+                                    !you && ((manage && !channel.archived)
+                                        || self.is_my_agent(&user_id)),
+                                    |row| {
+                                        row.child(
+                                            div()
+                                                .id(ElementId::Name(
+                                                    format!("take-out-{user_id}").into(),
+                                                ))
+                                                .text_color(rgb(CORAL))
+                                                .cursor_pointer()
+                                                .hover(|style| style.underline())
+                                                .on_click(cx.listener(
+                                                    move |chat, _, window, cx| {
+                                                        chat.take_out(out.clone(), window, cx)
+                                                    },
+                                                ))
+                                                .child("Take out"),
+                                        )
+                                    },
+                                )
                         })),
                 )
                 .when(!channel.archived, |pane| {
@@ -11421,7 +11454,7 @@ impl Chat {
                                     }
                                 }))
                                 .child(match (&agent, online, you) {
-                                    (Some(agent), true, _) if self.hosting.contains(&user_id) => {
+                                    (Some(agent), true, _) if agents::runs_here(&user_id, cx) => {
                                         format!(
                                             "{} · running on this computer",
                                             runtime_label(&agent.runtime)

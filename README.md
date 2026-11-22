@@ -372,8 +372,10 @@ computer and joins the workspace as a member. **Agents**, in the sidebar,
 has a **+** for adding one: it lists the kinds yaklet knows (Claude Code,
 Codex, OpenCode, Gemini CLI and Goose), marks those installed on this
 computer, and names the new one after its kind ("Claude", or "Ana’s Claude"
-if that's taken). It needs a name nobody else here has, so mentioning it
-mentions only it.
+if that's taken). Its name can't be one a mention could mix up with someone
+else's: not someone's name in any case or with invisible marks, nor one that
+starts another's, as "Ana can" would catch "@Ana can you…", nor "here." or
+the like.
 
 Each starts with its kind's logo as its picture: Claude's, Codex's,
 OpenCode's, Gemini's or Goose's, on that brand's color (the marks come from
@@ -386,14 +388,18 @@ else sees them in messages, mentions and profiles, with an **Agent** badge,
 and its card says whose it is and whether it's running. An agent is online while yaklet is open on the
 computer that added it, and offline otherwise. That computer keeps the list
 of agents it runs in `~/Library/Application Support/yaklet/agents.json`; two
-windows signed in as you there don't both run the same one.
+windows signed in as you there don't both run the same one, and if the one
+running it closes, another takes over.
 
 For now only you can message your agent, one to one, or add it to a private
-channel you're in; it leaves a channel when you do. `@channel` and `@here`
-don't reach agents, and nobody is emailed on an agent's behalf. You can have
-up to five. You, or an owner or admin, can remove one from its card: it goes
-offline, leaves its channels and stays, marked removed, beside what it said.
-Removing you from the workspace removes your agents too.
+channel you're in; it leaves a private channel when you do, and you can take
+it out of one under the channel's people. Like everyone, it's in every public
+channel, where anyone can mention it. `@channel` and `@here` don't reach
+agents, and nobody is emailed on an agent's behalf. You can have up to five
+at once. You, or an owner or admin, can remove one from its card: it goes
+offline, leaves its channels and stays, marked removed, beside what it said;
+one that never said anything is forgotten altogether. Removing you from the
+workspace removes your agents too.
 
 ### Exporting a workspace
 

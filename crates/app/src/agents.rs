@@ -9,11 +9,11 @@
 //! shows as online.
 
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gpui::{App, EntityId, Global};
 use serde::{Deserialize, Serialize};
@@ -152,42 +152,55 @@ fn login_shell_path() -> Option<String> {
     } else {
         format!("printf '\\n{MARK}%s\\n' \"$PATH\"")
     };
-    let mut child = Command::new(&shell)
+    let mut command = Command::new(&shell);
+    command
         .args(["-l", "-i", "-c", &script])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
+        .stderr(Stdio::null());
+    // A group of its own, so whatever its startup files start can be
+    // stopped with it.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    // Read as it's printed, so a lot of it can't stall the shell, and
+    // only up to the mark, as something the startup files left running
+    // may keep the pipe open long after.
+    let (found, path) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("login-path".into())
+        .spawn(move || {
+            let lines = BufReader::new(stdout).lines().map_while(Result::ok);
+            let _ = found.send(marked_path(lines, MARK));
+        })
         .ok()?;
     // A shell that waits for something mustn't hold the app up.
-    let started = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if started.elapsed() < SHELL_TIMEOUT => {
-                std::thread::sleep(Duration::from_millis(20))
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
+    let answer = path.recv_timeout(SHELL_TIMEOUT).ok().flatten();
+    match child.try_wait() {
+        Ok(Some(_)) => {}
+        _ => {
+            #[cfg(unix)]
+            let _ = Command::new("kill")
+                .args(["-KILL", &format!("-{}", child.id())])
+                .stderr(Stdio::null())
+                .status();
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
-    let mut output = String::new();
-    child.stdout.take()?.read_to_string(&mut output).ok()?;
-    marked_path(&output, MARK)
+    answer
 }
 
 /// The text after `mark` on its line, in what a shell printed, which may
 /// have whatever its startup files print before it.
-fn marked_path(output: &str, mark: &str) -> Option<String> {
-    output
-        .lines()
-        .rev()
-        .find_map(|line| line.strip_prefix(mark))
-        .map(str::to_string)
-        .filter(|path| !path.is_empty())
+fn marked_path(lines: impl Iterator<Item = String>, mark: &str) -> Option<String> {
+    lines
+        .filter_map(|line| line.strip_prefix(mark).map(str::to_string))
+        .find(|path| !path.is_empty())
 }
 
 // --- What this computer runs ---
@@ -212,11 +225,15 @@ fn saved_path() -> Option<PathBuf> {
     Some(dirs::config_dir()?.join("yaklet").join("agents.json"))
 }
 
-fn load() -> Saved {
-    saved_path()
-        .and_then(|path| std::fs::read(path).ok())
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+/// What's saved, nothing if there's no file, or `None` if it can't be
+/// read, so it isn't written over.
+fn load() -> Option<Saved> {
+    let path = saved_path()?;
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).ok(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(Saved::default()),
+        Err(_) => None,
+    }
 }
 
 fn save(saved: &Saved) {
@@ -233,6 +250,7 @@ fn save(saved: &Saved) {
 /// The agents this computer runs in `workspace` on `server`.
 pub fn hosted_in(server: &str, workspace: &str) -> Vec<Hosted> {
     load()
+        .unwrap_or_default()
         .agents
         .into_iter()
         .filter(|hosted| hosted.server == server && hosted.workspace == workspace)
@@ -241,7 +259,7 @@ pub fn hosted_in(server: &str, workspace: &str) -> Vec<Hosted> {
 
 /// Remembers that this computer runs an agent.
 pub fn remember(hosted: Hosted) {
-    let mut saved = load();
+    let Some(mut saved) = load() else { return };
     saved
         .agents
         .retain(|known| !(known.server == hosted.server && known.agent_id == hosted.agent_id));
@@ -251,7 +269,7 @@ pub fn remember(hosted: Hosted) {
 
 /// Forgets an agent this computer ran, as it's been removed.
 pub fn forget(server: &str, agent_id: &str) {
-    let mut saved = load();
+    let Some(mut saved) = load() else { return };
     let before = saved.agents.len();
     saved
         .agents
@@ -264,48 +282,87 @@ pub fn forget(server: &str, agent_id: &str) {
 // --- Which window runs each ---
 
 /// Which window runs each agent, so two windows signed in as its owner
-/// don't both run it.
-#[derive(Default)]
-struct Claims(HashMap<String, EntityId>);
+/// don't both run it. Windows watch it, to take over one that's let go.
+#[derive(Default, Clone, PartialEq)]
+pub struct Claims(HashMap<String, EntityId>);
 
 impl Global for Claims {}
 
 /// Of `agent_ids`, those `by` runs from now on: all but any another window
-/// runs already. Others it ran are let go.
+/// runs already. Others it ran are let go. Changes the claims, which the
+/// windows watch, only if they change.
 pub fn claim(agent_ids: &[String], by: EntityId, cx: &mut App) -> Vec<String> {
-    let claims = cx.default_global::<Claims>();
-    claims
-        .0
+    let now = cx.try_global::<Claims>().cloned().unwrap_or_default();
+    let mut then = now.clone();
+    then.0
         .retain(|agent, holder| *holder != by || agent_ids.contains(agent));
-    agent_ids
+    for agent in agent_ids {
+        then.0.entry(agent.clone()).or_insert(by);
+    }
+    let mine = agent_ids
         .iter()
-        .filter(|agent| *claims.0.entry((*agent).clone()).or_insert(by) == by)
+        .filter(|agent| then.0.get(*agent) == Some(&by))
         .cloned()
-        .collect()
+        .collect();
+    if then != now {
+        cx.set_global(then);
+    }
+    mine
 }
 
 /// Lets go of every agent `by` ran, as its window closed.
 pub fn release(by: EntityId, cx: &mut App) {
-    if cx.has_global::<Claims>() {
-        cx.global_mut::<Claims>()
-            .0
-            .retain(|_, holder| *holder != by);
+    let Some(now) = cx.try_global::<Claims>() else {
+        return;
+    };
+    if now.0.values().any(|holder| *holder == by) {
+        let mut then = now.clone();
+        then.0.retain(|_, holder| *holder != by);
+        cx.set_global(then);
     }
+}
+
+/// Whether a window on this computer runs `agent_id`.
+pub fn runs_here(agent_id: &str, cx: &App) -> bool {
+    cx.try_global::<Claims>()
+        .is_some_and(|claims| claims.0.contains_key(agent_id))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn lines(text: &str) -> impl Iterator<Item = String> + '_ {
+        text.lines().map(str::to_string)
+    }
+
     #[test]
     fn the_path_is_found_after_whatever_the_shell_printed() {
         let output = "Welcome back!\n\n__YAKLET_PATH__/opt/homebrew/bin:/usr/bin\n";
         assert_eq!(
-            marked_path(output, "__YAKLET_PATH__").as_deref(),
+            marked_path(lines(output), "__YAKLET_PATH__").as_deref(),
             Some("/opt/homebrew/bin:/usr/bin")
         );
-        assert_eq!(marked_path("no path here\n", "__YAKLET_PATH__"), None);
-        assert_eq!(marked_path("__YAKLET_PATH__\n", "__YAKLET_PATH__"), None);
+        assert_eq!(
+            marked_path(lines("no path here\n"), "__YAKLET_PATH__"),
+            None
+        );
+        assert_eq!(
+            marked_path(lines("__YAKLET_PATH__\n"), "__YAKLET_PATH__"),
+            None
+        );
+    }
+
+    /// Something left running that holds on to the shell's output doesn't
+    /// hold up finding the path, which stops reading at the mark.
+    #[test]
+    fn the_path_is_read_up_to_the_mark() {
+        let endless = lines("__YAKLET_PATH__/bin\n")
+            .chain(std::iter::repeat_with(|| panic!("read past the mark")));
+        assert_eq!(
+            marked_path(endless, "__YAKLET_PATH__").as_deref(),
+            Some("/bin")
+        );
     }
 
     #[test]
