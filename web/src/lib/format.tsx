@@ -465,3 +465,27 @@ export function onlyEmoji(body: string): boolean {
   const rest = text.replace(/\p{Extended_Pictographic}|️|‍|\p{Emoji_Modifier}|\s/gu, "");
   return rest === "" && emoji.length > 0 && emoji.length <= 3;
 }
+
+/** A message's text as it's shown, its marks hidden, quotes and lists as
+ * "▎ " and "• ", one line each: as notifications show it (the desktop's
+ * `format(body).text`). */
+export function formattedText(body: string): string {
+  const lines: string[] = [];
+  const textOf = (node: ReactNode): string => {
+    if (node === null || node === undefined || typeof node === "boolean") return "";
+    if (typeof node === "string" || typeof node === "number") return String(node);
+    if (Array.isArray(node)) return node.map(textOf).join("");
+    const element = node as { props?: { children?: ReactNode } };
+    return textOf(element.props?.children);
+  };
+  const walk = (node: ReactNode, prefix: string) => {
+    if (Array.isArray(node)) return node.forEach((child) => walk(child, prefix));
+    const element = node as { type?: unknown; props?: { children?: ReactNode } };
+    if (element?.type === "blockquote") return walk(element.props?.children, "▎ ");
+    if (element?.type === "ul") return walk(element.props?.children, "• ");
+    if (element?.type === "pre") return void lines.push(...textOf(element.props?.children).split("\n"));
+    lines.push(prefix + textOf(node));
+  };
+  walk(formatBody(body, { people: [] }), "");
+  return lines.join("\n");
+}

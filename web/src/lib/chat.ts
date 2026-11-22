@@ -2,18 +2,25 @@
 // through the web app's /api pass-through (src/worker.ts), and what the
 // server has said over it. React reads it with useChat.
 import { useSyncExternalStore } from "react";
+import { formattedText } from "#/lib/format";
+import { forgetNotices, showNotice } from "#/lib/notify";
 import {
+  MAX_UNREAD_COUNTED,
   PING,
   PONG,
   TYPING_EVERY_MS,
   TYPING_FOR_MS,
+  parseSearch,
+  searchIsEmpty,
 } from "#/lib/protocol";
 import type {
   Channel,
   ClientMsg,
   Message,
   Person,
+  SearchQuery,
   ServerMsg,
+  Status,
   Unread,
 } from "#/lib/protocol";
 
@@ -27,10 +34,33 @@ export type Connection = "connecting" | "open" | "reconnecting" | "signed-out" |
 export interface Pending {
   client_id: string;
   channel_id: string;
+  /** In this message's thread, for a reply. */
+  parent_id?: number;
   body: string;
   sent_at_ms: number;
   /** Why the server refused it, if it did: then it waits for you. */
   failed?: string;
+}
+
+/** The thread open beside its channel. */
+export interface Thread {
+  channel_id: string;
+  parent_id: number;
+  /** The message it's about, once known. */
+  parent?: Message;
+  replies: Message[];
+  loaded: boolean;
+}
+
+/** What the search box found. */
+export interface Search {
+  /** As typed, and as sent. */
+  query: string;
+  parsed: SearchQuery;
+  results: Message[];
+  more: boolean;
+  /** Asked, and not yet answered. */
+  loading: boolean;
 }
 
 export interface ChatState {
@@ -46,15 +76,36 @@ export interface ChatState {
   pausedUntil?: number;
   saved: Set<number>;
   membersCanInvite: boolean;
+  /** Whether the server searches, and loads pages around a message. */
+  searches: boolean;
   /** Each channel's messages, oldest first, without thread replies. */
   messages: Record<string, Message[]>;
   /** Whether a channel has older messages than those loaded. */
   older: Record<string, boolean>;
+  /** Whether what's loaded of a channel stops short of its newest, as
+   * after opening it at a search result. */
+  newer: Record<string, boolean>;
   /** Channels whose messages are being loaded. */
   loading: Record<string, boolean>;
+  loadingNewer: Record<string, boolean>;
   pending: Pending[];
-  /** Who's typing where: channel, then person, then until when. */
+  /** Who's typing where: channel (or channel/thread), then person, then until when. */
   typing: Record<string, Record<string, number>>;
+  thread?: Thread;
+  search?: Search;
+  /** The open channel's pinned messages, newest pinned first, once loaded. */
+  pins?: { channel_id: string; messages: Message[] };
+  /** The messages you've saved, once loaded. */
+  savedMessages?: Message[];
+  /** A message being gone to, as from a search: the channel it's in, and it. */
+  jump?: { channel_id: string; message_id: number };
+  /** A message lit up for a moment, having been gone to. */
+  lit?: number;
+  /** Messages in the open channel after this one are new to you, for
+   * lighting up mentions of you, and replies. */
+  freshAfter?: number;
+  /** Counts drafts moved between boxes, so the boxes read them again. */
+  draftsMoved?: number;
   /** Something the server said went wrong, to show once. */
   notice?: string;
 }
@@ -69,9 +120,12 @@ const EMPTY: ChatState = {
   muted: new Set(),
   saved: new Set(),
   membersCanInvite: false,
+  searches: false,
   messages: {},
   older: {},
+  newer: {},
   loading: {},
+  loadingNewer: {},
   pending: [],
   typing: {},
 };
@@ -91,6 +145,13 @@ const SILENCE_LIMIT_MS = 45_000;
 const WAKE_ANSWER_MS = 10_000;
 /** How often the connection's health is checked. */
 const CHECK_EVERY_MS = 5_000;
+/** How long a message gone to stays lit up (LIT_FOR). */
+const LIT_FOR_MS = 2500;
+
+/** Where typing is noted: a channel, or a thread in it. */
+function typingKey(channelId: string, parentId?: number): string {
+  return parentId === undefined ? channelId : `${channelId}/${parentId}`;
+}
 
 export class Chat {
   readonly workspaceId: string;
@@ -100,6 +161,7 @@ export class Chat {
   private retryMs = RETRY_FIRST_MS;
   private retryTimer?: ReturnType<typeof setTimeout>;
   private checkTimer?: ReturnType<typeof setInterval>;
+  private litTimer?: ReturnType<typeof setTimeout>;
   private closed = false;
   private typingSaid: Record<string, number> = {};
   private readSaid: Record<string, number> = {};
@@ -113,6 +175,17 @@ export class Chat {
   private lastPinged = 0;
   /** When a ping sent on waking must have been answered by. */
   private answerBy?: number;
+  /** The channel whose pins are wanted, while they're shown. */
+  private pinsFor?: string;
+  /** Whether the saved messages are wanted, while they're shown. */
+  private savedWanted = false;
+  /** What was done while the connection was down, to send once it's back,
+   * in order, as the desktop app queues it. */
+  private outbox: ClientMsg[] = [];
+  /** A reply to light up once its thread loads. */
+  private threadLight?: number;
+  /** What opens a channel, as a clicked notification asks. */
+  onOpen?: (channelId: string) => void;
 
   constructor(workspaceId: string) {
     this.workspaceId = workspaceId;
@@ -139,6 +212,7 @@ export class Chat {
     clearInterval(this.checkTimer);
     this.checkTimer = setInterval(() => this.check(), CHECK_EVERY_MS);
     window.addEventListener("online", this.wake);
+    window.addEventListener("focus", this.wake);
     document.addEventListener("visibilitychange", this.wake);
   }
 
@@ -210,6 +284,8 @@ export class Chat {
    * still works, or connect now rather than at the end of a long wait. */
   private wake = () => {
     if (this.closed || document.visibilityState !== "visible") return;
+    // Seen again: what came while it wasn't is read.
+    if (this.opened && this.looking(this.opened)) this.read(this.opened);
     const socket = this.socket;
     if (socket?.readyState === WebSocket.OPEN) {
       if (this.answerBy === undefined) {
@@ -229,7 +305,9 @@ export class Chat {
     this.opened = undefined;
     clearTimeout(this.retryTimer);
     clearInterval(this.checkTimer);
+    clearTimeout(this.litTimer);
     window.removeEventListener("online", this.wake);
+    window.removeEventListener("focus", this.wake);
     document.removeEventListener("visibilitychange", this.wake);
     const socket = this.socket;
     this.socket = undefined;
@@ -268,10 +346,13 @@ export class Chat {
         this.retryMs = RETRY_FIRST_MS;
         const people: Record<string, Person> = {};
         for (const person of msg.people) people[person.user_id] = person;
+        // Nothing counts unread in a channel you've left or that's archived.
+        const quiet = new Set([...(msg.left ?? []), ...msg.channels.filter((c) => c.archived).map((c) => c.id)]);
         const unread: Record<string, Unread> = {};
-        for (const one of msg.unread ?? []) unread[one.channel_id] = one;
+        for (const one of msg.unread ?? []) if (!quiet.has(one.channel_id)) unread[one.channel_id] = one;
         // Back after being away: what's loaded may have missed things, so
-        // channels load afresh as they're opened.
+        // channels load afresh as they're opened, and an open thread, the
+        // pins and what's saved load again.
         this.set({
           connection: "open",
           me: msg.user_id,
@@ -284,9 +365,14 @@ export class Chat {
           pausedUntil: msg.paused_until,
           saved: new Set(msg.saved ?? []),
           membersCanInvite: msg.members_can_invite ?? false,
+          searches: msg.search ?? false,
           messages: {},
           older: {},
+          newer: {},
           loading: {},
+          loadingNewer: {},
+          jump: undefined,
+          thread: s.thread ? { ...s.thread, loaded: false } : undefined,
         });
         this.readSaid = {};
         // What was sent and never heard back goes again; the server answers
@@ -295,66 +381,41 @@ export class Chat {
           if (!pending.failed) this.sendPending(pending);
         }
         if (this.opened) this.loadHistory(this.opened);
+        if (s.thread) this.say({ type: "load_thread", channel_id: s.thread.channel_id, parent_id: s.thread.parent_id });
+        if (this.pinsFor) this.say({ type: "load_pins", channel_id: this.pinsFor });
+        if (this.savedWanted) this.say({ type: "load_saved" });
+        // A search on its way, or never sent, goes now.
+        if (s.search?.loading) this.say({ type: "search", query: s.search.query });
+        // And what was done meanwhile.
+        const outbox = this.outbox;
+        this.outbox = [];
+        for (const msg of outbox) this.act(msg);
         return;
       }
-      case "history": {
+      case "history":
         if (msg.request) return;
-        const known = s.messages[msg.channel_id] ?? [];
-        const merged = mergeMessages(known, msg.messages.filter((m) => !m.parent_id));
-        // Yours that arrived while the connection was down.
-        const arrived = new Set(msg.messages.map((m) => m.client_id).filter(Boolean));
+        this.heardHistory(msg);
+        return;
+      case "thread": {
+        if (msg.request) return;
+        const thread = s.thread;
+        if (!thread || thread.channel_id !== msg.channel_id || thread.parent_id !== msg.parent.id) return;
+        const arrived = new Set(msg.replies.map((m) => m.client_id).filter(Boolean));
+        for (const reply of msg.replies) this.heard(msg.channel_id, reply.id);
         this.set({
+          thread: { ...thread, parent: msg.parent, replies: msg.replies, loaded: true },
           pending: arrived.size ? s.pending.filter((p) => !arrived.has(p.client_id)) : s.pending,
-          messages: { ...s.messages, [msg.channel_id]: merged },
-          older: msg.before !== undefined || !known.length
-            ? { ...s.older, [msg.channel_id]: msg.more }
-            : s.older,
-          loading: { ...s.loading, [msg.channel_id]: false },
         });
-        if (this.opened === msg.channel_id && document.visibilityState === "visible") {
-          this.read(msg.channel_id);
+        if (this.threadLight !== undefined) {
+          this.lightUp(this.threadLight);
+          this.threadLight = undefined;
         }
+        if (this.looking(msg.channel_id)) this.read(msg.channel_id);
         return;
       }
       case "message": {
         const { type: _, ...message } = msg;
-        const pending = message.client_id
-          ? s.pending.filter((p) => p.client_id !== message.client_id)
-          : s.pending;
-        // Someone's typing ends when what they typed arrives.
-        const typing = withoutTyping(s.typing, message.channel_id, message.author_id);
-        this.newestHeard[message.channel_id] = Math.max(this.newestHeard[message.channel_id] ?? 0, message.id);
-        const loaded = s.messages[message.channel_id];
-        const mine = message.author_id === s.me;
-        // Unread where it isn't being looked at, unless it's yours or the
-        // channel's one you've left; a reply only if it's for you: in a
-        // thread you're in, or mentioning you.
-        const seen = this.opened === message.channel_id && document.visibilityState === "visible";
-        const forMe = !message.parent_id ||
-          (!!s.me && (!!message.mentions?.includes(s.me) || !!message.thread_people?.includes(s.me)));
-        const before = s.unread[message.channel_id];
-        const counts = !mine && !seen && !s.left.has(message.channel_id) && forMe && message.id > (before?.newest ?? 0);
-        const unread = counts
-          ? {
-              ...s.unread,
-              [message.channel_id]: {
-                channel_id: message.channel_id,
-                messages: (before?.messages ?? 0) + 1,
-                mentions: (before?.mentions ?? 0) + (s.me && message.mentions?.includes(s.me) ? 1 : 0),
-                newest: message.id,
-                after: before?.after ?? message.id - 1,
-              },
-            }
-          : s.unread;
-        this.set({
-          pending,
-          typing,
-          unread,
-          messages: loaded && !message.parent_id
-            ? { ...s.messages, [message.channel_id]: mergeMessages(loaded, [message]) }
-            : s.messages,
-        });
-        if (seen && !mine) this.read(message.channel_id);
+        this.heardMessage(message);
         return;
       }
       case "edited": {
@@ -362,13 +423,25 @@ export class Chat {
         this.changeMessage(message.channel_id, message.id, () => message);
         return;
       }
-      case "deleted":
+      case "deleted": {
+        const gone = (list: Message[]) => list.filter((m) => m.id !== msg.message_id);
+        const thread = s.thread;
+        const threadGone = thread?.channel_id === msg.channel_id && thread.parent_id === msg.message_id;
+        this.putBackReply(msg.channel_id, msg.message_id);
+        const saved = new Set(s.saved);
+        saved.delete(msg.message_id);
         this.set({
-          messages: mapChannel(s.messages, msg.channel_id, (list) =>
-            list.filter((m) => m.id !== msg.message_id),
-          ),
+          messages: mapChannel(s.messages, msg.channel_id, gone),
+          thread: threadGone ? undefined : thread && thread.channel_id === msg.channel_id ? { ...thread, replies: gone(thread.replies) } : thread,
+          // A deleted message is unpinned with it, and no longer saved.
+          pins: s.pins && { ...s.pins, messages: gone(s.pins.messages) },
+          saved,
+          savedMessages: s.savedMessages && gone(s.savedMessages),
+          search: s.search && { ...s.search, results: gone(s.search.results) },
         });
+        forgetNotices(msg.channel_id, msg.message_id, true);
         return;
+      }
       case "reactions":
         this.changeMessage(msg.channel_id, msg.message_id, (m) => ({ ...m, reactions: msg.reactions }));
         return;
@@ -378,25 +451,64 @@ export class Chat {
       case "replies":
         this.changeMessage(msg.channel_id, msg.message_id, (m) => ({ ...m, replies: msg.replies }));
         return;
-      case "pinned":
+      case "pinned": {
         this.changeMessage(msg.channel_id, msg.message_id, (m) => ({ ...m, pinned_by: msg.pinned_by }));
+        // Unpinned: off the list of pins. Pinned: on it, at the top, if
+        // it's known here.
+        const pins = this.state.pins;
+        if (pins?.channel_id === msg.channel_id) {
+          const others = pins.messages.filter((m) => m.id !== msg.message_id);
+          const message = msg.pinned_by ? this.find(msg.channel_id, msg.message_id) : undefined;
+          this.set({
+            pins: { ...pins, messages: message ? [{ ...message, pinned_by: msg.pinned_by }, ...others] : others },
+          });
+          // Pinned elsewhere, and not known here: the list again.
+          if (msg.pinned_by && !message) this.say({ type: "load_pins", channel_id: msg.channel_id });
+        }
         return;
+      }
+      case "pins":
+        if (this.pinsFor === msg.channel_id) {
+          this.set({ pins: { channel_id: msg.channel_id, messages: msg.messages } });
+        }
+        return;
+      case "saved_messages":
+        this.set({ savedMessages: msg.messages });
+        return;
+      case "search_results": {
+        if (msg.request) return;
+        const search = s.search;
+        if (!search || search.query !== msg.query) return;
+        this.set({
+          search: {
+            ...search,
+            results: msg.before !== undefined ? mergeNewestFirst(search.results, msg.messages) : msg.messages,
+            more: msg.more,
+            loading: false,
+          },
+        });
+        return;
+      }
       case "channel": {
         const { type: _, ...channel } = msg;
         const others = s.channels.filter((c) => c.id !== channel.id);
         // A private channel or group that no longer lists you is gone.
         const mine = channel.kind === "public" || (s.me ? channel.member_ids.includes(s.me) : true);
         this.set({ channels: mine ? [...others, channel] : others });
+        if (!mine) this.letGo(channel.id, true);
+        else if (channel.archived) this.forgetUnread(channel.id);
         return;
       }
       case "channel_gone":
         this.set({ channels: s.channels.filter((c) => c.id !== msg.channel_id) });
+        this.letGo(msg.channel_id, true);
         return;
       case "joined": {
         const left = new Set(s.left);
         if (msg.joined) left.delete(msg.channel_id);
         else left.add(msg.channel_id);
         this.set({ left });
+        if (!msg.joined) this.forgetUnread(msg.channel_id);
         return;
       }
       case "person": {
@@ -412,17 +524,24 @@ export class Chat {
         return;
       }
       case "typing": {
-        if (msg.parent_id || msg.user_id === s.me) return;
-        const here = { ...(s.typing[msg.channel_id] ?? {}), [msg.user_id]: Date.now() + TYPING_FOR_MS };
-        this.set({ typing: { ...s.typing, [msg.channel_id]: here } });
+        if (msg.user_id === s.me) return;
+        const key = typingKey(msg.channel_id, msg.parent_id);
+        const here = { ...(s.typing[key] ?? {}), [msg.user_id]: Date.now() + TYPING_FOR_MS };
+        this.set({ typing: { ...s.typing, [key]: here } });
         setTimeout(() => this.set({}), TYPING_FOR_MS + 50);
         return;
       }
       case "read": {
+        // Behind what's been marked read here, whose own read is on its
+        // way: what it says is unread is out of date.
+        if ((this.readSaid[msg.channel_id] ?? 0) > msg.message_id) return;
+        this.readSaid[msg.channel_id] = msg.message_id;
         const unread = { ...s.unread };
-        if (msg.unread && msg.unread.messages > 0) unread[msg.channel_id] = msg.unread;
+        if (msg.unread && msg.unread.messages > 0 && !this.hushed(msg.channel_id)) unread[msg.channel_id] = msg.unread;
         else delete unread[msg.channel_id];
         this.set({ unread });
+        // Read here or elsewhere: its notifications go.
+        forgetNotices(msg.channel_id, msg.message_id);
         return;
       }
       case "muted": {
@@ -439,7 +558,11 @@ export class Chat {
         const saved = new Set(s.saved);
         if (msg.saved) saved.add(msg.message_id);
         else saved.delete(msg.message_id);
-        this.set({ saved });
+        const list = s.savedMessages?.filter((m) => m.id !== msg.message_id);
+        const message = msg.saved ? this.find(msg.channel_id, msg.message_id) : undefined;
+        this.set({ saved, savedMessages: list && (message ? [message, ...list] : list) });
+        // Saved elsewhere, and not known here: the list again.
+        if (list && msg.saved && !message && this.savedWanted) this.say({ type: "load_saved" });
         return;
       }
       case "settings":
@@ -453,7 +576,8 @@ export class Chat {
             ),
           });
         } else {
-          this.set({ notice: msg.message });
+          // A search the server refused isn't waiting any more.
+          this.set({ notice: msg.message, search: s.search && { ...s.search, loading: false } });
         }
         return;
       }
@@ -462,12 +586,267 @@ export class Chat {
     }
   }
 
-  private changeMessage(channelId: string, id: number, change: (m: Message) => Message) {
-    this.set({
-      messages: mapChannel(this.state.messages, channelId, (list) =>
-        list.map((m) => (m.id === id ? change(m) : m)),
-      ),
+  /** A page of a channel's messages: the newest, or those around one gone
+   * to, in place of what's loaded; or older or newer ones, to go either
+   * side of it, if they still follow on from it. */
+  private heardHistory(msg: Extract<ServerMsg, { type: "history" }>) {
+    const s = this.state;
+    const id = msg.channel_id;
+    const list = msg.messages.filter((m) => !m.parent_id);
+    for (const m of msg.messages) this.heard(id, m.id);
+    if (msg.before !== undefined) {
+      const stored = s.messages[id];
+      const loading = { ...s.loading, [id]: false };
+      // Its first message was deleted meanwhile, say: ask again from the
+      // one that's first now.
+      if (!stored || stored[0]?.id !== msg.before) return this.set({ loading });
+      return this.set({
+        messages: { ...s.messages, [id]: [...list, ...stored] },
+        older: { ...s.older, [id]: msg.more },
+        loading,
+      });
+    }
+    if (msg.after !== undefined) {
+      const stored = s.messages[id];
+      const loadingNewer = { ...s.loadingNewer, [id]: false };
+      if (!stored || stored.at(-1)?.id !== msg.after) return this.set({ loadingNewer });
+      this.set({
+        messages: { ...s.messages, [id]: mergeMessages(stored, list) },
+        newer: { ...s.newer, [id]: msg.newer },
+        loadingNewer,
+      });
+      // Caught up with the newest: they're read.
+      if (!msg.newer && this.looking(id)) this.read(id);
+      return;
+    }
+    // The newest, or those around a message gone to. Not those for a jump
+    // left since, nor the newest while on the way to a message.
+    const jump = s.jump?.channel_id === id ? s.jump.message_id : undefined;
+    const wanted = msg.around !== undefined ? msg.around === jump : jump === undefined;
+    if (!wanted) return;
+    const change: Partial<ChatState> = {
+      messages: { ...s.messages, [id]: list },
+      older: { ...s.older, [id]: msg.more },
+      newer: { ...s.newer, [id]: msg.newer },
+      loading: { ...s.loading, [id]: false },
+      loadingNewer: { ...s.loadingNewer, [id]: false },
+    };
+    // Opened before any were loaded: new to you is what the server says is
+    // unread, or else nothing here.
+    if (this.opened === id && s.freshAfter === undefined) {
+      const unread = s.unread[id];
+      const newest = list.at(-1)?.id ?? 0;
+      change.freshAfter = msg.around !== undefined ? unread?.after : Math.min(unread?.after ?? newest, newest);
+    }
+    // Yours that arrived while the connection was down, if these are the
+    // newest; around a message, that can't be told.
+    if (msg.around === undefined) {
+      const arrived = new Set(msg.messages.map((m) => m.client_id).filter(Boolean));
+      if (arrived.size) change.pending = s.pending.filter((p) => !arrived.has(p.client_id));
+    } else {
+      change.jump = undefined;
+      // Or the one after, if it was deleted meanwhile.
+      const shown = list.find((m) => m.id >= msg.around!) ?? list.at(-1);
+      if (shown) this.lightUp(shown.id);
+    }
+    this.set(change);
+    if (this.looking(id)) this.read(id);
+  }
+
+  /** A message someone just sent, here or in a thread. */
+  private heardMessage(message: Message) {
+    const s = this.state;
+    const id = message.channel_id;
+    const pending = message.client_id ? s.pending.filter((p) => p.client_id !== message.client_id) : s.pending;
+    // Someone's typing ends when what they typed arrives.
+    const typing = withoutTyping(s.typing, typingKey(id, message.parent_id), message.author_id);
+    this.heard(id, message.id);
+    const mine = message.author_id === s.me;
+    const looking = this.looking(id);
+    const change: Partial<ChatState> = { pending, typing };
+    if (mine) {
+      // The server counts a message read for whoever sent it, but not a
+      // reply: that doesn't read the channel.
+      if (!message.parent_id) this.readSaid[id] = Math.max(this.readSaid[id] ?? 0, message.id);
+    } else if (!looking) {
+      // A reply only if it's for you: in a thread you're in, or
+      // mentioning you.
+      const forMe =
+        !message.parent_id || (!!s.me && (!!message.mentions?.includes(s.me) || !!message.thread_people?.includes(s.me)));
+      if (forMe) this.noteUnread(message, change);
+    }
+    if (message.parent_id) {
+      const thread = s.thread;
+      if (thread?.channel_id === id && thread.parent_id === message.parent_id && thread.loaded && !thread.replies.some((r) => r.id === message.id)) {
+        change.thread = { ...thread, replies: [...thread.replies, message] };
+      }
+    } else {
+      // New since the open channel was opened, before its messages came:
+      // everything before it was read.
+      if (this.opened === id && s.freshAfter === undefined) change.freshAfter = message.id - 1;
+      // Not after those around a message gone to, which stop short of the
+      // newest: it comes with the rest once they're loaded.
+      const loaded = s.messages[id];
+      if (loaded && !s.newer[id]) change.messages = { ...s.messages, [id]: mergeMessages(loaded, [message]) };
+    }
+    this.set(change);
+    if (looking && !mine) this.read(id);
+  }
+
+  /** Counts a message you haven't seen, into `change`, and tells you about
+   * it if it's a direct message or mentions you (note_unread). */
+  private noteUnread(message: Message, change: Partial<ChatState>) {
+    const s = this.state;
+    const id = message.channel_id;
+    if (this.hushed(id)) return;
+    const before = s.unread[id];
+    if (message.id <= (before?.newest ?? 0)) return;
+    const mentionsMe = !!s.me && !!message.mentions?.includes(s.me);
+    change.unread = {
+      ...s.unread,
+      [id]: {
+        channel_id: id,
+        messages: Math.min((before?.messages ?? 0) + 1, MAX_UNREAD_COUNTED),
+        mentions: Math.min((before?.mentions ?? 0) + (mentionsMe ? 1 : 0), MAX_UNREAD_COUNTED),
+        newest: message.id,
+        // The first unread: everything before it was read.
+        after: before?.after ?? message.id - 1,
+      },
+    };
+    // Counted, but quiet; and an agent's answer is told of when it's
+    // written, not as it starts.
+    if (s.muted.has(id) || this.paused() || message.work?.state === "working") return;
+    const channel = s.channels.find((c) => c.id === id);
+    if (!channel) return;
+    const author = s.people[message.author_id]?.name ?? message.author;
+    const group = isGroup(channel);
+    const place = channelTitle(s, channel);
+    let title: string;
+    if (message.parent_id) {
+      title = channel.kind === "direct" ? (group ? `${author} replied in ${place}` : `${author} replied`) : `${author} replied in #${channel.name}`;
+    } else if (channel.kind === "direct") {
+      title = group ? `${author} in ${place}` : author;
+    } else if (mentionsMe) {
+      title = `${author} in #${channel.name}`;
+    } else {
+      return;
+    }
+    showNotice({
+      channelId: id,
+      messageId: message.id,
+      title,
+      body: noticeText(message),
+      open: () => this.onOpen?.(id),
     });
+  }
+
+  /** Whether notifications are paused now. */
+  paused(): boolean {
+    return (this.state.pausedUntil ?? 0) > Date.now();
+  }
+
+  /** Whether a channel stays quiet: you've left it, or it's archived. */
+  private hushed(channelId: string): boolean {
+    return this.state.left.has(channelId) || !!this.state.channels.find((c) => c.id === channelId)?.archived;
+  }
+
+  /** Whether you're looking at a channel's newest messages now. */
+  private looking(channelId: string): boolean {
+    const s = this.state;
+    // In front, as the desktop app's window must be: a tab showing on
+    // another screen while you work elsewhere isn't being read.
+    return (
+      this.opened === channelId &&
+      document.visibilityState === "visible" &&
+      document.hasFocus() &&
+      !s.newer[channelId] &&
+      s.jump?.channel_id !== channelId
+    );
+  }
+
+  /** Notes the newest message heard of in a channel, so reading it covers
+   * that too, replies and all. */
+  private heard(channelId: string, messageId: number) {
+    this.newestHeard[channelId] = Math.max(this.newestHeard[channelId] ?? 0, messageId);
+  }
+
+  /** A message as known here, wherever it's shown. */
+  private find(channelId: string, id: number): Message | undefined {
+    const s = this.state;
+    return (
+      s.messages[channelId]?.find((m) => m.id === id) ??
+      (s.thread?.parent?.id === id ? s.thread.parent : s.thread?.replies.find((m) => m.id === id)) ??
+      s.search?.results.find((m) => m.id === id) ??
+      s.pins?.messages.find((m) => m.id === id) ??
+      s.savedMessages?.find((m) => m.id === id)
+    );
+  }
+
+  /** Changes a message wherever it's shown. */
+  private changeMessage(channelId: string, id: number, change: (m: Message) => Message) {
+    const s = this.state;
+    const each = (list: Message[]) => list.map((m) => (m.id === id && m.channel_id === channelId ? change(m) : m));
+    const thread = s.thread;
+    this.set({
+      messages: mapChannel(s.messages, channelId, each),
+      thread:
+        thread?.channel_id === channelId
+          ? { ...thread, parent: thread.parent?.id === id ? change(thread.parent) : thread.parent, replies: each(thread.replies) }
+          : thread,
+      pins: s.pins && { ...s.pins, messages: each(s.pins.messages) },
+      savedMessages: s.savedMessages && each(s.savedMessages),
+      search: s.search && { ...s.search, results: each(s.search.results) },
+    });
+  }
+
+  /** Forgets what's open in a channel you've left, or, `gone`, can no
+   * longer see at all, with what's unread in it. */
+  private letGo(channelId: string, gone = false) {
+    const s = this.state;
+    this.set({
+      thread: s.thread?.channel_id === channelId ? undefined : s.thread,
+      pins: s.pins?.channel_id === channelId ? undefined : s.pins,
+      savedMessages: gone ? s.savedMessages?.filter((m) => m.channel_id !== channelId) : s.savedMessages,
+    });
+    this.forgetUnread(channelId);
+  }
+
+  /** A channel left, archived or gone counts nothing unread, and its
+   * notifications go (let_go_of_channels). */
+  private forgetUnread(channelId: string) {
+    if (this.state.unread[channelId]) {
+      const { [channelId]: _, ...unread } = this.state.unread;
+      this.set({ unread });
+    }
+    forgetNotices(channelId, Number.MAX_SAFE_INTEGER);
+  }
+
+  /** The draft of a reply to a message that was deleted goes in its
+   * channel's box, after what's typed there. */
+  private putBackReply(channelId: string, parentId: number) {
+    const me = this.state.me;
+    if (!me) return;
+    try {
+      const replyKey = draftKey(this.workspaceId, me, channelId, parentId);
+      const reply = localStorage.getItem(replyKey);
+      if (!reply?.trim()) return;
+      const channelKey = draftKey(this.workspaceId, me, channelId);
+      const typed = localStorage.getItem(channelKey) ?? "";
+      localStorage.setItem(channelKey, typed ? `${typed}\n${reply}` : reply);
+      localStorage.removeItem(replyKey);
+      this.set({
+        draftsMoved: (this.state.draftsMoved ?? 0) + 1,
+        notice: "What you were replying to was deleted, so your reply is in the channel's box.",
+      });
+    } catch {
+      // Storage isn't available here: there was no draft kept.
+    }
+  }
+
+  private lightUp(messageId: number) {
+    clearTimeout(this.litTimer);
+    this.litTimer = setTimeout(() => this.set({ lit: undefined }), LIT_FOR_MS);
+    this.set({ lit: messageId });
   }
 
   // --- Doing things ---
@@ -479,6 +858,7 @@ export class Chat {
     if (s.loading[channelId]) return false;
     const loaded = s.messages[channelId];
     if (loaded && !older) return false;
+    if (!loaded && s.jump?.channel_id === channelId) return false;
     if (older && (!loaded?.length || !s.older[channelId])) return false;
     const before = older ? loaded?.[0]?.id : undefined;
     if (!this.say({ type: "load_history", channel_id: channelId, before })) return false;
@@ -486,20 +866,67 @@ export class Chat {
     return true;
   }
 
-  /** Sends a message: now if connected, or as soon as it is. */
-  send(channelId: string, body: string): boolean {
+  /** Loads the page after the newest loaded, when what's loaded stops
+   * short of the newest. */
+  loadNewer(channelId: string) {
+    const s = this.state;
+    const newest = s.messages[channelId]?.at(-1)?.id;
+    if (newest === undefined || !s.newer[channelId] || s.loadingNewer[channelId]) return;
+    if (!this.say({ type: "load_history", channel_id: channelId, after: newest })) return;
+    this.set({ loadingNewer: { ...s.loadingNewer, [channelId]: true } });
+  }
+
+  /** Goes to a message in its channel, loading those around it if they
+   * aren't, and lights it up. */
+  jumpTo(channelId: string, messageId: number) {
+    const s = this.state;
+    if (s.messages[channelId]?.some((m) => m.id === messageId)) {
+      this.set({ jump: undefined });
+      this.lightUp(messageId);
+      return;
+    }
+    const { [channelId]: _, ...messages } = s.messages;
+    this.set({ messages, jump: { channel_id: channelId, message_id: messageId }, lit: undefined });
+    this.say({ type: "load_history", channel_id: channelId, around: messageId });
+  }
+
+  /** Loads a channel's newest messages in place of those around a message
+   * gone to, as "Jump to recent messages" does. */
+  jumpToPresent(channelId: string) {
+    const s = this.state;
+    const { [channelId]: _, ...messages } = s.messages;
+    this.set({
+      messages,
+      jump: undefined,
+      lit: undefined,
+      freshAfter: undefined,
+      newer: { ...s.newer, [channelId]: false },
+      loading: { ...s.loading, [channelId]: false },
+    });
+    this.loadHistory(channelId);
+  }
+
+  /** Sends a message, or a reply in a thread: now if connected, or as soon
+   * as it is. */
+  send(channelId: string, body: string, parentId?: number): boolean {
     const text = body.trim();
     if (!text) return false;
     const client_id = `web-${crypto.randomUUID()}`;
-    const pending: Pending = { client_id, channel_id: channelId, body: text, sent_at_ms: Date.now() };
+    const pending: Pending = { client_id, channel_id: channelId, parent_id: parentId, body: text, sent_at_ms: Date.now() };
     this.sendPending(pending);
-    delete this.typingSaid[channelId];
+    delete this.typingSaid[typingKey(channelId, parentId)];
     this.set({ pending: [...this.state.pending, pending] });
     return true;
   }
 
   private sendPending(pending: Pending) {
-    this.say({ type: "send", channel_id: pending.channel_id, body: pending.body, client_id: pending.client_id });
+    this.say({
+      type: "send",
+      channel_id: pending.channel_id,
+      body: pending.body,
+      client_id: pending.client_id,
+      parent_id: pending.parent_id,
+    });
   }
 
   /** Sends a message the server refused again, as it was. */
@@ -515,24 +942,83 @@ export class Chat {
     this.set({ pending: this.state.pending.filter((p) => p.client_id !== clientId) });
   }
 
+  /** Says something done, or keeps it to say once connected again. */
+  private act(msg: ClientMsg) {
+    if (!this.say(msg)) this.outbox.push(msg);
+  }
+
   edit(channelId: string, messageId: number, body: string) {
-    this.say({ type: "edit", channel_id: channelId, message_id: messageId, body: body.trim() });
+    this.act({ type: "edit", channel_id: channelId, message_id: messageId, body: body.trim() });
   }
 
   remove(channelId: string, messageId: number) {
-    this.say({ type: "delete", channel_id: channelId, message_id: messageId });
+    this.act({ type: "delete", channel_id: channelId, message_id: messageId });
   }
 
   react(channelId: string, messageId: number, emoji: string, on: boolean) {
-    this.say({ type: "react", channel_id: channelId, message_id: messageId, emoji, on });
+    this.act({ type: "react", channel_id: channelId, message_id: messageId, emoji, on });
   }
 
-  /** Says you're typing, at most every few seconds. */
-  typing(channelId: string) {
+  /** Reacts with `emoji`, or takes it back if you had. */
+  toggleReaction(message: Message, emoji: string) {
+    const me = this.state.me;
+    const yours = !!me && !!message.reactions?.find((r) => r.emoji === emoji)?.user_ids.includes(me);
+    this.react(message.channel_id, message.id, emoji, !yours);
+  }
+
+  pin(channelId: string, messageId: number, pinned: boolean) {
+    this.act({ type: "pin", channel_id: channelId, message_id: messageId, pinned });
+  }
+
+  save(channelId: string, messageId: number, saved: boolean) {
+    this.act({ type: "save", channel_id: channelId, message_id: messageId, saved });
+  }
+
+  /** Asks for a channel's pins, now and each time the connection comes
+   * back, until closePins. */
+  loadPins(channelId: string) {
+    this.pinsFor = channelId;
+    if (this.state.pins?.channel_id !== channelId) this.set({ pins: undefined });
+    this.say({ type: "load_pins", channel_id: channelId });
+  }
+
+  closePins() {
+    this.pinsFor = undefined;
+  }
+
+  /** Asks for what you've saved, now and each time the connection comes
+   * back, until closeSaved. */
+  loadSaved() {
+    this.savedWanted = true;
+    this.say({ type: "load_saved" });
+  }
+
+  closeSaved() {
+    this.savedWanted = false;
+  }
+
+  mute(channelId: string, muted: boolean) {
+    const set = new Set(this.state.muted);
+    if (muted) set.add(channelId);
+    else set.delete(channelId);
+    this.set({ muted: set });
+    this.act({ type: "mute", channel_id: channelId, muted });
+  }
+
+  /** Pauses notifications until then, or resumes them. */
+  pause(until?: number) {
+    this.set({ pausedUntil: until });
+    this.act({ type: "pause", until_ms: until });
+  }
+
+  /** Says you're typing, in a channel or a thread's box, at most every
+   * few seconds. */
+  typing(channelId: string, parentId?: number) {
+    const key = typingKey(channelId, parentId);
     const now = Date.now();
-    if (now - (this.typingSaid[channelId] ?? 0) < TYPING_EVERY_MS) return;
-    this.typingSaid[channelId] = now;
-    this.say({ type: "typing", channel_id: channelId });
+    if (now - (this.typingSaid[key] ?? 0) < TYPING_EVERY_MS) return;
+    this.typingSaid[key] = now;
+    this.say({ type: "typing", channel_id: channelId, parent_id: parentId });
   }
 
   /** Marks a channel read up to its newest message: loaded, unread or
@@ -543,23 +1029,85 @@ export class Chat {
       this.state.unread[channelId]?.newest ?? 0,
       this.newestHeard[channelId] ?? 0,
     );
-    if (!newest || (this.readSaid[channelId] ?? 0) >= newest) return;
+    if (!newest) return;
+    if (this.state.unread[channelId]) {
+      const { [channelId]: _, ...unread } = this.state.unread;
+      this.set({ unread });
+      forgetNotices(channelId, newest);
+    }
+    if ((this.readSaid[channelId] ?? 0) >= newest) return;
     if (!this.say({ type: "read", channel_id: channelId, message_id: newest })) return;
     this.readSaid[channelId] = newest;
-    const { [channelId]: _, ...unread } = this.state.unread;
-    this.set({ unread });
   }
 
-  /** Says which channel is open on screen, and loads and reads it. */
+  /** Says which channel's messages are on screen, and loads and reads it:
+   * at its newest, unless it's being gone to. */
   open(channelId: string | undefined) {
+    const s = this.state;
+    if (channelId !== this.opened) {
+      // New to you: what's unread, or else nothing loaded so far.
+      const unread = channelId ? s.unread[channelId] : undefined;
+      const loaded = channelId ? s.messages[channelId] : undefined;
+      this.set({ freshAfter: unread ? unread.after : loaded ? (loaded.at(-1)?.id ?? 0) : undefined });
+    }
     this.opened = channelId;
     if (!channelId) return;
+    if (this.state.newer[channelId] && this.state.jump?.channel_id !== channelId && this.state.lit === undefined) {
+      this.jumpToPresent(channelId);
+      return;
+    }
     this.loadHistory(channelId);
-    this.read(channelId);
+    if (this.looking(channelId)) this.read(channelId);
+  }
+
+  /** Opens the thread of a message, beside its channel, and lights up the
+   * reply `light` once it's loaded. */
+  openThread(channelId: string, parentId: number, light?: number) {
+    const s = this.state;
+    if (s.thread?.channel_id === channelId && s.thread.parent_id === parentId) {
+      if (light !== undefined && s.thread.loaded) this.lightUp(light);
+      else this.threadLight = light;
+      return;
+    }
+    this.threadLight = light;
+    const parent = this.find(channelId, parentId);
+    this.set({ thread: { channel_id: channelId, parent_id: parentId, parent, replies: [], loaded: false } });
+    this.say({ type: "load_thread", channel_id: channelId, parent_id: parentId });
+  }
+
+  closeThread() {
+    this.set({ thread: undefined });
+  }
+
+  /** Looks for what's typed, or for more of what's shown, older than
+   * `before`. */
+  search(query: string, before?: number) {
+    const parsed = parseSearch(query);
+    if (searchIsEmpty(parsed)) {
+      this.set({ search: { query, parsed, results: [], more: false, loading: false } });
+      return;
+    }
+    // What was found before stays until the answer comes, rather than
+    // flashing empty with each letter typed.
+    const was = this.state.search;
+    // Not connected, it stays asked for, and goes once the connection's back.
+    this.set({
+      search: { query, parsed, results: was?.results ?? [], more: was?.more ?? false, loading: true },
+    });
+    this.say({ type: "search", query, before });
+  }
+
+  clearSearch() {
+    this.set({ search: undefined });
   }
 
   clearNotice() {
     this.set({ notice: undefined });
+  }
+
+  /** Says something went wrong, as the server's problems are said. */
+  showNotice(notice: string) {
+    this.set({ notice });
   }
 
   // --- Over HTTP, through the pass-through ---
@@ -570,18 +1118,7 @@ export class Chat {
       headers: body === undefined ? undefined : { "Content-Type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
-    const text = await answer.text();
-    let data: unknown = null;
-    try {
-      data = text ? JSON.parse(text) : null;
-    } catch {
-      data = null;
-    }
-    if (!answer.ok) {
-      const error = (data as { error?: string } | null)?.error;
-      throw new Error(error ?? `Something went wrong (${answer.status}).`);
-    }
-    return data as T;
+    return answerOf<T>(answer);
   }
 
   /** Makes a channel, which you're in, and gives it back. */
@@ -609,9 +1146,79 @@ export class Chat {
     this.set({ left });
   }
 
+  /** Adds someone to a private channel, or a guest to a public one. */
+  async addToChannel(channelId: string, userId: string) {
+    this.adopt(await this.call<Channel>("POST", `/channels/${channelId}/members`, { user_id: userId }));
+  }
+
+  /** Takes someone out of a channel. */
+  async takeOut(channelId: string, userId: string) {
+    await this.call<null>("DELETE", `/channels/${channelId}/members/${encodeURIComponent(userId)}`);
+  }
+
+  /** Leaves a channel: a public one stays to join again, a private one goes. */
+  async leave(channel: Channel) {
+    if (!this.state.me) return;
+    await this.takeOut(channel.id, this.state.me);
+    // The server says so too; this is in case it's slow to.
+    if (channel.kind === "public") {
+      const left = new Set(this.state.left);
+      left.add(channel.id);
+      this.set({ left });
+    } else {
+      this.set({ channels: this.state.channels.filter((c) => c.id !== channel.id) });
+    }
+    this.letGo(channel.id, channel.kind !== "public");
+  }
+
+  /** Changes a channel's topic, name or whether it's archived. */
+  async updateChannel(channelId: string, change: { name?: string; topic?: string; archived?: boolean }) {
+    this.adopt(await this.call<Channel>("PATCH", `/channels/${channelId}`, change));
+  }
+
+  /** Sets your status here, or clears it. Everyone hears of it. */
+  async setStatus(status: Status | null) {
+    await this.call<Person>("POST", "/status", { status });
+  }
+
+  /** Changes what you've written about yourself here. */
+  async setBio(bio: string) {
+    await this.call<Person>("POST", "/profile", { bio });
+  }
+
+  /** Makes an image your picture here: a PNG or JPEG, square. */
+  async setPicture(image: Blob, width: number, height: number) {
+    const answer = await fetch(
+      `/api/workspaces/${encodeURIComponent(this.workspaceId)}/pictures?width=${width}&height=${height}`,
+      { method: "POST", headers: { "Content-Type": image.type }, body: image },
+    );
+    await answerOf<Person>(answer);
+  }
+
+  /** Goes back to the default figure. */
+  async removePicture() {
+    await this.call<Person>("DELETE", "/pictures");
+  }
+
   private adopt(channel: Channel) {
     this.set({ channels: [...this.state.channels.filter((c) => c.id !== channel.id), channel] });
   }
+}
+
+/** What the API answered, or why it refused, as an Error to show. */
+async function answerOf<T>(answer: Response): Promise<T> {
+  const text = await answer.text();
+  let data: unknown = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = null;
+  }
+  if (!answer.ok) {
+    const error = (data as { error?: string } | null)?.error;
+    throw new Error(error ?? `Something went wrong (${answer.status}).`);
+  }
+  return data as T;
 }
 
 /** Merges `incoming` into `known`, by id, oldest first. */
@@ -620,6 +1227,11 @@ function mergeMessages(known: Message[], incoming: Message[]): Message[] {
   for (const m of known) byId.set(m.id, m);
   for (const m of incoming) byId.set(m.id, m);
   return [...byId.values()].sort((a, b) => a.id - b.id);
+}
+
+/** Merges search results, newest first. */
+function mergeNewestFirst(known: Message[], incoming: Message[]): Message[] {
+  return mergeMessages(known, incoming).reverse();
 }
 
 function mapChannel(
@@ -633,13 +1245,46 @@ function mapChannel(
 
 function withoutTyping(
   typing: Record<string, Record<string, number>>,
-  channelId: string,
+  key: string,
   userId: string,
 ): Record<string, Record<string, number>> {
-  const here = typing[channelId];
+  const here = typing[key];
   if (!here?.[userId]) return typing;
   const { [userId]: _, ...rest } = here;
-  return { ...typing, [channelId]: rest };
+  return { ...typing, [key]: rest };
+}
+
+/** The most of a message a notification shows (NOTICE_CHARS). */
+const NOTICE_CHARS = 300;
+
+/** What a notification says of a message: its text, or what it shares. */
+export function noticeText(message: Message): string {
+  const body = formattedText(message.body).trim();
+  if (!body) {
+    const images = message.images?.length ?? 0;
+    const files = message.files ?? [];
+    const pictures = images === 1 ? "an image" : `${images} images`;
+    if (!images) return files.length === 1 ? `Shared ${files[0].name}` : `Shared ${files.length} files`;
+    if (!files.length) return `Shared ${pictures}`;
+    return files.length === 1 ? `Shared ${pictures} and a file` : `Shared ${pictures} and ${files.length} files`;
+  }
+  const chars = [...body];
+  return chars.length > NOTICE_CHARS ? `${chars.slice(0, NOTICE_CHARS).join("")}…` : body;
+}
+
+/** Where a box's draft is kept in this browser: per person, so someone
+ * signing in after you never sees yours, and per channel or thread. */
+export function draftKey(workspaceId: string, me: string, channelId: string, parentId?: number): string {
+  return `yaklet:draft:${me}:${workspaceId}:${channelId}${parentId === undefined ? "" : `:${parentId}`}`;
+}
+
+/** Forgets every draft kept in this browser, as signing out does. */
+export function forgetDrafts() {
+  try {
+    for (const key of Object.keys(localStorage)) if (key.startsWith("yaklet:draft:")) localStorage.removeItem(key);
+  } catch {
+    // Storage isn't available here: nothing was kept.
+  }
 }
 
 /** The chat's state, re-rendering as it changes. */
@@ -647,10 +1292,10 @@ export function useChat(chat: Chat): ChatState {
   return useSyncExternalStore(chat.subscribe, chat.get, () => EMPTY);
 }
 
-/** Who's typing in a channel now, other than you. */
-export function typingIn(state: ChatState, channelId: string): string[] {
+/** Who's typing in a channel, or in a thread's box, now, other than you. */
+export function typingIn(state: ChatState, channelId: string, parentId?: number): string[] {
   const now = Date.now();
-  return Object.entries(state.typing[channelId] ?? {})
+  return Object.entries(state.typing[typingKey(channelId, parentId)] ?? {})
     .filter(([, until]) => until > now)
     .map(([id]) => id);
 }
@@ -661,4 +1306,27 @@ export function channelTitle(state: ChatState, channel: Channel): string {
   const others = channel.member_ids.filter((id) => id !== state.me);
   if (!others.length) return `${state.people[state.me ?? ""]?.name ?? "You"} (you)`;
   return others.map((id) => state.people[id]?.name ?? "Someone").join(", ");
+}
+
+/** A direct message with more than one other person, or made as a group. */
+export function isGroup(channel: Channel): boolean {
+  return channel.kind === "direct" && (!!channel.group || channel.member_ids.length > 2);
+}
+
+/** What someone says they're up to now, if anything. */
+export function statusOf(state: ChatState, userId: string, now = Date.now()): Status | undefined {
+  const status = state.people[userId]?.status;
+  return status && (status.until_ms === undefined || status.until_ms > now) ? status : undefined;
+}
+
+/** How many things want your attention, for the tab's title: every direct
+ * message unread, and in channels the mentions of you; muted, only those. */
+export function attentionCount(state: ChatState): number {
+  let count = 0;
+  for (const [id, unread] of Object.entries(state.unread)) {
+    const channel = state.channels.find((c) => c.id === id);
+    if (!channel) continue;
+    count += state.muted.has(id) || channel.kind !== "direct" ? unread.mentions : unread.messages;
+  }
+  return count;
 }

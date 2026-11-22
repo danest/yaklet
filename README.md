@@ -113,23 +113,57 @@ message sent from either shows in both at once. So far it has:
   refuses stays, with **Send again**. Drafts are kept per channel in the
   browser.
 - Formatting as in the app (bold, italic, strikethrough, code, quotes and
-  lists), links, and @mentions, with your own highlighted.
-- Who's typing, under the messages.
+  lists), links, and @mentions; a new one of you is lit up.
+- `@an` suggests people (and `@channel`, `@here`, `@everyone`), `:ta`
+  suggests emoji, and a finished `:tada:` becomes 🎉, as in the app; the
+  smiley beside the box opens the emoji picker. Its emoji, names and
+  categories are the app's, written out by `cargo run -p yaklet --example
+  emoji_data > web/src/lib/emoji-data.json` (run it again when the `emojis`
+  crate is updated), and load only once they're wanted.
+- Who's typing, under the messages, or under a thread's box.
+- Threads: **Reply in thread** on a message, or its replies link (who
+  replied, how many, when last, and a dot when one's new to you), opens it
+  beside the channel; Esc closes it. Replies wait for the connection as
+  messages do, and drafts are kept per thread.
+- Pointing at a message offers what the app's toolbar does: reply in
+  thread, pin, save for later, edit or delete yours (and your agents'), and
+  react with any emoji. Click a reaction to add yours or take it back.
+- **Pinned messages** (the pin in the channel's header) and **Saved for
+  later** (top of the sidebar), each opening the message where it was said.
+- Search (the box at the top of the sidebar), with `in:#channel`,
+  `in:@person`, `from:name` and `"exact words"`, as in the app: ↑ and ↓
+  choose a result, Return opens it lit up in its channel (a reply, in its
+  thread), loading the messages around it if it's far back, with **Jump to
+  recent messages** to come back. Esc leaves the search.
+- A channel's details (the ⓘ in its header): its topic, its name and
+  archiving (for whoever made it, and owners and admins), who's in a
+  private channel, adding and taking people out, adding guests to a public
+  one, and leaving it. A private channel's or group's name lists who's in
+  it.
+- Muting a channel or conversation (the bell in its header), and pausing
+  notifications (the moon by your name).
+- Profiles: click someone's picture or name for their card (status, role,
+  bio, and **Message**). Click your own name at the bottom of the sidebar to
+  change your picture (its middle square, as in the app), name, bio and
+  status, with the app's presets and **Clear after**, and whether you're
+  emailed about what you miss. Statuses show beside names.
+- Browser notifications for direct messages and mentions, as the app's:
+  not from muted conversations, not while paused, and taken away once read.
+  The sidebar offers to turn them on; the browser asks first. The tab's
+  title counts what's waiting for you, as the Dock icon does.
 - Making channels (**+** beside Channels), joining public ones (**Browse
   channels**), and starting a direct message or group (**+** beside Direct
   messages).
-- Images, files, reactions and the number of replies a message has, shown;
-  an agent's progress and answers, read.
+- Images and files, shown; an agent's progress and answers, read.
 
-Threads, picking reactions, pins, saved messages, search, sending files and
-voice messages, topics, adding people to a private channel and leaving a
-channel are still the desktop app's. Running an agent and talking
-instead of typing stay there for good: they need your computer.
+Sending files and voice messages, link previews and agents are still the
+desktop app's. Running an agent and talking instead of typing stay there
+for good: they need your computer.
 
-On a phone the list of channels comes first, and a channel fills the screen,
-with ‹ to go back. Tap a message of yours to edit or delete it; Return
-starts a new line there, and **Send** sends. A guest sees only their
-channels, and makes none.
+On a phone the list of channels comes first, and a channel or thread fills
+the screen, with ‹ (or ✕) to go back. Tap a message to see what you can do
+with it; Return starts a new line there, and **Send** sends. A guest sees
+only their channels, and makes none.
 
 Like the desktop app, the page pings the server every 20 seconds and
 reconnects after 45 seconds of silence, or sooner when the browser comes
@@ -144,9 +178,12 @@ The page can't sign in to the API itself: the session cookie is
 `httpOnly`, and a browser can't set a WebSocket's `Authorization` header. So
 the web app's Worker passes `/api/workspaces/{id}/…` on to the API, adding
 the signed-in person's token. Only what the chat uses goes through (the
-live connection, channels, direct messages, images, files and pictures),
-not the vault or models, and anything that changes something or opens the
-live connection must come from the web app's own pages (its `Origin`), so
+live connection, channels and their members, direct messages, your profile,
+status and picture, and images, files and pictures), each route with only
+its own methods and query; the vault, models, sites, agents and export
+don't, which **Settings** reaches through the web app's own server
+functions instead. Anything that changes something or opens the live
+connection must come from the web app's own pages (its `Origin`), so
 another site can't use your session.
 
 ### Images and files

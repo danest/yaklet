@@ -1,0 +1,106 @@
+// The open thread, beside its channel (or over it on a narrow screen): the
+// message it's about, its replies, and a box to reply in.
+import { useEffect, useLayoutEffect, useRef } from "react";
+import type { ReactNode } from "react";
+import { channelTitle, typingIn } from "#/lib/chat";
+import type { Thread } from "#/lib/chat";
+import { Composer } from "./Composer";
+import { MessageItem, PendingRow, groupedWith } from "./Messages";
+import type { RowContext } from "./Messages";
+import { Icon } from "./shared";
+
+export function ThreadPanel({ context, thread, typingLine, blocked }: { context: RowContext; thread: Thread; typingLine: (names: string[]) => string; blocked?: string }) {
+  const { chat, state, channel } = context;
+  const box = useRef<HTMLDivElement>(null);
+  const atBottom = useRef(true);
+  const pending = state.pending.filter((p) => p.channel_id === thread.channel_id && p.parent_id === thread.parent_id);
+  const typing = typingIn(state, thread.channel_id, thread.parent_id);
+  const place = channel.kind === "direct" ? channelTitle(state, channel) : `#${channel.name}`;
+  const count = thread.replies.length;
+  const lastMine = [...thread.replies].reverse().find((m) => m.author_id === state.me && !m.work);
+
+  // Esc closes it, unless something in it is using Esc already.
+  useEffect(() => {
+    const key = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.defaultPrevented) chat.closeThread();
+    };
+    document.addEventListener("keydown", key);
+    return () => document.removeEventListener("keydown", key);
+  }, [chat]);
+
+  // Opened at the end; new replies followed if the end was in view.
+  useLayoutEffect(() => {
+    const el = box.current;
+    if (el && atBottom.current && state.lit === undefined) el.scrollTop = el.scrollHeight;
+  }, [count, pending.length, thread.loaded, state.lit]);
+
+  useLayoutEffect(() => {
+    if (state.lit === undefined) return;
+    box.current?.querySelector<HTMLElement>(`[data-message="${state.lit}"]`)?.scrollIntoView({ block: "center" });
+  }, [state.lit, count]);
+
+  const items: ReactNode[] = [];
+  let previous = undefined as (typeof thread.replies)[number] | undefined;
+  for (const reply of thread.replies) {
+    items.push(<MessageItem key={reply.id} context={context} message={reply} grouped={groupedWith(previous, reply)} place="thread" />);
+    previous = reply;
+  }
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      <header className="flex min-h-12 items-center gap-2 border-b border-line pr-2 pl-4">
+        <h2 className="text-[15px] font-bold">Thread</h2>
+        <span className="min-w-0 flex-1 truncate text-[13px] text-ink-soft">{place}</span>
+        <button
+          type="button"
+          onClick={() => chat.closeThread()}
+          title="Close (Esc)"
+          aria-label="Close the thread"
+          className="flex size-8 cursor-pointer items-center justify-center rounded-md text-ink-soft hover:bg-blue-tint"
+        >
+          <Icon name="close" />
+        </button>
+      </header>
+      <div
+        ref={box}
+        onScroll={() => {
+          const el = box.current;
+          if (el) atBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+        }}
+        className="min-h-0 flex-1 overflow-y-auto py-2"
+      >
+        {thread.parent ? (
+          <MessageItem context={context} message={thread.parent} grouped={false} place="thread" />
+        ) : (
+          <p className="px-4 py-6 text-center text-[14px] text-ink-soft">Loading…</p>
+        )}
+        <div className="flex items-center gap-2.5 px-4 pt-2.5 pb-1">
+          <span className="shrink-0 text-[12px] text-ink-soft">
+            {!thread.loaded ? "Loading replies…" : count === 0 ? "No replies yet" : count === 1 ? "1 reply" : `${count} replies`}
+          </span>
+          <span className="h-px flex-1 bg-line" />
+        </div>
+        {items}
+        {pending.map((p) => (
+          <PendingRow key={p.client_id} chat={chat} state={state} pending={p} />
+        ))}
+      </div>
+      {blocked ? (
+        <p className="border-t border-line px-4 py-3 text-center text-[14px] text-ink-soft">{blocked}</p>
+      ) : (
+        <Composer
+          key={`${thread.channel_id}/${thread.parent_id}`}
+          chat={chat}
+          state={state}
+          channel={channel}
+          parentId={thread.parent_id}
+          placeholder="Reply…"
+          editLast={() => lastMine && context.setEditing(lastMine.id)}
+        />
+      )}
+      <div className="-mt-2 min-h-5 px-4 pb-1 text-[12px] text-ink-soft">
+        {typing.length > 0 && typingLine(typing.map((id) => state.people[id]?.name ?? "Someone"))}
+      </div>
+    </div>
+  );
+}
