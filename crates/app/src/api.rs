@@ -10,10 +10,10 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use yaklet_protocol::api::{
-    AddToChannel, ApiError, CreateChannel, CreateInvite, CreateWorkspace, DevSignIn, ExportPage,
-    ExportStart, Invite, Me, Member, NewAgent, OpenDirect, RequestCode, Role, ServerInfo, Session,
-    SetStatus, UpdateAgent, UpdateChannel, UpdateMe, UpdateMember, UpdateProfile, UpdateWorkspace,
-    User, VerifyCode, Workspace,
+    AddToChannel, AgentSecrets, ApiError, CreateChannel, CreateInvite, CreateWorkspace, DevSignIn,
+    ExportPage, ExportStart, Invite, Me, Member, NewAgent, OpenDirect, RequestCode, Role, Secret,
+    ServerInfo, Session, SetSecret, SetStatus, UpdateAgent, UpdateChannel, UpdateMe, UpdateMember,
+    UpdateProfile, UpdateWorkspace, User, VerifyCode, Workspace,
 };
 use yaklet_protocol::{Channel, FileInfo, ImageInfo, MAX_FILE_BYTES, MAX_IMAGE_BYTES, Person};
 
@@ -391,6 +391,36 @@ impl Api {
             &format!("/workspaces/{workspace}/agents"),
             Some(&body),
         )?)
+    }
+
+    /// What's in `workspace`'s vault: never a value.
+    pub fn vault(&self, workspace: &str) -> Result<Vec<Secret>> {
+        json(self.send(
+            "GET",
+            &format!("/workspaces/{workspace}/vault"),
+            None::<&()>,
+        )?)
+    }
+
+    /// Adds a secret to the vault or changes one. Owners and admins.
+    pub fn set_secret(&self, workspace: &str, name: &str, set: &SetSecret) -> Result<Secret> {
+        json(self.send(
+            "PUT",
+            &format!("/workspaces/{workspace}/vault/{name}"),
+            Some(set),
+        )?)
+    }
+
+    /// Takes a secret out of the vault. Owners and admins.
+    pub fn remove_secret(&self, workspace: &str, name: &str) -> Result<()> {
+        let path = format!("/workspaces/{workspace}/vault/{name}");
+        self.send("DELETE", &path, None::<&()>).map(drop)
+    }
+
+    /// The secrets an agent of yours may use, with their values.
+    pub fn secrets_for(&self, workspace: &str, agent_id: &str) -> Result<AgentSecrets> {
+        let path = format!("/workspaces/{workspace}/vault/agents/{agent_id}");
+        json(self.send("POST", &path, None::<&()>)?)
     }
 
     /// Renames an agent of yours.

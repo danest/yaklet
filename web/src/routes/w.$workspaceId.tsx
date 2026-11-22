@@ -10,12 +10,14 @@ import type { FormEvent } from "react";
 import { Avatar } from "#/components/Avatar";
 import { Button, Card, Field, Page, Problem } from "#/components/ui";
 import { SOMETHING_WRONG } from "#/lib/messages";
-import type { Invite, Member, Role } from "#/lib/types";
+import type { Invite, Member, Role, Secret } from "#/lib/types";
 import {
   createInvite,
   getWorkspace,
   removeMember,
+  removeSecret,
   revokeInvite,
+  setSecret,
   updateMember,
   updateWorkspace,
 } from "#/server/yaklet";
@@ -54,7 +56,7 @@ export const Route = createFileRoute("/w/$workspaceId")({
 
 function WorkspacePage() {
   const { me, workspace } = Route.useRouteContext();
-  const { members, invites } = Route.useLoaderData();
+  const { members, invites, vault } = Route.useLoaderData();
   const manager = managesPeople(workspace.role);
   const canInvite = manager || workspace.members_can_invite === true;
 
@@ -85,6 +87,17 @@ function WorkspacePage() {
           <WhoCanInvite
             workspaceId={workspace.id}
             everyone={workspace.members_can_invite === true}
+          />
+        )}
+
+        {vault && (
+          <Vault
+            workspaceId={workspace.id}
+            secrets={vault}
+            manager={manager}
+            names={Object.fromEntries(
+              members.map((member) => [member.user_id, member.name]),
+            )}
           />
         )}
 
@@ -227,6 +240,269 @@ function MemberRow({
       )}
       <Problem>{problem}</Problem>
     </li>
+  );
+}
+
+/** When something happened, as "Nov 22, 9:27 PM". */
+const when = (ms: number) =>
+  new Date(ms).toLocaleString(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+
+/**
+ * The vault: secrets the workspace's agents use. Everyone sees what's in it,
+ * never a value; owners and admins add, replace and remove secrets.
+ */
+function Vault({
+  workspaceId,
+  secrets,
+  manager,
+  names,
+}: {
+  workspaceId: string;
+  secrets: Secret[];
+  manager: boolean;
+  /** People's names by id, for who changed what. */
+  names: Record<string, string>;
+}) {
+  const router = useRouter();
+  const [name, setName] = useState("");
+  const [value, setValue] = useState("");
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState("");
+  // The secret whose value is being replaced, or confirmed for removal.
+  const [replacing, setReplacing] = useState("");
+  const [removing, setRemoving] = useState("");
+  const [newValue, setNewValue] = useState("");
+  // The secret being replaced or removed just now.
+  const [changing, setChanging] = useState("");
+
+  async function add(event: FormEvent) {
+    event.preventDefault();
+    setBusy(true);
+    setProblem("");
+    try {
+      const result = await setSecret({
+        data: { workspaceId, name: name.trim(), value, add: { note } },
+      });
+      if (!result.ok) return setProblem(result.error);
+      setName("");
+      setValue("");
+      setNote("");
+      await router.invalidate();
+    } catch {
+      setProblem(SOMETHING_WRONG);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function replace(secret: Secret) {
+    setProblem("");
+    setChanging(secret.name);
+    try {
+      // Its note, and who may use it, stay as they are.
+      const result = await setSecret({
+        data: { workspaceId, name: secret.name, value: newValue },
+      });
+      if (!result.ok) return setProblem(result.error);
+      setReplacing("");
+      setNewValue("");
+      await router.invalidate();
+    } catch {
+      setProblem(SOMETHING_WRONG);
+    } finally {
+      setChanging("");
+    }
+  }
+
+  async function remove(secretName: string) {
+    setProblem("");
+    setChanging(secretName);
+    try {
+      const result = await removeSecret({
+        data: { workspaceId, name: secretName },
+      });
+      if (!result.ok) return setProblem(result.error);
+      setRemoving("");
+      await router.invalidate();
+    } catch {
+      setProblem(SOMETHING_WRONG);
+    } finally {
+      setChanging("");
+    }
+  }
+
+  return (
+    <Card>
+      <h2 className="text-[15px] font-semibold">Vault</h2>
+      <p className="mt-0.5 text-sm text-ink-soft">
+        Secrets your agents use, such as an API token for your company’s
+        Cloudflare account. Nobody sees a value here once it’s saved. As an
+        agent starts, its owner’s app gets the ones it may use, and they’re
+        hidden in whatever agents write. An agent that runs commands can use
+        them as it likes, so give each token only what it needs.
+      </p>
+      {secrets.length > 0 && (
+        <ul className="mt-3 divide-y divide-line">
+          {secrets.map((secret) => (
+            <li key={secret.name} className="py-2 text-sm">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <code className="font-mono font-semibold break-all">
+                    {secret.name}
+                  </code>
+                  {secret.note && (
+                    <span className="block text-ink-soft">{secret.note}</span>
+                  )}
+                  {secret.damaged && (
+                    <span className="block text-coral">
+                      It can’t be opened, as the server’s key changed, so no
+                      agent gets it. Replace it to use it again.
+                    </span>
+                  )}
+                  <span
+                    className="block text-[12px] text-ink-soft"
+                    suppressHydrationWarning
+                  >
+                    {secret.agents
+                      ? `${secret.agents.length} chosen agent${secret.agents.length === 1 ? "" : "s"}`
+                      : "Owners’ and admins’ agents"}
+                    {" · "}set by {names[secret.updated_by] ?? "someone"},{" "}
+                    {when(secret.updated_at_ms)}
+                    {secret.used_at_ms
+                      ? ` · last used ${when(secret.used_at_ms)}`
+                      : " · not used yet"}
+                  </span>
+                </div>
+                {manager && (
+                  <div className="flex shrink-0 gap-1">
+                    <Button
+                      variant="quiet"
+                      aria-label={`Replace ${secret.name}`}
+                      aria-expanded={replacing === secret.name}
+                      onClick={() => {
+                        setReplacing(replacing === secret.name ? "" : secret.name);
+                        setNewValue("");
+                        setRemoving("");
+                      }}
+                    >
+                      Replace
+                    </Button>
+                    <Button
+                      variant="quiet"
+                      aria-label={`Remove ${secret.name}`}
+                      aria-expanded={removing === secret.name}
+                      onClick={() => {
+                        setRemoving(removing === secret.name ? "" : secret.name);
+                        setReplacing("");
+                      }}
+                    >
+                      Remove
+                    </Button>
+                  </div>
+                )}
+              </div>
+              {replacing === secret.name && (
+                <form
+                  className="mt-2 flex flex-wrap items-end gap-2"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    void replace(secret);
+                  }}
+                >
+                  <div className="min-w-48 flex-1">
+                    <Field
+                      label={`New value for ${secret.name}`}
+                      type="password"
+                      name={`replace-${secret.name}`}
+                      autoComplete="new-password"
+                      required
+                      minLength={8}
+                      value={newValue}
+                      onChange={(event) => setNewValue(event.target.value)}
+                    />
+                  </div>
+                  <Button type="submit" busy={changing === secret.name}>
+                    Save
+                  </Button>
+                  <Button variant="quiet" onClick={() => setReplacing("")}>
+                    Cancel
+                  </Button>
+                </form>
+              )}
+              {removing === secret.name && (
+                <div className="mt-2 flex flex-wrap items-center gap-3 rounded-lg bg-coral-wash px-3 py-2">
+                  <span>
+                    Remove {secret.name}? Agents started after this won’t
+                    have it.
+                  </span>
+                  <Button
+                    busy={changing === secret.name}
+                    onClick={() => remove(secret.name)}
+                  >
+                    Remove {secret.name}
+                  </Button>
+                  <Button variant="quiet" onClick={() => setRemoving("")}>
+                    Cancel
+                  </Button>
+                </div>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      {secrets.length === 0 && !manager && (
+        <p className="mt-2 text-sm text-ink-soft">Nothing in it yet.</p>
+      )}
+      {manager && (
+        <form onSubmit={add} className="mt-3 grid gap-2 sm:grid-cols-2">
+          <Field
+            label="Name"
+            name="secret-name"
+            placeholder="CLOUDFLARE_API_TOKEN"
+            autoComplete="off"
+            required
+            value={name}
+            onChange={(event) =>
+              setName(event.target.value.toUpperCase().replace(/[^A-Z0-9_]/g, "_"))
+            }
+          />
+          <Field
+            label="Value"
+            type="password"
+            name="secret-value"
+            autoComplete="new-password"
+            required
+            minLength={8}
+            value={value}
+            onChange={(event) => setValue(event.target.value)}
+          />
+          <div className="sm:col-span-2">
+            <Field
+              label="What it’s for (optional)"
+              name="secret-note"
+              placeholder="Deploys to the company Cloudflare account"
+              value={note}
+              onChange={(event) => setNote(event.target.value)}
+            />
+          </div>
+          <div className="sm:col-span-2 flex flex-wrap items-center gap-3">
+            <Button type="submit" busy={busy}>
+              Add secret
+            </Button>
+            <span className="text-[12px] text-ink-soft">
+              For owners’ and admins’ agents. Choose others in the desktop app.
+            </span>
+          </div>
+        </form>
+      )}
+      <Problem>{problem}</Problem>
+    </Card>
   );
 }
 

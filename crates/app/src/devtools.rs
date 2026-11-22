@@ -378,6 +378,7 @@ impl Logger {
                 Some(_) => "notifications paused".to_string(),
                 None => "notifications resumed".to_string(),
             },
+            Ok(ServerMsg::Vault { secrets }) => format!("vault · {} secret(s)", secrets.len()),
             Ok(ServerMsg::Settings { members_can_invite }) => format!(
                 "settings · {} can invite",
                 if members_can_invite {
@@ -449,12 +450,13 @@ fn pretty(mut body: Value) -> String {
     serde_json::to_string_pretty(&body).unwrap_or_default()
 }
 
-/// Hides session tokens and sign-in codes, so the log is safe to share.
+/// Hides session tokens, sign-in codes and the vault's values, so the log
+/// is safe to share.
 fn redact(value: &mut Value) {
     match value {
         Value::Object(fields) => {
             for (key, field) in fields.iter_mut() {
-                if key == "token" || key == "code" {
+                if key == "token" || key == "code" || key == "value" {
                     *field = Value::String("•••".to_string());
                 } else {
                     redact(field);

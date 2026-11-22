@@ -16,3 +16,4 @@ getrandom = { version = "0.2", features = ["js"] }
 sha2 = "0.10"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 imagesize = "0.15.0"
+aes-gcm = "0.10"

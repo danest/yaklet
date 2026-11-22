@@ -36,6 +36,10 @@
 //! | `POST /workspaces/{id}/agents`            | [`NewAgent`]        | [`Person`]       |
 //! | `PATCH /workspaces/{id}/agents/{id}`      | [`UpdateAgent`]     | [`Person`]       |
 //! | `DELETE /workspaces/{id}/agents/{id}`     |                     | 204              |
+//! | `GET /workspaces/{id}/vault`              |                     | `Vec<`[`Secret`]`>` |
+//! | `PUT /workspaces/{id}/vault/{name}`       | [`SetSecret`]       | [`Secret`]       |
+//! | `DELETE /workspaces/{id}/vault/{name}`    |                     | 204              |
+//! | `POST /workspaces/{id}/vault/agents/{id}` |                     | [`AgentSecrets`] |
 //! | `POST /workspaces/{id}/images?…`          | image bytes         | [`ImageInfo`]    |
 //! | `GET /workspaces/{id}/images/{id}`        |                     | image bytes      |
 //! | `POST /workspaces/{id}/files?…`           | file bytes          | [`FileInfo`]     |
@@ -77,6 +81,13 @@
 //! it, and give it a picture as they would themselves, adding `agent_id`
 //! to the query of `POST` and `DELETE /workspaces/{id}/pictures`; without
 //! one, apps show the logo of its kind.
+//!
+//! A workspace's vault keeps secrets its agents use, such as an API token
+//! for the company's Cloudflare account, encrypted. Everyone in it sees
+//! each one's name, note and when it was last used, never its value. Its
+//! owners and admins add, replace and remove them; each can be for every
+//! agent or only some. An agent's owner's app gets the values it may use
+//! (`POST …/vault/agents/{id}`) as it starts the agent, which notes the use.
 //!
 //! Removing someone from a workspace (see [`Role::may_remove`]) signs them
 //! out of it at once: their sockets close, and they're taken out of its
@@ -337,6 +348,238 @@ pub struct NewAgent {
     pub name: String,
     /// What kind it is: see `crate::is_runtime_id`.
     pub runtime: String,
+}
+
+/// Most secrets a workspace's vault holds.
+pub const MAX_SECRETS: usize = 100;
+/// Longest a secret's value can be, in bytes: with [`MAX_SECRETS`], well
+/// within what a process's environment can hold.
+pub const MAX_SECRET_BYTES: usize = 4 * 1024;
+/// Shortest a secret's value can be, in characters: anything shorter
+/// can't be told apart from ordinary words, to hide it in what agents
+/// write.
+pub const MIN_SECRET_CHARS: usize = 8;
+/// Longest a secret's note can be, in characters.
+pub const MAX_SECRET_NOTE_CHARS: usize = 200;
+
+/// Environment variables that change how a program, its tools or the
+/// agent itself run, or where they connect: never set from the vault, as
+/// one could run what an admin likes on the computers running agents, or
+/// send their sign-ins elsewhere.
+const RESERVED_NAMES: [&str; 40] = [
+    "PATH",
+    "HOME",
+    "SHELL",
+    "USER",
+    "LOGNAME",
+    "PWD",
+    "OLDPWD",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "TERM",
+    "TERMINFO",
+    "LANG",
+    "TZ",
+    "IFS",
+    "ENV",
+    "BASH_ENV",
+    "ZDOTDIR",
+    "PROMPT_COMMAND",
+    "PS1",
+    "PS4",
+    "HISTFILE",
+    "INPUTRC",
+    "EDITOR",
+    "VISUAL",
+    "PAGER",
+    "MANPAGER",
+    "LESSOPEN",
+    "LESSCLOSE",
+    "BROWSER",
+    "DISPLAY",
+    "HOSTALIASES",
+    "LOCALDOMAIN",
+    "RES_OPTIONS",
+    "SSLKEYLOGFILE",
+    "CURL_CA_BUNDLE",
+    "REQUESTS_CA_BUNDLE",
+    "GOFLAGS",
+    "GOPROXY",
+    "GOTOOLCHAIN",
+];
+
+/// As [`RESERVED_NAMES`], by how they start: runtimes and package
+/// managers, the loader, git and ssh, and each agent's own settings.
+const RESERVED_PREFIXES: [&str; 33] = [
+    "NODE_",
+    "NPM_",
+    "NPX_",
+    "YARN_",
+    "PNPM_",
+    "BUN_",
+    "DENO_",
+    "COREPACK_",
+    "ELECTRON_",
+    "LD_",
+    "DYLD_",
+    "GIT_",
+    "SSH_",
+    "GPG",
+    "PYTHON",
+    "PIP_",
+    "UV_",
+    "PERL",
+    "RUBY",
+    "GEM_",
+    "BUNDLE_",
+    "CARGO_",
+    "RUSTUP_",
+    "OPENSSL_",
+    "SSL_",
+    "XDG_",
+    "LC_",
+    "YAKLET_",
+    "ANTHROPIC_",
+    "CLAUDE_",
+    "OPENAI_",
+    "CODEX_",
+    "OPENCODE_",
+];
+
+/// As [`RESERVED_PREFIXES`], by how they end: proxies, and where APIs are.
+const RESERVED_SUFFIXES: [&str; 2] = ["_PROXY", "_BASE_URL"];
+
+/// The other agents' own settings, by how they start.
+const RESERVED_AGENT_PREFIXES: [&str; 3] = ["GEMINI_", "GOOSE_", "GOOGLE_GENAI_"];
+
+/// Whether `name` can name a secret: as an environment variable is named,
+/// such as `CLOUDFLARE_API_TOKEN`: capitals, digits and underscores,
+/// starting with a capital, up to 64; and not one kept for how agents run
+/// (see [`secret_name_problem`]).
+pub fn is_secret_name(name: &str) -> bool {
+    secret_name_problem(name).is_none()
+}
+
+/// What's wrong with `name` for a secret, if anything.
+pub fn secret_name_problem(name: &str) -> Option<&'static str> {
+    let written = name.len() <= 64
+        && name.starts_with(|c: char| c.is_ascii_uppercase())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+    if !written {
+        return Some(
+            "A secret's name is capitals, digits and underscores, as CLOUDFLARE_API_TOKEN.",
+        );
+    }
+    let reserved = RESERVED_NAMES.contains(&name)
+        || RESERVED_PREFIXES
+            .iter()
+            .chain(&RESERVED_AGENT_PREFIXES)
+            .any(|prefix| name.starts_with(prefix))
+        || RESERVED_SUFFIXES
+            .iter()
+            .any(|suffix| name.ends_with(suffix));
+    reserved.then_some(
+        "That name changes how agents or their tools run, so the vault can't set it. \
+         Call it something else, such as APP_ and then its name.",
+    )
+}
+
+/// What's wrong with `value` for a secret, if anything.
+pub fn secret_value_problem(value: &str) -> Option<String> {
+    if value.chars().count() < MIN_SECRET_CHARS {
+        return Some(format!(
+            "A secret needs at least {MIN_SECRET_CHARS} characters, so it can be hidden in \
+             what agents write."
+        ));
+    }
+    if value.len() > MAX_SECRET_BYTES {
+        return Some(format!(
+            "A secret can be up to {} KB.",
+            MAX_SECRET_BYTES / 1024
+        ));
+    }
+    if value.contains('\0') {
+        return Some("A secret can't hold a NUL character.".to_string());
+    }
+    None
+}
+
+/// A secret in a workspace's vault, as everyone in it sees it: never its
+/// value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Secret {
+    pub name: String,
+    /// What it's for. Empty if nothing.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    /// The agents that may use it, by id; `None` for the agents of the
+    /// workspace's owners and admins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agents: Option<Vec<String>>,
+    /// Who last changed it, and when, in milliseconds since the Unix epoch.
+    pub updated_by: String,
+    pub updated_at_ms: i64,
+    /// When its value last changed: agents using it start again with the
+    /// new one.
+    #[serde(default)]
+    pub value_set_at_ms: i64,
+    /// Its value can't be opened, as the server's key has changed: it's
+    /// given to no agent until it's set again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub damaged: bool,
+    /// The agent last given it, and when.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_at_ms: Option<i64>,
+}
+
+/// Adds a secret to the vault, or changes one. Owners and admins only.
+/// What's left out stays as it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetSecret {
+    /// Its value (see [`secret_value_problem`]); `None` keeps the one it
+    /// has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// Which agents may use it. A new secret left without is for
+    /// [`SecretFor::Admins`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agents: Option<SecretFor>,
+    /// Only adds it: refused (409) if there's one by that name already.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub only_new: bool,
+}
+
+/// Which agents may use a secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretFor {
+    /// Those of the workspace's owners and admins.
+    Admins,
+    /// Only these, by id, whoever added them.
+    Agents(Vec<String>),
+}
+
+/// The secrets an agent of yours may use, with their values, to start it
+/// with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSecrets {
+    pub secrets: Vec<SecretValue>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretValue {
+    pub name: String,
+    pub value: String,
+    /// As [`Secret::value_set_at_ms`].
+    #[serde(default)]
+    pub set_at_ms: i64,
 }
 
 /// Renames an agent of yours.

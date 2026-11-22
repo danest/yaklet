@@ -43,6 +43,21 @@ export interface Member {
   role: Role;
 }
 
+/** A secret in a workspace's vault, as everyone sees it: never its value. */
+export interface Secret {
+  name: string;
+  note?: string;
+  /** The agents that may use it, by id; missing for the agents of owners and admins. */
+  agents?: string[];
+  updated_by: string;
+  updated_at_ms: number;
+  value_set_at_ms?: number;
+  /** Its value can't be opened, as the server's key changed. */
+  damaged?: boolean;
+  used_by?: string;
+  used_at_ms?: number;
+}
+
 export interface Me {
   user: User;
   workspaces: Workspace[];

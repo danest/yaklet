@@ -17,7 +17,7 @@ use serde::Deserialize;
 use worker::*;
 use yaklet_protocol::api::{
     AddToChannel, CreateChannel, EXPORT_PAGE, ExportPage, ExportStart, NewAgent, OpenDirect, Role,
-    SetStatus, UpdateAgent, UpdateChannel, UpdateProfile,
+    SetSecret, SetStatus, UpdateAgent, UpdateChannel, UpdateProfile,
 };
 use yaklet_protocol::{
     Agent, BROADCASTS, Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, LinkPreview,
@@ -33,6 +33,8 @@ use yaklet_protocol::{
     MAX_AGENT_BODY_CHARS, MAX_AGENTS_EACH, MAX_NAME_CHARS, Work, is_broadcast_name, is_runtime_id,
     tidy_work, visible,
 };
+
+mod vault;
 
 use crate::http::*;
 use crate::images::Kind;
@@ -105,6 +107,18 @@ const SCHEMA: &str = "
         pinned_at_ms INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS pins_by_channel ON pins (channel_id, pinned_at_ms);
+    -- Secrets the workspace's agents use, each value sealed (see vault.rs).
+    CREATE TABLE IF NOT EXISTS vault (
+        name TEXT PRIMARY KEY,
+        sealed TEXT NOT NULL,
+        note TEXT NOT NULL DEFAULT '',
+        agents TEXT,
+        updated_by TEXT NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        value_set_at_ms INTEGER,
+        used_by TEXT,
+        used_at_ms INTEGER
+    );
     -- Messages people saved for later, each for themselves.
     CREATE TABLE IF NOT EXISTS saved (
         user_id TEXT NOT NULL,
@@ -272,7 +286,7 @@ enum Page {
 
 /// Changes to tables made by earlier versions, run after [`SCHEMA`]. Each
 /// runs once: it's skipped when what it adds is already there.
-const MIGRATIONS: [(&str, &str, &str); 21] = [
+const MIGRATIONS: [(&str, &str, &str); 22] = [
     (
         "messages",
         "client_id",
@@ -400,6 +414,12 @@ const MIGRATIONS: [(&str, &str, &str); 21] = [
         "messages",
         "agent_work",
         "ALTER TABLE messages ADD COLUMN agent_work TEXT",
+    ),
+    // When a secret's value last changed, as its note can change alone.
+    (
+        "vault",
+        "value_set_at_ms",
+        "ALTER TABLE vault ADD COLUMN value_set_at_ms INTEGER",
     ),
 ];
 
@@ -1182,6 +1202,16 @@ impl Workspace {
             }
             (Method::Delete, ["agents", agent]) => {
                 self.remove_agent(&caller, agent)?;
+                no_content()
+            }
+            (Method::Get, ["vault"]) => json(&self.secrets()?),
+            (Method::Post, ["vault", "agents", agent]) => json(&self.secrets_for(&caller, agent)?),
+            (Method::Put, ["vault", name]) => {
+                let body: SetSecret = body(&mut req).await?;
+                json(&self.set_secret(&caller, name, body)?)
+            }
+            (Method::Delete, ["vault", name]) => {
+                self.remove_secret(&caller, name)?;
                 no_content()
             }
             (Method::Post, ["profile"]) => {

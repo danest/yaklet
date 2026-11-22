@@ -19,6 +19,7 @@ import type {
   Member,
   Result,
   Role,
+  Secret,
   ServerInfo,
   User,
   Workspace,
@@ -189,17 +190,67 @@ export const getWorkspace = createServerFn({ method: "GET" })
   .handler(
     async ({
       data,
-    }): Promise<{ members: Member[]; invites: Invite[] } | null> => {
+    }): Promise<{
+      members: Member[];
+      invites: Invite[];
+      vault: Secret[] | null;
+    } | null> => {
       const id = encodeURIComponent(data.workspaceId);
       const members = await read<Member[]>(`/workspaces/${id}/members`);
       if (!members.ok) return null;
       // Only owners and admins may list invites; everyone else is refused.
       const invites = await read<Invite[]>(`/workspaces/${id}/invites`);
+      // A server without a vault key, or from before vaults, has none.
+      const vault = await read<Secret[]>(`/workspaces/${id}/vault`).catch(
+        () => null,
+      );
       return {
         members: members.value,
         invites: invites.ok ? invites.value : [],
+        vault: vault?.ok ? vault.value : null,
       };
     },
+  );
+
+/** Adds a secret to the vault or changes one. Owners and admins only. */
+export const setSecret = createServerFn({ method: "POST" })
+  .validator(
+    (data: {
+      workspaceId: string;
+      name: string;
+      value: string;
+      /** Adding it: its note, and never over one that's there. */
+      add?: { note: string };
+    }) => ({
+      workspaceId: text(data?.workspaceId),
+      name: text(data?.name),
+      value: text(data?.value),
+      add: data?.add ? { note: text(data.add.note) } : undefined,
+    }),
+  )
+  // Replacing it changes only its value. Added here, it's for the agents of
+  // owners and admins; the desktop app can choose others.
+  .handler(({ data }) =>
+    api<Secret>(
+      "PUT",
+      `/workspaces/${encodeURIComponent(data.workspaceId)}/vault/${encodeURIComponent(data.name)}`,
+      data.add
+        ? { value: data.value, note: data.add.note, agents: "admins", only_new: true }
+        : { value: data.value },
+    ),
+  );
+
+/** Takes a secret out of the vault. Owners and admins only. */
+export const removeSecret = createServerFn({ method: "POST" })
+  .validator((data: { workspaceId: string; name: string }) => ({
+    workspaceId: text(data?.workspaceId),
+    name: text(data?.name),
+  }))
+  .handler(({ data }) =>
+    api<void>(
+      "DELETE",
+      `/workspaces/${encodeURIComponent(data.workspaceId)}/vault/${encodeURIComponent(data.name)}`,
+    ),
   );
 
 export const createInvite = createServerFn({ method: "POST" })

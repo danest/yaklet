@@ -906,6 +906,8 @@ pub enum ServerMsg {
     Joined { channel_id: String, joined: bool },
     /// An owner or admin changed the workspace's settings.
     Settings { members_can_invite: bool },
+    /// An owner or admin changed the vault: what's in it now.
+    Vault { secrets: Vec<api::Secret> },
     /// Someone opened the app in this workspace, having had it closed
     /// everywhere, or closed it everywhere they had it open; or an agent
     /// started or stopped being run.
@@ -2048,6 +2050,69 @@ mod tests {
         let note = tidy.note.unwrap();
         assert_eq!(note.chars().count(), MAX_WORK_CHARS);
         assert!(note.ends_with('…'));
+    }
+
+    #[test]
+    fn secrets_are_named_as_environment_variables() {
+        assert!(api::is_secret_name("CLOUDFLARE_API_TOKEN"));
+        assert!(api::is_secret_name("A1"));
+        for odd in [
+            "",
+            "lower",
+            "_LEADING",
+            "1ST",
+            "WITH SPACE",
+            "DASH-ED",
+            &"A".repeat(65),
+        ] {
+            assert!(!api::is_secret_name(odd), "{odd:?}");
+        }
+    }
+
+    #[test]
+    fn secrets_cant_change_how_agents_run() {
+        for kept in [
+            "PATH",
+            "HOME",
+            "NODE_OPTIONS",
+            "DYLD_INSERT_LIBRARIES",
+            "LD_PRELOAD",
+            "GIT_SSH_COMMAND",
+            "BASH_ENV",
+            "HTTPS_PROXY",
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "NPM_CONFIG_REGISTRY",
+            "PYTHONPATH",
+            "SSLKEYLOGFILE",
+            "YAKLET_MCP_SOCKET",
+            "SOME_SERVICE_BASE_URL",
+        ] {
+            assert!(!api::is_secret_name(kept), "{kept}");
+            assert!(api::secret_name_problem(kept).unwrap().contains("APP_"));
+        }
+        for fine in [
+            "CLOUDFLARE_API_TOKEN",
+            "CLOUDFLARE_ACCOUNT_ID",
+            "AWS_ACCESS_KEY_ID",
+            "GITHUB_TOKEN",
+            "GOOGLE_API_KEY",
+            "SUPABASE_URL",
+            "APP_OPENAI_API_KEY",
+            "STRIPE_SECRET_KEY",
+        ] {
+            assert!(api::is_secret_name(fine), "{fine}");
+        }
+    }
+
+    #[test]
+    fn secrets_are_long_enough_to_hide() {
+        assert!(api::secret_value_problem("short").is_some());
+        assert!(api::secret_value_problem("long enough").is_none());
+        assert!(api::secret_value_problem("with a \0 in it").is_some());
+        assert!(api::secret_value_problem(&"x".repeat(api::MAX_SECRET_BYTES + 1)).is_some());
     }
 
     #[test]

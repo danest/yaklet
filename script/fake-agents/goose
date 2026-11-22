@@ -4,8 +4,11 @@
 // question gets a sentence, then a request to run `ls -la` (nothing is
 // run), then an answer that depends on the choice. With "slow" in the
 // question it takes 15 seconds after it's allowed, to try Stop; with
-// "quick" it doesn't ask; with "crash" it dies halfway. It exits when
-// yaklet does. See "Agents without a model" in the README.
+// "quick" it doesn't ask; with "crash" it dies halfway; with "env:NAME"
+// it says that environment variable's value, a few characters at a time,
+// and its process id, to see the vault's secrets arrive and stay hidden,
+// and whether it started again. It exits when yaklet does. See "Agents without a
+// model" in the README.
 const readline = require("node:readline");
 const send = (m) => process.stdout.write(JSON.stringify(m) + "\n");
 const lines = readline.createInterface({ input: process.stdin });
@@ -22,6 +25,20 @@ lines.on("line", async (line) => {
     const s = m.params.sessionId; const text = m.params.prompt[0].text;
     process.stderr.write(`prompt: ${text.slice(-80)}\n`);
     update(s, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Let me look at the folder." } });
+    // Said a few characters at a time, as a model writes, and which
+    // process said it, to see the agent start again or not.
+    const asked = text.match(/env:([A-Z0-9_]+)/);
+    if (asked) {
+      const said = ` ${asked[1]} is ${process.env[asked[1]] ?? "not set"}. I'm process ${process.pid}.`;
+      let at = 0;
+      const next = () => {
+        if (at >= said.length) return send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+        update(s, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: said.slice(at, at + 4) } });
+        at += 4;
+        setTimeout(next, 120);
+      };
+      return next();
+    }
     if (text.includes("crash")) { process.stderr.write("pretend crash\n"); process.exit(3); }
     if (text.includes("quick")) {
       update(s, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: " It has 3 files." } });
