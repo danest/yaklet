@@ -11,8 +11,8 @@ use worker::wasm_bindgen::JsValue;
 use worker::*;
 use yaklet_protocol::api::{
     ApiError, CreateInvite, CreateWorkspace, DEV_PEOPLE, DevSignIn, Invite, Me, Member,
-    RequestCode, Role, ServerInfo, Session, UpdateMe, UpdateMember, UpdateWorkspace, User,
-    VerifyCode, Workspace,
+    RequestCode, Role, ServerInfo, Session, TransferOwnership, UpdateMe, UpdateMember,
+    UpdateWorkspace, User, VerifyCode, Workspace,
 };
 use yaklet_protocol::{MAX_NAME_CHARS, Person, is_broadcast_name, is_invisible, visible};
 
@@ -118,7 +118,7 @@ const SCHEMA: &str = "
 
 /// Changes to tables made by earlier versions, run after [`SCHEMA`], each
 /// once: skipped when what it adds is already there.
-const MIGRATIONS: [(&str, &str, &str); 2] = [
+const MIGRATIONS: [(&str, &str, &str); 3] = [
     // 1 when every member may invite people, not only owners and admins.
     (
         "workspaces",
@@ -130,6 +130,12 @@ const MIGRATIONS: [(&str, &str, &str); 2] = [
         "users",
         "email_missed",
         "ALTER TABLE users ADD COLUMN email_missed INTEGER NOT NULL DEFAULT 1",
+    ),
+    // The workspace's primary owner, by user id: see `primary_owner`.
+    (
+        "workspaces",
+        "primary_owner",
+        "ALTER TABLE workspaces ADD COLUMN primary_owner TEXT",
     ),
 ];
 
@@ -298,6 +304,7 @@ impl From<WorkspaceRow> for Workspace {
             name: row.name,
             role: row.role,
             members_can_invite: row.members_can_invite != 0,
+            primary_owner_id: None,
         }
     }
 }
@@ -306,6 +313,8 @@ impl From<WorkspaceRow> for Workspace {
 #[derive(serde::Serialize)]
 struct Settings {
     members_can_invite: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    primary_owner_id: Option<String>,
 }
 
 #[durable_object]
@@ -413,6 +422,10 @@ impl Directory {
                 self.update_workspace(&req, workspace, body).await
             }
             (Method::Get, ["workspaces", workspace, "members"]) => self.members(&req, workspace),
+            (Method::Post, ["workspaces", workspace, "primary-owner"]) => {
+                let body = body(&mut req).await?;
+                self.transfer_ownership(&req, workspace, body).await
+            }
             (Method::Patch, ["workspaces", workspace, "members", member]) => {
                 let body = body(&mut req).await?;
                 self.update_member(&req, workspace, member, body).await
@@ -669,7 +682,11 @@ impl Directory {
             .to_array::<WorkspaceRow>()?
             .into_iter()
             .map(Workspace::from)
-            .collect();
+            .collect::<Vec<_>>();
+        let mut workspaces = workspaces;
+        for workspace in &mut workspaces {
+            workspace.primary_owner_id = self.primary_owner(&workspace.id)?;
+        }
         let invites = self
             .sql
             .exec(
@@ -797,13 +814,16 @@ impl Directory {
             name,
             role: Role::Owner,
             members_can_invite: false,
+            primary_owner_id: Some(user.id.clone()),
         };
+        // Whoever makes it is its primary owner.
         self.sql.exec(
-            "INSERT INTO workspaces (id, name, created_at_ms) VALUES (?, ?, ?)",
+            "INSERT INTO workspaces (id, name, created_at_ms, primary_owner) VALUES (?, ?, ?, ?)",
             vec![
                 workspace.id.clone().into(),
                 workspace.name.clone().into(),
                 now_ms().into(),
+                user.id.clone().into(),
             ],
         )?;
         self.add_member(&workspace.id, &user.id, Role::Owner)?;
@@ -821,7 +841,8 @@ impl Directory {
     fn members(&self, req: &Request, workspace: &str) -> Api<Response> {
         let user = self.user(req)?;
         self.role(workspace, &user.id)?;
-        let members: Vec<Member> = self
+        let primary = self.primary_owner(workspace)?;
+        let mut members: Vec<Member> = self
             .sql
             .exec(
                 "SELECT u.id AS user_id, u.email, u.name, m.role FROM members m
@@ -830,10 +851,14 @@ impl Directory {
                 vec![workspace.into()],
             )?
             .to_array()?;
+        for member in &mut members {
+            member.primary = primary.as_deref() == Some(member.user_id.as_str());
+        }
         json(&members)
     }
 
-    /// Changes someone's role: owners only, and the last owner stays one.
+    /// Changes someone's role: owners change admins' and members', only the
+    /// primary owner makes or unmakes owners, and nobody changes theirs.
     async fn update_member(
         &self,
         req: &Request,
@@ -848,11 +873,19 @@ impl Directory {
         let Some(theirs) = self.member_role(workspace, user_id)? else {
             return fail(404, "That person isn’t in this workspace.");
         };
-        if theirs == Role::Owner && body.role != Role::Owner && self.owners(workspace)? <= 1 {
+        let primary = self.primary_owner(workspace)?;
+        if primary.as_deref() == Some(user_id) {
             return fail(
                 409,
-                "A workspace needs an owner. Make someone else an owner first.",
+                "The primary owner stays an owner. To step down, make someone else the \
+                 primary owner first.",
             );
+        }
+        if (theirs == Role::Owner || body.role == Role::Owner)
+            && theirs != body.role
+            && primary.as_deref() != Some(caller.id.as_str())
+        {
+            return fail(403, "Only the primary owner can make or unmake owners.");
         }
         self.sql.exec(
             "UPDATE members SET role = ? WHERE workspace_id = ? AND user_id = ?",
@@ -881,6 +914,13 @@ impl Directory {
         let Some(theirs) = self.member_role(workspace, user_id)? else {
             return fail(404, "That person isn’t in this workspace.");
         };
+        let primary = self.primary_owner(workspace)?;
+        if primary.as_deref() == Some(user_id) {
+            return fail(403, "The primary owner can’t be removed.");
+        }
+        if theirs == Role::Owner && primary.as_deref() != Some(caller.id.as_str()) {
+            return fail(403, "Only the primary owner can remove owners.");
+        }
         if !mine.may_remove(theirs) {
             return fail(
                 403,
@@ -907,6 +947,98 @@ impl Directory {
         no_content()
     }
 
+    /// Hands the workspace's primary ownership to someone else in it, who
+    /// becomes an owner if they weren't: its primary owner only, who stays
+    /// an owner.
+    async fn transfer_ownership(
+        &self,
+        req: &Request,
+        workspace: &str,
+        body: TransferOwnership,
+    ) -> Api<Response> {
+        let caller = self.user(req)?;
+        self.role(workspace, &caller.id)?;
+        if self.primary_owner(workspace)?.as_deref() != Some(caller.id.as_str()) {
+            return fail(403, "Only the primary owner can hand the workspace over.");
+        }
+        if body.user_id == caller.id {
+            return fail(400, "You’re its primary owner already.");
+        }
+        let Some(theirs) = self.member_role(workspace, &body.user_id)? else {
+            return fail(404, "That person isn’t in this workspace.");
+        };
+        self.sql.exec(
+            "UPDATE members SET role = 'owner' WHERE workspace_id = ? AND user_id = ?",
+            vec![workspace.into(), body.user_id.clone().into()],
+        )?;
+        self.sql.exec(
+            "UPDATE workspaces SET primary_owner = ? WHERE id = ?",
+            vec![body.user_id.clone().into(), workspace.into()],
+        )?;
+        if theirs != Role::Owner {
+            let member = self.member(workspace, &body.user_id)?;
+            let user = User {
+                id: member.user_id.clone(),
+                email: member.email.clone(),
+                name: member.name.clone(),
+            };
+            self.tell_workspace(workspace, &user, Role::Owner, None)
+                .await;
+        }
+        // Everyone's apps learn who it is now.
+        let settings = Settings {
+            members_can_invite: self.members_can_invite(workspace)?,
+            primary_owner_id: Some(body.user_id.clone()),
+        };
+        self.tell(workspace, "settings", &settings).await;
+        json(&self.workspace_for(workspace, &caller.id)?)
+    }
+
+    /// The workspace's primary owner. Workspaces from before primary owners
+    /// get one now: the owner who joined first. One whose primary owner is
+    /// no longer an owner gets the same.
+    fn primary_owner(&self, workspace: &str) -> Api<Option<String>> {
+        #[derive(Deserialize)]
+        struct Primary {
+            primary_owner: Option<String>,
+        }
+        let stored = self
+            .sql
+            .exec(
+                "SELECT primary_owner FROM workspaces WHERE id = ?",
+                vec![workspace.into()],
+            )?
+            .to_array::<Primary>()?
+            .pop()
+            .and_then(|row| row.primary_owner);
+        if let Some(stored) = &stored
+            && self.member_role(workspace, stored)? == Some(Role::Owner)
+        {
+            return Ok(Some(stored.clone()));
+        }
+        #[derive(Deserialize)]
+        struct Owner {
+            user_id: String,
+        }
+        let first = self
+            .sql
+            .exec(
+                "SELECT user_id FROM members WHERE workspace_id = ? AND role = 'owner'
+                 ORDER BY joined_at_ms LIMIT 1",
+                vec![workspace.into()],
+            )?
+            .to_array::<Owner>()?
+            .pop()
+            .map(|row| row.user_id);
+        if let Some(first) = &first {
+            self.sql.exec(
+                "UPDATE workspaces SET primary_owner = ? WHERE id = ?",
+                vec![first.clone().into(), workspace.into()],
+            )?;
+        }
+        Ok(first)
+    }
+
     /// Changes a workspace's settings: owners and admins.
     async fn update_workspace(
         &self,
@@ -921,6 +1053,7 @@ impl Directory {
         )?;
         let settings = Settings {
             members_can_invite: body.members_can_invite,
+            primary_owner_id: None,
         };
         self.tell(workspace, "settings", &settings).await;
         json(&self.workspace_for(workspace, &caller.id)?)
@@ -1276,7 +1409,7 @@ impl Directory {
     }
 
     fn member(&self, workspace: &str, user_id: &str) -> Api<Member> {
-        Ok(self
+        let mut member: Member = self
             .sql
             .exec(
                 "SELECT u.id AS user_id, u.email, u.name, m.role FROM members m
@@ -1284,14 +1417,9 @@ impl Directory {
                  WHERE m.workspace_id = ? AND m.user_id = ?",
                 vec![workspace.into(), user_id.into()],
             )?
-            .one()?)
-    }
-
-    fn owners(&self, workspace: &str) -> Api<i64> {
-        self.count(
-            "SELECT COUNT(*) AS n FROM members WHERE workspace_id = ? AND role = 'owner'",
-            vec![workspace.into()],
-        )
+            .one()?;
+        member.primary = self.primary_owner(workspace)?.as_deref() == Some(user_id);
+        Ok(member)
     }
 
     fn members_can_invite(&self, workspace: &str) -> Api<bool> {
@@ -1312,7 +1440,9 @@ impl Directory {
                 vec![workspace.into(), user_id.into()],
             )?
             .one()?;
-        Ok(row.into())
+        let mut workspace: Workspace = row.into();
+        workspace.primary_owner_id = self.primary_owner(&workspace.id)?;
+        Ok(workspace)
     }
 
     /// Tells a workspace's object that someone joined (at `joined_at_ms`),

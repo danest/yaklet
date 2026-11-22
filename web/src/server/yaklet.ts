@@ -302,6 +302,20 @@ export const updateMember = createServerFn({ method: "POST" })
     ),
   );
 
+/** Hands a workspace's primary ownership to someone in it. Its primary owner only. */
+export const transferOwnership = createServerFn({ method: "POST" })
+  .validator((data: { workspaceId: string; userId: string }) => ({
+    workspaceId: text(data?.workspaceId),
+    userId: text(data?.userId),
+  }))
+  .handler(({ data }) =>
+    api<Workspace>(
+      "POST",
+      `/workspaces/${encodeURIComponent(data.workspaceId)}/primary-owner`,
+      { user_id: data.userId },
+    ),
+  );
+
 /** Removes someone from a workspace. Owners anyone else, admins members. */
 export const removeMember = createServerFn({ method: "POST" })
   .validator((data: { workspaceId: string; userId: string }) => ({

@@ -576,6 +576,8 @@ struct EndedSession {
 #[derive(Deserialize)]
 struct Settings {
     members_can_invite: bool,
+    #[serde(default)]
+    primary_owner_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1138,7 +1140,7 @@ impl Workspace {
             }
             ["internal", "settings"] => {
                 let settings: Settings = body(&mut req).await?;
-                self.change_settings(settings.members_can_invite)?;
+                self.change_settings(settings.members_can_invite, settings.primary_owner_id)?;
                 return no_content();
             }
             ["internal", "dev-seed"] => {
@@ -4764,13 +4766,21 @@ impl Workspace {
 
     /// Keeps the workspace's settings, as the directory says they are now,
     /// and tells everyone connected.
-    fn change_settings(&self, members_can_invite: bool) -> Api<()> {
+    fn change_settings(
+        &self,
+        members_can_invite: bool,
+        primary_owner_id: Option<String>,
+    ) -> Api<()> {
         self.sql.exec(
             "INSERT INTO about (key, value) VALUES ('members_can_invite', ?)
              ON CONFLICT (key) DO UPDATE SET value = excluded.value",
             vec![members_can_invite.to_string().into()],
         )?;
-        let frame = ServerMsg::Settings { members_can_invite }.to_json();
+        let frame = ServerMsg::Settings {
+            members_can_invite,
+            primary_owner_id,
+        }
+        .to_json();
         let sockets = self.live(self.state.get_websockets());
         self.trace_sending(&sockets, &frame);
         for (socket, _) in sockets {

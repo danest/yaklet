@@ -645,6 +645,9 @@ pub struct Chat {
     members_can_invite: bool,
     /// Whose removal from the workspace is waiting to be confirmed.
     removing: Option<String>,
+    /// The person primary ownership is being handed to, waiting to be
+    /// confirmed.
+    handing_over: Option<String>,
     /// Development servers: the page showing the emails they'd have sent.
     dev_inbox: Option<String>,
     invite_input: Entity<TextInput>,
@@ -979,6 +982,7 @@ impl Chat {
             name: workspace_name,
             role,
             members_can_invite,
+            ..
         } = workspace;
         // Shift-Return starts a new line; the box grows to ten before it
         // scrolls.
@@ -1284,6 +1288,7 @@ impl Chat {
             role,
             members_can_invite,
             removing: None,
+            handing_over: None,
             dev_inbox,
             invite_input,
             name_input,
@@ -1469,8 +1474,26 @@ impl Chat {
             }
             NetEvent::SignedOut => cx.emit(SignOut),
             NetEvent::Removed => cx.emit(LeftWorkspace),
-            NetEvent::Server(ServerMsg::Settings { members_can_invite }) => {
+            NetEvent::Server(ServerMsg::Settings {
+                members_can_invite,
+                primary_owner_id,
+            }) => {
                 self.members_can_invite = members_can_invite;
+                // Handed to someone: the people list says who, now.
+                if let Some(primary) = primary_owner_id {
+                    if let Some(roster) = &mut self.roster {
+                        for member in &mut roster.members {
+                            member.primary = member.user_id == primary;
+                            if member.primary {
+                                member.role = Role::Owner;
+                            }
+                        }
+                    }
+                    self.handing_over = None;
+                    if self.pane == Pane::Invite {
+                        self.load_roster(window, cx);
+                    }
+                }
                 // Someone who may no longer invite isn't left inviting.
                 if self.pane == Pane::Invite && !self.can_invite() {
                     self.back_to_messages(window, cx);
@@ -8061,6 +8084,30 @@ impl Chat {
         );
     }
 
+    /// Hands the workspace's primary ownership to someone, once confirmed.
+    fn transfer_ownership(&mut self, user_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.run(
+            window,
+            cx,
+            move |api, workspace| api.transfer_ownership(&workspace, &user_id),
+            |chat, workspace, window, cx| {
+                chat.handing_over = None;
+                chat.role = workspace.role;
+                chat.load_roster(window, cx);
+            },
+        );
+    }
+
+    /// Whether you're the workspace's primary owner, as the people list says.
+    fn primary_owner_is_me(&self) -> bool {
+        self.roster.as_ref().is_some_and(|roster| {
+            roster
+                .members
+                .iter()
+                .any(|member| member.primary && self.me.as_deref() == Some(member.user_id.as_str()))
+        })
+    }
+
     /// Removes someone from the workspace, once confirmed.
     fn remove_member(&mut self, user_id: String, window: &mut Window, cx: &mut Context<Self>) {
         let removed = user_id.clone();
@@ -8232,6 +8279,7 @@ impl Chat {
     fn show(&mut self, pane: Pane, window: &mut Window, cx: &mut Context<Self>) {
         if pane != Pane::Invite {
             self.removing = None;
+            self.handing_over = None;
         }
         if pane == Pane::NewDirect && self.pane != Pane::NewDirect {
             self.direct_picks.clear();
@@ -9791,7 +9839,15 @@ impl Chat {
     fn member_row(&self, member: &Member, cx: &mut Context<Self>) -> AnyElement {
         let you = self.me.as_deref() == Some(member.user_id.as_str());
         let owner = self.role == Role::Owner;
-        let removable = !you && self.role.may_remove(member.role);
+        let primary = self.primary_owner_is_me();
+        // Nobody removes the primary owner, and only they remove owners.
+        let removable = !you
+            && !member.primary
+            && self.role.may_remove(member.role)
+            && (member.role != Role::Owner || primary);
+        // Owners change admins' and members' roles; the primary owner,
+        // owners' too; nobody, the primary owner's.
+        let changeable = owner && !member.primary && (member.role != Role::Owner || primary);
         let user_id = member.user_id.clone();
         let row = div()
             .flex()
@@ -9844,10 +9900,12 @@ impl Chat {
                             .child(member.email.clone()),
                     ),
             )
-            // Owners pick anyone's role; everyone else sees it.
+            // Who may change their role picks it; everyone else sees it.
             .map(|row| {
-                if owner {
-                    row.child(self.role_picker(member, cx))
+                if member.primary {
+                    row.child(primary_badge())
+                } else if changeable {
+                    row.child(self.role_picker(member, primary, cx))
                 } else if member.role.is_member() {
                     row
                 } else {
@@ -9869,6 +9927,7 @@ impl Chat {
                                 .hover(|style| style.underline())
                                 .on_click(cx.listener(move |chat, _, _, cx| {
                                     chat.removing = Some(user_id.clone());
+                                    chat.handing_over = None;
                                     chat.problem = None;
                                     cx.notify();
                                 }))
@@ -9877,6 +9936,81 @@ impl Chat {
                     },
                 ))
             });
+        // The primary owner can hand the workspace to anyone else.
+        let row = if primary && !you {
+            let handing = member.user_id.clone();
+            div().flex().flex_col().gap(px(2.)).child(row).child(
+                // Only as wide as its words.
+                div().ml(px(38.)).flex().child(
+                    link_button(
+                        ElementId::Name(format!("hand-over-{}", member.user_id).into()),
+                        "Make primary owner…",
+                    )
+                    .text_size(px(12.))
+                    .on_click(cx.listener(move |chat, _, _, cx| {
+                        chat.handing_over = Some(handing.clone());
+                        chat.removing = None;
+                        chat.problem = None;
+                        cx.notify();
+                    })),
+                ),
+            )
+        } else {
+            div().child(row)
+        };
+        if primary && self.handing_over.as_ref() == Some(&member.user_id) {
+            let to = member.user_id.clone();
+            return div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(row)
+                .child(
+                    div()
+                        .ml(px(38.))
+                        .px(px(12.))
+                        .py(px(10.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .rounded(px(8.))
+                        .bg(rgb(BLUE_WASH))
+                        .child(format!(
+                            "Make {} the primary owner of {}? They become an owner if they \
+                             aren’t, and only they can then make or unmake owners or hand \
+                             it on. You stay an owner.",
+                            member.name, self.workspace_name
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(16.))
+                                .child(
+                                    primary_button(
+                                        "confirm-hand-over",
+                                        if self.busy {
+                                            "One sec…".to_string()
+                                        } else {
+                                            format!("Make {} primary owner", member.name)
+                                        },
+                                    )
+                                    .on_click(cx.listener(
+                                        move |chat, _, window, cx| {
+                                            chat.transfer_ownership(to.clone(), window, cx)
+                                        },
+                                    )),
+                                )
+                                .child(link_button("cancel-hand-over", "Cancel").on_click(
+                                    cx.listener(|chat, _, _, cx| {
+                                        chat.handing_over = None;
+                                        cx.notify();
+                                    }),
+                                )),
+                        ),
+                )
+                .into_any_element();
+        }
         if self.removing.as_ref() != Some(&member.user_id) {
             return row.into_any_element();
         }
@@ -9940,8 +10074,19 @@ impl Chat {
     }
 
     /// Member, Admin and Owner side by side, the one someone has chosen:
-    /// clicking another gives it to them.
-    fn role_picker(&self, member: &Member, cx: &mut Context<Self>) -> impl IntoElement {
+    /// clicking another gives it to them. Owner only for the primary owner
+    /// to give.
+    fn role_picker(
+        &self,
+        member: &Member,
+        primary: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let roles: &[Role] = if primary {
+            &[Role::Member, Role::Admin, Role::Owner]
+        } else {
+            &[Role::Member, Role::Admin]
+        };
         div()
             .flex_none()
             .flex()
@@ -9949,7 +10094,7 @@ impl Chat {
             .gap(px(2.))
             .rounded(px(8.))
             .bg(rgb(SIDEBAR))
-            .children([Role::Member, Role::Admin, Role::Owner].map(|role| {
+            .children(roles.iter().map(|&role| {
                 let chosen = member.role == role;
                 let user_id = member.user_id.clone();
                 div()
@@ -15893,6 +16038,20 @@ fn role_name(role: Role) -> &'static str {
         Role::Admin => "Admin",
         Role::Member => "Member",
     }
+}
+
+/// "Primary owner", in a pill beside a name.
+fn primary_badge() -> impl IntoElement {
+    div()
+        .flex_none()
+        .px(px(8.))
+        .py(px(2.))
+        .rounded_full()
+        .bg(rgb(BLUE_WASH))
+        .text_size(px(12.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(BLUE_DEEP))
+        .child("Primary owner")
 }
 
 /// "Owner" or "Admin", in a pill beside a name.

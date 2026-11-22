@@ -911,8 +911,13 @@ pub enum ServerMsg {
     },
     /// You joined or left a public channel, maybe on another device.
     Joined { channel_id: String, joined: bool },
-    /// An owner or admin changed the workspace's settings.
-    Settings { members_can_invite: bool },
+    /// An owner or admin changed the workspace's settings, or its primary
+    /// owner handed it to someone: who it is now.
+    Settings {
+        members_can_invite: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        primary_owner_id: Option<String>,
+    },
     /// An owner or admin changed the vault: what's in it now.
     Vault { secrets: Vec<api::Secret> },
     /// Someone opened the app in this workspace, having had it closed
@@ -2436,7 +2441,8 @@ mod tests {
         );
         assert_eq!(
             ServerMsg::Settings {
-                members_can_invite: true
+                members_can_invite: true,
+                primary_owner_id: None
             }
             .to_json(),
             r#"{"type":"settings","members_can_invite":true}"#
