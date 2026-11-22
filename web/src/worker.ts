@@ -1,0 +1,131 @@
+/**
+ * The web app's Worker. Everything goes to TanStack Start, except `/api/…`,
+ * which it passes on to the yaklet API as whoever's signed in here: the
+ * chat in the browser opens its live connection there, and fetches images
+ * and files. The browser can't set the API's Authorization header itself
+ * (not on a WebSocket), and the session cookie is httpOnly, so it never sees
+ * the token; this adds it.
+ */
+import {
+  createServerEntry,
+  createStartHandler,
+  defaultStreamHandler,
+} from "@tanstack/react-start/server";
+import { env } from "cloudflare:workers";
+
+// As TanStack Start's own entry: errors become its error page.
+const start = createServerEntry({
+  fetch: createStartHandler(defaultStreamHandler),
+});
+
+const COOKIE = "yaklet_session";
+
+/**
+ * What the chat may reach through `/api`, and how: only the routes it uses,
+ * each with its methods and the query it takes, so this door opens on
+ * nothing else the session can do (the vault, models, sites, agents,
+ * export). The settings page reaches what it manages through the web app's
+ * own server functions, as it always has; those check the person's role in
+ * the API as any request does. Each a workspace's route.
+ */
+const ALLOWED: [RegExp, string[], string[]?][] = [
+  // The live connection.
+  [/^\/workspaces\/[A-Za-z0-9_-]+\/ws$/, ["GET"]],
+  // Whether you're still in it, and making a channel.
+  [/^\/workspaces\/[A-Za-z0-9_-]+\/channels$/, ["GET", "POST"]],
+  // A channel's topic and name, and archiving it.
+  [/^\/workspaces\/[A-Za-z0-9_-]+\/channels\/[A-Za-z0-9_-]+$/, ["PATCH"]],
+  // Joining a channel, and adding people to one.
+  [/^\/workspaces\/[A-Za-z0-9_-]+\/channels\/[A-Za-z0-9_-]+\/members$/, ["POST"]],
+  // Leaving one, and taking people out.
+  [/^\/workspaces\/[A-Za-z0-9_-]+\/channels\/[A-Za-z0-9_-]+\/members\/[A-Za-z0-9_-]+$/, ["DELETE"]],
+  // Starting a direct message.
+  [/^\/workspaces\/[A-Za-z0-9_-]+\/dms$/, ["POST"]],
+  // What you've written about yourself, and your status.
+  [/^\/workspaces\/[A-Za-z0-9_-]+\/(profile|status)$/, ["POST"]],
+  // Your picture: choosing one, and going back to the default figure. Not
+  // an agent's (?agent_id=), which the chat doesn't change.
+  [/^\/workspaces\/[A-Za-z0-9_-]+\/pictures$/, ["POST", "DELETE"], ["width", "height"]],
+  // Sharing an image or a file in a message.
+  [/^\/workspaces\/[A-Za-z0-9_-]+\/(images|files)$/, ["POST"], ["channel_id", "name", "width", "height", "preview_id"]],
+  // Images, files and profile pictures.
+  [/^\/workspaces\/[A-Za-z0-9_-]+\/(images|files|pictures)\/[A-Za-z0-9_-]+$/, ["GET", "HEAD"]],
+];
+
+/** The most a body passed on can be, as the largest upload. */
+const MAX_BODY = 110 * 1024 * 1024;
+
+export default {
+  async fetch(request: Request, ...rest: unknown[]): Promise<Response> {
+    const url = new URL(request.url);
+    if (url.pathname.startsWith("/api/")) return pass(request, url);
+    return (start.fetch as (request: Request, ...rest: unknown[]) => Promise<Response>)(
+      request,
+      ...rest,
+    );
+  },
+};
+
+/** Passes `/api/{path}` on to the API, signed in as the cookie says. */
+async function pass(request: Request, url: URL): Promise<Response> {
+  const path = url.pathname.slice("/api".length);
+  const route = ALLOWED.find(([pattern]) => pattern.test(path));
+  if (!route) return problem(404, "Not here.");
+  if (!route[1].includes(request.method)) return problem(405, "Not that way.");
+  const token = cookie(request.headers.get("Cookie"), COOKIE);
+  if (!token) return problem(401, "Sign in first.");
+  // Only this site's pages, not another's: the cookie is sent with any
+  // request a browser makes here, so anything that changes something, or
+  // opens a live connection, must come from a page of ours.
+  const upgrade = request.headers.get("Upgrade")?.toLowerCase() === "websocket";
+  const changes = !["GET", "HEAD"].includes(request.method);
+  if ((upgrade || changes) && request.headers.get("Origin") !== url.origin) {
+    return problem(403, "Not from this site.");
+  }
+  const length = Number(request.headers.get("Content-Length") ?? 0);
+  if (length > MAX_BODY) return problem(413, "That's too big.");
+
+  const headers = new Headers();
+  headers.set("Authorization", `Bearer ${token}`);
+  for (const name of ["Content-Type", "Content-Length", "Upgrade", "Range"]) {
+    const value = request.headers.get(name);
+    if (value) headers.set(name, value);
+  }
+  // The API limits some things per visitor address, so pass it on.
+  const ip = request.headers.get("CF-Connecting-IP");
+  if (ip) headers.set("CF-Connecting-IP", ip);
+  const init: RequestInit = { method: request.method, headers };
+  if (changes && !upgrade) {
+    init.body = request.body;
+    // A streamed body needs this to be sent on as it comes.
+    (init as RequestInit & { duplex?: string }).duplex = "half";
+  }
+  // Only the query the route takes: anything else could ask the API for
+  // more than the chat does.
+  const query = new URLSearchParams();
+  for (const name of route[2] ?? []) {
+    const value = url.searchParams.get(name);
+    if (value !== null) query.set(name, value);
+  }
+  const target = `${path}${query.size ? `?${query}` : ""}`;
+  // Deployed, over the service binding, which never leaves Cloudflare; in
+  // development, the API's own address.
+  if (import.meta.env.DEV) {
+    const base = import.meta.env.VITE_YAKLET_API ?? "http://localhost:8787";
+    return fetch(`${base}${target}`, init);
+  }
+  return (env as { API: Fetcher }).API.fetch(`https://api${target}`, init);
+}
+
+/** A cookie's value, from a Cookie header. */
+function cookie(header: string | null, name: string): string | undefined {
+  for (const part of (header ?? "").split(";")) {
+    const [key, ...value] = part.trim().split("=");
+    if (key === name) return decodeURIComponent(value.join("="));
+  }
+  return undefined;
+}
+
+function problem(status: number, error: string): Response {
+  return Response.json({ error }, { status });
+}

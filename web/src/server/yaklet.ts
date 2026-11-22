@@ -173,6 +173,11 @@ export const updateName = createServerFn({ method: "POST" })
   .validator((data: { name: string }) => ({ name: text(data?.name) }))
   .handler(({ data }) => api<User>("PATCH", "/me", data));
 
+/** Whether you're emailed about direct messages and mentions you miss. */
+export const setEmailMissed = createServerFn({ method: "POST" })
+  .validator((data: { on: boolean }) => ({ email_missed: data?.on === true }))
+  .handler(({ data }) => api<User>("PATCH", "/me", data));
+
 export const createWorkspace = createServerFn({ method: "POST" })
   .validator((data: { name: string }) => ({ name: text(data?.name) }))
   .handler(({ data }) => api<Workspace>("POST", "/workspaces", data));

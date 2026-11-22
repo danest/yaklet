@@ -11,6 +11,7 @@ import type { ReactNode } from "react";
 import { Logo } from "#/components/Logo";
 import { Page } from "#/components/ui";
 import { SOMETHING_WRONG } from "#/lib/messages";
+import { forgetDrafts } from "#/lib/chat";
 import { getMe, signOut } from "#/server/yaklet";
 import appCss from "../styles.css?url";
 
@@ -58,8 +59,10 @@ function TopBar() {
   const { me } = Route.useRouteContext();
   const router = useRouter();
   const { pathname } = useLocation();
-  // The signed-out homepage is wider than the app pages.
+  // The signed-out homepage is wider than the app pages, and a workspace's
+  // chat fills the window.
   const home = !me && pathname === "/";
+  const chat = /^\/w\/[^/]+\/?$/.test(pathname);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState("");
 
@@ -68,6 +71,8 @@ function TopBar() {
     setProblem("");
     try {
       await signOut();
+      // Unsent drafts stay with whoever wrote them, not this browser.
+      forgetDrafts();
       await router.invalidate();
       await router.navigate({ to: "/signin" });
     } catch {
@@ -84,7 +89,7 @@ function TopBar() {
   return (
     <header className="text-white" style={{ backgroundColor: bar }}>
       <div
-        className={`mx-auto flex h-11 w-full items-center justify-between px-4 ${home ? "max-w-4xl" : "max-w-xl"}`}
+        className={`mx-auto flex h-11 w-full items-center justify-between px-4 ${chat ? "" : home ? "max-w-4xl" : "max-w-xl"}`}
       >
         <Link
           to="/"
