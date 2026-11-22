@@ -42,6 +42,16 @@ pub struct Setup {
     pub name: String,
     pub runtime: String,
     pub folder: PathBuf,
+    /// The model its owner chose, as the agent calls it: `None` for its
+    /// own default.
+    pub model: Option<String>,
+}
+
+/// The models an agent offers, now known: learned from one of its
+/// sessions, or by [`AgentHost::find_models`].
+pub struct ModelsKnown {
+    pub agent_id: String,
+    pub models: acp::Models,
 }
 
 /// Something to ask an agent.
@@ -92,6 +102,11 @@ struct Runner {
     /// What it may use in the vault changed while it was busy or starting:
     /// it starts again, with what's in it now, once it isn't.
     stale: bool,
+    /// The models it offers, as its latest session said.
+    models: Option<acp::Models>,
+    /// The model it uses unless told otherwise, as its first session said:
+    /// what choosing its default goes back to.
+    default_model: Option<String>,
     _events: Option<Task<()>>,
 }
 
@@ -108,6 +123,8 @@ impl Runner {
             turns: 0,
             vault: Vault::new(),
             stale: false,
+            models: None,
+            default_model: None,
             _events: None,
         }
     }
@@ -154,6 +171,8 @@ struct Conversation {
     queue: VecDeque<Ask>,
     /// The turn it was last used in.
     used: u64,
+    /// The model its session uses, if known.
+    model: Option<String>,
 }
 
 /// An answer being written.
@@ -297,6 +316,8 @@ pub struct AgentHost {
     hidden: Vec<(String, String)>,
     /// What each agent run here may use in the vault, as it last said.
     vault: HashMap<String, Vault>,
+    /// The agents whose models are being found out.
+    finding: HashSet<String>,
 }
 
 /// What an agent may use in the vault: each secret's name, and when its
@@ -304,6 +325,7 @@ pub struct AgentHost {
 pub type Vault = Vec<(String, i64)>;
 
 impl EventEmitter<HeadsUp> for AgentHost {}
+impl EventEmitter<ModelsKnown> for AgentHost {}
 
 impl AgentHost {
     pub fn new(outgoing: Sender<ClientMsg>, api: Api, workspace: String) -> Self {
@@ -320,6 +342,107 @@ impl AgentHost {
             declines: HashSet::new(),
             hidden: Vec::new(),
             vault: HashMap::new(),
+            finding: HashSet::new(),
+        }
+    }
+
+    /// The models `agent_id` offers, if they're known.
+    pub fn models(&self, agent_id: &str) -> Option<&acp::Models> {
+        self.runners.get(agent_id)?.models.as_ref()
+    }
+
+    /// The model it uses unless told otherwise, if known.
+    pub fn default_model(&self, agent_id: &str) -> Option<String> {
+        self.runners.get(agent_id)?.default_model.clone()
+    }
+
+    /// Whether its models are being found out.
+    pub fn finding_models(&self, agent_id: &str) -> bool {
+        self.finding.contains(agent_id)
+    }
+
+    /// Finds out the models an agent offers, without asking it anything:
+    /// another of its processes starts a session, says them, and stops.
+    /// That costs no tokens, as nothing goes to a model.
+    pub fn find_models(&mut self, agent_id: &str, cx: &mut Context<Self>) {
+        let Some(runner) = self.runners.get(agent_id) else {
+            return;
+        };
+        if let Some(models) = runner.models.clone() {
+            cx.emit(ModelsKnown {
+                agent_id: agent_id.to_string(),
+                models,
+            });
+            return;
+        }
+        if !self.finding.insert(agent_id.to_string()) {
+            return;
+        }
+        let setup = runner.setup.clone();
+        let id = agent_id.to_string();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let folder = setup.folder.clone();
+            let started = cx
+                .background_executor()
+                .spawn(async move {
+                    std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+                    let (program, args) = agents::command(&setup.runtime)?;
+                    acp::Agent::start(&program, &args, &folder, &agents::path_variable(), &[])
+                })
+                .await;
+            let found = match started {
+                Ok(agent) => {
+                    let found = match agent.initialize().await {
+                        Ok(_) => agent
+                            .new_session(&setup.folder, Vec::new())
+                            .await
+                            .map(|(_, models)| models)
+                            .map_err(|failure| failure.message),
+                        Err(failure) => Err(failure.message),
+                    };
+                    agent.kill();
+                    found
+                }
+                Err(problem) => Err(problem),
+            };
+            this.update(cx, |host, cx| {
+                host.finding.remove(&id);
+                match found {
+                    Ok(Some(models)) => {
+                        // What a new session uses is its default.
+                        if let Some(runner) = host.runners.get_mut(&id)
+                            && runner.default_model.is_none()
+                        {
+                            runner.default_model = Some(models.current.clone());
+                        }
+                        host.learned(&id, models, cx)
+                    }
+                    Ok(None) => eprintln!("{} doesn't say which models it offers", setup.name),
+                    Err(problem) => eprintln!("finding {}'s models: {problem}", setup.name),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Knows the models an agent offers now, and says so if that's news.
+    fn learned(&mut self, agent_id: &str, models: acp::Models, cx: &mut Context<Self>) {
+        let Some(runner) = self.runners.get_mut(agent_id) else {
+            return;
+        };
+        let news = runner
+            .models
+            .as_ref()
+            .is_none_or(|known| known.options != models.options || known.current != models.current);
+        runner.models = Some(models.clone());
+        if news {
+            cx.emit(ModelsKnown {
+                agent_id: agent_id.to_string(),
+                models,
+            });
         }
     }
 
@@ -677,15 +800,25 @@ impl AgentHost {
             .clone()
             .filter(|(of, _)| *of == generation)
             .map(|(_, session)| session);
+        let in_use = conversation.model.clone();
         let folder = runner.setup.folder.clone();
+        let wanted = runner
+            .setup
+            .model
+            .clone()
+            .or_else(|| runner.default_model.clone());
+        let known = runner.models.clone();
         let tools = ask.tools.clone();
         let client_id = self.post(&ask, cx);
         let agent_id = ask.agent_id.clone();
         cx.spawn(async move |this, cx| {
-            let (session, fresh) = match session {
-                Some(session) => (session, false),
+            let (session, fresh, mut models, mut in_use) = match session {
+                Some(session) => (session, false, known, in_use),
                 None => match agent.new_session(&folder, tools).await {
-                    Ok(session) => (session, true),
+                    Ok((session, models)) => {
+                        let in_use = models.as_ref().map(|models| models.current.clone());
+                        (session, true, models, in_use)
+                    }
                     Err(failure) => {
                         this.update(cx, |host, cx| {
                             host.finish(&client_id, &agent_id, &key, Err(failure), cx)
@@ -695,9 +828,35 @@ impl AgentHost {
                     }
                 },
             };
+            let default = if fresh { in_use.clone() } else { None };
+            // The model its owner chose, if it isn't using it already and
+            // still offers it; otherwise its default.
+            if let (Some(wanted), Some(offered)) = (&wanted, &models)
+                && in_use.as_ref() != Some(wanted)
+                && offered.offers(wanted)
+            {
+                match agent.set_model(&session, offered, wanted).await {
+                    Ok(now) => {
+                        in_use = Some(wanted.clone());
+                        if let Some(now) = now {
+                            in_use = Some(now.current.clone());
+                            models = Some(now);
+                        }
+                    }
+                    Err(failure) => eprintln!("choosing the model {wanted}: {}", failure.message),
+                }
+            }
             let go = this
-                .update(cx, |host, _| {
-                    host.began(&client_id, &agent_id, &key, generation, &session)
+                .update(cx, |host, cx| {
+                    if let Some(runner) = host.runners.get_mut(&agent_id)
+                        && runner.default_model.is_none()
+                    {
+                        runner.default_model = default;
+                    }
+                    if let Some(models) = models {
+                        host.learned(&agent_id, models, cx);
+                    }
+                    host.began(&client_id, &agent_id, &key, generation, &session, in_use)
                 })
                 .unwrap_or(false);
             let result = if go {
@@ -742,6 +901,7 @@ impl AgentHost {
         key: &Key,
         generation: u64,
         session: &str,
+        model: Option<String>,
     ) -> bool {
         if let Some(runner) = self.runners.get_mut(agent_id)
             && runner.generation == generation
@@ -749,6 +909,7 @@ impl AgentHost {
             && let Some(conversation) = runner.conversations.get_mut(key)
         {
             conversation.session = Some((generation, session.to_string()));
+            conversation.model = model;
         }
         let Some(reply) = self.reply_mut(client_id) else {
             return false;

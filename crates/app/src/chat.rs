@@ -24,7 +24,8 @@ use gpui::{
     ease_out_quint, img, list, point, prelude::*, px, relative, rgb, rgba,
 };
 use yaklet_protocol::api::{
-    Invite, Member, Role, Secret, SecretFor, SetSecret, SiteFrom, Sites, UpdateChannel, Workspace,
+    Invite, Member, Role, Secret, SecretFor, SetSecret, SiteFrom, Sites, UpdateAgent,
+    UpdateChannel, Workspace,
 };
 use yaklet_protocol::{
     AGENT_RUNTIMES, Agent, BROADCASTS, Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo,
@@ -45,7 +46,7 @@ actions!(
 );
 
 use crate::ToggleNetwork;
-use crate::agent_host::{AgentHost, Ask, HeadsUp, Setup};
+use crate::agent_host::{AgentHost, Ask, HeadsUp, ModelsKnown, Setup};
 use crate::agent_tools::{self, Attached};
 use crate::agents;
 use crate::api::{self, Api};
@@ -912,6 +913,8 @@ pub struct Chat {
     /// the agents of owners and admins.
     vault_name_input: Entity<TextInput>,
     vault_note_input: Entity<TextInput>,
+    /// Narrows a long list of models to those whose names have it.
+    model_filter_input: Entity<TextInput>,
     vault_only: Option<HashSet<String>>,
     /// The secret whose removal is waiting to be confirmed.
     vault_removing: Option<String>,
@@ -1176,10 +1179,17 @@ impl Chat {
                 cx,
             )
         });
+        let model_filter_input = cx.new(|cx| TextInput::new("Find a model", input_colors(), cx));
+        cx.subscribe(&model_filter_input, |_, _, _: &Typed, cx| cx.notify())
+            .detach();
         // What it's doing shows under its messages.
         cx.observe(&agent_host, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&agent_host, |chat, _, heads_up: &HeadsUp, _| {
             chat.agent_heads_up(heads_up)
+        })
+        .detach();
+        cx.subscribe(&agent_host, |chat, _, known: &ModelsKnown, cx| {
+            chat.models_known(known, cx)
         })
         .detach();
         // Agents' tool calls are answered here.
@@ -1348,6 +1358,7 @@ impl Chat {
             vault: None,
             vault_name_input,
             vault_note_input,
+            model_filter_input,
             vault_only: None,
             vault_removing: None,
             vault_replacing: None,
@@ -5683,6 +5694,7 @@ impl Chat {
                     Setup {
                         folder: hosted.folder_or_default(&name),
                         runtime: hosted.runtime.clone(),
+                        model: hosted.model.clone(),
                         name,
                     },
                 ))
@@ -6490,6 +6502,8 @@ impl Chat {
                     agent_id: agent.user_id.clone(),
                     runtime: runtime.to_string(),
                     folder: Some(folder),
+                    model: None,
+                    models: Vec::new(),
                 });
                 chat.local_agents.insert(agent.user_id.clone());
                 let id = agent.user_id.clone();
@@ -6558,6 +6572,9 @@ impl Chat {
         self.show(Pane::EditAgent, window, cx);
         self.agent_name_input
             .update(cx, |input, cx| input.set_text(name, window, cx));
+        self.model_filter_input.update(cx, |input, cx| {
+            input.take_text(window, cx);
+        });
         window.focus(&self.agent_name_input.focus_handle(cx), cx);
     }
 
@@ -6591,7 +6608,13 @@ impl Chat {
             cx,
             {
                 let agent_id = agent_id.clone();
-                move |api, workspace| api.rename_agent(&workspace, &agent_id, &name)
+                move |api, workspace| {
+                    let update = UpdateAgent {
+                        name: Some(name),
+                        ..UpdateAgent::default()
+                    };
+                    api.update_agent(&workspace, &agent_id, &update)
+                }
             },
             move |chat, agent, window, cx| {
                 chat.know(agent, window, cx);
@@ -13186,6 +13209,8 @@ impl Chat {
                             cx,
                         ),
                     )
+                    .child(div().h(px(6.)))
+                    .child(self.model_picker(&agent_id, kind, cx))
                     .child(div().h(px(4.)))
                     .child(
                         div()
@@ -13206,6 +13231,249 @@ impl Chat {
                     .children(self.problem_note()),
             )
             .into_any_element()
+    }
+
+    /// Choosing the model an agent uses, from those it offers on this
+    /// computer: chosen at once, it switches at its next question.
+    fn model_picker(&self, agent_id: &str, kind: &str, cx: &mut Context<Self>) -> AnyElement {
+        let section = div().flex().flex_col().gap(px(4.)).child(label("Model"));
+        if !self.local_agents.contains(agent_id) || !self.is_my_agent(agent_id) {
+            return section
+                .child(
+                    div()
+                        .text_color(rgb(INK_SOFT))
+                        .child("Choose its model on the computer that runs it."),
+                )
+                .into_any_element();
+        }
+        let hosted = agents::hosted_in(self.api.base(), &self.workspace_id)
+            .into_iter()
+            .find(|hosted| hosted.agent_id == agent_id);
+        let chosen = hosted.as_ref().and_then(|hosted| hosted.model.clone());
+        let host = self.agent_host.read(cx);
+        let finding = host.finding_models(agent_id);
+        let live = host.models(agent_id);
+        let options: Vec<crate::acp::ModelOption> = match live {
+            Some(models) => models.options.clone(),
+            None => hosted.map(|hosted| hosted.models).unwrap_or_default(),
+        };
+        let default = host.default_model(agent_id).and_then(|value| {
+            options
+                .iter()
+                .find(|option| option.value == value)
+                .map(|option| option.name.clone())
+        });
+        if options.is_empty() {
+            return section
+                .child(div().text_color(rgb(INK_SOFT)).child(format!(
+                    "Whichever {kind} uses by default, until you choose: it says which models \
+                     it offers once it’s started."
+                )))
+                .child(if finding {
+                    div()
+                        .text_color(rgb(INK_SOFT))
+                        .child("Finding its models…")
+                        .into_any_element()
+                } else {
+                    let id = agent_id.to_string();
+                    link_button("find-models", "Find its models")
+                        .on_click(cx.listener(move |chat, _, _, cx| {
+                            chat.agent_host
+                                .update(cx, |host, cx| host.find_models(&id, cx));
+                        }))
+                        .into_any_element()
+                })
+                .into_any_element();
+        }
+        let offered = chosen
+            .as_ref()
+            .is_none_or(|chosen| options.iter().any(|option| &option.value == chosen));
+        // A long list can be narrowed, and shows at most so many at once;
+        // the one chosen always shows.
+        let long = options.len() > MODELS_LISTED_WHOLE;
+        let wanted = self
+            .model_filter_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_lowercase();
+        let mut options: Vec<crate::acp::ModelOption> = options
+            .into_iter()
+            .filter(|option| {
+                chosen.as_ref() == Some(&option.value)
+                    || wanted.is_empty()
+                    || option.name.to_lowercase().contains(&wanted)
+                    || option.value.to_lowercase().contains(&wanted)
+                    || option.group.to_lowercase().contains(&wanted)
+            })
+            .collect();
+        let hidden = options.len().saturating_sub(MODELS_SHOWN);
+        options.truncate(MODELS_SHOWN);
+        let id = agent_id.to_string();
+        let mut list = div().flex().flex_col().gap(px(2.)).child(
+            radio_option(
+                "model-default",
+                chosen.is_none(),
+                "Its default",
+                match &default {
+                    Some(name) => format!("{name}, unless {kind} is set up otherwise"),
+                    None => format!("Whichever {kind} uses unless told"),
+                },
+            )
+            .on_click(cx.listener({
+                let id = id.clone();
+                move |chat, _, _, cx| chat.choose_model(&id, None, cx)
+            })),
+        );
+        let mut group = String::new();
+        for (n, option) in options.iter().enumerate() {
+            if option.group != group {
+                group = option.group.clone();
+                list = list.child(
+                    div()
+                        .pt(px(6.))
+                        .pl(px(4.))
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(INK_SOFT))
+                        .child(group.clone()),
+                );
+            }
+            let (value, id) = (option.value.clone(), id.clone());
+            list = list.child(
+                radio_option(
+                    ElementId::Name(format!("model-{n}").into()),
+                    chosen.as_ref() == Some(&option.value),
+                    option.name.clone(),
+                    String::new(),
+                )
+                .on_click(cx.listener(move |chat, _, _, cx| {
+                    chat.choose_model(&id, Some(value.clone()), cx)
+                })),
+            );
+        }
+        section
+            .when(long, |section| {
+                section.child(field(&self.model_filter_input))
+            })
+            .child(
+                div()
+                    .id("model-list")
+                    .max_h(px(280.))
+                    .overflow_y_scroll()
+                    .child(list),
+            )
+            .when(long && hidden > 0, |section| {
+                section.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(INK_SOFT))
+                        .child(format!(
+                            "{hidden} more{}: type more of a name to narrow them.",
+                            if wanted.is_empty() { "" } else { " match" }
+                        )),
+                )
+            })
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(INK_SOFT))
+                    .child(if offered {
+                        format!(
+                            "Chosen at once, from what {kind} offers on this computer. It \
+                             switches at its next question, and everyone sees which it uses."
+                        )
+                    } else {
+                        format!(
+                            "{kind} doesn’t offer the model chosen any more, so it uses its \
+                             default."
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    /// Chooses the model an agent of yours uses (`None` for its default):
+    /// kept on this computer, used from its next question, and its name
+    /// told to everyone.
+    fn choose_model(&mut self, agent_id: &str, model: Option<String>, cx: &mut Context<Self>) {
+        if !self.is_my_agent(agent_id) {
+            return;
+        }
+        agents::set_model(self.api.base(), agent_id, model);
+        self.run_agents(cx);
+        self.tell_model(agent_id, cx);
+        cx.notify();
+    }
+
+    /// The models an agent offers are known: kept, to choose from, and the
+    /// one it uses told to everyone if that's changed.
+    fn models_known(&mut self, known: &ModelsKnown, cx: &mut Context<Self>) {
+        agents::keep_models(
+            self.api.base(),
+            &known.agent_id,
+            known.models.options.clone(),
+        );
+        self.tell_model(&known.agent_id, cx);
+        cx.notify();
+    }
+
+    /// Tells everyone which model an agent of yours uses, by name, if the
+    /// server says otherwise: the one chosen, or its default.
+    fn tell_model(&mut self, agent_id: &str, cx: &mut Context<Self>) {
+        if !self.is_my_agent(agent_id) {
+            return;
+        }
+        let hosted = agents::hosted_in(self.api.base(), &self.workspace_id)
+            .into_iter()
+            .find(|hosted| hosted.agent_id == agent_id);
+        let Some(hosted) = hosted else { return };
+        let host = self.agent_host.read(cx);
+        let name_of = |value: &str| {
+            host.models(agent_id)
+                .and_then(|models| models.name_of(value).map(str::to_string))
+                .or_else(|| {
+                    hosted
+                        .models
+                        .iter()
+                        .find(|option| option.value == value)
+                        .map(|option| option.name.clone())
+                })
+        };
+        let offered = |value: &String| name_of(value).is_some();
+        let name = hosted
+            .model
+            .as_ref()
+            .filter(|value| offered(value))
+            .and_then(|value| name_of(value))
+            .or_else(|| {
+                host.default_model(agent_id)
+                    .and_then(|value| name_of(&value))
+            })
+            .unwrap_or_default();
+        let said = self
+            .agent_of(agent_id)
+            .and_then(|agent| agent.model.clone())
+            .unwrap_or_default();
+        if name == said {
+            return;
+        }
+        let (api, workspace, id) = (
+            self.api.clone(),
+            self.workspace_id.clone(),
+            agent_id.to_string(),
+        );
+        cx.background_executor()
+            .spawn(async move {
+                let update = UpdateAgent {
+                    model: Some(name),
+                    ..UpdateAgent::default()
+                };
+                if let Err(problem) = api.update_agent(&workspace, &id, &update) {
+                    eprintln!("telling everyone {id}'s model: {problem}");
+                }
+            })
+            .detach();
     }
 
     /// Picking whom to message: one person, or several for a group.
@@ -13436,18 +13704,15 @@ impl Chat {
                                 }))
                                 .child(match (&agent, online, you) {
                                     (Some(agent), true, _) if agents::runs_here(&user_id, cx) => {
-                                        format!(
-                                            "{} · running on this computer",
-                                            runtime_label(&agent.runtime)
-                                        )
+                                        format!("{} · running on this computer", agent_kind(agent))
                                     }
                                     (Some(agent), true, _) => format!(
                                         "{} · running on {}’s computer",
-                                        runtime_label(&agent.runtime),
+                                        agent_kind(agent),
                                         self.name(&agent.owner_id)
                                     ),
                                     (Some(agent), false, _) => {
-                                        format!("{} · not running", runtime_label(&agent.runtime))
+                                        format!("{} · not running", agent_kind(agent))
                                     }
                                     (None, true, true) => "Online · you".to_string(),
                                     (None, true, false) => "Online now".to_string(),
@@ -14756,9 +15021,9 @@ fn instead_of_box(text: String) -> Div {
 /// One of several choices, with a round button that's filled when it's the
 /// one chosen. The caller adds `on_click`.
 fn radio_option(
-    id: &'static str,
+    id: impl Into<ElementId>,
     chosen: bool,
-    title: &'static str,
+    title: impl Into<SharedString>,
     text: String,
 ) -> Stateful<Div> {
     radio_row(id, chosen, title, text)
@@ -14771,7 +15036,12 @@ fn unavailable_option(id: &'static str, title: &'static str, text: String) -> St
     radio_row(id, false, title, text).opacity(0.55)
 }
 
-fn radio_row(id: &'static str, chosen: bool, title: &'static str, text: String) -> Stateful<Div> {
+fn radio_row(
+    id: impl Into<ElementId>,
+    chosen: bool,
+    title: impl Into<SharedString>,
+    text: String,
+) -> Stateful<Div> {
     div()
         .id(id)
         .px(px(10.))
@@ -14799,14 +15069,30 @@ fn radio_row(id: &'static str, chosen: bool, title: &'static str, text: String) 
             div()
                 .flex()
                 .flex_col()
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .text_color(rgb(INK_SOFT))
-                        .child(text),
-                ),
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(title.into()))
+                .when(!text.is_empty(), |lines| {
+                    lines.child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(rgb(INK_SOFT))
+                            .child(text),
+                    )
+                }),
         )
+}
+
+/// Most models listed whole, without a way to narrow them.
+const MODELS_LISTED_WHOLE: usize = 12;
+/// Most models shown at once in a long list.
+const MODELS_SHOWN: usize = 60;
+
+/// What kind of agent it is, and the model it uses if it says: "Claude
+/// Code · Opus".
+fn agent_kind(agent: &yaklet_protocol::Agent) -> String {
+    match &agent.model {
+        Some(model) => format!("{} · {model}", runtime_label(&agent.runtime)),
+        None => runtime_label(&agent.runtime).to_string(),
+    }
 }
 
 /// What a kind of agent is called, as in `AGENT_RUNTIMES`.

@@ -434,13 +434,15 @@ impl Api {
         json(self.send("POST", &path, None::<&()>)?)
     }
 
-    /// Renames an agent of yours.
-    pub fn rename_agent(&self, workspace: &str, agent_id: &str, name: &str) -> Result<Person> {
-        let body = UpdateAgent {
-            name: name.to_string(),
-        };
+    /// Changes an agent of yours: its name, or the model it says it uses.
+    pub fn update_agent(
+        &self,
+        workspace: &str,
+        agent_id: &str,
+        update: &UpdateAgent,
+    ) -> Result<Person> {
         let path = format!("/workspaces/{workspace}/agents/{agent_id}");
-        json(self.send("PATCH", &path, Some(&body))?)
+        json(self.send("PATCH", &path, Some(update))?)
     }
 
     /// Removes an agent: yours, or anyone's as an owner or admin.

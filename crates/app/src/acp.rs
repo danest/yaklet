@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_channel::{Receiver, Sender};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use yaklet_protocol::StepStatus;
 
@@ -282,18 +283,54 @@ impl Agent {
         .await
     }
 
-    /// Opens a session working in `folder`, with these MCP servers.
-    pub async fn new_session(&self, folder: &Path, mcp: Vec<Value>) -> Result<String, Failure> {
+    /// Opens a session working in `folder`, with these MCP servers: its
+    /// id, and the models it offers, if it says.
+    pub async fn new_session(
+        &self,
+        folder: &Path,
+        mcp: Vec<Value>,
+    ) -> Result<(String, Option<Models>), Failure> {
         let answer = self
             .request(
                 "session/new",
                 json!({ "cwd": folder.to_string_lossy(), "mcpServers": mcp }),
             )
             .await?;
-        answer["sessionId"]
+        let session = answer["sessionId"]
             .as_str()
             .map(str::to_string)
-            .ok_or_else(|| Failure::local("The agent didn’t start a session."))
+            .ok_or_else(|| Failure::local("The agent didn’t start a session."))?;
+        Ok((session, read_models(&answer)))
+    }
+
+    /// Has a session use the model `value`, one of those `models` offers:
+    /// the models as they are now, if it says.
+    pub async fn set_model(
+        &self,
+        session: &str,
+        models: &Models,
+        value: &str,
+    ) -> Result<Option<Models>, Failure> {
+        match &models.config_id {
+            Some(config_id) => {
+                let answer = self
+                    .request(
+                        "session/set_config_option",
+                        json!({ "sessionId": session, "configId": config_id, "value": value }),
+                    )
+                    .await?;
+                Ok(read_models(&answer))
+            }
+            // Agents from before config options.
+            None => {
+                self.request(
+                    "session/set_model",
+                    json!({ "sessionId": session, "modelId": value }),
+                )
+                .await?;
+                Ok(None)
+            }
+        }
     }
 
     /// Sends `text` to a session, waiting till the agent's done with it.
@@ -488,6 +525,109 @@ fn last_line(text: &str) -> String {
         .to_string()
 }
 
+/// Most models listed for one agent: OpenCode lists every provider's.
+const MAX_MODELS: usize = 2000;
+
+/// A model an agent offers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelOption {
+    /// What the agent calls it, to choose it.
+    pub value: String,
+    /// What to show.
+    pub name: String,
+    /// The group it's listed in, as a provider, if any.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
+}
+
+/// The models an agent offers in a session, and the one it uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Models {
+    /// The config option that chooses it, or `None` for an agent that only
+    /// has the older `session/set_model`.
+    pub config_id: Option<String>,
+    pub current: String,
+    pub options: Vec<ModelOption>,
+}
+
+impl Models {
+    pub fn offers(&self, value: &str) -> bool {
+        self.options.iter().any(|option| option.value == value)
+    }
+
+    pub fn name_of(&self, value: &str) -> Option<&str> {
+        self.options
+            .iter()
+            .find(|option| option.value == value)
+            .map(|option| option.name.as_str())
+    }
+}
+
+/// The models a session's setup (or a change to it) says it offers: its
+/// config option for choosing a model (`category: "model"`), or, from
+/// agents before config options, its `models`.
+pub fn read_models(answer: &Value) -> Option<Models> {
+    let options = answer["configOptions"].as_array();
+    let chooser = options.and_then(|options| {
+        options
+            .iter()
+            .filter(|option| option["type"] == "select")
+            .find(|option| option["category"] == "model")
+            .or_else(|| {
+                options
+                    .iter()
+                    .find(|option| option["type"] == "select" && option["id"] == "model")
+            })
+    });
+    if let Some(chooser) = chooser {
+        let mut listed: Vec<ModelOption> = Vec::new();
+        let mut add = |option: &Value, group: &str| {
+            if let Some(value) = option["value"].as_str() {
+                listed.push(ModelOption {
+                    value: value.to_string(),
+                    name: option["name"].as_str().unwrap_or(value).to_string(),
+                    group: group.to_string(),
+                });
+            }
+        };
+        for item in chooser["options"].as_array().into_iter().flatten() {
+            match item["options"].as_array() {
+                // A group of them.
+                Some(grouped) => {
+                    let group = item["name"].as_str().unwrap_or_default();
+                    grouped.iter().for_each(|option| add(option, group));
+                }
+                None => add(item, ""),
+            }
+        }
+        listed.truncate(MAX_MODELS);
+        return Some(Models {
+            config_id: Some(chooser["id"].as_str()?.to_string()),
+            current: chooser["currentValue"].as_str()?.to_string(),
+            options: listed,
+        });
+    }
+    let models = &answer["models"];
+    let mut listed: Vec<ModelOption> = models["availableModels"]
+        .as_array()?
+        .iter()
+        .filter_map(|model| {
+            let value = model["modelId"].as_str()?;
+            Some(ModelOption {
+                value: value.to_string(),
+                name: model["name"].as_str().unwrap_or(value).to_string(),
+                group: String::new(),
+            })
+        })
+        .collect();
+    listed.truncate(MAX_MODELS);
+    Some(Models {
+        config_id: None,
+        current: models["currentModelId"].as_str()?.to_string(),
+        options: listed,
+    })
+}
+
 /// What a `session/update` says, as far as the app shows it.
 #[derive(Debug, PartialEq)]
 pub enum Update {
@@ -583,6 +723,46 @@ fn tools_run(update: &Value) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_models_an_agent_offers_are_read() {
+        let setup = json!({ "sessionId": "s1", "configOptions": [
+            { "id": "mode", "category": "mode", "type": "select", "currentValue": "ask",
+              "options": [{ "value": "ask", "name": "Ask" }] },
+            { "id": "model", "name": "Model", "category": "model", "type": "select",
+              "currentValue": "sonnet",
+              "options": [
+                { "group": "anthropic", "name": "Anthropic", "options": [
+                    { "value": "sonnet", "name": "Sonnet" },
+                    { "value": "opus", "name": "Opus", "description": "Most capable" }] },
+                { "group": "openai", "name": "OpenAI", "options": [
+                    { "value": "gpt", "name": "GPT" }] } ] } ] });
+        let models = read_models(&setup).unwrap();
+        assert_eq!(models.config_id.as_deref(), Some("model"));
+        assert_eq!(models.current, "sonnet");
+        assert_eq!(
+            models
+                .options
+                .iter()
+                .map(|option| (option.value.as_str(), option.group.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("sonnet", "Anthropic"),
+                ("opus", "Anthropic"),
+                ("gpt", "OpenAI")
+            ]
+        );
+        assert_eq!(models.name_of("opus"), Some("Opus"));
+        assert!(!models.offers("haiku"));
+        // From before config options.
+        let older = json!({ "sessionId": "s1", "models": { "currentModelId": "m1",
+            "availableModels": [{ "modelId": "m1", "name": "Model One" }, { "modelId": "m2" }] } });
+        let models = read_models(&older).unwrap();
+        assert_eq!(models.config_id, None);
+        assert_eq!(models.name_of("m2"), Some("m2"));
+        // None said.
+        assert_eq!(read_models(&json!({ "sessionId": "s1" })), None);
+    }
 
     #[test]
     fn looking_for_a_tool_says_so() {
@@ -695,8 +875,9 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             agent.initialize().await.unwrap();
-            let session = agent.new_session(&folder, Vec::new()).await.unwrap();
+            let (session, models) = agent.new_session(&folder, Vec::new()).await.unwrap();
             assert_eq!(session, "s1");
+            assert_eq!(models, None);
             let stop = agent.prompt(&session, "hi").await.unwrap();
             assert_eq!(stop, "end_turn");
             let Ok(Event::Update { session, update }) = agent.events.recv().await else {

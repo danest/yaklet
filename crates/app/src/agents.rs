@@ -303,6 +303,13 @@ pub struct Hosted {
     /// work in [`default_folder`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<PathBuf>,
+    /// The model chosen for it, as it calls it: `None` for its default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The models it offered last, to choose from before it's next
+    /// started.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<crate::acp::ModelOption>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -359,6 +366,22 @@ pub fn remember(hosted: Hosted) {
 
 /// Changes the folder an agent this computer runs works in.
 pub fn set_folder(server: &str, agent_id: &str, folder: PathBuf) {
+    change(server, agent_id, |hosted| hosted.folder = Some(folder));
+}
+
+/// Chooses the model an agent this computer runs uses: `None` for its
+/// default.
+pub fn set_model(server: &str, agent_id: &str, model: Option<String>) {
+    change(server, agent_id, |hosted| hosted.model = model);
+}
+
+/// Keeps the models an agent offers, to choose from later.
+pub fn keep_models(server: &str, agent_id: &str, models: Vec<crate::acp::ModelOption>) {
+    change(server, agent_id, |hosted| hosted.models = models);
+}
+
+/// Changes what's saved of an agent this computer runs.
+fn change(server: &str, agent_id: &str, how: impl FnOnce(&mut Hosted)) {
     let Some(mut saved) = load() else { return };
     let Some(hosted) = saved
         .agents
@@ -367,7 +390,7 @@ pub fn set_folder(server: &str, agent_id: &str, folder: PathBuf) {
     else {
         return;
     };
-    hosted.folder = Some(folder);
+    how(hosted);
     save(&saved);
 }
 
