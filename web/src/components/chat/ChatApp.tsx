@@ -368,7 +368,7 @@ function ChannelPane({
         <ChannelMessages chat={chat} state={state} channel={channel} context={context} show={show} toList={toList} guest={guest} showProfile={showProfile} gone={gone} goneName={goneName} />
       </div>
       {thread && (
-        <aside className="flex min-h-0 w-full flex-col border-line lg:w-[42%] lg:max-w-[460px] lg:min-w-[300px] lg:border-l">
+        <aside aria-label="Thread" className="flex min-h-0 w-full flex-col border-line lg:w-[42%] lg:max-w-[460px] lg:min-w-[300px] lg:border-l">
           <ThreadPanel context={context} thread={thread} typingLine={typingLine} blocked={threadBlocked} />
         </aside>
       )}
@@ -541,12 +541,16 @@ function PeopleList({
       const target = event.target as HTMLElement;
       if (!list.current?.contains(target) && !target.closest("header button")) close();
     };
-    const key = (event: KeyboardEvent) => event.key === "Escape" && close();
+    const key = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.stopPropagation();
+      close();
+    };
     document.addEventListener("pointerdown", press);
-    document.addEventListener("keydown", key);
+    document.addEventListener("keydown", key, true);
     return () => {
       document.removeEventListener("pointerdown", press);
-      document.removeEventListener("keydown", key);
+      document.removeEventListener("keydown", key, true);
     };
   }, [close]);
   const members = [...channel.member_ids].sort((a, b) => (state.people[a]?.name ?? "").toLowerCase().localeCompare((state.people[b]?.name ?? "").toLowerCase()));

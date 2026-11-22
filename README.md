@@ -180,8 +180,10 @@ the web app's Worker passes `/api/workspaces/{id}/…` on to the API, adding
 the signed-in person's token. Only what the chat uses goes through (the
 live connection, channels and their members, direct messages, your profile,
 status and picture, and images, files and pictures), each route with only
-its own methods, not the vault or models, and anything that changes something or opens the
-live connection must come from the web app's own pages (its `Origin`), so
+its own methods and query; the vault, models, sites, agents and export
+don't, which **Settings** reaches through the web app's own server
+functions instead. Anything that changes something or opens the live
+connection must come from the web app's own pages (its `Origin`), so
 another site can't use your session.
 
 ### Images and files

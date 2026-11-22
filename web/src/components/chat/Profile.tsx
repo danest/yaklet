@@ -55,18 +55,22 @@ export function ProfileCard({
   const mine = !!agent && agent.owner_id === state.me;
   const status = statusOf(state, userId);
   const card = useRef<HTMLDivElement>(null);
+  const closing = useRef(close);
+  closing.current = close;
 
+  // Esc closes the card alone, not a thread behind it; the card takes the
+  // keyboard once, as it opens.
   useEffect(() => {
     const key = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        close();
-      }
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      closing.current();
     };
-    document.addEventListener("keydown", key);
+    document.addEventListener("keydown", key, true);
     card.current?.focus();
-    return () => document.removeEventListener("keydown", key);
-  }, [close]);
+    return () => document.removeEventListener("keydown", key, true);
+  }, []);
 
   const presence = agent
     ? online
@@ -289,7 +293,7 @@ export function ProfilePane({ chat, state, workspaceName, back }: { chat: Chat; 
     }
     const sameStatus =
       (status === null && !current) ||
-      (!!status && !!current && status.emoji === current.emoji && status.text === current.text && status.until_ms === current.until_ms);
+      (!!status && !!current && status.emoji === current.emoji && status.text === (current.text ?? "") && status.until_ms === current.until_ms);
     const rename = tidiedName !== person?.name ? tidiedName : undefined;
     const newBio = tidiedBio !== (person?.bio ?? "") ? tidiedBio : undefined;
     if (sameStatus && rename === undefined && newBio === undefined) return back();

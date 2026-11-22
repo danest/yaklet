@@ -229,10 +229,13 @@ export function ChannelDetails({ chat, state, channel, show, back, guest }: { ch
   const manage = mayManage(channel, me, role);
   const [topic, setTopic] = useState(channel.topic ?? "");
   const [name, setName] = useState(channel.name);
+  // What the form was filled in from: only what's changed here is saved,
+  // so someone else's change meanwhile isn't undone.
+  const [from] = useState(() => ({ topic: channel.topic ?? "", name: channel.name }));
   const [archiving, setArchiving] = useState(false);
   const { busy, problem, setProblem, run } = useWork();
   const typedName = channelName(name);
-  const renamed = !name.trim() ? undefined : typeof typedName === "string" ? (typedName === channel.name ? undefined : `It will be called #${typedName}.`) : typedName.problem;
+  const renamed = !name.trim() ? undefined : typeof typedName === "string" ? (typedName === from.name ? undefined : `It will be called #${typedName}.`) : typedName.problem;
   const tidied = tidyTopic(topic);
   const topicCount = tidied === undefined ? MAX_TOPIC_CHARS + 1 : [...tidied].length;
 
@@ -240,8 +243,8 @@ export function ChannelDetails({ chat, state, channel, show, back, guest }: { ch
     event.preventDefault();
     // Only what was changed here: tidied as the server would, so spaces or
     // capitals alone change nothing.
-    const topicChanged = tidied === undefined || tidied !== (channel.topic ?? "");
-    const nameChanged = typeof typedName !== "string" || typedName !== channel.name;
+    const topicChanged = tidied === undefined || tidied !== from.topic;
+    const nameChanged = typeof typedName !== "string" || typedName !== from.name;
     const change = {
       topic: topicChanged ? topic : undefined,
       name: manage && nameChanged ? name : undefined,
@@ -479,7 +482,10 @@ function attachments(message: Message): string {
 /** The open channel's pinned messages, the most recently pinned first,
  * each opening where it was said. */
 export function Pins({ chat, state, channel, back, open }: { chat: Chat; state: ChatState; channel: Channel; back: () => void; open: (message: Message) => void }) {
-  useEffect(() => chat.loadPins(channel.id), [chat, channel.id]);
+  useEffect(() => {
+    chat.loadPins(channel.id);
+    return () => chat.closePins();
+  }, [chat, channel.id]);
   const place = channel.kind === "direct" ? "this conversation" : `#${channel.name}`;
   const pins = state.pins?.channel_id === channel.id ? state.pins.messages : undefined;
   return (
@@ -508,7 +514,10 @@ export function Pins({ chat, state, channel, back, open }: { chat: Chat; state: 
 
 /** The messages you've saved, newest saved first. */
 export function Saved({ chat, state, back, open }: { chat: Chat; state: ChatState; back: () => void; open: (message: Message) => void }) {
-  useEffect(() => chat.loadSaved(), [chat]);
+  useEffect(() => {
+    chat.loadSaved();
+    return () => chat.closeSaved();
+  }, [chat]);
   const saved = state.savedMessages;
   return (
     <PaneFrame title="Saved for later" back={back}>
@@ -598,8 +607,8 @@ export function SearchResults({
   const parsed: SearchQuery | undefined = search?.parsed;
   let body: ReactNode;
   if (!search || !parsed || searchIsEmpty(parsed)) body = <p className="text-ink-soft">Type a word to look for, or in:#channel or from:name.</p>;
-  else if (!search.results.length && search.loading) body = <p className="text-ink-soft">Searching…</p>;
   else if (!search.results.length && state.connection !== "open") body = <p className="text-ink-soft">You're offline. It searches once you're back.</p>;
+  else if (!search.results.length && search.loading) body = <p className="text-ink-soft">Searching…</p>;
   else if (!search.results.length) body = <p className="text-ink-soft">Nothing found for “{search.query}”. Check the spelling, or try fewer words.</p>;
   else
     body = (

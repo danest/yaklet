@@ -129,7 +129,8 @@ export interface Message {
 
 export interface Status {
   emoji: string;
-  text: string;
+  /** Left out when there's only the emoji. */
+  text?: string;
   until_ms?: number;
 }
 

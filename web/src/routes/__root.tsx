@@ -11,6 +11,7 @@ import type { ReactNode } from "react";
 import { Logo } from "#/components/Logo";
 import { Page } from "#/components/ui";
 import { SOMETHING_WRONG } from "#/lib/messages";
+import { forgetDrafts } from "#/lib/chat";
 import { getMe, signOut } from "#/server/yaklet";
 import appCss from "../styles.css?url";
 
@@ -70,6 +71,8 @@ function TopBar() {
     setProblem("");
     try {
       await signOut();
+      // Unsent drafts stay with whoever wrote them, not this browser.
+      forgetDrafts();
       await router.invalidate();
       await router.navigate({ to: "/signin" });
     } catch {

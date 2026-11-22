@@ -6,6 +6,7 @@ import type { Chat, ChatState } from "#/lib/chat";
 import { channelTitle, isGroup, statusOf } from "#/lib/chat";
 import { askPermission, permission } from "#/lib/notify";
 import type { Permission } from "#/lib/notify";
+import { managesPeople } from "#/lib/protocol";
 import type { Channel } from "#/lib/protocol";
 import type { Pane } from "./ChatApp";
 import { Dot, Icon, LockMark, PersonPicture, StatusMark, nextMorning, pauseNote, useRedrawAt } from "./shared";
@@ -31,6 +32,7 @@ export function Sidebar({
   searchBox: React.ReactNode;
 }) {
   const open = pane.kind === "channel" ? pane.id : undefined;
+  const role = state.me ? state.people[state.me]?.role : undefined;
   const rooms = state.channels
     .filter((c) => c.kind !== "direct" && !c.archived && !state.left.has(c.id))
     .sort((a, b) => a.name.localeCompare(b.name));
@@ -66,6 +68,17 @@ export function Sidebar({
         {directs.map((c) => (
           <Row key={c.id} state={state} channel={c} chosen={open === c.id} onClick={() => show({ kind: "channel", id: c.id })} />
         ))}
+        {/* As the app's: owners and admins manage people, and members
+            invite them if the workspace lets everyone. In Settings. */}
+        {!guest && (managesPeople(role) || state.membersCanInvite) && (
+          <Link
+            to="/w/$workspaceId/settings"
+            params={{ workspaceId }}
+            className="mx-2 mt-2 flex min-h-8 w-[calc(100%-1rem)] items-center gap-2 rounded-md px-2 text-[14px] text-ink-soft no-underline hover:bg-[#e9eef6]"
+          >
+            <span className="flex w-4 justify-center">+</span> {managesPeople(role) ? "People" : "Invite people"}
+          </Link>
+        )}
       </nav>
       <You chat={chat} state={state} workspaceId={workspaceId} chosen={pane.kind === "profile"} onClick={() => show({ kind: "profile" })} />
     </>
@@ -107,6 +120,9 @@ function Row({ state, channel, chosen, onClick }: { state: ChatState; channel: C
   const unread = state.unread[channel.id];
   const muted = state.muted.has(channel.id);
   const bold = !!unread && !muted;
+  // Direct messages count every message, channels only mentions; muted,
+  // only mentions.
+  const count = !unread ? 0 : muted || channel.kind !== "direct" ? unread.mentions : unread.messages;
   const group = isGroup(channel);
   const other = channel.kind === "direct" && !group ? (channel.member_ids.find((id) => id !== state.me) ?? state.me) : undefined;
   return (
@@ -133,7 +149,10 @@ function Row({ state, channel, chosen, onClick }: { state: ChatState; channel: C
       <span className="min-w-0 flex-1 truncate">{channelTitle(state, channel)}</span>
       {other && other !== state.me && <StatusMark status={statusOf(state, other)} />}
       {muted && <Icon name="bell-off" size={12} />}
-      {unread && unread.mentions > 0 && <span className="rounded-full bg-coral px-1.5 text-[11px] font-bold text-white">{unread.mentions}</span>}
+      {!chosen && count > 0 && (
+        <span className="rounded-full bg-coral px-1.5 text-[11px] font-bold text-white tabular-nums">{count > 99 ? "99+" : count}</span>
+      )}
+      {!chosen && bold && count === 0 && <span aria-label="unread" className="size-[7px] shrink-0 rounded-full bg-blue" />}
     </button>
   );
 }
@@ -148,7 +167,7 @@ function You({ chat, state, workspaceId, chosen, onClick }: { chat: Chat; state:
   useRedrawAt(paused ? state.pausedUntil : undefined);
   useRedrawAt(status?.until_ms);
   if (!me) return null;
-  const note = paused ? pauseNote(state.pausedUntil!) : status ? `${status.emoji} ${status.text}`.trim() : undefined;
+  const note = paused ? pauseNote(state.pausedUntil!) : status ? `${status.emoji} ${status.text ?? ""}`.trim() : undefined;
   return (
     <div className="relative border-t border-line">
       {menu && <PauseMenu chat={chat} paused={paused} close={() => setMenu(false)} />}
@@ -182,22 +201,26 @@ function PauseMenu({ chat, paused, close }: { chat: Chat; paused: boolean; close
     const press = (event: PointerEvent) => {
       if (!menu.current?.contains(event.target as Node) && !(event.target as HTMLElement).closest("[aria-label='Pause notifications']")) close();
     };
-    const key = (event: KeyboardEvent) => event.key === "Escape" && close();
+    const key = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.stopPropagation();
+      close();
+    };
     document.addEventListener("pointerdown", press);
-    document.addEventListener("keydown", key);
+    document.addEventListener("keydown", key, true);
     return () => {
       document.removeEventListener("pointerdown", press);
-      document.removeEventListener("keydown", key);
+      document.removeEventListener("keydown", key, true);
     };
   }, [close]);
-  const now = new Date();
-  const choices: [string, number | undefined][] = [
-    ["For 30 minutes", Date.now() + 30 * 60 * 1000],
-    ["For 1 hour", Date.now() + 60 * 60 * 1000],
-    ["For 2 hours", Date.now() + 2 * 60 * 60 * 1000],
-    [now.getHours() < 9 ? "Until 9 this morning" : "Until tomorrow morning", nextMorning(now)],
+  // When each ends is worked out as it's chosen, not as the menu opens.
+  const choices: [string, () => number | undefined][] = [
+    ["For 30 minutes", () => Date.now() + 30 * 60 * 1000],
+    ["For 1 hour", () => Date.now() + 60 * 60 * 1000],
+    ["For 2 hours", () => Date.now() + 2 * 60 * 60 * 1000],
+    [new Date().getHours() < 9 ? "Until 9 this morning" : "Until tomorrow morning", () => nextMorning(new Date())],
   ];
-  if (paused) choices.push(["Resume notifications", undefined]);
+  if (paused) choices.push(["Resume notifications", () => undefined]);
   return (
     <div ref={menu} role="menu" className="absolute right-2 bottom-full left-2 z-30 mb-1 rounded-lg border border-line bg-paper py-1 shadow-lg">
       <p className="px-3 py-1 text-[12px] font-semibold text-ink-soft">Pause notifications</p>
@@ -207,7 +230,7 @@ function PauseMenu({ chat, paused, close }: { chat: Chat; paused: boolean; close
           type="button"
           role="menuitem"
           onClick={() => {
-            chat.pause(until);
+            chat.pause(until());
             close();
           }}
           className="block w-full cursor-pointer px-3 py-1.5 text-left text-[14px] hover:bg-blue-tint"
