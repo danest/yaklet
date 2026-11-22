@@ -603,7 +603,9 @@ the local web app, so a development build is never mistaken for the real one.
 
 `script/fake-agents/goose` is a pretend Goose: it answers without a model,
 asks permission to run `ls -la` each time (running nothing), and with "slow"
-in a question takes a while after it's allowed, to try **Stop**. Start the
+in a question takes a while after it's allowed, to try **Stop**. With
+"quick" in a question it answers without asking, and with "crash" it dies
+halfway, to try what happens then. Start the
 app with it found first, then add a Goose agent:
 
 ```sh

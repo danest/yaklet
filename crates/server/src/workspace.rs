@@ -874,9 +874,13 @@ impl DurableObject for Workspace {
             }) => 'send: {
                 about = client_id.clone();
                 // As an agent of theirs this socket runs, or as themselves.
+                // Where its owner can write, too.
                 let author = match &agent_id {
-                    Some(agent) => match self.speaking_for(&sender, agent) {
-                        Ok(()) => agent.as_str(),
+                    Some(agent) => match self
+                        .speaking_for(&sender, agent)
+                        .and_then(|()| self.writable_channel(&channel_id, &sender.user_id))
+                    {
+                        Ok(_) => agent.as_str(),
                         Err(failure) => break 'send Err(failure),
                     },
                     None => sender.user_id.as_str(),
@@ -950,7 +954,11 @@ impl DurableObject for Workspace {
                 message_id,
                 body,
                 work,
-            }) => self.progress(&sender, &channel_id, message_id, &body, &work),
+            }) => {
+                // So the app can tell what of an agent's was refused.
+                about = Some(format!("progress:{message_id}"));
+                self.progress(&sender, &channel_id, message_id, &body, &work)
+            }
             Ok(ClientMsg::LoadHistory {
                 channel_id,
                 before,
@@ -5090,15 +5098,14 @@ impl Workspace {
         stopped
     }
 
-    /// Whether `sender`'s socket may speak for `agent_id`: an agent of
-    /// theirs, still here, that this socket runs.
+    /// Whether `sender` may speak for `agent_id`: an agent of theirs, still
+    /// here.
     fn speaking_for(&self, sender: &Identity, agent_id: &str) -> Api<()> {
+        // Any of their apps: one that's just reconnected, say, may send
+        // what it was writing before it says again which agents it runs.
         let theirs = self.agents_of(&sender.user_id)?;
         if !theirs.iter().any(|agent| agent.user_id == agent_id) {
             return fail(403, "That isn’t an agent of yours.");
-        }
-        if !sender.hosting.iter().any(|id| id == agent_id) {
-            return fail(409, "This app doesn’t run that agent now.");
         }
         Ok(())
     }
@@ -5128,7 +5135,8 @@ impl Workspace {
             "UPDATE messages SET body = ?, agent_work = ? WHERE id = ?",
             vec![body.clone().into(), work_json.into(), message_id.into()],
         )?;
-        if body != message.body {
+        // Found by its text once it's written, not as it's written.
+        if body != message.body && work.state != yaklet_protocol::WorkState::Working {
             let indexed = self.sql.exec(
                 "UPDATE message_search SET body = ? WHERE rowid = ?",
                 vec![body.clone().into(), message_id.into()],
@@ -5187,6 +5195,7 @@ impl Workspace {
                 continue;
             };
             let mut message = self.message_in(&channel, row.id)?;
+            message.client_id = None;
             self.attach_extras(&channel.id, std::slice::from_mut(&mut message))?;
             self.send_to_channel(&channel, &ServerMsg::Edited(message).to_json());
         }

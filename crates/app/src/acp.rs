@@ -12,8 +12,9 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -76,6 +77,12 @@ pub const AUTH_REQUIRED: i64 = -32000;
 const LOCAL: i64 = 0;
 
 impl Failure {
+    /// Whether it's the app's, such as the agent having stopped, rather
+    /// than an error the agent answered with.
+    pub fn is_local(&self) -> bool {
+        self.code == LOCAL
+    }
+
     fn local(message: impl Into<String>) -> Self {
         Failure {
             code: LOCAL,
@@ -89,10 +96,14 @@ type Pending = Arc<Mutex<HashMap<u64, Sender<Result<Value, Failure>>>>>;
 /// An agent running, and the way to talk to it.
 pub struct Agent {
     child: Mutex<Child>,
-    stdin: Arc<Mutex<ChildStdin>>,
+    /// Lines for its standard input, which a thread of its own writes, so
+    /// an agent that stops reading never holds up the app.
+    stdin: mpsc::Sender<String>,
     pending: Pending,
     /// Set once it's stopped, before what it was asked is let go.
     stopped: Arc<AtomicBool>,
+    /// Set once it's been killed.
+    killed: AtomicBool,
     next_id: AtomicU64,
     pub events: Receiver<Event>,
 }
@@ -127,7 +138,23 @@ impl Agent {
             let _ = child.kill();
             return Err("it has no standard input and output".to_string());
         };
-        let stdin = Arc::new(Mutex::new(stdin));
+        let (to_stdin, lines_out) = mpsc::channel::<String>();
+        std::thread::Builder::new()
+            .name("agent-stdin".into())
+            .spawn(move || {
+                let mut stdin = stdin;
+                for line in lines_out {
+                    if stdin
+                        .write_all(line.as_bytes())
+                        .and_then(|()| stdin.flush())
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .map_err(|error| error.to_string())?;
+        let stdin = to_stdin;
         let pending: Pending = Arc::default();
         let (events_tx, events) = async_channel::unbounded();
 
@@ -147,9 +174,16 @@ impl Agent {
         std::thread::Builder::new()
             .name("agent-stdout".into())
             .spawn(move || {
-                for line in BufReader::new(stdout).lines() {
-                    let Ok(line) = line else { break };
-                    let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                let mut stdout = BufReader::new(stdout);
+                let mut line = Vec::new();
+                loop {
+                    line.clear();
+                    // A line that isn't UTF-8 is skipped, not the end.
+                    match stdout.read_until(b'\n', &mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                    let Ok(message) = serde_json::from_slice::<Value>(&line) else {
                         continue;
                     };
                     read(message, &writer, &waiting, &events_tx);
@@ -172,6 +206,7 @@ impl Agent {
             stdin,
             pending,
             stopped,
+            killed: AtomicBool::new(false),
             next_id: AtomicU64::new(0),
             events,
         })
@@ -266,14 +301,35 @@ impl Agent {
             .to_string())
     }
 
+    /// Whether it's stopped, as its output has ended.
+    pub fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
     /// Asks it to stop what it's doing in a session.
     pub fn cancel(&self, session: &str) {
         self.notify("session/cancel", json!({ "sessionId": session }));
     }
+
+    /// Closes a session it's done with, not waiting to hear it has: only
+    /// for an agent that said, as it started, that it can.
+    pub fn close(&self, session: &str) {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let _ = write(
+            &self.stdin,
+            &json!({ "jsonrpc": "2.0", "id": id, "method": "session/close",
+                     "params": { "sessionId": session } }),
+        );
+    }
 }
 
-impl Drop for Agent {
-    fn drop(&mut self) {
+impl Agent {
+    /// Stops it, and whatever it started, now: what it was asked fails.
+    pub fn kill(&self) {
+        // Once: after that its group's id could be someone else's.
+        if self.killed.swap(true, Ordering::SeqCst) {
+            return;
+        }
         let Ok(mut child) = self.child.lock() else {
             return;
         };
@@ -290,13 +346,14 @@ impl Drop for Agent {
     }
 }
 
+impl Drop for Agent {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
 /// Handles one message from the agent: an answer, a request or news.
-fn read(
-    message: Value,
-    writer: &Arc<Mutex<ChildStdin>>,
-    pending: &Pending,
-    events: &Sender<Event>,
-) {
+fn read(message: Value, writer: &mpsc::Sender<String>, pending: &Pending, events: &Sender<Event>) {
     let method = message["method"].as_str();
     let id = message.get("id").cloned().filter(|id| !id.is_null());
     match (method, id) {
@@ -384,14 +441,12 @@ fn asking(params: &Value) -> Asking {
     Asking { title, choices }
 }
 
-fn write(stdin: &Arc<Mutex<ChildStdin>>, message: &Value) -> std::io::Result<()> {
+/// Queues `message` for the agent's standard input: an error once it's
+/// stopped reading.
+fn write(stdin: &mpsc::Sender<String>, message: &Value) -> Result<(), ()> {
     let mut line = message.to_string();
     line.push('\n');
-    let mut stdin = stdin
-        .lock()
-        .map_err(|_| std::io::Error::other("poisoned"))?;
-    stdin.write_all(line.as_bytes())?;
-    stdin.flush()
+    stdin.send(line).map_err(drop)
 }
 
 /// Reads all of `from`, keeping the last [`STDERR_KEPT`] bytes in `kept`.

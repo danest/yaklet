@@ -120,8 +120,9 @@ pub fn path_variable() -> std::ffi::OsString {
 }
 
 /// Where a new agent called `name` works unless told otherwise: a folder
-/// of its own under `~/yaklet-agents`, which it can fill as it likes.
-pub fn default_folder(name: &str) -> PathBuf {
+/// of its own under `~/yaklet-agents`, in one for its workspace, so agents
+/// of the same name in two workspaces don't share one.
+pub fn default_folder(workspace: &str, name: &str) -> PathBuf {
     let slug: String = name
         .to_lowercase()
         .chars()
@@ -140,6 +141,7 @@ pub fn default_folder(name: &str) -> PathBuf {
     dirs::home_dir()
         .unwrap_or_default()
         .join("yaklet-agents")
+        .join(workspace)
         .join(slug)
 }
 
@@ -372,7 +374,9 @@ pub fn set_folder(server: &str, agent_id: &str, folder: PathBuf) {
 impl Hosted {
     /// The folder it works in.
     pub fn folder_or_default(&self, name: &str) -> PathBuf {
-        self.folder.clone().unwrap_or_else(|| default_folder(name))
+        self.folder
+            .clone()
+            .unwrap_or_else(|| default_folder(&self.workspace, name))
     }
 }
 
@@ -478,10 +482,13 @@ mod tests {
     fn folders_are_named_after_their_agents() {
         let home = dirs::home_dir().unwrap_or_default();
         assert_eq!(
-            default_folder("Ana’s Claude!"),
-            home.join("yaklet-agents/ana-s-claude")
+            default_folder("dev-team", "Ana’s Claude!"),
+            home.join("yaklet-agents/dev-team/ana-s-claude")
         );
-        assert_eq!(default_folder("✨"), home.join("yaklet-agents/agent"));
+        assert_eq!(
+            default_folder("dev-team", "✨"),
+            home.join("yaklet-agents/dev-team/agent")
+        );
         assert_eq!(
             shown_path(&home.join("yaklet-agents/x")),
             "~/yaklet-agents/x"

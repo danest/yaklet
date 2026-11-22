@@ -3,8 +3,9 @@
 // in a development build without a model, a sign-in or any cost. Each
 // question gets a sentence, then a request to run `ls -la` (nothing is
 // run), then an answer that depends on the choice. With "slow" in the
-// question it takes 15 seconds after it's allowed, to try Stop. It exits
-// when yaklet does. See "Agents without a model" in the README.
+// question it takes 15 seconds after it's allowed, to try Stop; with
+// "quick" it doesn't ask; with "crash" it dies halfway. It exits when
+// yaklet does. See "Agents without a model" in the README.
 const readline = require("node:readline");
 const send = (m) => process.stdout.write(JSON.stringify(m) + "\n");
 const lines = readline.createInterface({ input: process.stdin });
@@ -21,6 +22,11 @@ lines.on("line", async (line) => {
     const s = m.params.sessionId; const text = m.params.prompt[0].text;
     process.stderr.write(`prompt: ${text.slice(-80)}\n`);
     update(s, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Let me look at the folder." } });
+    if (text.includes("crash")) { process.stderr.write("pretend crash\n"); process.exit(3); }
+    if (text.includes("quick")) {
+      update(s, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: " It has 3 files." } });
+      return send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    }
     update(s, { sessionUpdate: "tool_call", toolCallId: "t1", title: "Run `ls -la`", kind: "execute", status: "pending" });
     const outcome = await new Promise((resolve) => {
       waiting = { id: 900 + sessions, resolve };

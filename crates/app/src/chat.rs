@@ -1295,11 +1295,21 @@ impl Chat {
                     self.back_to_messages(window, cx);
                 }
             }
-            // An agent's answer refused: it stops, and says nothing.
+            // An agent's answer refused, or what it's writing: it stops,
+            // and says nothing.
             NetEvent::Server(ServerMsg::Error {
                 client_id: Some(id),
                 ..
-            }) if self.agent_host.update(cx, |host, cx| host.refused(&id, cx)) => {}
+            }) if id.starts_with("progress:")
+                || self.agent_host.update(cx, |host, cx| host.refused(&id, cx)) =>
+            {
+                if let Some(message_id) =
+                    id.strip_prefix("progress:").and_then(|id| id.parse().ok())
+                {
+                    self.agent_host
+                        .update(cx, |host, cx| host.gone(message_id, cx));
+                }
+            }
             NetEvent::Server(ServerMsg::Error { client_id, message }) => {
                 let refused = client_id.and_then(|id| {
                     let ix = self
@@ -1671,6 +1681,9 @@ impl Chat {
                 }
             }
             NetEvent::Server(ServerMsg::Edited(mut message)) => {
+                if message.work.is_some() {
+                    self.agent_host.update(cx, |host, _| host.edited(&message));
+                }
                 let showing = self.selected.as_deref() == Some(message.channel_id.as_str());
                 // The pins and saved messages showing say what it says now.
                 let pins = self.pins.as_mut().map(|(_, pins)| pins);
@@ -1711,7 +1724,12 @@ impl Chat {
             NetEvent::Server(ServerMsg::Deleted {
                 channel_id,
                 message_id,
-            }) => self.remove_message(&channel_id, message_id, window, cx),
+            }) => {
+                // An agent's answer being written stops.
+                self.agent_host
+                    .update(cx, |host, cx| host.gone(message_id, cx));
+                self.remove_message(&channel_id, message_id, window, cx)
+            }
             NetEvent::Server(ServerMsg::Previews {
                 channel_id,
                 message_id,
@@ -5512,7 +5530,7 @@ impl Chat {
             .into_iter()
             .find(|hosted| hosted.agent_id == agent_id)
             .map_or_else(
-                || agents::default_folder(&name),
+                || agents::default_folder(&self.workspace_id, &name),
                 |hosted| hosted.folder_or_default(&name),
             )
     }
@@ -5606,6 +5624,16 @@ impl Chat {
         let workspace = &self.workspace_name;
         let folder = self.folder_of(agent_id);
         let place = match channel.kind {
+            ChannelKind::Direct if Self::is_group(channel) => format!(
+                "This is a group conversation: {} all see what you write.",
+                and_list(
+                    &channel
+                        .member_ids
+                        .iter()
+                        .map(|id| self.name(id))
+                        .collect::<Vec<_>>()
+                )
+            ),
             ChannelKind::Direct => {
                 format!("This is your direct conversation with {owner}: only they see it.")
             }
@@ -5768,7 +5796,7 @@ impl Chat {
                 let folder = chat
                     .agent_folder
                     .take()
-                    .unwrap_or_else(|| agents::default_folder(&agent.name));
+                    .unwrap_or_else(|| agents::default_folder(&chat.workspace_id, &agent.name));
                 agents::remember(agents::Hosted {
                     server: chat.api.base().to_string(),
                     workspace: chat.workspace_id.clone(),
@@ -11613,7 +11641,10 @@ impl Chat {
                     .child(div().h(px(6.)))
                     .child(self.folder_field(
                         &self.agent_folder.clone().unwrap_or_else(|| {
-                            agents::default_folder(self.agent_name_input.read(cx).text())
+                            agents::default_folder(
+                                &self.workspace_id,
+                                self.agent_name_input.read(cx).text(),
+                            )
                         }),
                         cx,
                     ))
