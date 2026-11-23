@@ -464,6 +464,23 @@ impl AgentHost {
         let id = agent_id.to_string();
         cx.spawn(async move |this, cx| {
             let found = within(cx, SETTING_WAIT, agent.new_session(&folder, Vec::new())).await;
+            // What it starts on unless told otherwise, as its own app would.
+            let defaults = match &found {
+                Ok((_, Some(settings))) => {
+                    own_defaults(&runtime, &folder, Some(settings), &settings.current())
+                }
+                _ => Values::new(),
+            };
+            // On the model it'll run on, its owner's or that, so what it
+            // offers is that model's: an effort only some models have.
+            let found = match found {
+                Ok((session, Some(settings))) => {
+                    let settings =
+                        on_model(&agent, &session, settings, &chosen, &defaults, cx).await;
+                    Ok((session, Some(settings)))
+                }
+                other => other,
+            };
             if let Ok((session, _)) = &found
                 && closes
             {
@@ -474,13 +491,7 @@ impl AgentHost {
                 match found {
                     Ok((_, Some(settings))) => {
                         if let Some(runner) = host.runners.get_mut(&id) {
-                            runner.defaults = own_defaults(
-                                &runtime,
-                                &folder,
-                                Some(&settings),
-                                &chosen,
-                                &settings.current(),
-                            );
+                            runner.defaults = with_own_effort(&runtime, &settings, defaults);
                         }
                         host.learned(&id, settings, cx);
                     }
@@ -931,8 +942,7 @@ impl AgentHost {
                             .as_ref()
                             .map(acp::Settings::current)
                             .unwrap_or_default();
-                        let started =
-                            own_defaults(&runtime, &folder, settings.as_ref(), &chosen, &now);
+                        let started = own_defaults(&runtime, &folder, settings.as_ref(), &now);
                         (session, true, settings, now, started)
                     }
                     Err(failure) => {
@@ -949,6 +959,12 @@ impl AgentHost {
             // one can change what another offers (a model, its efforts),
             // and any a change brings are set too.
             let mut visited: HashSet<String> = HashSet::new();
+            // OpenCode's effort with each model, for an effort not chosen.
+            let efforts = if runtime == "opencode" {
+                crate::opencode::efforts()
+            } else {
+                Values::new()
+            };
             // What the agent's said just now, rather than lately.
             let mut said_now = fresh;
             let mut not_set: Vec<String> = Vec::new();
@@ -968,11 +984,21 @@ impl AgentHost {
                     .entry(setting.id.clone())
                     .or_insert_with(|| setting.current.clone());
                 let id = setting.id.clone();
+                // The model it's on now, which an effort goes with.
+                let model_now = settings
+                    .as_ref()
+                    .and_then(|all| all.0.iter().find(|setting| setting.is_model()))
+                    .and_then(|model| current.get(&model.id))
+                    .cloned();
                 let Some(target) = chosen
                     .get(&id)
                     .filter(|value| setting.offers(value))
-                    .or_else(|| started.get(&id))
                     .cloned()
+                    .or_else(|| {
+                        crate::opencode::effort_for(&id, model_now.as_ref(), &efforts)
+                            .filter(|value| setting.offers(value))
+                    })
+                    .or_else(|| started.get(&id).cloned())
                 else {
                     continue;
                 };
@@ -1027,7 +1053,12 @@ impl AgentHost {
                     let mut changed = None;
                     if let Some(runner) = host.runners.get_mut(&agent_id) {
                         if fresh {
-                            runner.defaults = started.clone();
+                            runner.defaults = match &settings {
+                                Some(settings) => {
+                                    with_own_effort(&runtime, settings, started.clone())
+                                }
+                                None => started.clone(),
+                            };
                         }
                         if runner.in_use != current {
                             changed = runner.settings.clone();
@@ -1651,16 +1682,78 @@ fn own_defaults(
     runtime: &str,
     folder: &std::path::Path,
     settings: Option<&acp::Settings>,
-    chosen: &Values,
     now: &Values,
 ) -> Values {
     let mut started = now.clone();
     if runtime == "opencode"
         && let Some(settings) = settings
     {
-        started.extend(crate::opencode::defaults(folder, settings, chosen));
+        started.extend(crate::opencode::starting_model(folder, settings));
     }
     started
+}
+
+/// `defaults`, with the effort OpenCode last used with their model, if it
+/// offers one: what an agent of `runtime` runs at unless told otherwise.
+fn with_own_effort(runtime: &str, settings: &acp::Settings, mut defaults: Values) -> Values {
+    if runtime != "opencode" {
+        return defaults;
+    }
+    let model = settings
+        .0
+        .iter()
+        .find(|setting| setting.is_model())
+        .and_then(|model| defaults.get(&model.id))
+        .cloned();
+    let efforts = crate::opencode::efforts();
+    for setting in &settings.0 {
+        if let Some(effort) = crate::opencode::effort_for(&setting.id, model.as_ref(), &efforts)
+            .filter(|effort| setting.offers(effort))
+        {
+            defaults.insert(setting.id.clone(), effort);
+        }
+    }
+    defaults
+}
+
+/// A session just started with `settings`, switched to the model it'll
+/// run on, its owner's choice or its default, if that's another: what it
+/// offers then. As it was, if it can't be.
+async fn on_model(
+    agent: &acp::Agent,
+    session: &str,
+    settings: acp::Settings,
+    chosen: &Values,
+    defaults: &Values,
+    cx: &mut gpui::AsyncApp,
+) -> acp::Settings {
+    let Some(model) = settings
+        .0
+        .iter()
+        .find(|setting| setting.is_model())
+        .cloned()
+    else {
+        return settings;
+    };
+    let Some(target) = chosen
+        .get(&model.id)
+        .filter(|value| model.offers(value))
+        .or_else(|| defaults.get(&model.id))
+        .filter(|value| **value != model.current && model.offers(value))
+        .cloned()
+    else {
+        return settings;
+    };
+    match within(
+        cx,
+        SETTING_WAIT,
+        agent.set_setting(session, &model, &target),
+    )
+    .await
+    {
+        Ok(Some(now)) => now.keeping_older_model(Some(&settings)),
+        _ => settings,
+    }
 }
 
 #[cfg(test)]

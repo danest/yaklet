@@ -622,10 +622,7 @@ impl Directory {
         let emailed = self.email_on(self.dev(req));
         let setting_up = self.count("SELECT COUNT(*) AS n FROM workspaces", vec![])? == 0;
         if setting_up && self.setup_token().is_some() {
-            return fail(
-                409,
-                "This server is set up with its setup link, which whoever runs it has.",
-            );
+            return fail(409, "This server is set up with its setup link, which whoever runs it has.");
         }
         if !emailed && setting_up {
             return fail(
@@ -948,12 +945,10 @@ impl Directory {
             // account yet.
             "invite" => {
                 let waiting = match &link.invite_id {
-                    Some(invite) => {
-                        self.count(
-                            "SELECT COUNT(*) AS n FROM invites WHERE id = ? AND email = ?",
-                            vec![invite.clone().into(), link.email.clone().into()],
-                        )? > 0
-                    }
+                    Some(invite) => self.count(
+                        "SELECT COUNT(*) AS n FROM invites WHERE id = ? AND email = ?",
+                        vec![invite.clone().into(), link.email.clone().into()],
+                    )? > 0,
                     None => false,
                 };
                 if !waiting {
@@ -1729,7 +1724,8 @@ impl Directory {
         }
         // Allowed for before the invitation's made, so a refusal leaves
         // none behind.
-        let wants_link = !self.hosted() && !emailing && self.user_by_email(&email)?.is_none();
+        let wants_link =
+            !self.hosted() && !emailing && self.user_by_email(&email)?.is_none();
         if wants_link {
             self.link_allowance(&inviter.id)?;
         }
@@ -1914,10 +1910,8 @@ impl Directory {
             }
             _ => Vec::new(),
         };
-        self.sql.exec(
-            "DELETE FROM invites WHERE id = ?",
-            vec![invite.id.clone().into()],
-        )?;
+        self.sql
+            .exec("DELETE FROM invites WHERE id = ?", vec![invite.id.clone().into()])?;
         self.sql.exec(
             "DELETE FROM one_time_links WHERE invite_id = ?",
             vec![invite.id.into()],
@@ -2608,10 +2602,7 @@ impl Directory {
                 "html": email.html,
             });
             let headers = Headers::new();
-            headers.set(
-                "Authorization",
-                &format!("Bearer {}", key.to_string().trim()),
-            )?;
+            headers.set("Authorization", &format!("Bearer {}", key.to_string().trim()))?;
             headers.set("Content-Type", "application/json")?;
             let mut init = RequestInit::new();
             init.with_method(Method::Post)

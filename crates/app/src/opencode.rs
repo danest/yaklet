@@ -20,35 +20,42 @@ const EFFORT: &str = "effort";
 /// The models of OpenCode's own provider, which has free ones.
 const OWN_PROVIDER: &str = "opencode/";
 
-/// What a new OpenCode session should start on, by setting, where that
-/// isn't what it started on: nothing if OpenCode's config names a model, as
+/// The model a new OpenCode session should start on, by its setting's id,
+/// if not the one it started on: nothing if OpenCode's config names one, as
 /// the session starts on it already.
-pub fn defaults(
-    folder: &Path,
-    settings: &Settings,
-    chosen: &BTreeMap<String, String>,
-) -> BTreeMap<String, String> {
+pub fn starting_model(folder: &Path, settings: &Settings) -> BTreeMap<String, String> {
     let Some(model) = settings.0.iter().find(|setting| setting.is_model()) else {
         return BTreeMap::new();
     };
     if names_a_model(folder) {
         return BTreeMap::new();
     }
-    let (recent, efforts) = last_used();
-    choose(model, &recent, &efforts, chosen)
+    choose(model, &last_used().0).map_or_else(BTreeMap::new, |pick| {
+        BTreeMap::from([(model.id.clone(), pick)])
+    })
+}
+
+/// The effort OpenCode last used with each model, as `provider/model`.
+pub fn efforts() -> BTreeMap<String, String> {
+    last_used().1
+}
+
+/// For setting `id`, if it's OpenCode's effort, the one last used with
+/// `model`, the model the session's on now.
+pub fn effort_for(
+    id: &str,
+    model: Option<&String>,
+    efforts: &BTreeMap<String, String>,
+) -> Option<String> {
+    (id == EFFORT)
+        .then(|| model.and_then(|model| efforts.get(model)).cloned())
+        .flatten()
 }
 
 /// The model to start on: the latest of `recent` it offers, or else one of
-/// OpenCode's own free models; and the effort last used with the model it
-/// will be on, whether that or one its owner chose.
-fn choose(
-    model: &Setting,
-    recent: &[String],
-    efforts: &BTreeMap<String, String>,
-    chosen: &BTreeMap<String, String>,
-) -> BTreeMap<String, String> {
-    let mut wanted = BTreeMap::new();
-    let pick = recent
+/// OpenCode's own free models.
+fn choose(model: &Setting, recent: &[String]) -> Option<String> {
+    recent
         .iter()
         .find(|value| model.offers(value))
         .cloned()
@@ -60,18 +67,7 @@ fn choose(
                     offered.value.starts_with(OWN_PROVIDER) && offered.value.ends_with("-free")
                 })
                 .map(|offered| offered.value.clone())
-        });
-    if let Some(pick) = &pick {
-        wanted.insert(model.id.clone(), pick.clone());
-    }
-    let on = chosen
-        .get(&model.id)
-        .filter(|value| model.offers(value))
-        .or(pick.as_ref());
-    if let Some(effort) = on.and_then(|on| efforts.get(on)) {
-        wanted.insert(EFFORT.to_string(), effort.clone());
-    }
-    wanted
+        })
 }
 
 /// The models OpenCode used last, latest first, as `provider/model`, and
@@ -105,26 +101,30 @@ fn last_used() -> (Vec<String>, BTreeMap<String, String>) {
     (recent, efforts)
 }
 
-/// Whether OpenCode's config names a model for work in `folder`: from the
-/// environment, its own folder, or a project's, in `folder` or above it.
+/// Whether OpenCode's config names a model for work in `folder`, where
+/// OpenCode 2.4 looks: the environment's, the system's, its own folder
+/// (`OPENCODE_CONFIG_DIR`, or the XDG one), and a project's, in `folder`
+/// or above it, unless project configs are off.
 fn names_a_model(folder: &Path) -> bool {
     if std::env::var("OPENCODE_CONFIG_CONTENT").is_ok_and(|text| has_model(&text)) {
         return true;
     }
+    let names = ["opencode.json", "opencode.jsonc"];
     let mut files: Vec<PathBuf> = std::env::var_os("OPENCODE_CONFIG")
-        .map(PathBuf::from)
+        .map(|file| folder.join(file))
         .into_iter()
         .collect();
-    let own = xdg("XDG_CONFIG_HOME", ".config").join("opencode");
-    files.extend(["config.json", "opencode.json", "opencode.jsonc"].map(|name| own.join(name)));
-    for dir in folder.ancestors() {
-        for name in [
-            "opencode.json",
-            "opencode.jsonc",
-            ".opencode/opencode.json",
-            ".opencode/opencode.jsonc",
-        ] {
-            files.push(dir.join(name));
+    let system = PathBuf::from("/Library/Application Support/opencode");
+    let own = std::env::var_os("OPENCODE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| xdg("XDG_CONFIG_HOME", ".config").join("opencode"));
+    for dir in [system, own] {
+        files.extend(names.map(|name| dir.join(name)));
+    }
+    if std::env::var_os("OPENCODE_DISABLE_PROJECT_CONFIG").is_none() {
+        for dir in folder.ancestors() {
+            files.extend(names.map(|name| dir.join(name)));
+            files.extend(names.map(|name| dir.join(".opencode").join(name)));
         }
     }
     files
@@ -132,26 +132,34 @@ fn names_a_model(folder: &Path) -> bool {
         .any(|file| std::fs::read_to_string(file).is_ok_and(|text| has_model(&text)))
 }
 
-/// Whether a config, as JSON with comments, names a model.
+/// Whether a config, as JSON with comments, names a model OpenCode would
+/// use: its own, or its default agent's ("build" unless it says).
 fn has_model(text: &str) -> bool {
-    serde_json::from_str::<Value>(&plain_json(text))
-        .ok()
-        .and_then(|config| {
-            config["model"]
-                .as_str()
-                .map(|model| !model.trim().is_empty())
-        })
-        .unwrap_or(false)
+    let Ok(config) = serde_json::from_str::<Value>(&plain_json(text)) else {
+        return false;
+    };
+    let agent = config["default_agent"].as_str().unwrap_or("build");
+    is_model(&config["model"]) || is_model(&config["agent"][agent]["model"])
+}
+
+/// Whether a config's `model` names one: as `provider/model`, or as an
+/// object with both.
+fn is_model(model: &Value) -> bool {
+    match model {
+        Value::String(model) => model
+            .split_once('/')
+            .is_some_and(|(provider, id)| !provider.trim().is_empty() && !id.trim().is_empty()),
+        Value::Object(_) => model["providerID"].is_string() && model["model"].is_string(),
+        _ => false,
+    }
 }
 
 /// JSON with comments and trailing commas, as plain JSON.
 fn plain_json(text: &str) -> String {
-    without_trailing_commas(&without_comments(text))
+    without_trailing_commas(&without_comments(text.trim_start_matches('\u{feff}')))
 }
 
-/// `text` without its comments, and with tabs and line breaks written as
-/// they are in a string escaped, which JSON doesn't allow but OpenCode
-/// reads.
+/// `text` without its comments.
 fn without_comments(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -169,7 +177,6 @@ fn without_comments(text: &str) -> String {
                     out.push(c);
                     in_string = false;
                 }
-                c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
                 c => out.push(c),
             }
             continue;
@@ -287,10 +294,9 @@ mod tests {
             "opencode/gone".to_string(),
             "opencode/glm-5.3-flash-free".to_string(),
         ];
-        let efforts = values(&[("opencode/glm-5.3-flash-free", "max")]);
         assert_eq!(
-            choose(&model, &recent, &efforts, &BTreeMap::new()),
-            values(&[("model", "opencode/glm-5.3-flash-free"), ("effort", "max")])
+            choose(&model, &recent).as_deref(),
+            Some("opencode/glm-5.3-flash-free")
         );
     }
 
@@ -302,36 +308,56 @@ mod tests {
             "opencode/deepseek-v4.1-flash-free",
         ]);
         assert_eq!(
-            choose(&model, &[], &BTreeMap::new(), &BTreeMap::new()),
-            values(&[("model", "opencode/deepseek-v4.1-flash-free")])
+            choose(&model, &[]).as_deref(),
+            Some("opencode/deepseek-v4.1-flash-free")
         );
+        assert_eq!(choose(&models(&["openrouter/a"]), &[]), None);
     }
 
     #[test]
-    fn a_chosen_model_gets_the_effort_last_used_with_it() {
-        let model = models(&["openrouter/a", "nvidia/b"]);
-        let efforts = values(&[("nvidia/b", "high")]);
+    fn the_effort_is_the_one_last_used_with_the_model_its_on() {
+        let efforts = values(&[("nvidia/b", "high"), ("opencode/c", "max")]);
+        let on = |model: &str| effort_for("effort", Some(&model.to_string()), &efforts);
+        assert_eq!(on("nvidia/b").as_deref(), Some("high"));
+        assert_eq!(on("opencode/c").as_deref(), Some("max"));
+        assert_eq!(on("openrouter/a"), None);
         assert_eq!(
-            choose(&model, &[], &efforts, &values(&[("model", "nvidia/b")])),
-            values(&[("effort", "high")])
+            effort_for("mode", Some(&"nvidia/b".to_string()), &efforts),
+            None
         );
     }
 
     #[test]
-    fn configs_are_read_with_their_comments() {
+    fn configs_are_read_as_opencode_reads_them() {
         assert!(has_model(
             "{\n  // the default\n  \"model\": \"opencode/x\", /* why */\n}\n"
         ));
         assert!(!has_model(
             "{ \"$schema\": \"https://opencode.ai/config.json\" }"
         ));
-        assert!(!has_model(
-            "{ \"agent\": { \"build\": { \"model\": \"a/b\" } } }"
-        ));
         assert!(!has_model("{ \"model\": \"\" }"));
         assert!(has_model(
             "{ \"url\": \"https://a//b\", \"model\": \"a/b\", }"
         ));
-        assert!(has_model("{ \"cmd\": \"a\tb\", \"model\": \"a/b\" }"));
+        // As an object, too.
+        assert!(has_model(
+            "{ \"model\": { \"providerID\": \"anthropic\", \"model\": \"claude\" } }"
+        ));
+        // Not one OpenCode would use.
+        assert!(!has_model("{ \"model\": \"gpt-4\" }"));
+        // OpenCode throws out a config with a raw tab in a string.
+        assert!(!has_model("{ \"cmd\": \"a\tb\", \"model\": \"a/b\" }"));
+        // It skips a byte-order mark.
+        assert!(has_model("\u{feff}{ \"model\": \"a/b\" }"));
+        // The default agent's model counts, another agent's doesn't.
+        assert!(has_model(
+            "{ \"agent\": { \"build\": { \"model\": \"a/b\" } } }"
+        ));
+        assert!(!has_model(
+            "{ \"agent\": { \"plan\": { \"model\": \"a/b\" } } }"
+        ));
+        assert!(has_model(
+            "{ \"default_agent\": \"plan\", \"agent\": { \"plan\": { \"model\": \"a/b\" } } }"
+        ));
     }
 }
