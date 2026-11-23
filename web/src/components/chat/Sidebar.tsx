@@ -3,7 +3,7 @@
 import { Link } from "@tanstack/react-router";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { Chat, ChatState } from "#/lib/chat";
-import { channelTitle, inSidebar, isGroup, rowCount, statusOf } from "#/lib/chat";
+import { channelTitle, inSidebar, isGroup, landing, rowCount, statusOf } from "#/lib/chat";
 import { askPermission, permission } from "#/lib/notify";
 import type { Permission } from "#/lib/notify";
 import { MAX_LABELS, managesPeople } from "#/lib/protocol";
@@ -19,6 +19,7 @@ export function Sidebar({
   guest,
   pane,
   show,
+  land,
   searchBox,
 }: {
   chat: Chat;
@@ -29,6 +30,9 @@ export function Sidebar({
   guest: boolean;
   pane: Pane;
   show: (pane: Pane) => void;
+  /** Goes to a conversation, or to none, without choosing it: one you'd
+   * closed stays closed. */
+  land: (id: string | undefined) => void;
   searchBox: React.ReactNode;
 }) {
   const open = pane.kind === "channel" ? pane.id : undefined;
@@ -40,7 +44,22 @@ export function Sidebar({
   const byTitle = (a: Channel, b: Channel) => channelTitle(state, a).localeCompare(channelTitle(state, b));
   const rooms = state.channels.filter((c) => c.kind !== "direct" && shown(c)).sort((a, b) => a.name.localeCompare(b.name));
   const directs = state.channels.filter((c) => c.kind === "direct" && shown(c)).sort(byTitle);
-  const openMenu = (target: MenuFor) => (at: { x: number; y: number }, opener: HTMLElement | null) => setMenu({ target, ...at, opener });
+  // The ⋯ again closes its menu.
+  const openMenu = (target: MenuFor) => (at: { x: number; y: number }, opener: HTMLElement | null) =>
+    setMenu((now) => (now && now.target.kind === target.kind && now.target.id === target.id ? undefined : { target, ...at, opener }));
+  // Where the focus goes once the menu's choice is drawn: the row or label
+  // it was for (moved, maybe, under another label), or the next row.
+  const refocus = useRef<Refocus | null>(null);
+  useEffect(() => {
+    const want = refocus.current;
+    if (!want) return;
+    refocus.current = null;
+    const place = want.channel ? `[data-channel="${CSS.escape(want.channel)}"]` : `[data-label="${CSS.escape(want.label ?? "")}"]`;
+    document
+      .querySelector(`aside nav ${place}`)
+      ?.querySelector<HTMLElement>(want.main ? "button" : "button[aria-haspopup]")
+      ?.focus();
+  });
   const row = (c: Channel) => <Row key={c.id} state={state} channel={c} chosen={open === c.id} onClick={() => show({ kind: "channel", id: c.id })} onMenu={openMenu({ kind: "channel", id: c.id })} />;
   const agents = Object.values(state.people)
     .filter((p) => p.agent?.owner_id === state.me && !p.removed)
@@ -66,7 +85,7 @@ export function Sidebar({
           const rows = (label.channel_ids ?? [])
             .map((id) => state.channels.find((c) => c.id === id))
             .filter((c): c is Channel => !!c && inSidebar(state, c, open))
-            .filter((c) => !label.collapsed || c.id === open || (!!state.unread[c.id] && !state.muted.has(c.id)))
+            .filter((c) => !label.collapsed || c.id === open || (!!state.unread[c.id] && !state.muted.has(c.id)) || rowCount(state, c) > 0)
             .sort(byTitle);
           return (
             <div key={label.id} role="group" aria-label={label.name}>
@@ -124,16 +143,20 @@ export function Sidebar({
           chat={chat}
           state={state}
           menu={menu}
-          close={() => {
-            menu.opener?.focus();
+          close={(after) => {
+            refocus.current = after !== undefined ? after : menu.target.kind === "channel" ? { channel: menu.target.id } : { label: menu.target.id };
             setMenu(undefined);
           }}
           closeChannel={(id) => {
+            // The focus goes on to the next row, this one gone.
+            const rows = [...document.querySelectorAll<HTMLElement>("aside nav [data-channel]")];
+            const at = rows.findIndex((r) => r.dataset.channel === id);
+            const next = rows[at + 1] ?? rows[at - 1];
             chat.closeChannel(id, true);
+            refocus.current = next?.dataset.channel ? { channel: next.dataset.channel, main: true } : null;
             setMenu(undefined);
-            // Closing the open one goes to #general.
-            const general = state.channels.find((c) => c.kind === "public" && c.name === "general");
-            if (open === id && general && general.id !== id) show({ kind: "channel", id: general.id });
+            // Closing the open one goes to #general, or the first not closed.
+            if (open === id) land(landing(state, id));
           }}
         />
       )}
@@ -154,6 +177,9 @@ type Menu = {
 
 type OnMenu = (at: { x: number; y: number }, opener: HTMLElement | null) => void;
 
+/** A row (its ⋯, or with `main` the row itself) or label to focus. */
+type Refocus = { channel?: string; label?: string; main?: boolean };
+
 /** The ⋯ on a row or label: on a computer, there as it's pointed at or
  * focused; on a phone, always. */
 function MoreButton({ label, chosen, onMenu }: { label: string; chosen?: boolean; onMenu: OnMenu }) {
@@ -167,7 +193,7 @@ function MoreButton({ label, chosen, onMenu }: { label: string; chosen?: boolean
         const box = event.currentTarget.getBoundingClientRect();
         onMenu({ x: box.left, y: box.bottom + 4 }, event.currentTarget);
       }}
-      className={`absolute top-1 right-1 flex size-6 cursor-pointer items-center justify-center rounded-md text-ink-soft opacity-0 group-hover:opacity-100 hover:bg-[#dbe3ee] focus-visible:opacity-100 [@media(hover:none)]:static [@media(hover:none)]:opacity-100 ${chosen ? "bg-blue-wash" : "bg-[#e9eef6] [@media(hover:none)]:bg-transparent"}`}
+      className={`absolute top-1 right-1 flex size-6 cursor-pointer items-center justify-center rounded-md text-ink-soft opacity-0 group-hover:opacity-100 hover:bg-[#dbe3ee] focus-visible:opacity-100 [@media(hover:none)]:static [@media(hover:none)]:size-8 [@media(hover:none)]:opacity-100 ${chosen ? "bg-blue-wash" : "bg-[#e9eef6] [@media(hover:none)]:bg-transparent"}`}
     >
       <Icon name="more" size={14} />
     </button>
@@ -178,6 +204,7 @@ function MoreButton({ label, chosen, onMenu }: { label: string; chosen?: boolean
 function LabelHeading({ label, onToggle, onMenu }: { label: Label; onToggle: () => void; onMenu: OnMenu }) {
   return (
     <div
+      data-label={label.id}
       className="group relative mx-2 mt-2 flex items-center"
       onContextMenu={(event) => {
         event.preventDefault();
@@ -200,7 +227,20 @@ function LabelHeading({ label, onToggle, onMenu }: { label: Label; onToggle: () 
 
 /** What can be done with a conversation in the sidebar (put it under a
  * label, mute it, close it) or with a label (rename it, delete it). */
-function SidebarMenu({ chat, state, menu, close, closeChannel }: { chat: Chat; state: ChatState; menu: Menu; close: () => void; closeChannel: (id: string) => void }) {
+function SidebarMenu({
+  chat,
+  state,
+  menu,
+  close,
+  closeChannel,
+}: {
+  chat: Chat;
+  state: ChatState;
+  menu: Menu;
+  /** Closes the menu, the focus going to `after`, or back to what it was for. */
+  close: (after?: Refocus | null) => void;
+  closeChannel: (id: string) => void;
+}) {
   const box = useRef<HTMLDivElement>(null);
   // While a label is named: what's typed.
   const [naming, setNaming] = useState<string>();
@@ -222,10 +262,15 @@ function SidebarMenu({ chat, state, menu, close, closeChannel }: { chat: Chat; s
   }, [naming === undefined]);
   useEffect(() => {
     const press = (event: PointerEvent) => {
-      if (!box.current?.contains(event.target as Node)) close();
+      const target = event.target as Node;
+      // A press on the ⋯ that opened it is the start of its click, which
+      // closes it.
+      const opener = menu.opener?.hasAttribute("aria-haspopup") ? menu.opener : null;
+      if (!box.current?.contains(target) && !opener?.contains(target)) close(null);
     };
     const key = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
+      // Esc closes it, and so does Tab, rather than leave it open behind.
+      if (event.key === "Escape" || event.key === "Tab") {
         event.stopPropagation();
         event.preventDefault();
         close();
@@ -237,7 +282,7 @@ function SidebarMenu({ chat, state, menu, close, closeChannel }: { chat: Chat; s
       document.removeEventListener("pointerdown", press);
       document.removeEventListener("keydown", key, true);
     };
-  }, [close]);
+  }, [close, menu.opener]);
   // ↑ and ↓ go between the choices.
   const arrows = (event: React.KeyboardEvent) => {
     if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
@@ -291,7 +336,7 @@ function SidebarMenu({ chat, state, menu, close, closeChannel }: { chat: Chat; s
           <button type="submit" className="cursor-pointer font-semibold text-blue">
             Save
           </button>
-          <button type="button" className="cursor-pointer text-ink-soft" onClick={close}>
+          <button type="button" className="cursor-pointer text-ink-soft" onClick={() => close()}>
             Cancel
           </button>
         </div>
@@ -305,7 +350,9 @@ function SidebarMenu({ chat, state, menu, close, closeChannel }: { chat: Chat; s
           "Delete label",
           () => {
             chat.deleteLabel(target.id);
-            close();
+            // The focus goes to what was under it, back in its place.
+            const first = label?.channel_ids?.[0];
+            close(first ? { channel: first, main: true } : null);
           },
           "text-coral",
         )}
@@ -313,23 +360,30 @@ function SidebarMenu({ chat, state, menu, close, closeChannel }: { chat: Chat; s
     );
   } else {
     const muted = state.muted.has(target.id);
+    // Your agent's conversation stays where it is, as in the app.
+    const channel = state.channels.find((c) => c.id === target.id);
+    const agents = channel?.kind === "direct" && channel.member_ids.length === 2 && channel.member_ids.some((id) => state.people[id]?.agent?.owner_id === state.me);
     body = (
       <>
         {state.labels.length > 0 && <p className="px-3 pt-1 pb-0.5 text-[12px] font-semibold text-ink-soft">Move to label</p>}
-        {state.labels.map((l) => (
-          <div key={l.id}>
-            {item(
-              <>
-                <span className="min-w-0 flex-1 truncate">{l.name}</span>
-                {current?.id === l.id && <span aria-label="(here now)">✓</span>}
-              </>,
-              () => {
-                chat.moveToLabel(target.id, l.id);
-                close();
-              },
-            )}
-          </div>
-        ))}
+        {/* However many labels there are, the rest stays in reach: past
+            eight, they scroll. */}
+        <div className="max-h-56 overflow-y-auto">
+          {state.labels.map((l) => (
+            <div key={l.id}>
+              {item(
+                <>
+                  <span className="min-w-0 flex-1 truncate">{l.name}</span>
+                  {current?.id === l.id && <span aria-label="(here now)">✓</span>}
+                </>,
+                () => {
+                  chat.moveToLabel(target.id, l.id);
+                  close();
+                },
+              )}
+            </div>
+          ))}
+        </div>
         {state.labels.length < MAX_LABELS && item("New label…", () => setNaming(""))}
         {current &&
           item("Remove from label", () => {
@@ -341,7 +395,7 @@ function SidebarMenu({ chat, state, menu, close, closeChannel }: { chat: Chat; s
           chat.mute(target.id, !muted);
           close();
         })}
-        {item("Close", () => closeChannel(target.id))}
+        {!agents && item("Close", () => closeChannel(target.id))}
       </>
     );
   }
@@ -414,7 +468,7 @@ function Row({ state, channel, chosen, onClick, onMenu }: { state: ChatState; ch
       <button
         type="button"
         onClick={onClick}
-        className={`flex min-h-8 min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md px-2 text-left text-[14px] ${chosen ? "bg-blue-wash font-semibold text-blue-deep" : bold ? "font-semibold text-ink group-hover:bg-[#e9eef6]" : "text-ink-soft group-hover:bg-[#e9eef6]"} ${muted && !chosen ? "opacity-70" : ""}`}
+        className={`flex min-h-8 min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md px-2 text-left text-[14px] ${!chosen && (count > 0 || bold) ? "[@media(hover:hover)]:group-hover:pr-9" : ""} ${chosen ? "bg-blue-wash font-semibold text-blue-deep" : bold ? "font-semibold text-ink group-hover:bg-[#e9eef6]" : "text-ink-soft group-hover:bg-[#e9eef6]"} ${muted && !chosen ? "opacity-70" : ""}`}
       >
         <span className="flex w-4 shrink-0 justify-center text-ink-soft">
           {channel.kind === "direct" ? (

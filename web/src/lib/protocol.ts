@@ -69,6 +69,15 @@ export interface Label {
   collapsed?: boolean;
 }
 
+/** One change to someone's labels (see changeLabels in chat.ts, and the
+ * protocol's change_labels, which it follows). */
+export type LabelChange =
+  | { op: "create"; label_id: string; name: string; channel_id?: string }
+  | { op: "rename"; label_id: string; name: string }
+  | { op: "delete"; label_id: string }
+  | { op: "move"; channel_id: string; label_id?: string }
+  | { op: "fold"; label_id: string; collapsed: boolean };
+
 export const MAX_LABELS = 50;
 export const MAX_LABEL_CHARS = 40;
 
@@ -204,7 +213,7 @@ export type ClientMsg =
   | { type: "load_saved" }
   | { type: "mute"; channel_id: string; muted: boolean }
   | { type: "close"; channel_id: string; closed: boolean }
-  | { type: "labels"; labels: Label[] }
+  | { type: "change_labels"; change: LabelChange; request?: string }
   | { type: "pause"; until_ms?: number };
 
 export type ServerMsg =
@@ -230,7 +239,7 @@ export type ServerMsg =
   | { type: "saved_messages"; messages: Message[] }
   | { type: "muted"; channel_id: string; muted: boolean }
   | { type: "closed"; channel_id: string; closed: boolean }
-  | { type: "labels"; labels: Label[] }
+  | { type: "labels"; labels: Label[]; request?: string }
   | { type: "paused"; until_ms?: number }
   | { type: "joined"; channel_id: string; joined: boolean }
   | { type: "settings"; members_can_invite: boolean; primary_owner_id?: string }

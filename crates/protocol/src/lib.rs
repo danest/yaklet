@@ -344,6 +344,99 @@ pub struct Label {
     pub collapsed: bool,
 }
 
+/// One change to someone's labels (see [`change_labels`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum LabelChange {
+    /// A new label, last, with `channel_id` under it if there's one.
+    Create {
+        label_id: String,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel_id: Option<String>,
+    },
+    Rename {
+        label_id: String,
+        name: String,
+    },
+    /// Takes a label away; its conversations go back where they were.
+    Delete {
+        label_id: String,
+    },
+    /// Puts `channel_id` under `label_id`, or under none.
+    Move {
+        channel_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label_id: Option<String>,
+    },
+    /// Folds a label away, or shows what's under it.
+    Fold {
+        label_id: String,
+        collapsed: bool,
+    },
+}
+
+/// `labels` with `change` made to them. Each change done twice is the same
+/// as once, and one about a label that isn't there changes nothing, so the
+/// server and an app waiting to hear back come to the same labels. Check
+/// what comes out with [`tidy_labels`].
+pub fn change_labels(mut labels: Vec<Label>, change: &LabelChange) -> Vec<Label> {
+    fn put(labels: &mut [Label], channel_id: &str, label_id: Option<&str>) {
+        for label in labels.iter_mut() {
+            label.channel_ids.retain(|id| id != channel_id);
+            if Some(label.id.as_str()) == label_id {
+                label.channel_ids.push(channel_id.to_string());
+            }
+        }
+    }
+    let at = |labels: &[Label], id: &str| labels.iter().position(|label| label.id == id);
+    match change {
+        LabelChange::Create {
+            label_id,
+            name,
+            channel_id,
+        } => {
+            if at(&labels, label_id).is_none() {
+                labels.push(Label {
+                    id: label_id.clone(),
+                    name: name.clone(),
+                    channel_ids: Vec::new(),
+                    collapsed: false,
+                });
+            }
+            if let Some(channel_id) = channel_id {
+                put(&mut labels, channel_id, Some(label_id));
+            }
+        }
+        LabelChange::Rename { label_id, name } => {
+            if let Some(ix) = at(&labels, label_id) {
+                labels[ix].name = name.clone();
+            }
+        }
+        LabelChange::Delete { label_id } => labels.retain(|label| label.id != *label_id),
+        LabelChange::Move {
+            channel_id,
+            label_id,
+        } => {
+            if label_id
+                .as_deref()
+                .is_none_or(|id| at(&labels, id).is_some())
+            {
+                put(&mut labels, channel_id, label_id.as_deref());
+            }
+        }
+        LabelChange::Fold {
+            label_id,
+            collapsed,
+        } => {
+            if let Some(ix) = at(&labels, label_id) {
+                labels[ix].collapsed = *collapsed;
+            }
+        }
+    }
+    labels
+}
+
 /// Tidies someone's labels as the server keeps them: names on one line
 /// without control or invisible characters, a conversation under one label
 /// at most (its first), and ids that are ids. An error says what's wrong:
@@ -904,11 +997,18 @@ pub enum ClientMsg {
     /// in it (a direct message, or a mention) or you open it. Answered with
     /// [`ServerMsg::Closed`], to all your devices.
     Close { channel_id: String, closed: bool },
-    /// Your sidebar's labels, all of them, in order, in place of those you
-    /// had: tidied by [`tidy_labels`], and only the conversations you can
-    /// see kept under them. Answered with [`ServerMsg::Labels`], to all your
-    /// devices, or an [`ServerMsg::Error`] saying what's wrong.
-    Labels { labels: Vec<Label> },
+    /// One change to your sidebar's labels, made to them as the server has
+    /// them, so changes from several devices, or made offline, all count.
+    /// Each is the same done twice, so an app sends again what it hasn't
+    /// heard back about. Answered with [`ServerMsg::Labels`] carrying
+    /// `request`, to all your devices, with an [`ServerMsg::Error`] first
+    /// if it was refused (and the labels as they were).
+    ChangeLabels {
+        change: LabelChange,
+        /// Made up by the app, to know its answer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<String>,
+    },
     /// Pauses your notifications in this workspace until then, in
     /// milliseconds since the Unix epoch, at most [`MAX_PAUSE_MS`] away, or
     /// with `None` resumes them. Answered with [`ServerMsg::Paused`], to all
@@ -1000,8 +1100,13 @@ pub enum ServerMsg {
     SavedMessages { messages: Vec<Message> },
     /// You closed a channel or opened it again, maybe on another device.
     Closed { channel_id: String, closed: bool },
-    /// Your sidebar's labels now, maybe changed on another device.
-    Labels { labels: Vec<Label> },
+    /// Your sidebar's labels now, maybe changed on another device. With
+    /// the `request` of the [`ClientMsg::ChangeLabels`] it answers.
+    Labels {
+        labels: Vec<Label>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<String>,
+    },
     /// You muted or unmuted a channel, maybe on another device.
     Muted { channel_id: String, muted: bool },
     /// You paused your notifications until then, or resumed them with
@@ -2405,6 +2510,61 @@ mod tests {
         assert_eq!(file_name("a/.."), "file");
         assert_eq!(file_name("..."), "...");
         assert_eq!(image_name(""), "image");
+    }
+
+    #[test]
+    fn label_changes_come_out_the_same_from_anywhere() {
+        let create = |id: &str, channel: Option<&str>| LabelChange::Create {
+            label_id: id.into(),
+            name: id.into(),
+            channel_id: channel.map(Into::into),
+        };
+        let mut labels = change_labels(Vec::new(), &create("work", Some("a")));
+        labels = change_labels(labels, &create("fun", None));
+        // Moved: out of the one it was under, into the other.
+        let move_to = |channel: &str, label: Option<&str>| LabelChange::Move {
+            channel_id: channel.into(),
+            label_id: label.map(Into::into),
+        };
+        labels = change_labels(labels, &move_to("a", Some("fun")));
+        assert!(labels[0].channel_ids.is_empty());
+        assert_eq!(labels[1].channel_ids, vec!["a"]);
+        // Each done twice is the same as once.
+        let again = change_labels(labels.clone(), &move_to("a", Some("fun")));
+        assert_eq!(again, labels);
+        let again = change_labels(labels.clone(), &create("work", Some("a")));
+        assert_eq!(again.len(), 2);
+        assert_eq!(again[0].channel_ids, vec!["a"]);
+        // Into a label that's gone: nothing changes, not even where it was.
+        let gone = change_labels(labels.clone(), &move_to("a", Some("nope")));
+        assert_eq!(gone, labels);
+        // Out of every one.
+        let out = change_labels(labels.clone(), &move_to("a", None));
+        assert!(out.iter().all(|label| label.channel_ids.is_empty()));
+        // Folding sets, rather than flips, so it can be sent again.
+        let fold = LabelChange::Fold {
+            label_id: "fun".into(),
+            collapsed: true,
+        };
+        let folded = change_labels(change_labels(labels.clone(), &fold), &fold);
+        assert!(folded[1].collapsed);
+        // Two devices' changes, made to the server's labels in turn, both
+        // count.
+        let renamed = change_labels(
+            change_labels(labels.clone(), &fold),
+            &LabelChange::Rename {
+                label_id: "work".into(),
+                name: "Work".into(),
+            },
+        );
+        assert!(renamed[1].collapsed && renamed[0].name == "Work");
+        let deleted = change_labels(
+            renamed,
+            &LabelChange::Delete {
+                label_id: "work".into(),
+            },
+        );
+        assert_eq!(deleted.len(), 1);
     }
 
     #[test]

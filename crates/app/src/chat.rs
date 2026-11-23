@@ -16,13 +16,13 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Datelike, Local, TimeZone};
 use emojis::Emoji;
 use gpui::{
-    Anchor, Animation, AnimationExt, AnyElement, Bounds, ClipboardItem, Context, DispatchPhase,
-    Div, ElementId, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, FontWeight,
-    HighlightStyle, ImageSource, KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, PathPromptOptions, Pixels, Point,
-    PromptButton, PromptLevel, RenderImage, ScrollHandle, SharedString, Stateful, StyledImage,
-    StyledText, Subscription, WeakEntity, Window, actions, anchored, canvas, deferred, div,
-    ease_out_quint, img, list, point, prelude::*, px, relative, rgb, rgba,
+    Anchor, Animation, AnimationExt, AnyElement, Bounds, ClickEvent, ClipboardItem, Context,
+    DispatchPhase, Div, ElementId, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable,
+    FontWeight, HighlightStyle, ImageSource, KeyDownEvent, ListAlignment, ListOffset, ListState,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, PathPromptOptions,
+    Pixels, Point, PromptButton, PromptLevel, RenderImage, ScrollHandle, SharedString, Stateful,
+    StyledImage, StyledText, Subscription, WeakEntity, Window, actions, anchored, canvas, deferred,
+    div, ease_out_quint, img, list, point, prelude::*, px, relative, rgb, rgba,
 };
 use yaklet_protocol::api::{
     GuestAccess, GuestInvite, Invite, Member, Role, Secret, SecretFor, SetSecret, SiteFrom, Sites,
@@ -30,12 +30,12 @@ use yaklet_protocol::api::{
 };
 use yaklet_protocol::{
     AGENT_RUNTIMES, Agent, BROADCASTS, Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, Label,
-    LinkPreview, MAX_BIO_CHARS, MAX_BODY_CHARS, MAX_DIRECT_PEOPLE, MAX_FILES_PER_MESSAGE,
-    MAX_IMAGES_PER_MESSAGE, MAX_LABELS, MAX_NAME_CHARS, MAX_STATUS_MS, MAX_TOPIC_CHARS,
-    MAX_UNREAD_COUNTED, Message, Person, Reaction, Replies, SearchQuery, ServerMsg, Status,
-    TYPING_EVERY_MS, TYPING_FOR_MS, Unread, channel_name, find_links, find_mentions, is_broadcast,
-    link_url, parse_search, search_matches, tidy_bio, tidy_labels, tidy_status, tidy_topic,
-    visible,
+    LabelChange, LinkPreview, MAX_BIO_CHARS, MAX_BODY_CHARS, MAX_DIRECT_PEOPLE,
+    MAX_FILES_PER_MESSAGE, MAX_IMAGES_PER_MESSAGE, MAX_LABELS, MAX_NAME_CHARS, MAX_STATUS_MS,
+    MAX_TOPIC_CHARS, MAX_UNREAD_COUNTED, Message, Person, Reaction, Replies, SearchQuery,
+    ServerMsg, Status, TYPING_EVERY_MS, TYPING_FOR_MS, Unread, change_labels, channel_name,
+    find_links, find_mentions, is_broadcast, link_url, parse_search, search_matches, tidy_bio,
+    tidy_labels, tidy_status, tidy_topic, visible,
 };
 use yaklet_protocol::{StepStatus, Work, WorkState};
 
@@ -848,8 +848,15 @@ pub struct Chat {
     /// Conversations you've closed: out of the sidebar until you open one
     /// again, or something comes in it for you.
     closed: HashSet<String>,
-    /// How you sort your sidebar, the same on all your devices.
+    /// How you sort your sidebar, the same on all your devices: as the
+    /// server last said, with the changes made here it hasn't answered yet.
     labels: Vec<Label>,
+    /// Your labels as the server last said.
+    labels_heard: Vec<Label>,
+    /// Changes to your labels sent and not yet answered, each with its
+    /// request, in order. Sent again on reconnecting: each is the same done
+    /// twice.
+    label_changes: Vec<(String, LabelChange)>,
     /// The menu for a sidebar row or label, right-clicked.
     sidebar_menu: Option<SidebarMenu>,
     /// The box a label is named in, in that menu.
@@ -1123,10 +1130,15 @@ impl Chat {
             |chat, _, _: &Submitted, window, cx| chat.name_label(window, cx),
         )
         .detach();
-        cx.subscribe_in(&label_input, window, |chat, _, _: &Cancelled, _, cx| {
-            chat.sidebar_menu = None;
-            cx.notify();
-        })
+        cx.subscribe_in(
+            &label_input,
+            window,
+            |chat, _, _: &Cancelled, window, cx| {
+                chat.sidebar_menu = None;
+                window.focus(&chat.composer.focus_handle(cx), cx);
+                cx.notify();
+            },
+        )
         .detach();
         let invite_input = cx.new(|cx| TextInput::new("name@company.com", input_colors(), cx));
         let guest_search = cx.new(|cx| TextInput::new("Search for a channel", input_colors(), cx));
@@ -1465,6 +1477,8 @@ impl Chat {
             muted: HashSet::new(),
             closed: HashSet::new(),
             labels: Vec::new(),
+            labels_heard: Vec::new(),
+            label_changes: Vec::new(),
             sidebar_menu: None,
             label_input,
             paused_until: None,
@@ -1673,7 +1687,15 @@ impl Chat {
             }) => {
                 self.muted = muted.into_iter().collect();
                 self.closed = closed.into_iter().collect();
-                self.labels = labels;
+                // What was changed here and not answered goes again.
+                self.labels_heard = labels;
+                for (request, change) in &self.label_changes {
+                    let _ = self.outgoing.try_send(ClientMsg::ChangeLabels {
+                        change: change.clone(),
+                        request: Some(request.clone()),
+                    });
+                }
+                self.show_labels();
                 self.saved = saved.into_iter().collect();
                 // What's saved may have changed while the connection was down.
                 if self.pane == Pane::Saved {
@@ -1752,14 +1774,16 @@ impl Chat {
                 }
 
                 let keep = self.selected.clone().filter(|id| visible.contains(id));
-                let general = self
-                    .channels
-                    .iter()
-                    .find(|channel| {
-                        channel.kind == ChannelKind::Public && channel.name == "general"
-                    })
-                    .or(self.channels.first())
-                    .map(|channel| channel.id.clone());
+                // #general, unless you've closed it.
+                let general = self.landing().or_else(|| {
+                    self.channels
+                        .iter()
+                        .find(|channel| {
+                            channel.kind == ChannelKind::Public && channel.name == "general"
+                        })
+                        .or(self.channels.first())
+                        .map(|channel| channel.id.clone())
+                });
                 // The open thread loads again, if it's still there.
                 if let Some(thread) = &self.thread {
                     let _ = self.outgoing.try_send(ClientMsg::LoadThread {
@@ -2318,8 +2342,17 @@ impl Chat {
                 }
                 cx.notify();
             }
-            NetEvent::Server(ServerMsg::Labels { labels }) => {
-                self.labels = labels;
+            NetEvent::Server(ServerMsg::Labels { labels, request }) => {
+                self.labels_heard = labels;
+                // Answered: that change and those before it are in.
+                if let Some(at) = request.and_then(|request| {
+                    self.label_changes
+                        .iter()
+                        .position(|(sent, _)| *sent == request)
+                }) {
+                    self.label_changes.drain(..=at);
+                }
+                self.show_labels();
                 cx.notify();
             }
             NetEvent::Server(ServerMsg::Muted { channel_id, muted }) => {
@@ -2416,7 +2449,7 @@ impl Chat {
 
     fn open_general(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(general) = self.general_id() {
-            self.select(general, window, cx);
+            self.go_to(general, window, cx);
         }
     }
 
@@ -2437,7 +2470,7 @@ impl Chat {
 
     /// Closes a conversation, out of the sidebar, or opens it again: here
     /// at once, and on your other devices once the server hears. Closing
-    /// the open one goes to #general.
+    /// the one on screen goes to #general, or the first not closed.
     fn set_closed(
         &mut self,
         channel_id: String,
@@ -2451,18 +2484,52 @@ impl Chat {
             self.closed.remove(&channel_id);
         }
         self.sidebar_menu = None;
-        let open = self.selected.as_deref() == Some(channel_id.as_str());
+        let on_screen =
+            self.pane == Pane::Messages && self.selected.as_deref() == Some(channel_id.as_str());
         let _ = self.outgoing.try_send(ClientMsg::Close {
             channel_id: channel_id.clone(),
             closed,
         });
         if closed
-            && open
-            && let Some(general) = self.general_id().filter(|id| *id != channel_id)
+            && on_screen
+            && let Some(next) = self.landing()
         {
-            self.select(general, window, cx);
+            self.go_to(next, window, cx);
         }
         cx.notify();
+    }
+
+    /// Where to go when the open conversation goes: #general, unless it's
+    /// closed, or else the first channel in the sidebar.
+    fn landing(&self) -> Option<String> {
+        let shown = |channel: &&Channel| {
+            !channel.archived
+                && !self.left.contains(&channel.id)
+                && !self.closed.contains(&channel.id)
+        };
+        let mut rooms: Vec<&Channel> = self
+            .channels
+            .iter()
+            .filter(|channel| channel.kind != ChannelKind::Direct)
+            .filter(shown)
+            .collect();
+        rooms.sort_by(|a, b| a.name.cmp(&b.name));
+        rooms
+            .iter()
+            .find(|channel| channel.is_general())
+            .or(rooms.first())
+            .or(self.channels.iter().find(|channel| shown(channel)).as_ref())
+            .map(|channel| channel.id.clone())
+    }
+
+    /// Opens again a conversation you'd closed, now you've opened it.
+    fn reopen(&mut self, channel_id: &str) {
+        if self.closed.remove(channel_id) {
+            let _ = self.outgoing.try_send(ClientMsg::Close {
+                channel_id: channel_id.to_string(),
+                closed: false,
+            });
+        }
     }
 
     /// The label `channel_id` is under, if any.
@@ -2472,35 +2539,74 @@ impl Chat {
             .find(|label| label.channel_ids.iter().any(|id| id == channel_id))
     }
 
-    /// Sends your labels, changed here, to the server and your other
-    /// devices.
-    fn save_labels(&mut self, cx: &mut Context<Self>) {
-        let _ = self.outgoing.try_send(ClientMsg::Labels {
-            labels: self.labels.clone(),
+    /// Your labels as the server last said, with the changes made here it
+    /// hasn't answered yet.
+    fn show_labels(&mut self) {
+        self.labels = self
+            .label_changes
+            .iter()
+            .fold(self.labels_heard.clone(), |labels, (_, change)| {
+                change_labels(labels, change)
+            });
+    }
+
+    /// Makes a change to your labels: here at once, and on the server and
+    /// your other devices once it's heard.
+    fn change_label(&mut self, change: LabelChange, cx: &mut Context<Self>) {
+        self.sends += 1;
+        let request = format!(
+            "label-{:x}-{:x}",
+            Local::now().timestamp_nanos_opt().unwrap_or_default(),
+            self.sends
+        );
+        let _ = self.outgoing.try_send(ClientMsg::ChangeLabels {
+            change: change.clone(),
+            request: Some(request.clone()),
         });
+        self.label_changes.push((request, change));
+        self.show_labels();
+        self.sidebar_menu = None;
         cx.notify();
     }
 
     /// Puts `channel_id` under `label_id`, or under none.
     fn move_to_label(&mut self, channel_id: &str, label_id: Option<&str>, cx: &mut Context<Self>) {
-        self.labels = labelled(std::mem::take(&mut self.labels), channel_id, label_id);
-        self.sidebar_menu = None;
-        self.save_labels(cx);
+        self.change_label(
+            LabelChange::Move {
+                channel_id: channel_id.to_string(),
+                label_id: label_id.map(str::to_string),
+            },
+            cx,
+        );
     }
 
     /// Takes a label away, its channels back where they were.
     fn delete_label(&mut self, label_id: &str, cx: &mut Context<Self>) {
-        self.labels.retain(|label| label.id != label_id);
-        self.sidebar_menu = None;
-        self.save_labels(cx);
+        self.change_label(
+            LabelChange::Delete {
+                label_id: label_id.to_string(),
+            },
+            cx,
+        );
     }
 
     /// Folds a label's channels away, or shows them again.
     fn toggle_label(&mut self, label_id: &str, cx: &mut Context<Self>) {
-        if let Some(label) = self.labels.iter_mut().find(|label| label.id == label_id) {
-            label.collapsed = !label.collapsed;
-        }
-        self.save_labels(cx);
+        let Some(collapsed) = self
+            .labels
+            .iter()
+            .find(|label| label.id == label_id)
+            .map(|label| !label.collapsed)
+        else {
+            return;
+        };
+        self.change_label(
+            LabelChange::Fold {
+                label_id: label_id.to_string(),
+                collapsed,
+            },
+            cx,
+        );
     }
 
     fn open_sidebar_menu(&mut self, target: MenuFor, at: Point<Pixels>, cx: &mut Context<Self>) {
@@ -2550,33 +2656,22 @@ impl Chat {
             return;
         };
         let name = self.label_input.read(cx).text().to_string();
-        let mut labels = self.labels.clone();
-        match menu.target.clone() {
-            MenuFor::Label(id) => {
-                if let Some(label) = labels.iter_mut().find(|label| label.id == id) {
-                    label.name = name;
-                }
-            }
-            MenuFor::Channel(channel_id) => {
-                let id = format!(
+        let change = match menu.target.clone() {
+            MenuFor::Label(label_id) => LabelChange::Rename { label_id, name },
+            MenuFor::Channel(channel_id) => LabelChange::Create {
+                label_id: format!(
                     "l{:x}",
                     Local::now().timestamp_nanos_opt().unwrap_or_default()
-                );
-                labels.push(Label {
-                    id: id.clone(),
-                    name,
-                    channel_ids: Vec::new(),
-                    collapsed: false,
-                });
-                labels = labelled(labels, &channel_id, Some(&id));
-            }
-        }
-        match tidy_labels(labels) {
-            Ok(labels) => {
-                self.labels = labels;
-                self.sidebar_menu = None;
+                ),
+                name,
+                channel_id: Some(channel_id),
+            },
+        };
+        // Checked as the server will, to say what's wrong here.
+        match tidy_labels(change_labels(self.labels.clone(), &change)) {
+            Ok(_) => {
                 window.focus(&self.composer.focus_handle(cx), cx);
-                self.save_labels(cx);
+                self.change_label(change, cx);
             }
             Err(problem) => {
                 if let Some(menu) = self.sidebar_menu.as_mut() {
@@ -2767,7 +2862,16 @@ impl Chat {
             .map(|channel| channel.id.clone())
     }
 
+    /// Opens a conversation you chose: from the sidebar, Browse channels,
+    /// search, a notification. One you'd closed is back in the sidebar.
     fn select(&mut self, channel_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.reopen(&channel_id);
+        self.go_to(channel_id, window, cx);
+    }
+
+    /// Opens a conversation, as [`Self::select`], but leaves it closed if
+    /// you'd closed it: for where the app goes by itself.
+    fn go_to(&mut self, channel_id: String, window: &mut Window, cx: &mut Context<Self>) {
         // At its newest, even if a search result was on its way, and away
         // from the search.
         self.jump = None;
@@ -2862,13 +2966,6 @@ impl Chat {
             }
         }
         self.problem = self.composer_notes.remove(&channel_id);
-        // Opened, it's back in the sidebar.
-        if self.closed.remove(&channel_id) {
-            let _ = self.outgoing.try_send(ClientMsg::Close {
-                channel_id: channel_id.clone(),
-                closed: false,
-            });
-        }
         self.selected = Some(channel_id);
         self.text_selection = None;
         self.drag_pointer = None;
@@ -4543,6 +4640,7 @@ impl Chat {
         }
         // Keeps what's loaded around an earlier result, if it has this one.
         self.jump = Some((channel_id.clone(), message_id));
+        self.reopen(&channel_id);
         self.show_channel(channel_id, window, cx);
         if let Some(ix) = loaded {
             self.show_lit(ix, message_id, cx);
@@ -10177,6 +10275,7 @@ impl Chat {
                 !label.collapsed
                     || self.selected.as_deref() == Some(channel.id.as_str())
                     || self.unread.contains_key(&channel.id) && !self.muted.contains(&channel.id)
+                    || self.sidebar_count(channel) > 0
             })
             .collect();
         rows.sort_by_key(|channel| self.title(channel).to_lowercase());
@@ -10200,7 +10299,17 @@ impl Chat {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(INK_SOFT))
                     .hover(|style| style.bg(rgb(SIDEBAR_HOVER)))
-                    .on_click(cx.listener(move |chat, _, _, cx| chat.toggle_label(&toggle_id, cx)))
+                    .on_click(cx.listener(move |chat, event: &ClickEvent, _, cx| {
+                        if event.modifiers().control {
+                            chat.open_sidebar_menu(
+                                MenuFor::Label(toggle_id.clone()),
+                                event.position(),
+                                cx,
+                            )
+                        } else {
+                            chat.toggle_label(&toggle_id, cx)
+                        }
+                    }))
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |chat, event: &MouseDownEvent, _, cx| {
@@ -10305,10 +10414,16 @@ impl Chat {
                     if !self.labels.is_empty() {
                         body = body.child(heading("Move to label"));
                     }
+                    // However many labels there are, the rest of the menu
+                    // stays in reach: past eight, they scroll.
+                    let mut choices = div()
+                        .id("menu-labels")
+                        .max_h(px(8. * 28.))
+                        .overflow_y_scroll();
                     for label in &self.labels {
                         let here = current.as_deref() == Some(label.id.as_str());
                         let (channel, label_id) = (channel_id.clone(), label.id.clone());
-                        body = body.child(
+                        choices = choices.child(
                             item(format!("menu-label-{}", label.id), label.name.clone())
                                 .when(here, |row| {
                                     row.child(icon("check", 13.).text_color(rgb(BLUE)))
@@ -10318,6 +10433,7 @@ impl Chat {
                                 })),
                         );
                     }
+                    body = body.child(choices);
                     if self.labels.len() < MAX_LABELS {
                         body = body.child(
                             item("menu-new-label".into(), "New label…".into()).on_click(
@@ -10599,7 +10715,14 @@ impl Chat {
                         .active(|style| style.bg(rgb(SIDEBAR_PRESSED)))
                 }
             })
-            .on_click(cx.listener(move |chat, _, window, cx| chat.select(id.clone(), window, cx)))
+            .on_click(cx.listener(move |chat, event: &ClickEvent, window, cx| {
+                // Control-click is a right-click on a Mac.
+                if event.modifiers().control {
+                    chat.open_sidebar_menu(MenuFor::Channel(id.clone()), event.position(), cx)
+                } else {
+                    chat.select(id.clone(), window, cx)
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |chat, event: &MouseDownEvent, _, cx| {
@@ -16969,7 +17092,7 @@ impl Chat {
     fn back_to_messages(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show(Pane::Messages, window, cx);
         if let Some(id) = self.selected.clone() {
-            self.select(id, window, cx);
+            self.go_to(id, window, cx);
         }
     }
 
@@ -17310,6 +17433,15 @@ impl Render for Chat {
             .on_action(cx.listener(Self::suggestion_accept))
             .on_action(cx.listener(Self::suggestion_dismiss))
             .on_action(cx.listener(Self::focus_search))
+            // Escape closes a sidebar row's menu, wherever the focus is.
+            .capture_key_down(cx.listener(|chat, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" && chat.sidebar_menu.is_some() {
+                    chat.sidebar_menu = None;
+                    window.focus(&chat.composer.focus_handle(cx), cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             // Escape stops talking, however it started, wherever the focus is.
             .on_key_down(cx.listener(|chat, event: &KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape" && chat.listening.is_some() {
@@ -17647,18 +17779,6 @@ struct SidebarMenu {
 enum MenuFor {
     Channel(String),
     Label(String),
-}
-
-/// `labels` with `channel_id` under `label_id`, or under none, and under no
-/// other.
-fn labelled(mut labels: Vec<Label>, channel_id: &str, label_id: Option<&str>) -> Vec<Label> {
-    for label in &mut labels {
-        label.channel_ids.retain(|id| id != channel_id);
-        if Some(label.id.as_str()) == label_id {
-            label.channel_ids.push(channel_id.to_string());
-        }
-    }
-    labels
 }
 
 /// How long notifications are paused for, from the menu.
@@ -18379,29 +18499,6 @@ fn day_divider(day: &DateTime<Local>, selected_day: bool) -> impl IntoElement {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn a_conversation_is_under_one_label_at_most() {
-        use super::{Label, labelled};
-        let label = |id: &str, channels: &[&str]| Label {
-            id: id.to_string(),
-            name: id.to_string(),
-            channel_ids: channels.iter().map(|c| c.to_string()).collect(),
-            collapsed: false,
-        };
-        let labels = vec![label("work", &["a", "b"]), label("fun", &["c"])];
-        // Moved: out of the one it was under, into the other.
-        let moved = labelled(labels.clone(), "a", Some("fun"));
-        assert_eq!(moved[0].channel_ids, vec!["b"]);
-        assert_eq!(moved[1].channel_ids, vec!["c", "a"]);
-        // Under none: out of every one.
-        let out = labelled(labels.clone(), "c", None);
-        assert!(out[1].channel_ids.is_empty());
-        assert_eq!(out[0].channel_ids, vec!["a", "b"]);
-        // Into the one it's already under: still there, once.
-        let same = labelled(labels, "b", Some("work"));
-        assert_eq!(same[0].channel_ids, vec!["a", "b"]);
-    }
-
     #[test]
     fn a_long_transcript_is_cut_at_a_word() {
         use super::within_body;

@@ -20,14 +20,14 @@ use yaklet_protocol::api::{
     OpenDirect, Role, SetModels, SetSecret, SetStatus, UpdateAgent, UpdateChannel, UpdateProfile,
 };
 use yaklet_protocol::{
-    Agent, BROADCASTS, Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, Label, LinkPreview,
-    MAX_BIO_CHARS, MAX_BODY_CHARS, MAX_DIRECT_PEOPLE, MAX_FILES_PER_MESSAGE,
+    Agent, BROADCASTS, Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, Label, LabelChange,
+    LinkPreview, MAX_BIO_CHARS, MAX_BODY_CHARS, MAX_DIRECT_PEOPLE, MAX_FILES_PER_MESSAGE,
     MAX_IMAGES_PER_MESSAGE, MAX_PAUSE_MS, MAX_PICTURE_BYTES, MAX_PICTURE_SIDE, MAX_PINS,
     MAX_REACTIONS, MAX_REPLIERS, MAX_SAVED, MAX_STATUS_MS, MAX_THREAD_REPLIES, MAX_TOPIC_CHARS,
     MAX_UNREAD_COUNTED, Message, PICTURE_TYPES, Person, Reaction, Replies, SEARCH_PAGE,
-    SearchQuery, ServerMsg, Status, Unread, channel_name, file_name, file_type, find_links,
-    find_mentions, image_name, is_broadcast, is_reaction, link_url, parse_search, tidy_bio,
-    tidy_labels, tidy_status, tidy_topic,
+    SearchQuery, ServerMsg, Status, Unread, change_labels, channel_name, file_name, file_type,
+    find_links, find_mentions, image_name, is_broadcast, is_reaction, link_url, parse_search,
+    tidy_bio, tidy_labels, tidy_status, tidy_topic,
 };
 use yaklet_protocol::{
     MAX_AGENT_BODY_CHARS, MAX_AGENTS_EACH, MAX_NAME_CHARS, PING, PONG, Work, is_broadcast_name,
@@ -1087,7 +1087,9 @@ impl DurableObject for Workspace {
             Ok(ClientMsg::Close { channel_id, closed }) => {
                 self.close(&sender.user_id, &channel_id, closed)
             }
-            Ok(ClientMsg::Labels { labels }) => self.set_labels(&sender.user_id, labels),
+            Ok(ClientMsg::ChangeLabels { change, request }) => {
+                self.change_labels(&ws, &sender.user_id, &change, request)
+            }
             Ok(ClientMsg::Pause { until_ms }) => self.pause(&sender.user_id, until_ms).await,
             Ok(ClientMsg::Host { agent_ids }) => self.host(&ws, &sender, agent_ids),
             Ok(ClientMsg::Progress {
@@ -1470,12 +1472,15 @@ impl Workspace {
             online.retain(|id| seen.contains(id.as_str()));
         }
         let labels = self.labels_of(&caller.user_id, &channels)?;
+        // Only those still to be seen: not one you've been taken out of.
+        let mut closed = self.closed_channels(&caller.user_id)?;
+        closed.retain(|id| channels.iter().any(|channel| channel.id == *id));
         let hello = ServerMsg::Hello {
             unread: self.unread(&caller.user_id, &followed)?,
             channels,
             left,
             muted: self.muted_channels(&caller.user_id)?,
-            closed: self.closed_channels(&caller.user_id)?,
+            closed,
             labels,
             paused_until: self.paused_until(&caller.user_id)?,
             saved,
@@ -2184,15 +2189,32 @@ impl Workspace {
         Ok(rows.into_iter().map(|row| row.id).collect())
     }
 
-    /// Sorts `user_id`'s sidebar into `labels`, tidied, with only channels
-    /// they can see, and tells all their devices.
-    fn set_labels(&self, user_id: &str, labels: Vec<Label>) -> Api<()> {
-        let labels = match tidy_labels(labels) {
-            Ok(labels) => labels,
-            Err(problem) => return fail(400, &problem),
-        };
+    /// Makes `change` to `user_id`'s labels as they're kept here, and tells
+    /// all their devices, with `request` so the one that asked knows its
+    /// answer. Refused, the one that asked hears the labels as they were,
+    /// to put back what it showed.
+    fn change_labels(
+        &self,
+        ws: &WebSocket,
+        user_id: &str,
+        change: &LabelChange,
+        request: Option<String>,
+    ) -> Api<()> {
         let channels = self.visible_channels(user_id)?;
-        let labels = only_seen(labels, &channels);
+        let before = self.labels_of(user_id, &channels)?;
+        let labels = match tidy_labels(change_labels(before.clone(), change)) {
+            Ok(labels) => only_seen(labels, &channels),
+            Err(problem) => {
+                let _ = ws.send_with_str(
+                    ServerMsg::Labels {
+                        labels: before,
+                        request,
+                    }
+                    .to_json(),
+                );
+                return fail(400, &problem);
+            }
+        };
         let stored =
             serde_json::to_string(&labels).map_err(|error| Failure(500, error.to_string()))?;
         self.sql.exec(
@@ -2200,7 +2222,7 @@ impl Workspace {
              ON CONFLICT (user_id) DO UPDATE SET labels = excluded.labels",
             vec![user_id.into(), stored.into()],
         )?;
-        let frame = ServerMsg::Labels { labels }.to_json();
+        let frame = ServerMsg::Labels { labels, request }.to_json();
         self.send_to_person(user_id, &frame);
         Ok(())
     }
