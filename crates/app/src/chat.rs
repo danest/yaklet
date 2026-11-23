@@ -15471,17 +15471,21 @@ impl Chat {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(self.avatar(&user_id, 120.))
                 .child(
+                    // As wide as the card, and no wider: a long name, model
+                    // or status wraps inside it.
                     div()
+                        .w_full()
                         .flex()
                         .flex_col()
                         .items_center()
                         .gap(px(2.))
                         .child(
                             div()
+                                .max_w_full()
                                 .flex()
                                 .items_center()
                                 .gap(px(8.))
-                                .child(heading_text(20.).text_center().child(name.clone()))
+                                .child(heading_text(20.).min_w_0().text_center().child(name.clone()))
                                 .when(agent.is_some(), |line| line.child(agent_badge(12.)))
                                 .when(!role.is_member() && !removed && agent.is_none(), |line| {
                                     line.child(role_badge(role))
@@ -15492,19 +15496,20 @@ impl Chat {
                         )
                         .child(
                             div()
+                                .max_w_full()
                                 .flex()
                                 .items_center()
                                 .gap(px(6.))
                                 .text_size(px(12.))
                                 .text_color(rgb(INK_SOFT))
-                                .child(div().size(px(8.)).rounded_full().map(|dot| {
+                                .child(div().flex_none().size(px(8.)).rounded_full().map(|dot| {
                                     if online {
                                         dot.bg(rgb(ONLINE))
                                     } else {
                                         dot.border_1().border_color(rgb(FIELD))
                                     }
                                 }))
-                                .child(match (&agent, online, you) {
+                                .child(div().min_w_0().text_center().child(match (&agent, online, you) {
                                     (Some(agent), true, _) if agents::runs_here(&user_id, cx) => {
                                         format!("{} · running on this computer", agent_kind(agent))
                                     }
@@ -15520,10 +15525,10 @@ impl Chat {
                                     (None, true, false) => "Online now".to_string(),
                                     (None, false, true) => "Offline · you".to_string(),
                                     (None, false, false) => "Offline".to_string(),
-                                }),
+                                })),
                         )
                         .children(self.status_of(&user_id).map(|status| {
-                            div().pt(px(4.)).text_center().child(status_line(status))
+                            div().max_w_full().pt(px(4.)).text_center().child(status_line(status))
                         })),
                 )
                 .child(match &agent {
