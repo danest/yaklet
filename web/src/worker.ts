@@ -41,6 +41,13 @@ const ALLOWED: [RegExp, string[], string[]?][] = [
   [/^\/workspaces\/[A-Za-z0-9_-]+\/channels\/[A-Za-z0-9_-]+\/members\/[A-Za-z0-9_-]+$/, ["DELETE"]],
   // Starting a direct message.
   [/^\/workspaces\/[A-Za-z0-9_-]+\/dms$/, ["POST"]],
+  // Sharing a channel with another organization, joining one, and the
+  // shares here (docs/connect.md).
+  [/^\/workspaces\/[A-Za-z0-9_-]+\/channels\/[A-Za-z0-9_-]+\/share$/, ["POST"]],
+  [/^\/workspaces\/[A-Za-z0-9_-]+\/shares$/, ["GET"]],
+  [/^\/workspaces\/[A-Za-z0-9_-]+\/shares\/join$/, ["POST"]],
+  [/^\/workspaces\/[A-Za-z0-9_-]+\/shares\/[A-Za-z0-9_-]+\/invites$/, ["POST"]],
+  [/^\/workspaces\/[A-Za-z0-9_-]+\/shares\/[A-Za-z0-9_-]+$/, ["DELETE"]],
   // What you've written about yourself, and your status.
   [/^\/workspaces\/[A-Za-z0-9_-]+\/(profile|status)$/, ["POST"]],
   // Your picture: choosing one, and going back to the default figure. Not

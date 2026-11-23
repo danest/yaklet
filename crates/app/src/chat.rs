@@ -50,8 +50,10 @@ actions!(
 );
 
 mod integrations;
+mod sharing;
 
 use integrations::Integration;
+use sharing::org_badge;
 
 use crate::ToggleNetwork;
 use crate::agent_host::{AgentHost, Ask, HeadsUp, SettingsKnown, Setup};
@@ -347,6 +349,9 @@ struct Profile {
     guest: Option<GuestAccess>,
     /// For an app's bot: who added it.
     app: Option<yaklet_protocol::BotOf>,
+    /// For someone in another organization's workspace, met in a shared
+    /// channel: its name.
+    external: Option<String>,
 }
 
 /// Who an invitation is for.
@@ -843,6 +848,12 @@ pub struct Chat {
     composer: Entity<TextInput>,
     channel_name_input: Entity<TextInput>,
     new_channel_private: bool,
+    /// A channel's sharing with other organizations, in its details, and
+    /// joining one in "Create a channel" (see chat/sharing.rs).
+    sharing: sharing::Sharing,
+    share_org_input: Entity<TextInput>,
+    join_link_input: Entity<TextInput>,
+    join_org_input: Entity<TextInput>,
     /// Public channels you've left: out of the sidebar, and quiet.
     left: HashSet<String>,
     /// The open channel's topic and name, in its details, while changed.
@@ -1180,6 +1191,25 @@ impl Chat {
         // Re-render as the name is typed, to show what it will be saved as.
         cx.observe(&channel_name_input, |_, _, cx| cx.notify())
             .detach();
+        let share_org_input = cx.new(|cx| TextInput::new("Your organization", input_colors(), cx));
+        let join_link_input =
+            cx.new(|cx| TextInput::new("yaklet-connect:https://…", input_colors(), cx));
+        let join_org_input = cx.new(|cx| TextInput::new("Your organization", input_colors(), cx));
+        cx.subscribe_in(
+            &share_org_input,
+            window,
+            |chat, _, _: &Submitted, window, cx| chat.share_channel(window, cx),
+        )
+        .detach();
+        for input in [&join_link_input, &join_org_input] {
+            cx.subscribe_in(input, window, |chat, _, _: &Submitted, window, cx| {
+                chat.join_shared(window, cx)
+            })
+            .detach();
+        }
+        for input in [&share_org_input, &join_link_input, &join_org_input] {
+            cx.observe(input, |_, _, cx| cx.notify()).detach();
+        }
         let topic_input = cx.new(|cx| TextInput::new("What it’s for", input_colors(), cx));
         let rename_input = cx.new(|cx| TextInput::new("sales", input_colors(), cx));
         for input in [&topic_input, &rename_input] {
@@ -1538,6 +1568,10 @@ impl Chat {
             list,
             composer,
             channel_name_input,
+            sharing: sharing::Sharing::default(),
+            share_org_input,
+            join_link_input,
+            join_org_input,
             left: HashSet::new(),
             topic_input,
             rename_input,
@@ -4862,6 +4896,8 @@ impl Chat {
             .iter()
             .filter(|(id, _)| Some(id.as_str()) != self.me.as_deref())
             .filter(|(id, _)| channel.visible_to(id) && !self.is_removed(id))
+            // Someone from elsewhere only where their organization is.
+            .filter(|(id, _)| self.org_of(id).is_none() || !channel.shared_with.is_empty())
             .map(|(id, name)| (id.as_str(), name.as_str()))
             .collect();
         // Everyone at once, in a channel, after the people.
@@ -5049,6 +5085,8 @@ impl Chat {
             .iter()
             .filter(|(id, _)| Some(id.as_str()) != me && !self.is_removed(id))
             .filter(|(id, _)| !self.is_agent(id) || self.is_my_agent(id))
+            // Nobody from elsewhere: there's no direct message with them.
+            .filter(|(id, _)| self.org_of(id).is_none())
             .map(|(id, name)| (id.as_str(), name.as_str()))
             .collect();
         let channels: Vec<&Channel> = self.channels.iter().collect();
@@ -9632,6 +9670,7 @@ impl Chat {
         if pane == Pane::ChannelDetails && self.pane != Pane::ChannelDetails {
             self.archiving = false;
             self.fill_details(window, cx);
+            self.open_sharing(window, cx);
         }
         if pane == Pane::Profile && self.pane != Pane::Profile {
             self.fill_profile_form(window, cx);
@@ -9641,6 +9680,7 @@ impl Chat {
             }
         }
         if pane == Pane::NewChannel {
+            self.open_join_shared(window, cx);
             window.focus(&self.channel_name_input.focus_handle(cx), cx);
         }
         if pane == Pane::NewAgent && self.pane != Pane::NewAgent {
@@ -9694,8 +9734,7 @@ impl Chat {
             agent,
             guest,
             app,
-            // Shown once the app shows shared channels.
-            external: _,
+            external,
         } = person;
         let old = self
             .profiles
@@ -9780,6 +9819,7 @@ impl Chat {
                 agent,
                 guest,
                 app,
+                external,
             },
         );
         if retired && self.hosting.contains(&user_id) {
@@ -12327,7 +12367,8 @@ impl Chat {
                             user_id,
                             ElementId::Name(format!("shortcut-status-{user_id}").into()),
                         ))
-                        .children(self.badge_of(user_id).map(|what| member_badge(what, 11.))),
+                        .children(self.badge_of(user_id).map(|what| member_badge(what, 11.)))
+                        .children(self.org_of(user_id).map(|org| org_badge(org, 11.))),
                 )
                 .child(hint(if self.direct_with(user_id).is_some() {
                     "Direct message"
@@ -12620,6 +12661,24 @@ impl Chat {
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(INK_SOFT))
                         .child("Archived"),
+                )
+            })
+            .when(!channel.shared_with.is_empty(), |header| {
+                header.child(
+                    div()
+                        .id("shared-with")
+                        .flex_shrink(4.)
+                        .min_w(px(60.))
+                        .max_w(px(200.))
+                        .truncate()
+                        .px(px(8.))
+                        .py(px(1.))
+                        .rounded_full()
+                        .bg(rgb(BLUE_WASH))
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(BLUE_DEEP))
+                        .child(format!("Shared with {}", channel.shared_with.join(", "))),
                 )
             })
             .child(
@@ -14750,6 +14809,10 @@ impl Chat {
                                     self.badge_of(&message.author_id)
                                         .map(|what| member_badge(what, 10.5)),
                                 )
+                                .children(
+                                    self.org_of(&message.author_id)
+                                        .map(|org| org_badge(org, 10.5)),
+                                )
                                 .children(self.status_badge(
                                     &message.author_id,
                                     ElementId::NamedInteger("author-status".into(), id as u64),
@@ -15268,7 +15331,6 @@ impl Chat {
                                 .child(self.avatar_online(&user_id, 24., PAPER))
                                 .child(
                                     div()
-                                        .flex_1()
                                         .min_w_0()
                                         .truncate()
                                         .font_weight(FontWeight::SEMIBOLD)
@@ -15278,6 +15340,8 @@ impl Chat {
                                             self.name(&user_id)
                                         }),
                                 )
+                                .children(self.org_of(&user_id).map(|org| org_badge(org, 11.)))
+                                .child(div().flex_1())
                                 // Your agent you can take out as you can leave.
                                 .when(
                                     !you && ((manage && !channel.archived)
@@ -15322,6 +15386,10 @@ impl Chat {
                         )
                     },
                 );
+        }
+
+        if let Some(sharing) = self.render_sharing(channel, cx) {
+            pane = pane.child(sharing);
         }
 
         // Leaving, and archiving.
@@ -15886,6 +15954,7 @@ impl Chat {
                     )
                     .children(self.problem_note()),
             )
+            .children(self.render_join_shared(cx))
             .into_any_element()
     }
 
@@ -16551,7 +16620,7 @@ impl Chat {
         let others: Vec<(String, String)> = self
             .others()
             .into_iter()
-            .filter(|(id, _)| !self.is_agent(id))
+            .filter(|(id, _)| !self.is_agent(id) && self.org_of(id).is_none())
             .collect();
         let pane = self.pane("Message someone");
         if others.is_empty() {
@@ -16675,11 +16744,21 @@ impl Chat {
             .and_then(|profile| profile.guest.clone());
         let agent = self.agent_of(&user_id).cloned();
         let mine = self.is_my_agent(&user_id);
+        let external = self.org_of(&user_id);
         let button = if removed {
             div()
                 .id("profile-removed")
                 .text_color(rgb(INK_SOFT))
                 .child(format!("No longer in {}.", self.workspace_name))
+        } else if let Some(org) = &external {
+            div()
+                .id("profile-external")
+                .text_size(px(13.))
+                .text_color(rgb(INK_SOFT))
+                .text_center()
+                .child(format!(
+                    "In {org}’s own workspace. Talk with {name} in the channel you share."
+                ))
         } else if agent.is_some() && !self.ai.agents {
             div()
                 .id("profile-agents-off")
@@ -16778,6 +16857,7 @@ impl Chat {
                                     .child(name.clone()),
                             )
                             .children(self.badge_of(&user_id).map(|what| member_badge(what, 12.)))
+                            .children(self.org_of(&user_id).map(|org| org_badge(org, 12.)))
                             .when(
                                 !role.is_member() && !removed && self.badge_of(&user_id).is_none(),
                                 |line| line.child(role_badge(role)),
@@ -16786,48 +16866,50 @@ impl Chat {
                                 line.child(guest_badge(&access))
                             }),
                     )
-                    .child(
-                        // Wrapped, the dot stays by the first line, as a
-                        // bullet.
-                        div()
-                            .max_w_full()
-                            .flex()
-                            .items_start()
-                            .gap(px(6.))
-                            .text_size(px(12.))
-                            .text_color(rgb(INK_SOFT))
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .mt(px(4.5))
-                                    .size(px(8.))
-                                    .rounded_full()
-                                    .map(|dot| {
-                                        if online {
-                                            dot.bg(rgb(ONLINE))
-                                        } else {
-                                            dot.border_1().border_color(rgb(FIELD))
-                                        }
-                                    }),
-                            )
-                            .child(div().min_w_0().child(match (&agent, online, you) {
-                                (Some(agent), true, _) if agents::runs_here(&user_id, cx) => {
-                                    format!("{} · running on this computer", agent_kind(agent))
-                                }
-                                (Some(agent), true, _) => format!(
-                                    "{} · running on {}’s computer",
-                                    agent_kind(agent),
-                                    self.name(&agent.owner_id)
-                                ),
-                                (Some(agent), false, _) => {
-                                    format!("{} · not running", agent_kind(agent))
-                                }
-                                (None, true, true) => "Online · you".to_string(),
-                                (None, true, false) => "Online now".to_string(),
-                                (None, false, true) => "Offline · you".to_string(),
-                                (None, false, false) => "Offline".to_string(),
-                            })),
-                    )
+                    .when(self.org_of(&user_id).is_none(), |card| {
+                        card.child(
+                            // Wrapped, the dot stays by the first line, as a
+                            // bullet.
+                            div()
+                                .max_w_full()
+                                .flex()
+                                .items_start()
+                                .gap(px(6.))
+                                .text_size(px(12.))
+                                .text_color(rgb(INK_SOFT))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .mt(px(4.5))
+                                        .size(px(8.))
+                                        .rounded_full()
+                                        .map(|dot| {
+                                            if online {
+                                                dot.bg(rgb(ONLINE))
+                                            } else {
+                                                dot.border_1().border_color(rgb(FIELD))
+                                            }
+                                        }),
+                                )
+                                .child(div().min_w_0().child(match (&agent, online, you) {
+                                    (Some(agent), true, _) if agents::runs_here(&user_id, cx) => {
+                                        format!("{} · running on this computer", agent_kind(agent))
+                                    }
+                                    (Some(agent), true, _) => format!(
+                                        "{} · running on {}’s computer",
+                                        agent_kind(agent),
+                                        self.name(&agent.owner_id)
+                                    ),
+                                    (Some(agent), false, _) => {
+                                        format!("{} · not running", agent_kind(agent))
+                                    }
+                                    (None, true, true) => "Online · you".to_string(),
+                                    (None, true, false) => "Online now".to_string(),
+                                    (None, false, true) => "Offline · you".to_string(),
+                                    (None, false, false) => "Offline".to_string(),
+                                })),
+                        )
+                    })
                     .children(self.status_of(&user_id).map(|status| {
                         div()
                             .max_w_full()

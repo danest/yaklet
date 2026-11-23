@@ -18,7 +18,7 @@ import {
   searchMatches,
   tidyTopic,
 } from "#/lib/protocol";
-import type { Channel, Message, Person, SearchQuery } from "#/lib/protocol";
+import type { Channel, Message, Person, SearchQuery, Shared } from "#/lib/protocol";
 import type { Pane } from "./ChatApp";
 import {
   Icon,
@@ -97,7 +97,8 @@ export function Browse({ chat, state, show, back }: { chat: Chat; state: ChatSta
   );
 }
 
-export function NewChannel({ chat, show, back }: { chat: Chat; show: Show; back: () => void }) {
+export function NewChannel({ chat, state, show, back, workspaceName }: { chat: Chat; state: ChatState; show: Show; back: () => void; workspaceName: string }) {
+  const role = state.me ? state.people[state.me]?.role : undefined;
   const [name, setName] = useState("");
   const [isPrivate, setPrivate] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -143,7 +144,191 @@ export function NewChannel({ chat, show, back }: { chat: Chat; show: Show; back:
           {busy ? "One sec…" : "Make it"}
         </PrimaryButton>
       </form>
+      {managesPeople(role) && <JoinShared chat={chat} show={show} workspaceName={workspaceName} />}
     </PaneFrame>
+  );
+}
+
+/** Joins a channel another organization shared, with the link it sent:
+ * for owners and admins. */
+function JoinShared({ chat, show, workspaceName }: { chat: Chat; show: Show; workspaceName: string }) {
+  const [link, setLink] = useState("");
+  const [org, setOrg] = useState(workspaceName);
+  const { busy, problem, run } = useWork();
+  const looksRight = link.trim().startsWith("yaklet-connect:");
+  function join(event: FormEvent) {
+    event.preventDefault();
+    if (!looksRight || !org.trim()) return;
+    void run(async () => {
+      const channel = await chat.joinShared(link.trim(), org.trim());
+      show({ kind: "channel", id: channel.id });
+    });
+  }
+  return (
+    <form onSubmit={join} className="mt-6 space-y-3 border-t border-line pt-5" data-join-shared>
+      <SectionTitle>Join another organization's channel</SectionTitle>
+      <p className="text-[13px] text-ink-soft">
+        Another company shared a channel with you? Paste the link they sent, which starts with yaklet-connect:. It makes a private channel here, with you in it, to add
+        whoever else should be.
+      </p>
+      <label className="block">
+        <span className="mb-1 block text-[13px] font-semibold">Link</span>
+        <input
+          value={link}
+          onChange={(event) => setLink(event.target.value)}
+          placeholder="yaklet-connect:https://…"
+          className="min-h-10 w-full rounded-lg border border-field bg-paper px-3 font-mono text-[13px]"
+        />
+      </label>
+      <label className="block">
+        <span className="mb-1 block text-[13px] font-semibold">Your organization, as they'll see it</span>
+        <input value={org} onChange={(event) => setOrg(event.target.value)} className="min-h-10 w-full rounded-lg border border-field bg-paper px-3 text-base" />
+      </label>
+      {link.trim() && !looksRight && <p className="text-[13px] text-coral">That isn't a link to a shared channel: one starts with yaklet-connect:</p>}
+      {problem && <p className="text-[14px] text-coral">{problem}</p>}
+      <PrimaryButton type="submit" disabled={busy || !looksRight || !org.trim()}>
+        {busy ? "Joining…" : "Join it"}
+      </PrimaryButton>
+    </form>
+  );
+}
+
+/** A channel's sharing with other organizations, for owners and admins:
+ * sharing it and its link, more links, and stopping. */
+function Sharing({ chat, channel, workspaceName }: { chat: Chat; channel: Channel; workspaceName: string }) {
+  const [share, setShare] = useState<Shared | null | undefined>(undefined);
+  const [asking, setAsking] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  const [org, setOrg] = useState(workspaceName);
+  const [link, setLink] = useState("");
+  const [copied, setCopied] = useState(false);
+  const { busy, problem, setProblem, run } = useWork();
+  const orgs = channel.shared_with ?? [];
+  const sharedKey = orgs.join("\n");
+  useEffect(() => {
+    let live = true;
+    chat
+      .shares()
+      .then((all) => live && setShare(all.find((s) => s.channel_id === channel.id) ?? null))
+      .catch(() => live && setShare(null));
+    return () => {
+      live = false;
+    };
+  }, [chat, channel.id, sharedKey, link]);
+  const gotLink = (made: { link: string }) => {
+    setLink(made.link);
+    setCopied(false);
+    setAsking(false);
+  };
+  return (
+    <div className="space-y-2" data-sharing>
+      <SectionTitle>Other organizations</SectionTitle>
+      {share ? (
+        <>
+          <p className="text-[14px]">
+            {share.orgs.length ? `Shared with ${share.orgs.join(", ")}. ` : "Shared, waiting for someone to join with the link. "}
+            Their people see what's said here, and say things too. Files stay here.
+          </p>
+          {!!share.unsent && (
+            <p className="text-[13px] text-ink-soft">
+              {share.unsent === 1 ? "1 thing waits" : `${share.unsent} things wait`} to be sent: the hub can't be reached just now.
+            </p>
+          )}
+        </>
+      ) : (
+        share === null && <p className="text-[14px] text-ink-soft">Share #{channel.name} with another company's workspace, wherever it runs, as Slack Connect does.</p>
+      )}
+      {link && (
+        <div className="rounded-lg bg-mint-wash p-3 text-[13px]" data-share-link>
+          <p className="font-semibold">Send this to their owner or admin. It works once, for a week, so treat it like a password.</p>
+          <div className="mt-1.5 flex flex-wrap items-center gap-2">
+            <code className="min-w-0 flex-1 break-all rounded bg-paper px-2 py-1 font-mono text-[12px]">{link}</code>
+            <LinkButton
+              onClick={() =>
+                void navigator.clipboard
+                  .writeText(link)
+                  .then(() => setCopied(true))
+                  .catch(() => setCopied(false))
+              }
+            >
+              {copied ? "Copied" : "Copy"}
+            </LinkButton>
+          </div>
+        </div>
+      )}
+      {share === null && !asking && (
+        <LinkButton
+          onClick={() => {
+            setAsking(true);
+            setProblem("");
+          }}
+        >
+          Share with another organization…
+        </LinkButton>
+      )}
+      {share === null && asking && (
+        <form
+          className="space-y-2"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (!org.trim()) return;
+            void run(async () => gotLink(await chat.shareChannel(channel.id, org.trim())));
+          }}
+        >
+          <label className="block">
+            <span className="mb-1 block text-[13px] font-semibold">Your organization, as they'll see it</span>
+            <input value={org} autoFocus onChange={(event) => setOrg(event.target.value)} className="min-h-10 w-full rounded-lg border border-field bg-paper px-3 text-base" />
+          </label>
+          <div className="flex items-center gap-4">
+            <PrimaryButton type="submit" disabled={busy || !org.trim()}>
+              {busy ? "One sec…" : "Make a link"}
+            </PrimaryButton>
+            <LinkButton onClick={() => setAsking(false)}>Cancel</LinkButton>
+          </div>
+        </form>
+      )}
+      {share && !stopping && (
+        <div className="flex flex-wrap items-center gap-4">
+          <LinkButton disabled={busy} onClick={() => void run(async () => gotLink(await chat.newShareInvite(share.share_id)))}>
+            {share.orgs.length ? "A link for one more organization" : "A new link"}
+          </LinkButton>
+          <LinkButton
+            danger
+            onClick={() => {
+              setStopping(true);
+              setProblem("");
+            }}
+          >
+            Stop sharing
+          </LinkButton>
+        </div>
+      )}
+      {share && stopping && (
+        <div className="space-y-2 rounded-lg bg-coral-wash px-3 py-2.5 text-[14px]">
+          <p>Stop sharing #{channel.name}? Everything said stays here, and theirs stays with them. With only one organization left, it stops for them too.</p>
+          <div className="flex items-center gap-4">
+            <PrimaryButton
+              danger
+              disabled={busy}
+              onClick={() =>
+                void run(
+                  () => chat.stopSharing(share.share_id),
+                  () => {
+                    setStopping(false);
+                    setLink("");
+                    setShare(null);
+                  },
+                )
+              }
+            >
+              {busy ? "One sec…" : "Stop sharing"}
+            </PrimaryButton>
+            <LinkButton onClick={() => setStopping(false)}>Cancel</LinkButton>
+          </div>
+        </div>
+      )}
+      {problem && <p className="text-[14px] text-coral">{problem}</p>}
+    </div>
   );
 }
 
@@ -155,7 +340,7 @@ export function NewDirect({ chat, state, show, back }: { chat: Chat; state: Chat
   // An agent takes messages from its owner alone, one to one, as the server
   // has it (open_direct); other people's agents aren't listed.
   const people = Object.values(state.people)
-    .filter((p) => p.user_id !== state.me && !p.removed)
+    .filter((p) => p.user_id !== state.me && !p.removed && !p.external)
     .filter((p) => !p.agent || (state.agentsOn && p.agent.owner_id === state.me))
     .filter((p) => !search.trim() || p.name.toLowerCase().includes(search.trim().toLowerCase()))
     .sort((a, b) => a.name.localeCompare(b.name));
@@ -249,7 +434,23 @@ function useWork() {
 }
 
 /** A channel's topic and name, who's in it, and leaving or archiving it. */
-export function ChannelDetails({ chat, state, channel, show, back, guest }: { chat: Chat; state: ChatState; channel: Channel; show: Show; back: () => void; guest: boolean }) {
+export function ChannelDetails({
+  chat,
+  state,
+  channel,
+  show,
+  back,
+  guest,
+  workspaceName,
+}: {
+  chat: Chat;
+  state: ChatState;
+  channel: Channel;
+  show: Show;
+  back: () => void;
+  guest: boolean;
+  workspaceName: string;
+}) {
   const me = state.me ?? "";
   const role = state.people[me]?.role;
   const manage = mayManage(channel, me, role);
@@ -330,6 +531,7 @@ export function ChannelDetails({ chat, state, channel, show, back, guest }: { ch
                   <span className="min-w-0 flex-1 truncate font-semibold">
                     {state.people[id]?.name ?? "Someone"}
                     {you && " (you)"}
+                    {state.people[id]?.external && <span className="ml-1.5 text-[12px] font-normal text-ink-soft">{state.people[id]?.external}</span>}
                   </span>
                   {/* Your agent you can take out as you can leave. */}
                   {!you && ((manage && !channel.archived) || myAgent) && (
@@ -349,6 +551,10 @@ export function ChannelDetails({ chat, state, channel, show, back, guest }: { ch
             </div>
           )}
         </>
+      )}
+
+      {managesPeople(role) && !guest && channel.kind !== "direct" && !isGeneral(channel) && !channel.archived && (
+        <Sharing chat={chat} channel={channel} workspaceName={workspaceName} />
       )}
 
       {(leavable || manage) && (
@@ -634,7 +840,7 @@ export function findShortcuts(typed: string, state: ChatState): Shortcut[] {
   const text = typed.trim();
   if (!text || text.includes(":") || text.includes('"')) return [];
   const people = Object.values(state.people)
-    .filter((p) => p.user_id !== state.me && !p.removed)
+    .filter((p) => p.user_id !== state.me && !p.removed && !p.external)
     .filter((p) => !p.agent || (state.agentsOn && p.agent.owner_id === state.me))
     .map((p) => ({ id: p.user_id, name: p.name }));
   const found: Shortcut[] = mentionSuggestions(text.replace(/^@/, ""), people)

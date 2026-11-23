@@ -29,6 +29,8 @@ import type {
   Person,
   SearchQuery,
   ServerMsg,
+  ShareInvite,
+  Shared,
   Status,
   Unread,
 } from "#/lib/protocol";
@@ -1591,6 +1593,36 @@ export class Chat {
   /** Adds someone to a private channel, or a guest to a public one. */
   async addToChannel(channelId: string, userId: string) {
     this.adopt(await this.call<Channel>("POST", `/channels/${channelId}/members`, { user_id: userId }));
+  }
+
+  // --- Channels shared with other organizations ---
+
+  /** Shares a channel with another organization, as `org`: a link to send
+   * them. Again, another link. */
+  async shareChannel(channelId: string, org: string): Promise<ShareInvite> {
+    return this.call<ShareInvite>("POST", `/channels/${channelId}/share`, { org });
+  }
+
+  /** Another link to a shared channel, for one more organization. */
+  async newShareInvite(shareId: string): Promise<ShareInvite> {
+    return this.call<ShareInvite>("POST", `/shares/${shareId}/invites`);
+  }
+
+  /** The channels shared here, for owners and admins. */
+  async shares(): Promise<Shared[]> {
+    return this.call<Shared[]>("GET", "/shares");
+  }
+
+  /** Joins a channel another organization shared, with its link. */
+  async joinShared(link: string, org: string): Promise<Channel> {
+    const channel = await this.call<Channel>("POST", "/shares/join", { link, org });
+    this.adopt(channel);
+    return channel;
+  }
+
+  /** Stops sharing a channel here. It stays, as an ordinary channel. */
+  async stopSharing(shareId: string) {
+    await this.call<null>("DELETE", `/shares/${shareId}`);
   }
 
   /** Takes someone out of a channel. */

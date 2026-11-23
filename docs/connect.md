@@ -134,8 +134,8 @@ host and a port, nothing more.
   messages as someone else's.
 - **AI:** agents stay out of shared channels.
 
-A workspace's owners and admins share and join through its API (the
-apps' screens come next):
+In the apps, owners and admins share a channel from its details (**Other
+organizations**) and join one from **Create a channel**. Through the API:
 
 | Call | What |
 |---|---|

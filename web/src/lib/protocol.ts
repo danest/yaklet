@@ -57,6 +57,9 @@ export interface Channel {
   archived?: boolean;
   created_by?: string;
   group?: boolean;
+  /** Shared with other organizations' workspaces (docs/connect.md): their
+   * names. */
+  shared_with?: string[];
 }
 
 /** A heading in someone's sidebar, with the channels and direct messages
@@ -174,6 +177,26 @@ export interface Person {
   guest?: GuestAccess;
   /** For an app's bot: who added it. */
   app?: { added_by: string };
+  /** For someone in another organization's workspace, met in a shared
+   * channel: its name. */
+  external?: string;
+}
+
+/** A link inviting another organization to a shared channel. */
+export interface ShareInvite {
+  share_id: string;
+  link: string;
+}
+
+/** A channel shared with other organizations, as owners and admins see it. */
+export interface Shared {
+  share_id: string;
+  channel_id: string;
+  hub: string;
+  orgs: string[];
+  made_here?: boolean;
+  live?: boolean;
+  unsent?: number;
 }
 
 export interface Unread {

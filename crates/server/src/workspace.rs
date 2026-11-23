@@ -442,7 +442,7 @@ enum Page {
 
 /// Changes to tables made by earlier versions, run after [`SCHEMA`]. Each
 /// runs once: it's skipped when what it adds is already there.
-const MIGRATIONS: [(&str, &str, &str); 31] = [
+const MIGRATIONS: [(&str, &str, &str); 32] = [
     (
         "messages",
         "client_id",
@@ -624,6 +624,13 @@ const MIGRATIONS: [(&str, &str, &str); 31] = [
         "people",
         "external_share",
         "ALTER TABLE people ADD COLUMN external_share TEXT",
+    ),
+    // A share's other members, for a table made while Connect was being
+    // written, before it kept them.
+    (
+        "shares",
+        "members",
+        "ALTER TABLE shares ADD COLUMN members TEXT NOT NULL DEFAULT '[]'",
     ),
     // The member ids a workspace had in a share before it left and joined
     // again, whose events are its own.
