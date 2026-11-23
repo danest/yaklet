@@ -194,6 +194,16 @@ const SCHEMA: &str = "
         event TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS share_outbox_by_share ON share_outbox (share_id, id);
+    -- Shares this workspace left while their hub couldn't be told, each as
+    -- the member it was, to tell it later.
+    CREATE TABLE IF NOT EXISTS shares_left (
+        share_id TEXT NOT NULL,
+        member_id TEXT NOT NULL,
+        hub TEXT NOT NULL,
+        secret_sealed TEXT NOT NULL,
+        left_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (share_id, member_id)
+    );
     -- Apps: bots that post through the API and webhooks (see apps.rs).
     -- Each is a person too, whose row says who added it (app_by).
     CREATE TABLE IF NOT EXISTS apps (
@@ -442,7 +452,7 @@ enum Page {
 
 /// Changes to tables made by earlier versions, run after [`SCHEMA`]. Each
 /// runs once: it's skipped when what it adds is already there.
-const MIGRATIONS: [(&str, &str, &str); 33] = [
+const MIGRATIONS: [(&str, &str, &str); 32] = [
     (
         "messages",
         "client_id",
@@ -638,12 +648,6 @@ const MIGRATIONS: [(&str, &str, &str); 33] = [
         "shares",
         "former_members",
         "ALTER TABLE shares ADD COLUMN former_members TEXT NOT NULL DEFAULT '[]'",
-    ),
-    // A share left here while its hub couldn't be told, to tell it later.
-    (
-        "shares",
-        "unleft",
-        "ALTER TABLE shares ADD COLUMN unleft INTEGER NOT NULL DEFAULT 0",
     ),
 ];
 

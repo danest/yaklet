@@ -614,8 +614,10 @@ impl Shell {
                      for a sign-in link, and paste it here."
                         .into(),
                 ));
-                form.extend(self.link_fields(cx));
             }
+            // Set up in a browser, the link made there for this app is
+            // pasted here.
+            form.extend(self.link_fields(cx));
             if dev {
                 form.push(or_divider("or, on this development server").into_any_element());
                 form.push(self.dev_people(cx).into_any_element());
