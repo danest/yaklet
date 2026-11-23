@@ -50,6 +50,7 @@ actions!(
 );
 
 mod integrations;
+mod links;
 mod sharing;
 
 use integrations::Integration;
@@ -851,6 +852,8 @@ pub struct Chat {
     /// A channel's sharing with other organizations, in its details, and
     /// joining one in "Create a channel" (see chat/sharing.rs).
     sharing: sharing::Sharing,
+    /// Sign-in links made here, and what the server does (chat/links.rs).
+    links: links::Links,
     share_org_input: Entity<TextInput>,
     join_link_input: Entity<TextInput>,
     join_org_input: Entity<TextInput>,
@@ -1569,6 +1572,7 @@ impl Chat {
             composer,
             channel_name_input,
             sharing: sharing::Sharing::default(),
+            links: links::Links::default(),
             share_org_input,
             join_link_input,
             join_org_input,
@@ -9263,6 +9267,7 @@ impl Chat {
     /// Fetches who's in the workspace and who's invited. Not through
     /// [`Self::run`], so sending invites needn't wait for it.
     fn load_roster(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.load_server_info(cx);
         self.roster_loads += 1;
         let load = self.roster_loads;
         let (api, workspace) = (self.api.clone(), self.workspace_id.clone());
@@ -9347,12 +9352,15 @@ impl Chat {
             move |chat, (results, invites), window, cx| {
                 let mut invited = Vec::new();
                 let mut not_emailed = Vec::new();
+                chat.links.invites.clear();
                 let mut left = Vec::new();
                 let mut problems = Vec::new();
                 for (address, result) in results {
                     match result {
                         Ok(invite) => {
-                            if invite.emailed == Some(false) {
+                            if let Some(link) = invite.link {
+                                chat.links.invites.push((invite.email.clone(), link));
+                            } else if invite.emailed == Some(false) {
                                 not_emailed.push(invite.email.clone());
                             }
                             invited.push(invite.email);
@@ -9722,6 +9730,7 @@ impl Chat {
             window.focus(&self.invite_input.focus_handle(cx), cx);
             self.invited.clear();
             self.not_emailed.clear();
+            self.links.invites.clear();
             self.load_roster(window, cx);
         }
         self.pane = pane;
@@ -10040,6 +10049,7 @@ impl Chat {
 
     /// Asks whether you're emailed about what you miss, for your profile.
     fn load_email_setting(&mut self, cx: &mut Context<Self>) {
+        self.load_server_info(cx);
         let api = self.api.clone();
         let changes = self.email_missed_changes;
         cx.spawn(async move |this, cx| {
@@ -11596,71 +11606,78 @@ impl Chat {
         } else {
             format!("Invite people to {workspace}")
         };
-        let mut pane = self
-            .pane(title)
-            .child(
-                div()
-                    .max_w(px(460.))
-                    .text_color(rgb(INK_SOFT))
-                    .child(format!(
-                        "They’ll get an email. Once they sign in with that address, \
-                     they can join {workspace}."
-                    )),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .max_w(px(460.))
-                    .pt(px(6.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(label("Email addresses"))
-                    .child(field(&self.invite_input))
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(rgb(INK_SOFT))
-                            .child("Separate several with commas or spaces."),
-                    )
-                    .when(self.role.manages_people(), |form| {
-                        form.child(self.guest_choice(cx))
-                    })
-                    .child(
-                        div()
-                            .pt(px(4.))
-                            .flex()
-                            .items_center()
-                            .gap(px(16.))
-                            .child(primary_button("send-invites", button).on_click(
-                                cx.listener(|chat, _, window, cx| chat.send_invites(window, cx)),
-                            ))
-                            .child(link_button("invite-done", "Done").on_click(cx.listener(
-                                |chat, _, window, cx| chat.back_to_messages(window, cx),
-                            ))),
-                    )
-                    .when(!self.invited.is_empty(), |form| {
-                        form.child(
-                            div()
-                                .px(px(12.))
-                                .py(px(8.))
-                                .rounded(px(8.))
-                                .bg(rgb(BLUE_WASH))
-                                .text_color(rgb(BLUE_DEEP))
-                                .child(format!("Invited {}.", and_list(&self.invited)))
-                                .when(!self.not_emailed.is_empty(), |note| {
-                                    let one = self.not_emailed.len() == 1;
-                                    note.child(format!(
-                                        " {} {} emailed this time; they’ll see the \
-                                         invitation when they sign in with that address.",
-                                        and_list(&self.not_emailed),
-                                        if one { "wasn’t" } else { "weren’t" },
-                                    ))
-                                }),
+        let mut pane =
+            self.pane(title)
+                .child(div().max_w(px(460.)).text_color(rgb(INK_SOFT)).child(
+                    if self.sends_email() {
+                        format!(
+                            "They’ll get an email. Once they sign in with that address, they \
+                             can join {workspace}."
                         )
-                    })
-                    .children(self.problem_note()),
-            );
+                    } else {
+                        format!(
+                            "You’ll get a link to send each of them, which signs them in, to \
+                             join {workspace}."
+                        )
+                    },
+                ))
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(460.))
+                        .pt(px(6.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(label("Email addresses"))
+                        .child(field(&self.invite_input))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(INK_SOFT))
+                                .child("Separate several with commas or spaces."),
+                        )
+                        .when(self.role.manages_people(), |form| {
+                            form.child(self.guest_choice(cx))
+                        })
+                        .child(
+                            div()
+                                .pt(px(4.))
+                                .flex()
+                                .items_center()
+                                .gap(px(16.))
+                                .child(primary_button("send-invites", button).on_click(
+                                    cx.listener(|chat, _, window, cx| {
+                                        chat.send_invites(window, cx)
+                                    }),
+                                ))
+                                .child(link_button("invite-done", "Done").on_click(cx.listener(
+                                    |chat, _, window, cx| chat.back_to_messages(window, cx),
+                                ))),
+                        )
+                        .children(self.invite_links(cx))
+                        .when(!self.invited.is_empty(), |form| {
+                            form.child(
+                                div()
+                                    .px(px(12.))
+                                    .py(px(8.))
+                                    .rounded(px(8.))
+                                    .bg(rgb(BLUE_WASH))
+                                    .text_color(rgb(BLUE_DEEP))
+                                    .child(format!("Invited {}.", and_list(&self.invited)))
+                                    .when(!self.not_emailed.is_empty(), |note| {
+                                        let one = self.not_emailed.len() == 1;
+                                        note.child(format!(
+                                            " {} {} emailed this time; they’ll see the \
+                                         invitation when they sign in with that address.",
+                                            and_list(&self.not_emailed),
+                                            if one { "wasn’t" } else { "weren’t" },
+                                        ))
+                                    }),
+                            )
+                        })
+                        .children(self.problem_note()),
+                );
         if let Some(inbox) = self.dev_inbox.clone() {
             pane = pane.child(
                 div()
@@ -11785,11 +11802,14 @@ impl Chat {
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .children(
-                        members
-                            .into_iter()
-                            .map(|member| self.member_row(member, cx)),
-                    ),
+                    .children(members.into_iter().map(|member| {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(self.member_row(member, cx))
+                            .children(self.member_link(member, cx))
+                    })),
             )
             .into_any_element()
     }
@@ -17313,7 +17333,8 @@ impl Chat {
                     .child(div().h(px(4.)))
                     .child(self.render_status_form(cx))
                     .child(div().h(px(4.)))
-                    .when_some(self.email_missed, |form, on| {
+                    // Only where the server sends email.
+                    .when_some(self.email_missed.filter(|_| self.sends_email()), |form, on| {
                         form.child(
                             div()
                                 .id("email-missed")
@@ -17379,6 +17400,8 @@ impl Chat {
                     ),
             )
             .children(self.problem_note())
+            .child(div().h(px(12.)))
+            .child(self.own_link(cx))
             .into_any_element()
     }
 

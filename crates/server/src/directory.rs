@@ -11,8 +11,9 @@ use worker::wasm_bindgen::JsValue;
 use worker::*;
 use yaklet_protocol::api::{
     ApiError, CreateInvite, CreateWorkspace, DEV_PEOPLE, DevSignIn, GuestAccess, GuestInvite,
-    Invite, MAX_GUEST_CHANNELS, Me, Member, RequestCode, Role, ServerInfo, Session,
-    TransferOwnership, UpdateMe, UpdateMember, UpdateWorkspace, User, VerifyCode, Workspace,
+    Invite, MAX_GUEST_CHANNELS, Me, Member, RequestCode, Role, SIGN_IN_SCHEME, ServerInfo,
+    Session, SetUp, SignInLink, TransferOwnership, UpdateMe, UpdateMember, UpdateWorkspace,
+    UseLink, User, VerifyCode, Workspace, sign_in_token,
 };
 use yaklet_protocol::{MAX_NAME_CHARS, Person, is_broadcast_name, is_invisible, visible};
 
@@ -47,6 +48,13 @@ const INVITES_PER_CLIENT_PER_HOUR: i64 = 60;
 /// Invitation emails one address gets in a day, from every workspace.
 const INVITE_EMAILS_PER_ADDRESS_PER_DAY: i64 = 5;
 const SESSION_TTL_MS: i64 = 90 * DAY_MS;
+/// How long a sign-in link works, made for someone who's signed out or for
+/// another device of your own; one sent with an invitation, as long as an
+/// invitation might wait to be seen.
+const LINK_TTL_MS: i64 = DAY_MS;
+const INVITE_LINK_TTL_MS: i64 = 7 * DAY_MS;
+/// Sign-in links one person can make in a day.
+const LINKS_PER_PERSON_PER_DAY: i64 = 50;
 
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS users (
@@ -54,6 +62,14 @@ const SCHEMA: &str = "
         email TEXT NOT NULL UNIQUE,
         name TEXT NOT NULL,
         created_at_ms INTEGER NOT NULL
+    );
+    -- One-time links that sign someone in, by their address: only a hash of
+    -- each is kept.
+    CREATE TABLE IF NOT EXISTS sign_in_links (
+        token_hash TEXT PRIMARY KEY,
+        email TEXT NOT NULL,
+        made_by TEXT NOT NULL,
+        expires_at_ms INTEGER NOT NULL
     );
     CREATE TABLE IF NOT EXISTS login_codes (
         email TEXT PRIMARY KEY,
@@ -418,10 +434,16 @@ impl Directory {
             (Method::Get, ["info"]) => json(&ServerInfo {
                 hosted: self.hosted(),
                 // A development server "sends" to its inbox.
-                sends_email: self.dev(&req) || self.env.var("EMAIL_FROM").is_ok(),
+                sends_email: self.email_on(self.dev(&req)),
+                links: !self.hosted(),
+                setup: !self.hosted()
+                    && !self.email_on(self.dev(&req))
+                    && self.env.secret("SETUP_TOKEN").is_ok()
+                    && self.count("SELECT COUNT(*) AS n FROM workspaces", vec![])? == 0,
                 can_create_workspace: self.may_create_workspace()?,
                 dev: self.dev(&req),
-                dev_inbox: if self.dev(&req) {
+                // Nothing goes there with email off.
+                dev_inbox: if self.dev(&req) && self.email_on(true) {
                     Some(format!(
                         "{}/dev/mail",
                         req.url()?.origin().ascii_serialization()
@@ -454,6 +476,18 @@ impl Directory {
             (Method::Post, ["auth", "verify"]) => {
                 let body = body(&mut req).await?;
                 self.verify_code(body, &req)
+            }
+            (Method::Post, ["auth", "link"]) => {
+                let body: UseLink = body(&mut req).await?;
+                self.use_link(body, &req)
+            }
+            (Method::Post, ["auth", "setup"]) => {
+                let body: SetUp = body(&mut req).await?;
+                self.set_up(body, &req)
+            }
+            (Method::Post, ["me", "sign-in-link"]) => self.own_link(&req),
+            (Method::Post, ["workspaces", workspace, "members", member, "sign-in-link"]) => {
+                self.member_link(&req, workspace, member)
             }
             (Method::Post, ["auth", "logout"]) => self.logout(&req).await,
             (Method::Get, ["me"]) => self.me(&req),
@@ -539,6 +573,25 @@ impl Directory {
                 "Too many codes have been sent to that address today. Try again tomorrow.",
             );
         }
+        // No email: people sign in with links, the first owner with the
+        // setup link. A server with neither yet, still to be set up, writes
+        // the code to its log for whoever runs it. Said the same for every
+        // address, so it tells nobody who has an account.
+        let emailed = self.email_on(self.dev(req));
+        let setting_up = self.count("SELECT COUNT(*) AS n FROM workspaces", vec![])? == 0;
+        if !emailed && !setting_up {
+            return fail(
+                409,
+                "This server doesn’t send email. Ask an owner or admin of your workspace for a \
+                 sign-in link.",
+            );
+        }
+        if !emailed && self.env.secret("SETUP_TOKEN").is_ok() {
+            return fail(
+                409,
+                "This server doesn’t send email. Open the setup link whoever runs it has.",
+            );
+        }
         if !self.may_sign_in(&email)? {
             return no_content();
         }
@@ -554,6 +607,10 @@ impl Directory {
             ],
         )?;
 
+        if !emailed {
+            console_log!("sign-in code for {email}, as this server sends no email: {code}");
+            return no_content();
+        }
         let site = self.site_name(req);
         let message = mail::sign_in_code(&email, &code, site.as_deref());
         if let Err(error) = self.deliver(&message, req) {
@@ -629,6 +686,12 @@ impl Directory {
             vec![email.clone().into()],
         )?;
 
+        self.sign_in_as(email)
+    }
+
+    /// Signs in as `email`'s account, made if it's new, and answers with
+    /// the session.
+    fn sign_in_as(&self, email: String) -> Api<Response> {
         let user = match self.user_by_email(&email)? {
             Some(user) => user,
             None => {
@@ -646,6 +709,231 @@ impl Directory {
         };
         let token = self.start_session(&user.id)?;
         json(&Session { token, user })
+    }
+
+    // --- Sign-in links ---
+
+    /// Whether this server sends email: through Cloudflare's Email Service
+    /// or Resend, from `EMAIL_FROM`; into the inbox on a development server
+    /// (`dev`). `EMAIL = "off"` turns it off all the same.
+    fn email_on(&self, dev: bool) -> bool {
+        if self
+            .env
+            .var("EMAIL")
+            .is_ok_and(|value| value.to_string().trim() == "off")
+        {
+            return false;
+        }
+        dev || self.env.var("EMAIL_FROM").is_ok()
+    }
+
+    /// A one-time link that signs in as `email`, for `made_by` to send them,
+    /// working for `ttl_ms`.
+    fn make_link(&self, req: &Request, email: &str, made_by: &str, ttl_ms: i64) -> Api<SignInLink> {
+        let now = now_ms();
+        // Those run out go now and then.
+        self.sql.exec(
+            "DELETE FROM sign_in_links WHERE expires_at_ms < ?",
+            vec![now.into()],
+        )?;
+        if !self.allow(
+            &format!("links-by:{made_by}"),
+            LINKS_PER_PERSON_PER_DAY,
+            DAY_MS,
+        )? {
+            return fail(429, "That's a lot of sign-in links. Try again tomorrow.");
+        }
+        let token = random_hex(24)?;
+        let expires_at_ms = now + ttl_ms;
+        self.sql.exec(
+            "INSERT INTO sign_in_links (token_hash, email, made_by, expires_at_ms)
+             VALUES (?, ?, ?, ?)",
+            vec![
+                sha256_hex(&token).into(),
+                email.into(),
+                made_by.into(),
+                expires_at_ms.into(),
+            ],
+        )?;
+        let link = match self.web_app(req) {
+            Some(mut app) => {
+                // Under any path APP_URL has, as an invitation's link is.
+                if !app.path().ends_with('/') {
+                    let path = format!("{}/", app.path());
+                    app.set_path(&path);
+                }
+                let mut link = app.join("signin").unwrap_or(app);
+                link.query_pairs_mut().append_pair("link", &token);
+                link.to_string()
+            }
+            None => format!("{SIGN_IN_SCHEME}{token}"),
+        };
+        Ok(SignInLink {
+            link,
+            expires_at_ms,
+        })
+    }
+
+    /// Signs in with a sign-in link, once, before it runs out.
+    fn use_link(&self, body: UseLink, req: &Request) -> Api<Response> {
+        let wrong = "That link is wrong, used or has run out. Ask for a new one.";
+        let client = client_of(req);
+        if let Some(client) = &client
+            && self.over(
+                &format!("wrong-code-from:{client}"),
+                WRONG_CODES_PER_CLIENT_PER_HOUR,
+                HOUR_MS,
+            )?
+        {
+            return fail(429, "Too many wrong links from here. Try again in an hour.");
+        }
+        let missed = || -> Api<Response> {
+            if let Some(client) = &client {
+                self.allow(
+                    &format!("wrong-code-from:{client}"),
+                    WRONG_CODES_PER_CLIENT_PER_HOUR,
+                    HOUR_MS,
+                )?;
+            }
+            fail(401, wrong)
+        };
+        let Some(token) = sign_in_token(&body.link) else {
+            return missed();
+        };
+        #[derive(Deserialize)]
+        struct LinkRow {
+            email: String,
+            expires_at_ms: i64,
+        }
+        let hash = sha256_hex(&token);
+        let Some(link) = self
+            .sql
+            .exec(
+                "SELECT email, expires_at_ms FROM sign_in_links WHERE token_hash = ?",
+                vec![hash.clone().into()],
+            )?
+            .to_array::<LinkRow>()?
+            .pop()
+        else {
+            return missed();
+        };
+        self.sql.exec(
+            "DELETE FROM sign_in_links WHERE token_hash = ?",
+            vec![hash.into()],
+        )?;
+        if link.expires_at_ms < now_ms() {
+            return missed();
+        }
+        // An invitation taken back since, for someone with no account.
+        if !self.may_sign_in(&link.email)? {
+            return fail(403, "That invitation has been taken back.");
+        }
+        self.sign_in_as(link.email)
+    }
+
+    /// Signs in with the server's setup link, made from its `SETUP_TOKEN`:
+    /// as anyone, to make its workspace, while it has none; after that, as
+    /// one of its owners, who can't otherwise without email.
+    fn set_up(&self, body: SetUp, req: &Request) -> Api<Response> {
+        let Ok(secret) = self.env.secret("SETUP_TOKEN") else {
+            return fail(404, "This server has no setup link.");
+        };
+        let client = client_of(req);
+        if let Some(client) = &client
+            && self.over(
+                &format!("wrong-code-from:{client}"),
+                WRONG_CODES_PER_CLIENT_PER_HOUR,
+                HOUR_MS,
+            )?
+        {
+            return fail(429, "Too many wrong links from here. Try again in an hour.");
+        }
+        if !crate::same(body.token.trim(), secret.to_string().trim()) {
+            if let Some(client) = &client {
+                self.allow(
+                    &format!("wrong-code-from:{client}"),
+                    WRONG_CODES_PER_CLIENT_PER_HOUR,
+                    HOUR_MS,
+                )?;
+            }
+            return fail(401, "That setup link is wrong.");
+        }
+        let email = clean_email(&body.email)?;
+        let set_up = self.count("SELECT COUNT(*) AS n FROM workspaces", vec![])? > 0;
+        let owner = self.count(
+            "SELECT COUNT(*) AS n FROM members m JOIN users u ON u.id = m.user_id
+             WHERE u.email = ? AND m.role = 'owner'",
+            vec![email.clone().into()],
+        )? > 0;
+        if set_up && !owner {
+            return fail(
+                403,
+                "This server is set up: its setup link signs in only its owners. Ask an owner \
+                 or admin for a sign-in link.",
+            );
+        }
+        self.sign_in_as(email)
+    }
+
+    fn email_of(&self, user_id: &str) -> Api<Option<String>> {
+        #[derive(Deserialize)]
+        struct EmailRow {
+            email: String,
+        }
+        Ok(self
+            .sql
+            .exec("SELECT email FROM users WHERE id = ?", vec![user_id.into()])?
+            .to_array::<EmailRow>()?
+            .pop()
+            .map(|row| row.email))
+    }
+
+    /// A sign-in link for yourself, to sign in on another device.
+    fn own_link(&self, req: &Request) -> Api<Response> {
+        let user = self.user(req)?;
+        json(&self.make_link(req, &user.email, &user.id, LINK_TTL_MS)?)
+    }
+
+    /// A sign-in link for someone in a workspace, by one of its owners or
+    /// admins, to send them however they like: on one team's own server,
+    /// for someone ranked below them.
+    fn member_link(&self, req: &Request, workspace: &str, member: &str) -> Api<Response> {
+        if self.hosted() {
+            return fail(
+                403,
+                "On this server, people sign in with a code sent to their email.",
+            );
+        }
+        let caller = self.user(req)?;
+        let mine = self.role(workspace, &caller.id)?;
+        if !mine.manages_people() || self.guest_of(workspace, &caller.id)?.is_some() {
+            return fail(403, "Only owners and admins make sign-in links for others.");
+        }
+        if member == caller.id {
+            return json(&self.make_link(req, &caller.email, &caller.id, LINK_TTL_MS)?);
+        }
+        let Some(theirs) = self.membership(workspace, member)? else {
+            return fail(404, "That person isn’t in this workspace.");
+        };
+        // Below you: an admin's for members and guests, an owner's for
+        // admins too, the primary owner's for owners too.
+        let primary = self.primary_owner(workspace)?;
+        let rank = |user: &str, role: Role| match role {
+            _ if primary.as_deref() == Some(user) => 3,
+            Role::Owner => 2,
+            Role::Admin => 1,
+            Role::Member => 0,
+        };
+        if rank(member, theirs.role) >= rank(&caller.id, mine) {
+            return fail(
+                403,
+                "You can make sign-in links only for those ranked below you here.",
+            );
+        }
+        let Some(email) = self.email_of(member)? else {
+            return fail(404, "That person isn’t in this workspace.");
+        };
+        json(&self.make_link(req, &email, &caller.id, LINK_TTL_MS)?)
     }
 
     fn create_user(&self, email: String, name: String) -> Api<User> {
@@ -812,7 +1100,10 @@ impl Directory {
     /// Emails someone about direct messages and mentions they haven't read
     /// in a workspace, if they're still in it and want these emails.
     fn email_missed(&self, news: MissedNews, req: &Request) -> Api<Response> {
-        if news.missed.is_empty() || self.member_role(&news.workspace, &news.user_id)?.is_none() {
+        if news.missed.is_empty()
+            || !self.email_on(dev_tools(&self.env))
+            || self.member_role(&news.workspace, &news.user_id)?.is_none()
+        {
             return no_content();
         }
         // A guest whose time is up hears nothing more, even before they're
@@ -1306,7 +1597,7 @@ impl Directory {
                 random_hex(8)?.into(),
                 workspace.into(),
                 email.clone().into(),
-                inviter.id.into(),
+                inviter.id.clone().into(),
                 now_ms().into(),
                 guest_json.into(),
             ],
@@ -1355,6 +1646,7 @@ impl Directory {
                 DAY_MS,
             )?;
         let emailed = !quiet
+            && self.email_on(self.dev(req))
             && match self.deliver(&message, req) {
                 Ok(sent) => sent,
                 Err(error) => {
@@ -1363,6 +1655,11 @@ impl Directory {
                 }
             };
         invite.emailed = Some(emailed);
+        // One team's own server gives a link to send it however they like,
+        // which signs them in.
+        if !self.hosted() {
+            invite.link = Some(self.make_link(req, &email, &inviter.id, INVITE_LINK_TTL_MS)?);
+        }
         json(&invite)
     }
 
@@ -2040,11 +2337,10 @@ impl Directory {
         Ok(count >= max)
     }
 
-    /// Sends an email: through Cloudflare Email Service when `EMAIL_FROM`
-    /// is set, into the inbox at `/dev/mail` on a development server, and
-    /// otherwise only to the log, for a server that has no email yet.
-    /// Sends `email`: to the development inbox, or through Email Service.
-    /// `Ok(false)` when there's nowhere to send it, so it's only logged.
+    /// Sends `email`: into the inbox at `/dev/mail` on a development server,
+    /// and otherwise from `EMAIL_FROM`, through Resend with a
+    /// `RESEND_API_KEY`, or else Cloudflare's Email Service. `Ok(false)`
+    /// when there's nowhere to send it.
     /// A real send finishes after the request is answered, so how long it
     /// takes doesn't tell anyone whether an address has an account.
     fn deliver(&self, email: &mail::Email, req: &Request) -> Result<bool> {
@@ -2083,16 +2379,47 @@ impl Directory {
             );
             return Ok(true);
         }
+        // Not what it says: an invitation's link signs someone in.
         let Ok(from) = self.env.var("EMAIL_FROM") else {
             console_log!(
-                "[email not sent: EMAIL_FROM is unset] to {}: {}\n{}",
+                "[email not sent: this server sends none] to {}: {}",
                 email.to,
-                email.subject,
-                email.text
+                email.subject
             );
             return Ok(false);
         };
         let from = from.to_string();
+        // Through Resend, with the server's own key, whose free plan sends
+        // a few thousand a month.
+        if let Ok(key) = self.env.secret("RESEND_API_KEY") {
+            let body = serde_json::json!({
+                "from": format!("yaklet <{from}>"),
+                "to": [email.to],
+                "subject": email.subject,
+                "text": email.text,
+                "html": email.html,
+            });
+            let headers = Headers::new();
+            headers.set("Authorization", &format!("Bearer {}", key.to_string().trim()))?;
+            headers.set("Content-Type", "application/json")?;
+            let mut init = RequestInit::new();
+            init.with_method(Method::Post)
+                .with_headers(headers)
+                .with_body(Some(JsValue::from_str(&body.to_string())));
+            let request = Request::new_with_init("https://api.resend.com/emails", &init)?;
+            let to = email.to.clone();
+            self.state.wait_until(async move {
+                match Fetch::Request(request).send().await {
+                    Ok(response) if response.status_code() < 300 => {}
+                    Ok(response) => console_error!(
+                        "Resend refused an email to {to}: {}",
+                        response.status_code()
+                    ),
+                    Err(error) => console_error!("sending email to {to} failed: {error}"),
+                }
+            });
+            return Ok(true);
+        }
         let message = SendEmailBuilder::new(&from, &email.to, &email.subject);
         // Shown as "yaklet <EMAIL_FROM>" in mail apps.
         message.set_from_with_email_address(&EmailAddress::new("yaklet", &from));

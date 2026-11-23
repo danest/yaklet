@@ -7,7 +7,7 @@ import { statusOf } from "#/lib/chat";
 import { MAX_BIO_CHARS, MAX_NAME_CHARS, MAX_STATUS_CHARS, runtimeName, tidyBio, tidyStatusText, visible } from "#/lib/protocol";
 import type { Agent, Status } from "#/lib/protocol";
 import { loadImage } from "#/lib/uploads";
-import { getMe, setEmailMissed, updateName } from "#/server/yaklet";
+import { getMe, getServerInfo, setEmailMissed, updateName } from "#/server/yaklet";
 import { EmojiPicker } from "./EmojiPicker";
 import {
   Icon,
@@ -235,8 +235,9 @@ export function ProfilePane({ chat, state, workspaceName, back }: { chat: Chat; 
 
   useEffect(() => {
     let live = true;
-    void getMe()
-      .then((me) => live && me && setEmail(me.email_missed ?? true))
+    // Only where the server sends email.
+    void Promise.all([getMe(), getServerInfo()])
+      .then(([me, info]) => live && me && info.sends_email && setEmail(me.email_missed ?? true))
       .catch(() => {});
     return () => {
       live = false;

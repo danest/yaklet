@@ -29,18 +29,29 @@ HOSTED = "false"
 # out, each workspace's owners and admins choose.
 # AI = "off"
 
-# Where the web app is, for the "Join" button in invitation emails, such as
-# "https://chat.yourdomain.com". Without it the email says how to sign in.
+# Where the web app is, for the "Join" button in invitation emails and for
+# sign-in links, such as "https://chat.yourdomain.com". Without it a link is
+# "yaklet-sign-in:…", to paste on the sign-in page.
 # APP_URL = "https://chat.yourdomain.com"
 
-# Sign-in codes and invitations are sent by email, through Cloudflare Email
-# Service. Until you set this up they are written to the server log instead
-# (see them with `wrangler tail`). `script/dev` never sends: its emails go to
-# the inbox at http://localhost:8787/dev/mail. To send real email:
-#   1. Onboard your domain for sending: `wrangler email sending enable
-#      yourdomain.com`, or in the dashboard under Compute > Email Service >
-#      Email Sending > Onboard Domain. It adds the SPF, DKIM and DMARC records.
-#   2. Uncomment the lines below, using an address on that domain.
+# Email is optional. Without it, people sign in with links: an invitation
+# comes with one to send however you like, and owners and admins make one
+# for anyone signed out (People › Sign-in link); anyone makes one for their
+# own other devices. The first owner signs in with the setup link,
+# <APP_URL>/signin?setup=<token>, from a secret: `wrangler secret put
+# SETUP_TOKEN` (any long random string). Later it signs in an owner who
+# can't otherwise. Without SETUP_TOKEN, the first sign-in code is written
+# to the log (`wrangler tail`).
+#
+# To send sign-in codes, invitations and missed messages by email, set
+# EMAIL_FROM, an address on your domain, and either:
+#   - Resend, free for a few thousand emails a month: add your domain at
+#     resend.com, then `wrangler secret put RESEND_API_KEY`; or
+#   - Cloudflare Email Service, on Workers Paid ($5 a month): `wrangler
+#     email sending enable yourdomain.com` (or Compute > Email Service >
+#     Email Sending > Onboard Domain), then uncomment [[send_email]] below.
+# EMAIL = "off" turns email off again. `script/dev` never sends: its emails
+# go to the inbox at http://localhost:8787/dev/mail.
 # EMAIL_FROM = "yaklet@yourdomain.com"
 #
 # [[send_email]]

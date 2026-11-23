@@ -1429,6 +1429,22 @@ Cara one from Ana's account there) joins with the link. Stopping the first
 server is the hub going away: what the second says waits, and goes when it's
 back. Hub and workspace log what goes wrong in the terminal.
 
+### Without email
+
+`script/dev` "sends" email to its inbox. To try a server without email, start
+one beside it with email off, a setup token, and data of its own:
+
+```sh
+cd crates/server
+npx wrangler dev --port 8790 --inspector-port 9341 --var DEV_TOOLS:true \
+  --var EMAIL:off --var SETUP_TOKEN:try-me --persist-to /tmp/yaklet-no-email
+```
+
+Open `http://localhost:3000/signin?setup=try-me` against it (a web app with
+`VITE_YAKLET_API=http://localhost:8790`), or sign in with the setup token
+through the API (`POST /auth/setup`). Links point at `http://localhost:3000`,
+the development web app.
+
 ### Notifications
 
 macOS lets only an app post notifications, so `cargo run`, which starts a bare
@@ -1583,6 +1599,7 @@ The next sign-in as Ana, Bob or Cara creates them and Dev Team again.
 | Voice messages | `send_voice_message`, `post_voice_message`, `sound_card`, `toggle_sound` and `play_sound` in `chat.rs`; `write_wav`, `read_sound` (off the main thread, panics caught) and `Playing` (rodio) in `voice.rs` |
 | Choosing an agent's model, mode and effort | `read_settings` and `set_setting` in `acp.rs`; `find_settings` in `agent_host.rs`; `settings_picker` in `chat.rs`; the model's name in `update_agent` in `crates/server/src/workspace.rs` |
 | Apps and webhooks        | `crates/server/src/workspace/apps.rs` (managing apps, the API's methods, webhooks, Slack's text); `hook_call` and `bot_call` in `crates/server/src/lib.rs`; `passApp` in `web/src/worker.ts`; `Apps` in `web/src/routes/w.$workspaceId.integrations.tsx`; `render_apps` in `crates/app/src/chat/integrations.rs` |
+| Email, or sign-in links instead | `email_on`, sign-in links (`make_link`, `use_link`), the setup link (`set_up`) and `send` (Resend or Email Service) in `crates/server/src/directory.rs`; `web/src/routes/signin.tsx` and `LinkToSend` and `OtherDevice` in `web/src/routes/w.$workspaceId.settings.tsx`; `crates/app/src/chat/links.rs` and the link screen in `crates/app/src/main.rs` |
 | Sharing channels (Connect) | `crates/server/src/hub.rs` (the hub); `crates/server/src/workspace/connect.rs` (sharing, joining, sending to and hearing from the hub); `crates/protocol/src/connect.rs` (what they say); `docs/connect.md`; in the apps, `crates/app/src/chat/sharing.rs` and `Sharing` and `JoinShared` in `web/src/components/chat/Panes.tsx` |
 | Turning AI off           | `crates/server/src/workspace/ai.rs` (`agents_on` is the server's check); `set_ai` and `render_ai_switches` in `crates/app/src/chat.rs` and `chat/integrations.rs`; `web/src/components/AiCard.tsx` |
 | Integrations             | `crates/app/src/chat/integrations.rs`; `web/src/routes/w.$workspaceId.integrations.tsx`; what's left to spend in `crates/server/src/workspace/balances.rs`, with each service's in `web.rs` and `models.rs` |
@@ -1624,30 +1641,48 @@ R2's free tier stores 10 GB, and downloads are never charged for. Keep
 without it, so changing or losing it loses them. Without it, the server has
 no vault. A development server has a key of its own.
 
-### Sending email
+### Email, or links instead
 
-yaklet sends sign-in codes and invitations with
-[Cloudflare Email Service](https://developers.cloudflare.com/email-service/),
-from a Worker binding, as HTML with a plain-text version. To turn it on:
+Email is optional. A team's own server works without it, so it costs
+nothing: people sign in with links instead of codes.
 
-1. Onboard the domain to send from: `wrangler email sending enable
-   yourdomain.com`, or in the dashboard under Compute › Email Service › Email
-   Sending › Onboard Domain. This adds its SPF, DKIM and DMARC records;
-   allow a few minutes for them to take.
-2. In `crates/server/wrangler.toml`, uncomment `EMAIL_FROM` with an address on
-   that domain, and the `[[send_email]]` binding below it.
-3. Set `APP_URL` there to where the web app lives, so invitations get a Join
-   button.
-4. `wrangler deploy`.
+- **The first owner** signs in with the setup link. Set a secret,
+  `wrangler secret put SETUP_TOKEN` (any long random string), then open
+  `<APP_URL>/signin?setup=<that string>`, give your address, and make the
+  workspace. The setup link also closes the race on a new server, where
+  whoever signed in first would own it. Later, it signs an owner back in who
+  can't otherwise; keep it as safe as `VAULT_KEY`.
+- **An invitation** comes with a link to send however you like (chat, text,
+  in person). It signs them in once, within a week, and the invitation is
+  waiting for them.
+- **Someone signed out**, or on a new computer: an owner or admin makes them a
+  sign-in link, under Settings in the web app or People in the desktop app.
+  Admins make links for members and guests, owners for admins too, and the
+  primary owner for owners too. Each works once, for a day.
+- **Another device of yours:** Settings › Sign in on another device (web) or
+  your profile (desktop) makes a link for yourself. Paste it into the
+  desktop app's sign-in screen, or open it in a browser.
 
-Until then, the emails are written to the API's log instead; read them with
-`wrangler tail` in `crates/server`. It shows only what's logged while it runs,
-so start it before asking for a code, or turn on
-[Workers Logs](https://developers.cloudflare.com/workers/observability/logs/workers-logs/)
-(`[observability] enabled = true` in `wrangler.toml`) to find them in the
-dashboard later. To try real sending from `wrangler dev`,
-add `remote = true` to the binding and run it without `DEV_TOOLS`; with
-`script/dev`, emails always go to the development inbox.
+Links are only hashed on the server, one-time, and expire. The hosted service
+never makes links for others, since its accounts span workspaces; it sends
+codes by email.
+
+**To send email**, set `EMAIL_FROM` in `crates/server/wrangler.toml` to an
+address on your domain, `APP_URL` to where the web app lives (so emails and
+links point there), and either:
+
+- **Resend**, free for a few thousand emails a month: add your domain at
+  [resend.com](https://resend.com), then `wrangler secret put RESEND_API_KEY`.
+- **Cloudflare Email Service**, on Workers Paid ($5 a month): `wrangler email
+  sending enable yourdomain.com` (or the dashboard, Compute › Email Service ›
+  Email Sending › Onboard Domain, which adds SPF, DKIM and DMARC), then
+  uncomment the `[[send_email]]` binding.
+
+Then `wrangler deploy`. With email on, sign-in codes, invitations and missed
+messages go by email, and links still work alongside. `EMAIL = "off"` turns it
+off again. A server with no email and no `SETUP_TOKEN` writes its first
+sign-in code to its log (`wrangler tail` in `crates/server`) and nothing else:
+email bodies are never logged, as an invitation's link signs someone in.
 
 ### A test deployment
 

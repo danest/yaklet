@@ -135,9 +135,19 @@ pub struct ServerInfo {
     /// `true` for a hosted service where anyone can sign up and create
     /// workspaces; `false` for one team's own server.
     pub hosted: bool,
-    /// `false` when no email sender is configured, in which case sign-in
-    /// codes are written to the server log instead.
+    /// Whether it sends email: sign-in codes, invitations and missed
+    /// messages. Without it, people sign in with links an owner or admin
+    /// shares (see `links`).
     pub sends_email: bool,
+    /// Whether it makes sign-in links for others: one team's own server,
+    /// whose owners and admins send invitations and sign-in links however
+    /// they like.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub links: bool,
+    /// Whether it's waiting for its first owner to open the setup link,
+    /// made from its `SETUP_TOKEN`, as it sends no email.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub setup: bool,
     /// `false` on a self-hosted server that already has its one workspace.
     pub can_create_workspace: bool,
     /// `true` only on a development server (`script/dev`), which lets anyone
@@ -390,6 +400,52 @@ pub struct Invite {
     /// For an invitation as a guest: where to, and until when.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guest: Option<GuestInvite>,
+    /// Only in the answer to making an invitation, on a server that makes
+    /// sign-in links: one to send the invitee, which signs them in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<SignInLink>,
+}
+
+/// What a sign-in link starts with when the server doesn't know the web
+/// app's address; otherwise it's the web app's `/signin?link=…`.
+pub const SIGN_IN_SCHEME: &str = "yaklet-sign-in:";
+
+/// A one-time link that signs someone in, for whoever made it to send them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignInLink {
+    pub link: String,
+    pub expires_at_ms: i64,
+}
+
+/// Signs in with a sign-in link, or the token in one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UseLink {
+    pub link: String,
+}
+
+/// Signs in with the server's setup link: its first owner, or, later, an
+/// owner who can't otherwise.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetUp {
+    pub token: String,
+    pub email: String,
+}
+
+/// The token in a sign-in link: the web app's `…/signin?link=<token>`,
+/// `yaklet-sign-in:<token>`, or the token alone.
+pub fn sign_in_token(text: &str) -> Option<String> {
+    let text = text.trim();
+    let token = if let Some(rest) = text.strip_prefix(SIGN_IN_SCHEME) {
+        rest
+    } else if let Some((_, query)) = text.split_once('?') {
+        query
+            .split(['&', '#'])
+            .find_map(|pair| pair.strip_prefix("link="))?
+    } else {
+        text
+    };
+    (!token.is_empty() && token.len() <= 128 && token.chars().all(|c| c.is_ascii_hexdigit()))
+        .then(|| token.to_ascii_lowercase())
 }
 
 /// Creates a channel. The person creating it is its first member.
@@ -1291,4 +1347,30 @@ pub struct SetStatus {
 pub struct UpdateProfile {
     /// Up to `MAX_BIO_CHARS`, tidied by `tidy_bio`.
     pub bio: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sign_in_links_give_their_token() {
+        let token = "0f736a1eecd79ab39ea8396c";
+        assert_eq!(
+            sign_in_token(&format!("https://chat.example.com/signin?link={token}")).as_deref(),
+            Some(token)
+        );
+        assert_eq!(
+            sign_in_token(&format!(" {SIGN_IN_SCHEME}{} ", token.to_uppercase())).as_deref(),
+            Some(token)
+        );
+        assert_eq!(sign_in_token(token).as_deref(), Some(token));
+        assert_eq!(
+            sign_in_token(&format!("https://x/signin?a=1&link={token}#top")).as_deref(),
+            Some(token)
+        );
+        assert_eq!(sign_in_token("https://x/signin?email=a@b.c"), None);
+        assert_eq!(sign_in_token("not a link"), None);
+        assert_eq!(sign_in_token(""), None);
+    }
 }

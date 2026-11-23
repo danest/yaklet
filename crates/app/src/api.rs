@@ -14,9 +14,9 @@ use yaklet_protocol::api::{
     CreateChannel, CreateInvite, CreateWorkspace, DevSignIn, ExportPage, ExportStart, GuestInvite,
     Invite, JoinShared, Me, Member, Models, NewAgent, NewApp, NewWebhook, OpenDirect, PagesRead,
     ReadPages, RequestCode, Role, Secret, ServerInfo, Session, SetAi, SetModels, SetSecret,
-    SetStatus, SetWebTools, ShareChannel, ShareInvite, Shared, TransferOwnership, UpdateAgent,
-    UpdateApp, UpdateChannel, UpdateMe, UpdateMember, UpdateProfile, UpdateWorkspace, User,
-    VerifyCode, WebFound, WebSearch, WebTools, Webhook, Workspace,
+    SetStatus, SetWebTools, ShareChannel, ShareInvite, Shared, SignInLink, TransferOwnership,
+    UpdateAgent, UpdateApp, UpdateChannel, UpdateMe, UpdateMember, UpdateProfile, UpdateWorkspace,
+    UseLink, User, VerifyCode, WebFound, WebSearch, WebTools, Webhook, Workspace,
 };
 use yaklet_protocol::{Channel, FileInfo, ImageInfo, MAX_FILE_BYTES, MAX_IMAGE_BYTES, Person};
 
@@ -142,6 +142,25 @@ impl Api {
             code: code.to_string(),
         };
         json(self.send("POST", "/auth/verify", Some(&body))?)
+    }
+
+    /// Signs in with a sign-in link someone made, or the token in one.
+    pub fn use_link(&self, link: &str) -> Result<Session> {
+        let body = UseLink {
+            link: link.to_string(),
+        };
+        json(self.send("POST", "/auth/link", Some(&body))?)
+    }
+
+    /// A sign-in link for yourself, for another device.
+    pub fn own_link(&self) -> Result<SignInLink> {
+        json(self.send("POST", "/me/sign-in-link", None::<&()>)?)
+    }
+
+    /// A sign-in link for someone in the workspace, by an owner or admin.
+    pub fn member_link(&self, workspace: &str, user_id: &str) -> Result<SignInLink> {
+        let path = format!("/workspaces/{workspace}/members/{user_id}/sign-in-link");
+        json(self.send("POST", &path, None::<&()>)?)
     }
 
     pub fn logout(&self) -> Result<()> {

@@ -5,7 +5,12 @@ export type Role = "owner" | "admin" | "member";
 
 export interface ServerInfo {
   hosted: boolean;
+  /** Whether it sends email; without it, people sign in with links. */
   sends_email: boolean;
+  /** Whether it makes sign-in links for others: one team's own server. */
+  links?: boolean;
+  /** Whether it waits for its first owner to open the setup link. */
+  setup?: boolean;
   can_create_workspace: boolean;
   dev?: boolean;
   /** On a development server, the page showing every email it would have sent. */
@@ -63,6 +68,15 @@ export interface Invite {
   emailed?: boolean;
   /** For an invitation as a guest: where to, and until when. */
   guest?: GuestInvite;
+  /** Only when it was just made, on a server that makes sign-in links: one
+   * to send them, which signs them in. */
+  link?: SignInLink;
+}
+
+/** A one-time link that signs someone in. */
+export interface SignInLink {
+  link: string;
+  expires_at_ms: number;
 }
 
 export interface Member {

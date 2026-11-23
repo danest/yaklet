@@ -10,10 +10,20 @@ import { AiCard } from "#/components/AiCard";
 import { Avatar } from "#/components/Avatar";
 import { Button, Card, Field, Page, Problem } from "#/components/ui";
 import { SOMETHING_WRONG } from "#/lib/messages";
-import type { Channel, GuestAccess, Invite, Member, Role } from "#/lib/types";
+import type {
+  Channel,
+  GuestAccess,
+  Invite,
+  Member,
+  Role,
+  SignInLink,
+} from "#/lib/types";
 import {
   createInvite,
+  getServerInfo,
   getWorkspace,
+  makeMemberLink,
+  makeOwnLink,
   removeMember,
   transferOwnership,
   revokeInvite,
@@ -85,20 +95,27 @@ export const Route = createFileRoute("/w/$workspaceId/settings")({
   loader: async ({ params, context }) => {
     // A guest has none of this to see.
     if (context.workspace.guest) {
-      return { members: [], invites: [], channels: [], ai: null };
+      return {
+        members: [],
+        invites: [],
+        channels: [],
+        ai: null,
+        links: false,
+      };
     }
-    const data = await getWorkspace({
-      data: { workspaceId: params.workspaceId },
-    });
+    const [data, info] = await Promise.all([
+      getWorkspace({ data: { workspaceId: params.workspaceId } }),
+      getServerInfo(),
+    ]);
     if (!data) throw notFound();
-    return data;
+    return { ...data, links: info.links === true };
   },
   component: WorkspacePage,
 });
 
 function WorkspacePage() {
   const { me, workspace } = Route.useRouteContext();
-  const { members, invites, channels, ai } = Route.useLoaderData();
+  const { members, invites, channels, ai, links } = Route.useLoaderData();
   const manager = managesPeople(workspace.role);
   const canInvite = manager || workspace.members_can_invite === true;
 
@@ -149,8 +166,11 @@ function WorkspacePage() {
             invites={invites}
             canCancel={manager}
             channels={manager ? channels : []}
+            links={links}
           />
         )}
+
+        <OtherDevice />
 
         {manager && (
           <WhoCanInvite
@@ -194,6 +214,7 @@ function WorkspacePage() {
                 primary={members.some(
                   (one) => one.primary && one.user_id === me.user.id,
                 )}
+                links={links}
               />
             ))}
           </ul>
@@ -211,6 +232,7 @@ function MemberRow({
   you,
   mine,
   primary,
+  links,
 }: {
   workspaceId: string;
   workspaceName: string;
@@ -219,9 +241,31 @@ function MemberRow({
   mine: Role;
   /** Whether you're the primary owner. */
   primary: boolean;
+  /** Whether this server makes sign-in links for others. */
+  links: boolean;
 }) {
   const router = useRouter();
   const [confirming, setConfirming] = useState(false);
+  const [link, setLink] = useState<SignInLink | null>(null);
+  // For someone ranked below you, as the server allows.
+  const linkable =
+    links &&
+    !you &&
+    managesPeople(mine) &&
+    rank(member.role, member.primary === true) < rank(mine, primary);
+
+  async function makeLink() {
+    setProblem("");
+    try {
+      const result = await makeMemberLink({
+        data: { workspaceId, userId: member.user_id },
+      });
+      if (!result.ok) return setProblem(result.error);
+      setLink(result.value);
+    } catch {
+      setProblem(SOMETHING_WRONG);
+    }
+  }
   const [handingOver, setHandingOver] = useState(false);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState("");
@@ -331,6 +375,15 @@ function MemberRow({
             </span>
           )
         )}
+        {linkable && !link && (
+          <button
+            type="button"
+            className="min-h-6 shrink-0 cursor-pointer text-sm text-blue underline-offset-4 hover:underline"
+            onClick={makeLink}
+          >
+            Sign-in link
+          </button>
+        )}
         {removable && !confirming && (
           <button
             type="button"
@@ -371,6 +424,14 @@ function MemberRow({
               Cancel
             </Button>
           </div>
+        </div>
+      )}
+      {link && (
+        <div className="mt-2 ml-11">
+          <LinkToSend
+            link={link}
+            what={`Send ${member.name} this link, however you like: it signs them in once`}
+          />
         </div>
       )}
       {confirming && (
@@ -469,9 +530,12 @@ function InvitePeople({
   invites,
   canCancel,
   channels,
+  links,
 }: {
   workspaceId: string;
   invites: Invite[];
+  /** Whether invitations come with a link to send. */
+  links: boolean;
   /** Owners and admins see who's waiting to join, and can cancel. */
   canCancel: boolean;
   /** Where a guest can be invited to; none for those who can't. */
@@ -515,6 +579,7 @@ function InvitePeople({
   const [problem, setProblem] = useState("");
   const [sentTo, setSentTo] = useState("");
   const [notEmailed, setNotEmailed] = useState(false);
+  const [link, setLink] = useState<SignInLink | null>(null);
 
   async function invite(event: FormEvent) {
     event.preventDefault();
@@ -522,6 +587,7 @@ function InvitePeople({
     setProblem("");
     setSentTo("");
     setNotEmailed(false);
+    setLink(null);
     if (asGuest && guestChannels.length === 0) {
       setBusy(false);
       return setProblem(
@@ -545,6 +611,7 @@ function InvitePeople({
       if (!result.ok) return setProblem(result.error);
       setSentTo(result.value.email);
       setNotEmailed(result.value.emailed === false);
+      setLink(result.value.link ?? null);
       setEmail("");
       await router.invalidate();
     } catch {
@@ -568,8 +635,9 @@ function InvitePeople({
     <Card>
       <h2 className="text-[15px] font-semibold">Invite people</h2>
       <p className="mt-0.5 text-sm text-ink-soft">
-        They sign in with the email you enter here and the invitation is waiting
-        for them.
+        {links
+          ? "You’ll get a link to send them, which signs them in, and the invitation is waiting for them."
+          : "They sign in with the email you enter here and the invitation is waiting for them."}
       </p>
       <form onSubmit={invite} className="mt-3 flex flex-wrap items-end gap-2">
         <div className="min-w-48 flex-1">
@@ -722,8 +790,18 @@ function InvitePeople({
         >
           Invited {sentTo}.
           {notEmailed &&
+            !link &&
             " They weren’t emailed this time; they’ll see the invitation when they sign in with that address."}
+          {!notEmailed && link && " They’ve been emailed too."}
         </p>
+      )}
+      {sentTo && link && (
+        <div className="mt-2">
+          <LinkToSend
+            link={link}
+            what={`Send ${sentTo} this link, however you like: it signs them in, once, to join`}
+          />
+        </div>
       )}
 
       {canCancel && invites.length > 0 && (
@@ -751,6 +829,92 @@ function InvitePeople({
           </ul>
         </>
       )}
+    </Card>
+  );
+}
+
+/** How high a role is here, for who may make sign-in links for whom: the
+ * primary owner, owners, admins, then members and guests. */
+function rank(role: Role, primary: boolean): number {
+  if (primary) return 3;
+  return role === "owner" ? 2 : role === "admin" ? 1 : 0;
+}
+
+/** A sign-in link to send, with when it runs out, to copy. */
+function LinkToSend({ link, what }: { link: SignInLink; what: string }) {
+  const [copied, setCopied] = useState(false);
+  const until = new Date(link.expires_at_ms).toLocaleString(undefined, {
+    weekday: "short",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+  return (
+    <div className="rounded-lg bg-mint-wash p-3 text-sm" data-sign-in-link>
+      <p className="font-semibold">
+        {what}, until {until}. Treat it like a password.
+      </p>
+      <div className="mt-1.5 flex flex-wrap items-center gap-2">
+        <code className="min-w-0 flex-1 rounded bg-paper px-2 py-1 font-mono text-[12px] break-all">
+          {link.link}
+        </code>
+        <Button
+          type="button"
+          variant="plain"
+          onClick={() =>
+            void navigator.clipboard
+              .writeText(link.link)
+              .then(() => setCopied(true))
+              .catch(() => setCopied(false))
+          }
+        >
+          {copied ? "Copied" : "Copy"}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+/** A sign-in link for yourself, to sign in on another device, or in the
+ * desktop app, without a code. */
+function OtherDevice() {
+  const [link, setLink] = useState<SignInLink | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState("");
+  async function make() {
+    setBusy(true);
+    setProblem("");
+    try {
+      const result = await makeOwnLink();
+      if (!result.ok) return setProblem(result.error);
+      setLink(result.value);
+    } catch {
+      setProblem(SOMETHING_WRONG);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <Card>
+      <h2 className="text-[15px] font-semibold">Sign in on another device</h2>
+      <p className="mt-0.5 text-sm text-ink-soft">
+        A link that signs you in once, without a code: open it there, or paste
+        it into the yaklet app.
+      </p>
+      {link ? (
+        <div className="mt-2">
+          <LinkToSend link={link} what="Your sign-in link works once" />
+        </div>
+      ) : (
+        <Button
+          variant="plain"
+          busy={busy}
+          className="mt-2"
+          onClick={() => void make()}
+        >
+          Make a sign-in link
+        </Button>
+      )}
+      <Problem>{problem}</Problem>
     </Card>
   );
 }
