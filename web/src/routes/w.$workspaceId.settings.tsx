@@ -6,6 +6,7 @@ import {
 } from "@tanstack/react-router";
 import { useState } from "react";
 import type { FormEvent } from "react";
+import { AiCard } from "#/components/AiCard";
 import { Avatar } from "#/components/Avatar";
 import { Button, Card, Field, Page, Problem } from "#/components/ui";
 import { SOMETHING_WRONG } from "#/lib/messages";
@@ -84,7 +85,7 @@ export const Route = createFileRoute("/w/$workspaceId/settings")({
   loader: async ({ params, context }) => {
     // A guest has none of this to see.
     if (context.workspace.guest) {
-      return { members: [], invites: [], channels: [] };
+      return { members: [], invites: [], channels: [], ai: null };
     }
     const data = await getWorkspace({
       data: { workspaceId: params.workspaceId },
@@ -97,7 +98,7 @@ export const Route = createFileRoute("/w/$workspaceId/settings")({
 
 function WorkspacePage() {
   const { me, workspace } = Route.useRouteContext();
-  const { members, invites, channels } = Route.useLoaderData();
+  const { members, invites, channels, ai } = Route.useLoaderData();
   const manager = managesPeople(workspace.role);
   const canInvite = manager || workspace.members_can_invite === true;
 
@@ -157,6 +158,8 @@ function WorkspacePage() {
             everyone={workspace.members_can_invite === true}
           />
         )}
+
+        {ai && <AiCard workspaceId={workspace.id} ai={ai} manager={manager} />}
 
         <Card>
           <h2 className="text-[15px] font-semibold">Integrations</h2>

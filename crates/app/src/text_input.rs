@@ -215,6 +215,14 @@ impl TextInput {
         self
     }
 
+    /// Whether holding Space talks: off, it's a space like any other.
+    pub fn set_talks(&mut self, talks: bool, cx: &mut Context<Self>) {
+        if self.talks != talks {
+            self.release_space(cx);
+            self.talks = talks;
+        }
+    }
+
     /// Puts `text` where the cursor is, as if it were typed, with a space
     /// before it if it would run into what's there.
     pub fn insert_spaced(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {

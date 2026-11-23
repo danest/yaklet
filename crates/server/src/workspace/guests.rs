@@ -230,6 +230,7 @@ impl Workspace {
                 | ["models", ..]
                 | ["web", ..]
                 | ["balances", ..]
+                | ["ai", ..]
                 | ["export", ..]
         )
     }

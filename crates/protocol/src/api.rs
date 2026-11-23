@@ -875,6 +875,28 @@ pub struct SetWebTools {
     pub pages: Option<bool>,
 }
 
+/// A workspace's AI features, as its people see them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiSettings {
+    /// What's on now: what owners and admins chose, unless the server has
+    /// AI off.
+    pub features: crate::AiFeatures,
+    /// Whoever runs this server has turned AI off for every workspace on
+    /// it: nothing here can turn it on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub server_off: bool,
+}
+
+/// Turns a workspace's AI features on or off. Owners and admins. What's
+/// left out stays as it is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetAi {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agents: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<bool>,
+}
+
 /// What's left to spend at a service the workspace uses with its own key,
 /// as the service says: for owners and admins, on the Integrations page.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

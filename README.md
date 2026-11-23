@@ -758,6 +758,29 @@ An agent's answer can be up to 20,000 characters, and keeps its latest 50
 steps. It mentions nobody, so it can't call on people. If yaklet closes on
 the computer running it, what it was writing is marked stopped.
 
+### Turning AI off
+
+yaklet is a chat app first: every AI feature can be turned off. At the top
+of **Integrations**, and in the web app's **Settings**, owners and admins
+have an **AI features** switch that turns everything off (or on) at once,
+and one for each part:
+- **Agents**, and everything they use: models, web search, their yaklet
+  tools and the vault's secrets. Off, the server refuses all of it (adding
+  an agent, running one, posting as one, model tokens and calls, web
+  search, an agent's secrets), agents already running stop and go offline,
+  and the apps hide them and what they use. Their messages stay, and what
+  was set up (keys, models, web search) stays as it was, for when they're
+  turned back on.
+- **Talking instead of typing**, in the desktop app, where Whisper writes
+  down what's said on each person's computer, with its voice messages. Off,
+  the mic button goes, and holding Space types a space. The web app's voice
+  messages are plain recordings, with no AI, so they stay.
+
+Everyone connected hears the change at once; members see what's on. Whoever
+runs a server can turn AI off for every workspace on it, so nobody can turn
+it back on, by setting `AI = "off"` under `[vars]` in
+`crates/server/wrangler.toml`.
+
 ### Integrations
 
 **Integrations**, in the sidebar of both apps, is where a workspace sets up
@@ -1446,6 +1469,7 @@ The next sign-in as Ana, Bob or Cara creates them and Dev Team again.
 | Talking instead of typing | `crates/app/src/voice.rs` (the microphone, Whisper and the model); holding Space in `text_input.rs`; the mic button and strip in `chat.rs` |
 | Voice messages | `send_voice_message`, `post_voice_message`, `sound_card`, `toggle_sound` and `play_sound` in `chat.rs`; `write_wav`, `read_sound` (off the main thread, panics caught) and `Playing` (rodio) in `voice.rs` |
 | Choosing an agent's model, mode and effort | `read_settings` and `set_setting` in `acp.rs`; `find_settings` in `agent_host.rs`; `settings_picker` in `chat.rs`; the model's name in `update_agent` in `crates/server/src/workspace.rs` |
+| Turning AI off           | `crates/server/src/workspace/ai.rs` (`agents_on` is the server's check); `set_ai` and `render_ai_switches` in `crates/app/src/chat.rs` and `chat/integrations.rs`; `web/src/components/AiCard.tsx` |
 | Integrations             | `crates/app/src/chat/integrations.rs`; `web/src/routes/w.$workspaceId.integrations.tsx`; what's left to spend in `crates/server/src/workspace/balances.rs`, with each service's in `web.rs` and `models.rs` |
 | Sites                    | `crates/server/src/workspace/sites.rs`; the **Sites** pane in `chat.rs`; `SitesList` in `web/src/routes/w.$workspaceId.integrations.tsx`; `script/fake-cloudflare` |
 | Models for agents        | `crates/server/src/workspace/models.rs` (settings, tokens, the relay and its use); `models_call` in `crates/server/src/lib.rs`; `Gateway` and `ProvidedModels` in `web/src/routes/w.$workspaceId.integrations.tsx`; `script/fake-gateway` |

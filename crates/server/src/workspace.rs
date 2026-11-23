@@ -17,7 +17,7 @@ use serde::Deserialize;
 use worker::*;
 use yaklet_protocol::api::{
     AddToChannel, CreateChannel, EXPORT_PAGE, ExportPage, ExportStart, NewAgent, NewModelToken,
-    OpenDirect, ReadPages, Role, SetModels, SetSecret, SetStatus, SetWebTools, UpdateAgent,
+    OpenDirect, ReadPages, Role, SetAi, SetModels, SetSecret, SetStatus, SetWebTools, UpdateAgent,
     UpdateChannel, UpdateProfile, WebSearch,
 };
 use yaklet_protocol::{
@@ -35,6 +35,7 @@ use yaklet_protocol::{
     is_runtime_id, tidy_work, visible,
 };
 
+mod ai;
 mod balances;
 mod guests;
 use guests::Guestness;
@@ -1368,7 +1369,13 @@ impl Workspace {
                 let body: OpenDirect = body(&mut req).await?;
                 self.open_direct(&caller, body)
             }
+            (Method::Get, ["ai"]) => json(&self.ai_settings()?),
+            (Method::Put, ["ai"]) => {
+                let body: SetAi = body(&mut req).await?;
+                json(&self.set_ai(&caller, body)?)
+            }
             (Method::Post, ["agents"]) => {
+                self.agents_on()?;
                 let body: NewAgent = body(&mut req).await?;
                 json(&self.create_agent(&caller, body)?)
             }
@@ -1531,6 +1538,7 @@ impl Workspace {
             closed,
             labels,
             web_tools: self.web_tool_set(),
+            ai: self.ai(),
             paused_until: self.paused_until(&caller.user_id)?,
             saved,
             people,
@@ -5572,6 +5580,12 @@ impl Workspace {
     /// Makes those of `agent_ids` that are `sender`'s agents the ones `ws`
     /// runs, telling everyone of any that came online or went offline.
     fn host(&self, ws: &WebSocket, sender: &Identity, agent_ids: Vec<String>) -> Api<()> {
+        // With agents off, none runs: those running go offline.
+        let agent_ids = if self.ai().agents {
+            agent_ids
+        } else {
+            Vec::new()
+        };
         // A misbehaving app can't make everyone hear of it over and over:
         // past the limit, what it runs still changes, so it can speak for
         // them, but nobody's told till next time.
@@ -5644,6 +5658,7 @@ impl Workspace {
     /// Whether `sender` may speak for `agent_id`: an agent of theirs, still
     /// here.
     fn speaking_for(&self, sender: &Identity, agent_id: &str) -> Api<()> {
+        self.agents_on()?;
         // Any of their apps: one that's just reconnected, say, may send
         // what it was writing before it says again which agents it runs.
         let theirs = self.agents_of(&sender.user_id)?;

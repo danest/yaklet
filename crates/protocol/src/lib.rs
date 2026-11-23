@@ -327,6 +327,52 @@ pub fn tidy_bio(typed: &str) -> Option<String> {
     (bio.chars().count() <= MAX_BIO_CHARS).then_some(bio)
 }
 
+/// Which AI features a workspace has on. Owners and admins choose each,
+/// or turn them all off at once, and whoever runs a server can turn them
+/// off for every workspace on it (see `api::AiSettings`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiFeatures {
+    /// Agents, and everything they use: models, web search, their tools,
+    /// the vault's secrets.
+    #[serde(default = "yes")]
+    pub agents: bool,
+    /// Talking instead of typing, and voice messages, which Whisper writes
+    /// down on each person's computer.
+    #[serde(default = "yes")]
+    pub voice: bool,
+}
+
+impl Default for AiFeatures {
+    fn default() -> Self {
+        Self {
+            agents: true,
+            voice: true,
+        }
+    }
+}
+
+impl AiFeatures {
+    /// Every AI feature off.
+    pub fn none() -> Self {
+        Self {
+            agents: false,
+            voice: false,
+        }
+    }
+
+    pub fn any(self) -> bool {
+        self.agents || self.voice
+    }
+
+    pub fn all(&self) -> bool {
+        self.agents && self.voice
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
 /// Which web tools the workspace's agents have, while web search is on:
 /// owners and admins choose (see `api::WebTools`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1105,6 +1151,9 @@ pub enum ServerMsg {
         /// reading pages, both or neither (see `api::WebTools`).
         #[serde(default, skip_serializing_if = "WebToolSet::none")]
         web_tools: WebToolSet,
+        /// Which AI features the workspace has on: all of them unless said.
+        #[serde(default, skip_serializing_if = "AiFeatures::all")]
+        ai: AiFeatures,
     },
     /// Someone pinned a message, or with `pinned_by: None` unpinned it.
     Pinned {
@@ -1146,6 +1195,8 @@ pub enum ServerMsg {
     /// Which web tools the workspace's agents have changed: web search
     /// was turned on or off, or what they can do with it, to everyone in it.
     WebTools { tools: WebToolSet },
+    /// Which AI features the workspace has on changed, to everyone in it.
+    Ai { features: AiFeatures },
     /// You paused your notifications until then, or resumed them with
     /// `None`, maybe on another device.
     Paused {
@@ -2078,6 +2129,7 @@ mod tests {
             closed: Vec::new(),
             labels: Vec::new(),
             web_tools: WebToolSet::default(),
+            ai: AiFeatures::default(),
         };
         assert_eq!(
             hello.to_json(),
@@ -2603,6 +2655,22 @@ mod tests {
             },
         );
         assert_eq!(deleted.len(), 1);
+    }
+
+    #[test]
+    fn ai_features_are_all_on_unless_said() {
+        let hello: AiFeatures = serde_json::from_str("{}").unwrap();
+        assert!(hello.all());
+        let voice_off: AiFeatures = serde_json::from_str(r#"{"voice":false}"#).unwrap();
+        assert!(voice_off.agents && !voice_off.voice && voice_off.any());
+        assert!(!AiFeatures::none().any());
+        assert_eq!(
+            ServerMsg::Ai {
+                features: AiFeatures::none()
+            }
+            .to_json(),
+            r#"{"type":"ai","features":{"agents":false,"voice":false}}"#
+        );
     }
 
     #[test]
