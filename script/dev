@@ -3,7 +3,9 @@
 #
 #   API      http://localhost:8787  with the developer shortcuts on: sign in as
 #                                   Ana, Bob or Cara without a code, and every
-#                                   socket message in this log
+#                                   socket message in this log. It's its own
+#                                   Connect hub, for sharing channels between
+#                                   workspaces (docs/connect.md).
 #   web app  http://localhost:3000
 #
 # Then start the desktop app in another terminal with `cargo run`.
@@ -26,7 +28,8 @@ trap 'trap - EXIT; kill 0' INT TERM EXIT
 
 (
   cd "$root/crates/server"
-  $wrangler dev --port 8787 --var DEV_TOOLS:true --var "HOSTED:$hosted" 2>&1 |
+  $wrangler dev --port 8787 --var DEV_TOOLS:true --var "HOSTED:$hosted" \
+    --var CONNECT_HUB:on --var CONNECT_HUB_URL:http://localhost:8787 2>&1 |
     sed -u 's/^/api │ /'
 ) &
 api=$!

@@ -14,6 +14,15 @@ watch_dir = ["src", "../protocol/src"]
 # "true":  a hosted service. Anyone can sign up and create workspaces.
 HOSTED = "false"
 
+# yaklet Connect (docs/connect.md): channels shared with other servers'
+# workspaces live on a hub, which every server connects out to.
+# CONNECT_HUB_URL is the hub this server's workspaces share channels
+# through; joining one needs none, as its invite says where. Set
+# CONNECT_HUB = "on" to be a hub yourself, with CONNECT_HUB_URL this
+# server's own address.
+# CONNECT_HUB_URL = "https://yaklet.example.com"
+# CONNECT_HUB = "on"
+
 # "off": no AI in any workspace on this server: no agents, models, web
 # search or talking instead of typing, and nobody can turn them on. Left
 # out, each workspace's owners and admins choose.
@@ -46,11 +55,14 @@ bucket_name = "yaklet-files"
 # DIRECTORY: one object with accounts, sessions, workspaces, members, invites.
 # WORKSPACE: one object per workspace, with its channels, direct messages,
 #            messages and WebSockets.
-# Both keep their data in the SQLite database built into each Durable Object.
+# HUB:       one object per channel shared between servers, where this
+#            server is a Connect hub (CONNECT_HUB, above; docs/connect.md).
+# Each keeps its data in the SQLite database built into each Durable Object.
 [durable_objects]
 bindings = [
   { name = "DIRECTORY", class_name = "Directory" },
   { name = "WORKSPACE", class_name = "Workspace" },
+  { name = "HUB", class_name = "Hub" },
 ]
 
 [[migrations]]
@@ -67,6 +79,10 @@ new_sqlite_classes = ["Directory"]
 tag = "v3"
 new_sqlite_classes = ["Workspace"]
 deleted_classes = ["Channel"]
+
+[[migrations]]
+tag = "v4"
+new_sqlite_classes = ["Hub"]
 
 # A test deployment, "Active Test": its own Worker, objects and bucket,
 # apart from production, to try things out as the team would. Deploy with
@@ -106,4 +122,5 @@ allowed_sender_addresses = ["no-reply@yaklet.app"]
 bindings = [
   { name = "DIRECTORY", class_name = "Directory" },
   { name = "WORKSPACE", class_name = "Workspace" },
+  { name = "HUB", class_name = "Hub" },
 ]

@@ -18,6 +18,7 @@ use yaklet_protocol::{FileInfo, ImageInfo, Person};
 
 mod directory;
 mod http;
+mod hub;
 mod images;
 mod mail;
 mod previews;
@@ -155,6 +156,19 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         // yaklet's API for apps, shaped as Slack's Web API: a method, and a
         // bot token that says which workspace.
         ["api", method] => bot_call(req, &env, method).await,
+        // A Connect hub, where this server is one (docs/connect.md): a new
+        // share, or one share's calls, each share its own object.
+        ["connect", "shares"] if req.method() == Method::Post && hub_on(&env) => {
+            new_share(req, &env).await
+        }
+        ["connect", "shares", share, rest @ ..]
+            if hub_on(&env) && plain(share) && rest.first() != Some(&"create") =>
+        {
+            env.durable_object("HUB")?
+                .get_by_name(share)?
+                .fetch_with_request(req)
+                .await
+        }
         ["workspaces", workspace, rest @ ..]
             if !plain(workspace) || !rest.iter().all(|s| plain(s)) =>
         {
@@ -197,6 +211,7 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
                         | &"web"
                         | &"balances"
                         | &"ai"
+                        | &"shares"
                         | &"profile"
                         | &"status"
                         | &"export"
@@ -285,7 +300,7 @@ pub(crate) fn token_signature(env: &Env, label: &str, about: &str, random: &str)
 }
 
 /// HMAC-SHA256 (RFC 2104), for a key of at most 64 bytes.
-fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+pub(crate) fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     let mut block = [0u8; 64];
     block[..key.len().min(64)].copy_from_slice(&key[..key.len().min(64)]);
     let inner = Sha256::new()
@@ -300,7 +315,7 @@ fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
 }
 
 /// Whether two strings are the same, taking as long whatever they hold.
-fn same(a: &str, b: &str) -> bool {
+pub(crate) fn same(a: &str, b: &str) -> bool {
     a.len() == b.len()
         && a.bytes()
             .zip(b.bytes())
@@ -354,6 +369,34 @@ async fn models_call(
     env.durable_object("WORKSPACE")?
         .get_by_name(workspace)?
         .fetch_with_request(Request::new_with_init(&url, &init)?)
+        .await
+}
+
+/// Whether this server is a Connect hub: its `CONNECT_HUB` is "on".
+fn hub_on(env: &Env) -> bool {
+    env.var("CONNECT_HUB")
+        .is_ok_and(|value| value.to_string().trim() == "on")
+}
+
+/// Makes a share at this hub, in a new object of its own.
+async fn new_share(mut req: Request, env: &Env) -> Result<Response> {
+    let bytes = match http::read_body(&mut req).await {
+        Ok(bytes) => bytes,
+        Err(failure) => return http::failure_response(failure),
+    };
+    let share = http::random_hex(12)?;
+    let headers = Headers::new();
+    headers.set("Content-Type", "application/json")?;
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post)
+        .with_headers(headers)
+        .with_body(Some(js_sys::Uint8Array::from(bytes.as_slice()).into()));
+    env.durable_object("HUB")?
+        .get_by_name(&share)?
+        .fetch_with_request(Request::new_with_init(
+            &format!("https://hub/connect/shares/{share}/create"),
+            &init,
+        )?)
         .await
 }
 

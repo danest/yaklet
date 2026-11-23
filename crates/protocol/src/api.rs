@@ -986,6 +986,51 @@ pub const MAX_WEBHOOKS_PER_APP: usize = 20;
 /// Longest an app's "what it's for" can be, in characters.
 pub const MAX_APP_ABOUT_CHARS: usize = 300;
 
+/// Shares a channel with another organization's workspace, wherever it
+/// runs (see `docs/connect.md`), as `org`: what this workspace's people are
+/// called there.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShareChannel {
+    pub org: String,
+}
+
+/// A link that invites another workspace to a shared channel, for an owner
+/// or admin to send theirs. It works once, for a week.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShareInvite {
+    pub share_id: String,
+    pub link: String,
+}
+
+/// Joins a channel another organization shared, with the link it sent, as
+/// `org`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinShared {
+    pub link: String,
+    pub org: String,
+}
+
+/// A channel shared with other organizations, as its workspace's owners and
+/// admins see it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shared {
+    pub share_id: String,
+    pub channel_id: String,
+    /// The hub's address.
+    pub hub: String,
+    /// The other organizations in it; none yet, until one joins.
+    pub orgs: Vec<String>,
+    /// Whether this workspace made the share, or joined it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub made_here: bool,
+    /// Whether it's live now: connected to the hub.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub live: bool,
+    /// What it's waiting to send the hub, which can't be reached.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unsent: u32,
+}
+
 /// A workspace's AI features, as its people see them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AiSettings {
