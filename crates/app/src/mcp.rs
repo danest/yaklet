@@ -52,6 +52,33 @@ struct Route {
     /// Whether its workspace lets agents search the web: its window says,
     /// as that changes, and the tools it's offered follow.
     web: Arc<AtomicBool>,
+    /// Its agent's bridges connected now, to tell when its tools change.
+    bridges: Arc<Mutex<Vec<Arc<Mutex<UnixStream>>>>>,
+}
+
+/// Tells the agents of every conversation whose tools follow `web` that
+/// their tools changed, as MCP's `notifications/tools/list_changed` does,
+/// so they ask for them again: an agent already talking gets the web tools
+/// as they're turned on, and loses them as they're turned off.
+pub fn tools_changed(web: &Arc<AtomicBool>) {
+    let Some(Ok(server)) = SERVER.get() else {
+        return;
+    };
+    let Ok(routes) = server.routes.lock() else {
+        return;
+    };
+    let mut line =
+        json!({ "jsonrpc": "2.0", "method": "notifications/tools/list_changed" }).to_string();
+    line.push('\n');
+    for route in routes.values().filter(|route| Arc::ptr_eq(&route.web, web)) {
+        if let Ok(bridges) = route.bridges.lock() {
+            for bridge in bridges.iter() {
+                if let Ok(mut writer) = bridge.lock() {
+                    let _ = writer.write_all(line.as_bytes());
+                }
+            }
+        }
+    }
 }
 
 static SERVER: OnceLock<Result<Server, String>> = OnceLock::new();
@@ -73,7 +100,14 @@ pub fn register(
         if routes.contains_key(&token) {
             return Err("Two conversations drew the same token.".to_string());
         }
-        routes.insert(token.clone(), Route { calls, web });
+        routes.insert(
+            token.clone(),
+            Route {
+                calls,
+                web,
+                bridges: Arc::default(),
+            },
+        );
     }
     let program = std::env::current_exe().map_err(|error| error.to_string())?;
     let entry = json!({
@@ -167,6 +201,9 @@ fn serve(stream: UnixStream) {
         .and_then(|server| server.as_ref().ok())
         .and_then(|server| server.routes.lock().ok()?.get(&token).cloned());
     let Some(route) = route else { return };
+    if let Ok(mut bridges) = route.bridges.lock() {
+        bridges.push(writer.clone());
+    }
     let _ = lines.get_ref().set_read_timeout(None);
     for line in lines.lines().map_while(Result::ok) {
         let Ok(message) = serde_json::from_str::<Value>(&line) else {
@@ -184,6 +221,10 @@ fn serve(stream: UnixStream) {
                     }
                 }
             });
+    }
+    // Gone: nothing more to tell it.
+    if let Ok(mut bridges) = route.bridges.lock() {
+        bridges.retain(|bridge| !Arc::ptr_eq(bridge, &writer));
     }
 }
 
@@ -207,7 +248,8 @@ fn answer(message: &Value, token: &str, route: &Route) -> Option<Value> {
                 .as_str()
                 .and_then(|asked| PROTOCOL_VERSIONS.iter().find(|known| **known == asked))
                 .unwrap_or(&PROTOCOL_VERSIONS[0]),
-            "capabilities": { "tools": {} },
+            // Its tools change as web search is turned on or off.
+            "capabilities": { "tools": { "listChanged": true } },
             "serverInfo": { "name": "yaklet", "version": env!("CARGO_PKG_VERSION") },
             "instructions": if route.web.load(Ordering::Relaxed) {
                 crate::agent_tools::INSTRUCTIONS_WITH_WEB
@@ -361,27 +403,39 @@ mod tests {
         let mut stream = UnixStream::connect(&socket).unwrap();
         let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
         writeln!(stream, "{}", json!({ "token": token })).unwrap();
-        let mut names = |id: u32| -> Vec<String> {
+        // The tools listed, and whether a notice that they changed came
+        // first.
+        let mut names = |id: u32| -> (Vec<String>, bool) {
             writeln!(
                 stream,
                 r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/list"}}"#
             )
             .unwrap();
-            let list: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
-            list["result"]["tools"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|tool| tool["name"].as_str().unwrap().to_string())
-                .collect()
+            let mut told = false;
+            loop {
+                let line: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+                if line["method"] == "notifications/tools/list_changed" {
+                    told = true;
+                    continue;
+                }
+                let names = line["result"]["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|tool| tool["name"].as_str().unwrap().to_string())
+                    .collect();
+                return (names, told);
+            }
         };
-        let off = names(1);
+        let (off, _) = names(1);
         assert!(
             !off.iter()
                 .any(|name| name == "web_search" || name == "read_web_page")
         );
         web.store(true, Ordering::Relaxed);
-        let on = names(2);
+        tools_changed(&web);
+        let (on, told) = names(2);
+        assert!(told, "its agent was told its tools changed");
         assert!(on.iter().any(|name| name == "web_search"));
         assert!(on.iter().any(|name| name == "read_web_page"));
         unregister(&token);

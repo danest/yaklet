@@ -17,6 +17,8 @@ unicode-segmentation = "1.10"
 async-channel = "2"
 dirs = "6"
 ureq = { version = "2", features = ["json"] }
+# Comparing web addresses an agent may read. ureq already builds it.
+url = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 futures-util = "0.3"
 tokio = { version = "1", features = ["rt", "net", "time", "macros"] }

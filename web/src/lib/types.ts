@@ -111,8 +111,16 @@ export type WebSource = "off" | "provided" | "own";
  * `used_today`. */
 export interface WebTools {
   source: WebSource;
+  /** Whether agents can search now: off if the server stopped providing the
+   * key the workspace chose. */
+  on: boolean;
   /** Whether this server provides a TinyFish key of its own. */
   provided: boolean;
+  /** With the server's key, the most a day this workspace may use of it. */
+  provided_daily_searches?: number;
+  provided_daily_pages?: number;
+  searches_today: number;
+  pages_today: number;
   key_set_at_ms?: number;
   key_set_by?: string;
   used_today?: { user_id: string; searches: number; pages: number }[];

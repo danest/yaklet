@@ -740,7 +740,8 @@ function WebSearchCard({
   names: Record<string, string>;
 }) {
   const router = useRouter();
-  const [source, setSource] = useState<WebSource>(web.source);
+  // The server's key, no longer provided: nothing to choose there.
+  const [source, setSource] = useState<WebSource>(web.source === "provided" && !web.provided ? "off" : web.source);
   const [key, setKey] = useState("");
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState("");
@@ -750,9 +751,16 @@ function WebSearchCard({
   const where =
     web.source === "off"
       ? "Off: agents here search the web only with what they bring."
-      : web.source === "provided"
-        ? `On, with ${whose} TinyFish key.`
-        : "On, with the workspace’s own TinyFish key.";
+      : web.source === "provided" && !web.on
+        ? `Off: this server no longer provides a TinyFish key. Use the workspace’s own instead.`
+        : web.source === "provided"
+          ? `On, with ${whose} TinyFish key.`
+          : "On, with the workspace’s own TinyFish key.";
+  // The server's key is shared with every workspace on the server.
+  const shared =
+    web.source === "provided" && web.provided_daily_searches !== undefined && web.provided_daily_pages !== undefined
+      ? `${whose[0].toUpperCase()}${whose.slice(1)} key is shared with every workspace on the server: this one may use ${web.provided_daily_searches} searches and read ${web.provided_daily_pages} pages a day with it. Today: ${web.searches_today} and ${web.pages_today}.`
+      : "TinyFish’s search and page reading are free within its limits, which everyone here using one key shares.";
 
   async function save(event: FormEvent) {
     event.preventDefault();
@@ -784,8 +792,7 @@ function WebSearchCard({
       <p className="mt-0.5 text-sm text-ink-soft">
         {where} With it on, every agent here can search the web and read pages
         through TinyFish, whatever its owner has installed; the key stays on the
-        server. TinyFish’s search and page reading are free within its limits,
-        shared by everyone here.
+        server. {shared}
       </p>
       {manager && (
         <form onSubmit={save} className="mt-3 space-y-3 text-sm">

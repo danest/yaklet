@@ -11,11 +11,18 @@
 //!   Guests have no agents, so they can't.
 //! - **Use:** each person's searches and pages read are counted by the day
 //!   (UTC), for owners and admins to see. TinyFish's own limits apply to
-//!   the key; when it says they're reached, the agent is told so plainly.
+//!   the key's account; when it says they're reached, the agent is told so
+//!   plainly. The server's key is shared by every workspace on the server,
+//!   so each may use only so much of it a day (`WEB_PROVIDED_DAILY_SEARCHES`
+//!   and `WEB_PROVIDED_DAILY_PAGES`), and one can't use it up for the rest.
+//! - **Memory:** each page is asked for on its own, and what TinyFish sends
+//!   back is read only up to [`MAX_ANSWER_BYTES`], so a huge document can't
+//!   take this object, and everyone's connections, down with it.
 
+use futures_util::StreamExt;
 use serde_json::{Value, json};
 use yaklet_protocol::api::{
-    MAX_WEB_KEY_BYTES, MAX_WEB_PAGE_CHARS, MAX_WEB_PAGES, MAX_WEB_QUERY_CHARS, PageFailure,
+    MAX_WEB_KEY_BYTES, MAX_WEB_PAGES, MAX_WEB_PAGES_CHARS, MAX_WEB_QUERY_CHARS, PageFailure,
     PagesRead, ReadPages, SetWebTools, WebFound, WebPage, WebResult, WebSearch, WebSource,
     WebTools, WebUse,
 };
@@ -38,6 +45,15 @@ const PAGE_TIMEOUT_MS: u32 = 45_000;
 /// How long each person's use is kept, in days.
 const USE_KEPT_DAYS: i64 = 31;
 
+/// With the server's key, the most searches and pages a day a workspace may
+/// use, unless the server says otherwise.
+const PROVIDED_DAILY_SEARCHES: u32 = 100;
+const PROVIDED_DAILY_PAGES: u32 = 100;
+
+/// The most of TinyFish's answer read for one page, or a search: anything
+/// longer is turned away.
+const MAX_ANSWER_BYTES: usize = 4 * 1024 * 1024;
+
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
 #[derive(Deserialize)]
@@ -55,9 +71,17 @@ impl Workspace {
         let source = row.as_ref().map(source_of).unwrap_or_default();
         let own = source == WebSource::Own;
         let manages = caller.role.unwrap_or_default().manages_people();
+        let provided = self.provided_web_key().is_some();
+        let (searches_today, pages_today) = self.web_used_today()?;
+        let (daily_searches, daily_pages) = self.provided_daily();
         Ok(WebTools {
             source,
-            provided: self.provided_web_key().is_some(),
+            on: self.web_on(),
+            provided,
+            provided_daily_searches: provided.then_some(daily_searches),
+            provided_daily_pages: provided.then_some(daily_pages),
+            searches_today,
+            pages_today,
             key_set_at_ms: row
                 .as_ref()
                 .and_then(|row| row.key_set_at_ms)
@@ -94,9 +118,7 @@ impl Workspace {
             }
             WebSource::Own => match body.key.as_deref().map(str::trim) {
                 Some(key) if !key.is_empty() => {
-                    if key.len() > MAX_WEB_KEY_BYTES
-                        || key.chars().any(|c| c.is_control() || c.is_whitespace())
-                    {
+                    if !looks_like_key(key) {
                         return fail(400, "That isn’t a TinyFish key.");
                     }
                     sealed = Some(self.seal(SEALED_KEY_NAME, key)?);
@@ -155,6 +177,7 @@ impl Workspace {
         };
         let page = body.page.unwrap_or(0).min(LAST_PAGE);
         let (key, source) = self.web_key(caller)?;
+        self.within_share(source, 1, 0)?;
         let (search_url, _) = self.web_endpoints();
         let url = Url::parse_with_params(
             &search_url,
@@ -165,33 +188,129 @@ impl Workspace {
         if status != 200 {
             return Err(refusal(status, source, &text));
         }
-        let found = WebFound {
-            results: search_results(&text),
+        let Some(results) = search_results(&text) else {
+            return fail(
+                502,
+                "TinyFish’s answer couldn’t be read. Try again in a moment.",
+            );
         };
         self.count_web_use(&caller.user_id, 1, 0)?;
-        Ok(found)
+        Ok(WebFound { results })
     }
 
-    /// Reads web pages for one of `caller`'s agents, as Markdown.
+    /// Reads web pages for one of `caller`'s agents, as Markdown: as much
+    /// of each as fits in [`MAX_WEB_PAGES_CHARS`] shared between them, from
+    /// `from` for one page.
     pub(super) async fn read_pages(&self, caller: &Identity, body: ReadPages) -> Api<PagesRead> {
         let urls = match checked_urls(&body.urls) {
             Ok(urls) => urls,
             Err(problem) => return fail(400, &problem),
         };
+        let from = match body.from {
+            Some(from) if from > 0 && urls.len() > 1 => {
+                return fail(400, "Read on from a point one page at a time.");
+            }
+            from => from.unwrap_or(0) as usize,
+        };
         let (key, source) = self.web_key(caller)?;
+        self.within_share(source, 0, urls.len() as u32)?;
         let (_, fetch_url) = self.web_endpoints();
-        let asked = json!({
-            "urls": urls,
-            "format": "markdown",
-            "per_url_timeout_ms": PAGE_TIMEOUT_MS,
+        // Each page on its own, all at once: so one huge page is turned
+        // away alone, and what comes back is never more than a page's worth.
+        let asks = urls.iter().map(|url| {
+            let asked = json!({
+                "urls": [url],
+                "format": "markdown",
+                "per_url_timeout_ms": PAGE_TIMEOUT_MS,
+            });
+            let (key, fetch_url) = (key.clone(), fetch_url.clone());
+            async move { (url.clone(), send(&fetch_url, &key, Some(&asked)).await) }
         });
-        let (status, text) = send(&fetch_url, &key, Some(&asked)).await?;
-        if status != 200 {
-            return Err(refusal(status, source, &text));
+        let answers = futures_util::future::join_all(asks).await;
+        let budget = MAX_WEB_PAGES_CHARS / urls.len();
+        let mut read = PagesRead::default();
+        let mut refused = None;
+        for (url, answer) in answers {
+            match answer {
+                Ok((200, text)) => match pages_read(&text, from, budget) {
+                    Some(one) => {
+                        read.pages.extend(one.pages);
+                        read.failed.extend(one.failed);
+                    }
+                    None => read.failed.push(PageFailure {
+                        url,
+                        reason: "TinyFish’s answer couldn’t be read.".to_string(),
+                    }),
+                },
+                Ok((status, text)) => {
+                    let failure = refusal(status, source, &text);
+                    // Turned down as a whole, as for a limit: said once.
+                    if matches!(status, 401 | 402 | 429) {
+                        refused.get_or_insert(failure);
+                    } else {
+                        read.failed.push(PageFailure {
+                            url,
+                            reason: failure.1,
+                        });
+                    }
+                }
+                Err(Failure(_, said)) => read.failed.push(PageFailure { url, reason: said }),
+            }
         }
-        let read = pages_read(&text);
+        if read.pages.is_empty()
+            && let Some(refused) = refused
+        {
+            return Err(refused);
+        }
         self.count_web_use(&caller.user_id, 0, read.pages.len() as i64)?;
         Ok(read)
+    }
+
+    /// With the server's key, whether the workspace has this much of its
+    /// share left today: it's shared with every workspace on the server.
+    fn within_share(&self, source: WebSource, searches: u32, pages: u32) -> Api<()> {
+        if source != WebSource::Provided {
+            return Ok(());
+        }
+        let (searched, read) = self.web_used_today()?;
+        let (daily_searches, daily_pages) = self.provided_daily();
+        if searches > 0 && searched + searches > daily_searches {
+            return fail(
+                429,
+                &format!(
+                    "This workspace has used its share of the server’s web search for today \
+                     ({daily_searches} searches). It starts again at midnight UTC, or an owner \
+                     or admin can use the workspace’s own TinyFish key, in Settings."
+                ),
+            );
+        }
+        if pages > 0 && read + pages > daily_pages {
+            return fail(
+                429,
+                &format!(
+                    "This workspace has read its share of pages with the server’s key for today \
+                     ({daily_pages} pages). It starts again at midnight UTC, or an owner or \
+                     admin can use the workspace’s own TinyFish key, in Settings."
+                ),
+            );
+        }
+        Ok(())
+    }
+
+    /// The most searches and pages a day a workspace may use of the
+    /// server's key.
+    fn provided_daily(&self) -> (u32, u32) {
+        let setting = |name: &str, default: u32| {
+            self.env
+                .var(name)
+                .ok()
+                .and_then(|value| value.to_string().trim().parse().ok())
+                .unwrap_or(default)
+        };
+        (
+            setting("WEB_PROVIDED_DAILY_SEARCHES", PROVIDED_DAILY_SEARCHES),
+            setting("WEB_PROVIDED_DAILY_PAGES", PROVIDED_DAILY_PAGES),
+        )
     }
 
     /// The key to search with, and whose it is, for `caller`'s agents.
@@ -279,6 +398,27 @@ impl Workspace {
         Ok(())
     }
 
+    /// The whole workspace's searches and pages read today.
+    fn web_used_today(&self) -> Api<(u32, u32)> {
+        #[derive(Deserialize)]
+        struct Totals {
+            searches: Option<i64>,
+            pages: Option<i64>,
+        }
+        let totals: Option<Totals> = self
+            .sql
+            .exec(
+                "SELECT SUM(searches) AS searches, SUM(pages) AS pages FROM web_use WHERE day = ?",
+                vec![now_ms().div_euclid(DAY_MS).into()],
+            )?
+            .to_array()?
+            .pop();
+        let count = |n: Option<i64>| n.unwrap_or(0).clamp(0, u32::MAX as i64) as u32;
+        Ok(totals.map_or((0, 0), |totals| {
+            (count(totals.searches), count(totals.pages))
+        }))
+    }
+
     fn web_use_today(&self) -> Api<Vec<WebUse>> {
         #[derive(Deserialize)]
         struct UseRow {
@@ -306,7 +446,8 @@ impl Workspace {
 }
 
 /// Sends a request to TinyFish with `key`: a GET, or a POST of `body`. Its
-/// status and what it said.
+/// status and what it said, read as it comes and no further than
+/// [`MAX_ANSWER_BYTES`].
 async fn send(url: &str, key: &str, body: Option<&Value>) -> Api<(u16, String)> {
     let headers = Headers::new();
     headers.set("X-API-Key", key)?;
@@ -329,8 +470,29 @@ async fn send(url: &str, key: &str, body: Option<&Value>) -> Api<(u16, String)> 
             "TinyFish couldn’t be reached. Try again in a moment.".to_string(),
         )
     })?;
-    let text = response.text().await.unwrap_or_default();
-    Ok((response.status_code(), text))
+    let mut bytes: Vec<u8> = Vec::new();
+    if let Ok(mut stream) = response.stream() {
+        while let Some(chunk) = stream.next().await {
+            let Ok(chunk) = chunk else { break };
+            if bytes.len() + chunk.len() > MAX_ANSWER_BYTES {
+                return fail(413, "It’s too big to read here: over 4 MB.");
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+    }
+    Ok((
+        response.status_code(),
+        String::from_utf8_lossy(&bytes).into_owned(),
+    ))
+}
+
+/// Whether `key` could be a TinyFish key: printable ASCII, as it must be to
+/// go in a header, and not an address.
+fn looks_like_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= MAX_WEB_KEY_BYTES
+        && key.bytes().all(|b| b.is_ascii_graphic())
+        && !key.contains("://")
 }
 
 /// A search as it's sent: one line, trimmed, not empty and not too long.
@@ -349,7 +511,8 @@ fn checked_query(query: &str) -> Result<String, &'static str> {
     Ok(query)
 }
 
-/// The pages to read: one to [`MAX_WEB_PAGES`] web addresses, each once.
+/// The pages to read: one to [`MAX_WEB_PAGES`] web addresses, each once, as
+/// written out.
 fn checked_urls(urls: &[String]) -> Result<Vec<String>, String> {
     let mut checked: Vec<String> = Vec::new();
     for url in urls {
@@ -361,8 +524,11 @@ fn checked_urls(urls: &[String]) -> Result<Vec<String>, String> {
         if url.len() > 2048 {
             return Err("That address is too long.".to_string());
         }
-        if !checked.iter().any(|seen| seen == url) {
-            checked.push(url.to_string());
+        // As written out, so https://a.example and https://a.example/ are
+        // one page.
+        let url = parsed.as_str().to_string();
+        if !checked.contains(&url) {
+            checked.push(url);
         }
     }
     match checked.len() {
@@ -372,55 +538,52 @@ fn checked_urls(urls: &[String]) -> Result<Vec<String>, String> {
     }
 }
 
-/// What TinySearch found, from its answer.
-fn search_results(text: &str) -> Vec<WebResult> {
-    let answer: Value = serde_json::from_str(text).unwrap_or_default();
+/// What TinySearch found, from its answer, or `None` if it isn't one.
+fn search_results(text: &str) -> Option<Vec<WebResult>> {
+    let answer: Value = serde_json::from_str(text).ok()?;
     let string = |value: &Value, key: &str| value[key].as_str().unwrap_or_default().to_string();
-    answer["results"]
-        .as_array()
-        .map(|results| {
-            results
-                .iter()
-                .filter(|result| result["url"].is_string())
-                .map(|result| WebResult {
-                    title: string(result, "title"),
-                    url: string(result, "url"),
-                    snippet: string(result, "snippet"),
-                    site: string(result, "site_name"),
-                    date: result["date"].as_str().map(str::to_string),
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    let results = answer["results"].as_array()?;
+    Some(
+        results
+            .iter()
+            .filter(|result| result["url"].is_string())
+            .map(|result| WebResult {
+                title: string(result, "title"),
+                url: string(result, "url"),
+                snippet: string(result, "snippet"),
+                site: string(result, "site_name"),
+                date: result["date"].as_str().map(str::to_string),
+            })
+            .collect(),
+    )
 }
 
-/// The pages TinyFetch read, each cut at [`MAX_WEB_PAGE_CHARS`], and those
-/// it couldn't, from its answer.
-fn pages_read(text: &str) -> PagesRead {
-    let answer: Value = serde_json::from_str(text).unwrap_or_default();
+/// The pages TinyFetch read, each from character `from` and at most
+/// `budget` characters of it, and those it couldn't, from its answer, or
+/// `None` if it isn't one.
+fn pages_read(text: &str, from: usize, budget: usize) -> Option<PagesRead> {
+    let answer: Value = serde_json::from_str(text).ok()?;
     let pages = answer["results"]
-        .as_array()
-        .map(|results| {
-            results
-                .iter()
-                .filter_map(|result| {
-                    let url = result["url"].as_str()?.to_string();
-                    let final_url = result["final_url"]
-                        .as_str()
-                        .filter(|final_url| *final_url != url)
-                        .map(str::to_string);
-                    let (text, cut) = cut(result["text"].as_str().unwrap_or_default());
-                    Some(WebPage {
-                        url,
-                        final_url,
-                        title: result["title"].as_str().map(str::to_string),
-                        text,
-                        cut,
-                    })
-                })
-                .collect()
+        .as_array()?
+        .iter()
+        .filter_map(|result| {
+            let url = result["url"].as_str()?.to_string();
+            let final_url = result["final_url"]
+                .as_str()
+                .filter(|final_url| *final_url != url)
+                .map(str::to_string);
+            let whole = result["text"].as_str().unwrap_or_default();
+            let (text, total) = window(whole, from, budget);
+            Some(WebPage {
+                url,
+                final_url,
+                title: result["title"].as_str().map(str::to_string),
+                text,
+                from: from.min(total) as u32,
+                total: total as u32,
+            })
         })
-        .unwrap_or_default();
+        .collect();
     let failed = answer["errors"]
         .as_array()
         .map(|errors| {
@@ -438,15 +601,15 @@ fn pages_read(text: &str) -> PagesRead {
                 .collect()
         })
         .unwrap_or_default();
-    PagesRead { pages, failed }
+    Some(PagesRead { pages, failed })
 }
 
-/// `text`, cut at [`MAX_WEB_PAGE_CHARS`] characters, and whether it was.
-fn cut(text: &str) -> (String, bool) {
-    match text.char_indices().nth(MAX_WEB_PAGE_CHARS) {
-        Some((at, _)) => (text[..at].to_string(), true),
-        None => (text.to_string(), false),
-    }
+/// `budget` characters of `text` from character `from`, and how many
+/// characters it has in all.
+fn window(text: &str, from: usize, budget: usize) -> (String, usize) {
+    let total = text.chars().count();
+    let part = text.chars().skip(from).take(budget).collect();
+    (part, total)
 }
 
 /// Why TinyFetch couldn't read a page, as someone would say it.
@@ -480,10 +643,12 @@ fn refusal(status: u16, source: WebSource, text: &str) -> Failure {
         .unwrap_or_default();
     let daily = answer["error"]["details"]["reason"].as_str() == Some("free_allowance_exhausted")
         || answer["details"]["reason"].as_str() == Some("free_allowance_exhausted");
+    let spent = "TinyFish’s free allowance for today is used up. It starts again at midnight \
+                 UTC, or sooner once its account has money in its wallet.";
     match status {
         400 | 422 if !said.is_empty() => Failure(400, format!("TinyFish couldn’t do that: {said}")),
         400 | 422 => Failure(400, "TinyFish couldn’t do that.".to_string()),
-        401 | 403 => Failure(
+        401 => Failure(
             502,
             match source {
                 WebSource::Provided => "TinyFish turned down the server’s key. Whoever runs this \
@@ -494,20 +659,18 @@ fn refusal(status: u16, source: WebSource, text: &str) -> Failure {
                     .to_string(),
             },
         ),
-        402 => Failure(
-            429,
-            "TinyFish’s free allowance for today is used up. It starts again at midnight UTC."
-                .to_string(),
+        // Not the key: TinyFish wouldn't do this one.
+        403 => Failure(
+            502,
+            "TinyFish wouldn’t do that one (403). Try something else.".to_string(),
         ),
-        429 if daily => Failure(
-            429,
-            "TinyFish’s free allowance for today is used up. It starts again at midnight UTC."
-                .to_string(),
-        ),
+        402 => Failure(429, spent.to_string()),
+        429 if daily => Failure(429, spent.to_string()),
         429 => Failure(
             429,
             "TinyFish’s limit is reached for now. Try again in a minute.".to_string(),
         ),
+        413 => Failure(413, "It’s too big to read here: over 4 MB.".to_string()),
         _ => Failure(
             502,
             "TinyFish didn’t answer. Try again in a moment.".to_string(),
@@ -551,7 +714,7 @@ mod tests {
         let urls = |list: &[&str]| list.iter().map(|url| url.to_string()).collect::<Vec<_>>();
         assert_eq!(
             checked_urls(&urls(&[
-                "https://a.example/",
+                "https://a.example",
                 " https://a.example/ ",
                 "http://b.example/x"
             ])),
@@ -568,23 +731,35 @@ mod tests {
     }
 
     #[test]
+    fn keys_are_printable_ascii_and_not_addresses() {
+        assert!(looks_like_key("tf_abc-123.XYZ"));
+        assert!(!looks_like_key("tf-abc’def"));
+        assert!(!looks_like_key("tf-ключ"));
+        assert!(!looks_like_key("tf\u{200b}abc"));
+        assert!(!looks_like_key("has space"));
+        assert!(!looks_like_key("https://agent.tinyfish.ai/api-keys"));
+        assert!(!looks_like_key(&"k".repeat(MAX_WEB_KEY_BYTES + 1)));
+    }
+
+    #[test]
     fn search_results_are_read_from_tinyfish() {
         let found = search_results(
             r#"{"query":"q","results":[
                 {"position":1,"site_name":"docs.rs","title":"gpui","snippet":"A UI","url":"https://docs.rs/gpui","date":"2026-01-01"},
                 {"position":2,"title":"No url"}
             ],"total_results":2,"page":0}"#,
-        );
+        )
+        .unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].site, "docs.rs");
         assert_eq!(found[0].date.as_deref(), Some("2026-01-01"));
-        assert!(search_results("not json").is_empty());
+        assert!(search_results("not json").is_none());
     }
 
     #[test]
-    fn pages_are_cut_and_failures_said_plainly() {
-        let long = "é".repeat(MAX_WEB_PAGE_CHARS + 5);
-        let read = pages_read(&format!(
+    fn pages_are_windowed_and_failures_said_plainly() {
+        let long = "é".repeat(30_000);
+        let answer = format!(
             r#"{{"results":[
                 {{"url":"https://a.example","final_url":"https://a.example","title":"A","text":"{long}"}},
                 {{"url":"https://b.example","final_url":"https://b.example/home","title":null,"text":"short"}}
@@ -592,16 +767,23 @@ mod tests {
                 {{"url":"https://c.example","error":"page_not_found","status":404}},
                 {{"url":"https://d.example","error":"target_http_error","status":500}}
             ]}}"#
-        ));
-        assert_eq!(read.pages[0].text.chars().count(), MAX_WEB_PAGE_CHARS);
-        assert!(read.pages[0].cut && read.pages[0].final_url.is_none());
+        );
+        let read = pages_read(&answer, 0, 8_000).unwrap();
+        assert_eq!(read.pages[0].text.chars().count(), 8_000);
+        assert_eq!(read.pages[0].total, 30_000);
+        assert!(read.pages[0].final_url.is_none());
         assert_eq!(
             read.pages[1].final_url.as_deref(),
             Some("https://b.example/home")
         );
-        assert!(!read.pages[1].cut);
+        assert_eq!(read.pages[1].total, 5);
         assert_eq!(read.failed[0].reason, "There’s no such page.");
         assert!(read.failed[1].reason.contains("500"));
+        // Reading on from a point.
+        let on = pages_read(&answer, 25_000, 40_000).unwrap();
+        assert_eq!(on.pages[0].from, 25_000);
+        assert_eq!(on.pages[0].text.chars().count(), 5_000);
+        assert!(pages_read("not json", 0, 10).is_none());
     }
 
     #[test]
@@ -611,6 +793,8 @@ mod tests {
         assert!(said.contains("workspace’s key"));
         let Failure(_, said) = refusal(401, WebSource::Provided, "");
         assert!(said.contains("server’s key"));
+        let Failure(_, said) = refusal(403, WebSource::Own, "");
+        assert!(!said.contains("key"));
         let Failure(status, said) = refusal(
             429,
             WebSource::Own,
@@ -625,7 +809,7 @@ mod tests {
         );
         assert!(said.contains("midnight UTC"));
         let Failure(_, said) = refusal(402, WebSource::Own, "");
-        assert!(said.contains("midnight UTC"));
+        assert!(said.contains("midnight UTC") && said.contains("wallet"));
         let Failure(status, said) =
             refusal(400, WebSource::Own, r#"{"error":{"message":"bad page"}}"#);
         assert_eq!(status, 400);

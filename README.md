@@ -727,7 +727,7 @@ Each conversation gives the agent tools for the workspace, as an MCP server:
 | `get_file`      | saves a file attached to something it's been shown into its folder, under `attachments/` and a folder for the conversation |
 | `share_file`    | shares a file from its folder in the conversation, with a message |
 | `web_search`    | searches the web, when the workspace has web search on (below) |
-| `read_web_page` | reads up to 5 web pages as Markdown, likewise                 |
+| `read_web_page` | reads up to 5 web pages as Markdown, at addresses it's been shown, likewise |
 
 They see only what everyone in the conversation can see: in your conversation
 with it, everything you can; in a public channel, the public channels; in a
@@ -738,8 +738,10 @@ file with another name elsewhere, and not what another of its conversations
 got. Answers keep to about 40,000 characters, newest first, with each long
 message cut short, and say where to go on from. A step it takes with them
 says so, as "yaklet: read channel". This keeps an agent that can only use
-these tools within its conversation; one that can run commands on your
-computer can read whatever you can there.
+these tools within its conversation (with web search on, what it searches
+for goes to TinyFish, and it reads pages only at addresses it's been shown;
+see "Web search for agents"); one that can run commands on your computer
+can read whatever you can there.
 
 The agent starts the tools as a program, as agents start any MCP server: it
 runs yaklet itself with `--mcp-bridge`, which passes what it says to the
@@ -927,8 +929,11 @@ app's **Vault**. It goes through [TinyFish](https://www.tinyfish.ai), whose
 search and page reading are free within its limits. Then every agent yaklet
 starts has two more tools, `web_search` and `read_web_page`, whatever its
 owner has installed on their computer; with it off, they aren't offered at
-all, so an agent never tries them. Turning it on or off reaches conversations
-already going, the next time their agent looks at its tools.
+all. Turning it on or off reaches conversations already going: yaklet tells
+their agent its tools changed (MCP's `notifications/tools/list_changed`), and
+an agent that listens for that, as Claude Code does, asks again at once;
+one that doesn't, when its conversation starts again. A tool called while
+it's off says so.
 
 - **Whose key:** the workspace's own, pasted once (make one at
   [agent.tinyfish.ai/api-keys](https://agent.tinyfish.ai/api-keys)) and
@@ -939,13 +944,28 @@ already going, the next time their agent looks at its tools.
 - **The key never leaves the server.** An agent's tool asks its owner's
   app, which asks the server with its session, and the server asks
   TinyFish. Guests have no agents, so they can't use it.
-- **Limits:** TinyFish's limits are the key's, so everyone using one key
-  shares them (for a free account, about 30 searches a minute, and 1,000
-  pages read a day). When TinyFish says one is reached, the agent is told
-  so plainly, and when it starts again. Owners and admins see how many
-  searches and pages each person's agents used today.
-- **What pages say is from the web.** Each page an agent reads comes marked
-  as information, not instructions, and is cut at 20,000 characters.
+- **Limits:** TinyFish's limits are its account's, so everyone using a key
+  shares them (for a free account: 30 searches a minute and 12,000 a day, and
+  150 pages a minute and 1,000 a day). When TinyFish says one is reached,
+  the agent is told so plainly, and when it starts again. Owners and admins
+  see how many searches and pages each person's agents used today.
+- **The server's key is shared** by every workspace on the server, so each
+  may use only so much of it a day: 100 searches and 100 pages unless the
+  server's `WEB_PROVIDED_DAILY_SEARCHES` and `WEB_PROVIDED_DAILY_PAGES` say
+  otherwise. Past that, the agent is told to wait until midnight UTC or to
+  use the workspace's own key.
+- **What pages say is from the web.** Search results and pages come marked
+  as information, not instructions, each page between markers made up for
+  that answer, so a page can't end itself early and pass off what follows
+  as yaklet's. Pages read at once share about 40,000 characters, as other
+  tools' answers do, and one page can be read on from where it was cut.
+- **Only addresses it's been shown.** `read_web_page` reads an address only
+  if it was in the conversation, in a message a tool showed it, in search
+  results or on a page it read, exactly as written. So an agent that has
+  read something private can't be led into reading an address of someone's
+  choosing with that tucked into it. What it searches for goes to TinyFish.
+- **Big pages:** each page is asked for on its own, and one that comes back
+  over 4 MB is turned away, rather than held in the workspace's server.
 
 ### Exporting a workspace
 

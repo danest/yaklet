@@ -815,9 +815,24 @@ pub enum WebSource {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebTools {
     pub source: WebSource,
+    /// Whether agents can search now: on, with a key to do it with. Off if
+    /// the server stopped providing the key the workspace chose.
+    #[serde(default)]
+    pub on: bool,
     /// Whether this server provides a TinyFish key of its own.
     #[serde(default)]
     pub provided: bool,
+    /// With the server's key, the most searches and pages a day the
+    /// workspace may use of it: it's shared with every workspace here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provided_daily_searches: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provided_daily_pages: Option<u32>,
+    /// The whole workspace's searches and pages read today (UTC).
+    #[serde(default)]
+    pub searches_today: u32,
+    #[serde(default)]
+    pub pages_today: u32,
     /// For the workspace's own key: when it was set, and by whom. Never the
     /// key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -854,8 +869,9 @@ pub const MAX_WEB_KEY_BYTES: usize = 512;
 pub const MAX_WEB_QUERY_CHARS: usize = 400;
 /// Most pages read at once.
 pub const MAX_WEB_PAGES: usize = 5;
-/// Most of a page's text an agent gets, in characters; the rest is cut.
-pub const MAX_WEB_PAGE_CHARS: usize = 20_000;
+/// Most text an agent gets from the pages read at once, in characters,
+/// shared between them: as much as yaklet's other tools give.
+pub const MAX_WEB_PAGES_CHARS: usize = 40_000;
 
 /// A web search, for one of your agents.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -890,6 +906,10 @@ pub struct WebResult {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadPages {
     pub urls: Vec<String>,
+    /// For one page, the character to read on from, where the last read
+    /// was cut short.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<u32>,
 }
 
 /// The pages read, as Markdown, and those that couldn't be.
@@ -909,10 +929,18 @@ pub struct WebPage {
     pub final_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Its text from `from`, as much as fits.
     pub text: String,
-    /// Whether the text was cut at [`MAX_WEB_PAGE_CHARS`].
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub cut: bool,
+    /// The character `text` starts at.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub from: u32,
+    /// How many characters the page has in all.
+    #[serde(default)]
+    pub total: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

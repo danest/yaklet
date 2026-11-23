@@ -1054,6 +1054,10 @@ struct ToolSession {
     entry: serde_json::Value,
     /// The files it's been shown, which it may get, by id.
     files: HashMap<String, Attached>,
+    /// The web addresses it's been shown, in messages, search results and
+    /// pages read: the only ones read_web_page reads, so it can't be led
+    /// to send what it read here to an address of someone's choosing.
+    addresses: Arc<std::sync::Mutex<HashSet<String>>>,
 }
 
 impl Chat {
@@ -1695,7 +1699,7 @@ impl Chat {
                 paused_until,
                 saved,
             }) => {
-                self.web_tools.store(web_tools, Ordering::Relaxed);
+                self.set_web_flag(web_tools);
                 self.muted = muted.into_iter().collect();
                 self.closed = closed.into_iter().collect();
                 // What was changed here and not answered goes again.
@@ -2346,7 +2350,7 @@ impl Chat {
                 self.saved_list = Some(messages);
             }
             NetEvent::Server(ServerMsg::WebTools { on }) => {
-                self.web_tools.store(on, Ordering::Relaxed);
+                self.set_web_flag(on);
                 if self.pane == Pane::Vault {
                     self.load_web_settings(cx);
                 }
@@ -6567,6 +6571,7 @@ impl Chat {
                             folder,
                             entry,
                             files: HashMap::new(),
+                            addresses: Arc::default(),
                         },
                     );
                     self.tool_tokens.insert(key, token.clone());
@@ -6584,6 +6589,9 @@ impl Chat {
         };
         for file in agent_tools::attached(std::slice::from_ref(asked)) {
             session.files.insert(file.id.clone(), file);
+        }
+        if let Ok(mut addresses) = session.addresses.lock() {
+            addresses.extend(agent_tools::addresses_in([asked.body.as_str()]));
         }
         vec![session.entry.clone()]
     }
@@ -6724,11 +6732,14 @@ impl Chat {
                 if !self.web_tools.load(Ordering::Relaxed) {
                     return refuse(
                         "Web search is off in this workspace. An owner or admin can turn it on \
-                         in the Vault.",
+                         in Settings, or in the desktop app's Vault.",
                     );
                 }
+                let addresses = session.addresses.clone();
                 let (api, workspace) = (self.api.clone(), self.workspace_id.clone());
                 let (tool, args) = (call.tool.clone(), args.clone());
+                // Asked for each answer, so a page can't know it.
+                let marker = web_marker();
                 cx.background_executor()
                     .spawn(async move {
                         let answer = if tool == "web_search" {
@@ -6737,11 +6748,17 @@ impl Chat {
                                 query: query.clone(),
                                 page: args["page"].as_u64().map(|page| page.min(10) as u32),
                             };
-                            api.web_search(&workspace, &search)
-                                .map(|found| agent_tools::found_text(&query, &found))
+                            api.web_search(&workspace, &search).map(|found| {
+                                if let Ok(mut addresses) = addresses.lock() {
+                                    addresses.extend(found.results.iter().filter_map(|result| {
+                                        agent_tools::web_address(&result.url)
+                                    }));
+                                }
+                                agent_tools::found_text(&query, &found)
+                            })
                         } else {
                             // A list, or one address on its own.
-                            let urls = match &args["urls"] {
+                            let urls: Vec<String> = match &args["urls"] {
                                 serde_json::Value::Array(urls) => urls
                                     .iter()
                                     .filter_map(|url| url.as_str().map(str::to_string))
@@ -6749,9 +6766,58 @@ impl Chat {
                                 serde_json::Value::String(url) => vec![url.clone()],
                                 _ => Vec::new(),
                             };
-                            api.read_pages(&workspace, &ReadPages { urls })
-                                .map(|read| agent_tools::pages_text(&read))
+                            let unseen: Vec<&String> = {
+                                let seen = addresses
+                                    .lock()
+                                    .map(|seen| seen.clone())
+                                    .unwrap_or_default();
+                                urls.iter()
+                                    .filter(|url| {
+                                        !agent_tools::web_address(url)
+                                            .is_some_and(|address| seen.contains(&address))
+                                    })
+                                    .collect()
+                            };
+                            if unseen.is_empty() {
+                                let pages = ReadPages {
+                                    urls: urls.clone(),
+                                    from: args["from"]
+                                        .as_u64()
+                                        .map(|from| from.min(u32::MAX as u64) as u32),
+                                };
+                                api.read_pages(&workspace, &pages).map(|read| {
+                                    if let Ok(mut addresses) = addresses.lock() {
+                                        addresses.extend(agent_tools::addresses_in(
+                                            read.pages.iter().map(|page| page.text.as_str()),
+                                        ));
+                                        addresses.extend(read.pages.iter().filter_map(|page| {
+                                            agent_tools::web_address(page.final_url.as_deref()?)
+                                        }));
+                                    }
+                                    agent_tools::pages_text(&read, &marker)
+                                })
+                            } else {
+                                Err(format!(
+                                    "read_web_page reads only addresses from this conversation, \
+                                     or that web_search or a page read found, as they were \
+                                     written. Not seen here: {}. Search for it first.",
+                                    unseen
+                                        .iter()
+                                        .map(|url| url.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                ))
+                            }
                         };
+                        let answer = answer.map_err(|problem| {
+                            if problem == crate::api::UNREACHABLE {
+                                "The web search took too long, or yaklet's server couldn't be \
+                                 reached. Try again in a moment."
+                                    .to_string()
+                            } else {
+                                problem
+                            }
+                        });
                         let _ = reply.send(answer);
                     })
                     .detach();
@@ -6844,6 +6910,11 @@ impl Chat {
         if let Some(session) = self.tool_sessions.get_mut(&token) {
             for file in agent_tools::attached(&shown) {
                 session.files.insert(file.id.clone(), file);
+            }
+            if let Ok(mut addresses) = session.addresses.lock() {
+                addresses.extend(agent_tools::addresses_in(
+                    shown.iter().map(|message| message.body.as_str()),
+                ));
             }
         }
         let mut answer = serde_json::json!({ "messages": described, "more": more || cut });
@@ -8539,6 +8610,14 @@ impl Chat {
         .detach();
     }
 
+    /// Whether the workspace's agents have web search: tells conversations
+    /// already going that their tools changed, if they did.
+    fn set_web_flag(&mut self, on: bool) {
+        if self.web_tools.swap(on, Ordering::Relaxed) != on {
+            mcp::tools_changed(&self.web_tools);
+        }
+    }
+
     /// Fetches the workspace's web search, for the Vault.
     fn load_web_settings(&mut self, cx: &mut Context<Self>) {
         let (api, workspace) = (self.api.clone(), self.workspace_id.clone());
@@ -8548,10 +8627,8 @@ impl Chat {
                 .spawn(async move { api.web_tools(&workspace) })
                 .await;
             this.update(cx, |chat, cx| {
-                match fetched {
-                    Ok(web) => chat.web_settings = Some(web),
-                    Err(problem) => chat.problem = Some(problem),
-                }
+                // A server from before web search has none to show.
+                chat.web_settings = fetched.ok();
                 cx.notify();
             })
             .ok();
@@ -8568,7 +8645,13 @@ impl Chat {
                 .read_from_clipboard()
                 .and_then(|item| item.text())
                 .map(|text| text.trim().to_string())
-                .filter(|text| !text.is_empty() && !text.chars().any(char::is_whitespace));
+                // Printable ASCII, as a key is; not the address of the page that
+                // makes them.
+                .filter(|text| {
+                    !text.is_empty()
+                        && text.bytes().all(|b| b.is_ascii_graphic())
+                        && !text.contains("://")
+                });
             match key {
                 Some(key) => Some(key),
                 None => {
@@ -8591,8 +8674,8 @@ impl Chat {
             cx,
             move |api, workspace| api.set_web_tools(&workspace, &set),
             move |chat, web, _, cx| {
-                chat.web_tools
-                    .store(web.source != WebSource::Off, Ordering::Relaxed);
+                // Agents' tools follow the server's word to everyone, not
+                // this answer, which could come after another admin's change.
                 chat.web_settings = Some(web);
                 if let Some(key) = &key {
                     let still = cx
@@ -8623,12 +8706,14 @@ impl Chat {
             .gap(px(6.))
             .child(section_title("Web search"));
         let Some(web) = &self.web_settings else {
-            return section
-                .child(div().text_color(rgb(INK_SOFT)).child("One sec…"))
-                .into_any_element();
+            // Not loaded yet, or a server from before web search.
+            return div().into_any_element();
         };
         let status = match web.source {
             WebSource::Off => "Off: agents search the web only with what they bring.".to_string(),
+            WebSource::Provided if !web.on => "Off: this server no longer provides a TinyFish \
+                key. Use the workspace’s own instead."
+                .to_string(),
             WebSource::Provided => "On, with this server’s TinyFish key.".to_string(),
             WebSource::Own => match (&web.key_set_by, web.key_set_at_ms) {
                 (Some(by), Some(at)) => format!(
@@ -8639,13 +8724,30 @@ impl Chat {
                 _ => "On, with the workspace’s TinyFish key.".to_string(),
             },
         };
-        section = section.child(div().child(status)).child(
-            div().text_size(px(12.)).text_color(rgb(INK_SOFT)).child(
-                "With it on, every agent here can search the web and read pages through \
-                 TinyFish (tinyfish.ai), whatever its owner has installed. The key stays on the \
-                 server. TinyFish’s search and page reading are free within its limits, \
-                 shared by everyone here.",
+        // The server's key is shared with every workspace on the server.
+        let shared = match (
+            web.source,
+            web.provided_daily_searches,
+            web.provided_daily_pages,
+        ) {
+            (WebSource::Provided, Some(searches), Some(pages)) => format!(
+                "The server’s key is shared with every workspace here: this one may use \
+                 {searches} searches and read {pages} pages a day with it. Today: {} and {}.",
+                web.searches_today, web.pages_today
             ),
+            _ => "TinyFish’s search and page reading are free within its limits, which everyone \
+                  here using one key shares."
+                .to_string(),
+        };
+        section = section.child(div().child(status)).child(
+            div()
+                .text_size(px(12.))
+                .text_color(rgb(INK_SOFT))
+                .child(format!(
+                    "With it on, every agent here can search the web and read pages through \
+                     TinyFish (tinyfish.ai), whatever its owner has installed. The key stays on \
+                     the server. {shared}"
+                )),
         );
         if manager && !web.used_today.is_empty() {
             let used = web
@@ -17580,6 +17682,20 @@ fn fitted(width: u32, height: u32, max_width: f32, max_height: f32) -> (f32, f32
     let (width, height) = (width.max(1) as f32, height.max(1) as f32);
     let scale = (max_width / width).min(max_height / height).min(1.);
     ((width * scale).max(32.), (height * scale).max(32.))
+}
+
+/// A marker no web page can know: made up for each answer, from the
+/// system's randomness.
+fn web_marker() -> String {
+    let mut random = [0u8; 8];
+    if getrandom::fill(&mut random).is_err() {
+        random = Local::now()
+            .timestamp_nanos_opt()
+            .unwrap_or_default()
+            .to_le_bytes();
+    }
+    let hex: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("web-{hex}")
 }
 
 /// A picture made exactly `width` × `height`. Its size alone isn't enough:
