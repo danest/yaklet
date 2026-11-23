@@ -12,7 +12,8 @@ import type { Channel, Message } from "#/lib/protocol";
 import { Composer, DropZone } from "./Composer";
 import { MessageList } from "./Messages";
 import type { Editing, RowContext } from "./Messages";
-import { AddPeople, Browse, ChannelDetails, NewChannel, NewDirect, Pins, Saved, SearchResults } from "./Panes";
+import { AddPeople, Browse, ChannelDetails, NewChannel, NewDirect, Pins, Saved, SearchResults, directWith, findShortcuts } from "./Panes";
+import type { Shortcut } from "./Panes";
 import { ProfileCard, ProfilePane } from "./Profile";
 import { Sidebar } from "./Sidebar";
 import { ThreadPanel } from "./Thread";
@@ -47,6 +48,8 @@ export function ChatApp({ userId, workspaceId, workspaceName, guest }: { userId:
   const beforeSearch = useRef<Pane>({ kind: "none" });
   const [searchText, setSearchText] = useState("");
   const [chosenResult, setChosenResult] = useState(0);
+  /** A person or channel chosen above the messages, instead of a message. */
+  const [chosenShortcut, setChosenShortcut] = useState<number | undefined>();
   const searchTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   /** The search box over the results, on a phone, where the sidebar's is
    * hidden once the results show: typing goes on there. */
@@ -169,6 +172,7 @@ export function ChatApp({ userId, workspaceId, workspaceName, guest }: { userId:
 
   function searchChanged(text: string) {
     setSearchText(text);
+    setChosenShortcut(undefined);
     clearTimeout(searchTimer.current);
     if (!text.trim()) {
       chat.clearSearch();
@@ -212,6 +216,19 @@ export function ChatApp({ userId, workspaceId, workspaceName, guest }: { userId:
 
   const channel = channelId ? state.channels.find((c) => c.id === channelId) : undefined;
   const results = state.search?.query === searchText ? state.search.results : [];
+  const shortcuts = pane.kind === "search" ? findShortcuts(searchText, state) : [];
+
+  /** Opens what the search offered: a direct message with someone, made if
+   * it's new, or a channel (one you've left shows how to join it). */
+  function openShortcut(shortcut: Shortcut) {
+    if (shortcut.kind === "channel") return show({ kind: "channel", id: shortcut.id });
+    const direct = directWith(state, shortcut.id);
+    if (direct) return show({ kind: "channel", id: direct.id });
+    void chat
+      .openDirect([shortcut.id])
+      .then((channel) => show({ kind: "channel", id: channel.id }))
+      .catch((error: Error) => chat.showNotice(error.message));
+  }
 
   const searchField = (ref?: React.RefObject<HTMLInputElement | null>) => (
     <div className="px-3 pb-2">
@@ -236,10 +253,22 @@ export function ChatApp({ userId, workspaceId, workspaceName, guest }: { userId:
             if (composing(event)) return;
             if (event.key === "ArrowDown" || event.key === "ArrowUp") {
               event.preventDefault();
-              const step = event.key === "ArrowDown" ? 1 : -1;
-              setChosenResult(Math.max(0, Math.min(results.length - 1, chosenResult + step)));
+              // People and channels first, then the messages: ↑ from the
+              // first message goes up to them, ↓ from the last back down.
+              const total = shortcuts.length + results.length;
+              if (!total) return;
+              const at = chosenShortcut ?? shortcuts.length + chosenResult;
+              const next = Math.max(0, Math.min(total - 1, at + (event.key === "ArrowDown" ? 1 : -1)));
+              if (next < shortcuts.length) setChosenShortcut(next);
+              else {
+                setChosenShortcut(undefined);
+                setChosenResult(next - shortcuts.length);
+              }
             } else if (event.key === "Enter") {
               event.preventDefault();
+              // A person or channel chosen above the messages opens.
+              const shortcut = chosenShortcut !== undefined ? shortcuts[chosenShortcut] : undefined;
+              if (shortcut) return openShortcut(shortcut);
               // The chosen result, or the search right away if the results
               // aren't for what's typed yet.
               const found = results[chosenResult];
@@ -314,6 +343,10 @@ export function ChatApp({ userId, workspaceId, workspaceName, guest }: { userId:
             open={goTo}
             back={leaveSearch}
             box={<div className="pt-2 md:hidden">{searchField(phoneSearch)}</div>}
+            shortcuts={shortcuts}
+            chosenShortcut={chosenShortcut}
+            setChosenShortcut={setChosenShortcut}
+            openShortcut={openShortcut}
           />
         )}
       </section>

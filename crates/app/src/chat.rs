@@ -265,7 +265,21 @@ struct Search {
     loading: bool,
     /// The result chosen with the arrow keys, opened with Return.
     chosen: usize,
+    /// A person or channel chosen instead, above the messages (see
+    /// [`Shortcut`]): ↑ from the first message goes up to them.
+    shortcut: Option<usize>,
 }
+
+/// What the search box offers above the messages it finds, as Slack's
+/// does: someone to message, new or not, or a channel to open.
+#[derive(Clone, Debug, PartialEq)]
+enum Shortcut {
+    Person(String),
+    Channel(String),
+}
+
+/// Most people, and most channels, offered above a search's messages.
+const MOST_SHORTCUTS: usize = 5;
 
 /// An image being added to the message you're writing.
 struct Attachment {
@@ -2171,6 +2185,7 @@ impl Chat {
                         None => {
                             self.search.results = messages;
                             self.search.chosen = 0;
+                            self.search.shortcut = None;
                             self.search_scroll.scroll_to_item(0);
                         }
                         Some(before)
@@ -4179,6 +4194,7 @@ impl Chat {
         }
         self.search_typed = typed;
         self.search_edits += 1;
+        self.search.shortcut = None;
         if self.search_typed.trim().is_empty() {
             // Nothing to look for: back to the channel.
             self.search = Search::default();
@@ -4485,6 +4501,14 @@ impl Chat {
         cx: &mut Context<Self>,
     ) {
         if self.search_focused_now(window, cx) {
+            // A person or channel chosen above the messages opens.
+            if self.pane == Pane::Search
+                && let Some(chosen) = self.search.shortcut
+                && let Some(shortcut) = self.search_shortcuts().get(chosen).cloned()
+            {
+                self.open_shortcut(shortcut, window, cx);
+                return;
+            }
             // The chosen result, or the search right away if the results
             // aren't for what's typed yet.
             if self.pane == Pane::Search
@@ -4527,19 +4551,107 @@ impl Chat {
     }
 
     /// Moves the result chosen with the arrow keys `step` up or down.
+    /// People and channels first, then the messages: ↑ from the first
+    /// message goes up to them, ↓ from the last of them back down.
     fn choose_result(&mut self, step: isize, cx: &mut Context<Self>) {
-        let count = self.search.results.len();
-        if self.pane != Pane::Search || count == 0 {
+        let shortcuts = self.search_shortcuts().len();
+        let results = self.search.results.len();
+        if self.pane != Pane::Search || shortcuts + results == 0 {
             return;
         }
-        let chosen = self
-            .search
-            .chosen
-            .saturating_add_signed(step)
-            .min(count - 1);
-        self.search.chosen = chosen;
-        self.search_scroll.scroll_to_item(chosen);
+        let at = match self.search.shortcut {
+            Some(chosen) => chosen,
+            None => shortcuts + self.search.chosen,
+        };
+        let next = (at as isize + step).clamp(0, (shortcuts + results) as isize - 1) as usize;
+        if next < shortcuts {
+            self.search.shortcut = Some(next);
+        } else {
+            self.search.shortcut = None;
+            self.search.chosen = next - shortcuts;
+        }
+        let row = self.search_row(next, shortcuts);
+        self.search_scroll.scroll_to_item(row);
         cx.notify();
+    }
+
+    /// Where the `at`th thing a search offers is among the rows of its
+    /// list: each kind has a heading over it once there are shortcuts.
+    fn search_row(&self, at: usize, shortcuts: usize) -> usize {
+        if shortcuts == 0 {
+            return at;
+        }
+        let list = self.search_shortcuts();
+        let people = list
+            .iter()
+            .filter(|s| matches!(s, Shortcut::Person(_)))
+            .count();
+        let channels = shortcuts - people;
+        let people_heading = usize::from(people > 0);
+        let channels_heading = usize::from(channels > 0);
+        if at < people {
+            people_heading + at
+        } else if at < shortcuts {
+            people_heading + people + channels_heading + (at - people)
+        } else {
+            people_heading + people + channels_heading + channels + 1 + (at - shortcuts)
+        }
+    }
+
+    /// People and channels whose names fit what's in the search box, up to
+    /// [`MOST_SHORTCUTS`] of each: people as an @mention finds them, those
+    /// you could message (not someone else's agent); channels whose name,
+    /// or a word of it, starts with what's typed, archived ones aside.
+    /// None while it narrows a search with `in:`, `from:` or a phrase.
+    fn search_shortcuts(&self) -> Vec<Shortcut> {
+        let me = self.me.as_deref();
+        let people: Vec<(&str, &str)> = self
+            .people
+            .iter()
+            .filter(|(id, _)| Some(id.as_str()) != me && !self.is_removed(id))
+            .filter(|(id, _)| !self.is_agent(id) || self.is_my_agent(id))
+            .map(|(id, name)| (id.as_str(), name.as_str()))
+            .collect();
+        let channels: Vec<&Channel> = self.channels.iter().collect();
+        find_shortcuts(&self.search_typed, &people, &channels)
+    }
+
+    /// Opens what the search offered: a direct message with someone, made
+    /// if it's new, or a channel (one you've left shows how to join it).
+    fn open_shortcut(&mut self, shortcut: Shortcut, window: &mut Window, cx: &mut Context<Self>) {
+        match shortcut {
+            Shortcut::Person(user_id) if self.is_my_agent(&user_id) => {
+                self.open_agent(user_id, window, cx)
+            }
+            Shortcut::Person(user_id) => match self.direct_with(&user_id) {
+                Some(channel_id) => {
+                    self.show(Pane::Messages, window, cx);
+                    self.select(channel_id, window, cx);
+                }
+                None => self.open_direct(vec![user_id], window, cx),
+            },
+            Shortcut::Channel(channel_id) => {
+                self.show(Pane::Messages, window, cx);
+                self.select(channel_id, window, cx);
+            }
+        }
+    }
+
+    /// Your direct message with just `user_id`, if there is one.
+    fn direct_with(&self, user_id: &str) -> Option<String> {
+        let me = self.me.as_deref()?;
+        self.channels
+            .iter()
+            .find(|channel| {
+                channel.kind == ChannelKind::Direct
+                    && !Self::is_group(channel)
+                    && channel.member_ids.iter().any(|id| id == user_id)
+                    && channel
+                        .member_ids
+                        .iter()
+                        .all(|id| id == user_id || id == me)
+            })
+            .map(|channel| channel.id.clone())
     }
 
     /// Puts the chosen emoji in place of the `:name` typed so far, or the
@@ -11129,20 +11241,57 @@ impl Chat {
                 .child(text)
                 .into_any_element()
         };
-        let body = if search.parsed.is_empty() {
-            note("Type a word to look for, or in:#channel or from:name.".to_string())
+        let shortcuts = self.search_shortcuts();
+        // The messages found, or what's to say about them.
+        let messages_note = if search.parsed.is_empty() {
+            Some("Type a word to look for, or in:#channel or from:name.".to_string())
         } else if search.results.is_empty() && (search.loading || !self.connected) {
-            note(if self.connected {
+            Some(if self.connected {
                 "Searching…".to_string()
             } else {
                 "You’re offline. It searches once you’re back.".to_string()
             })
         } else if search.results.is_empty() {
-            note(format!(
+            Some(format!(
                 "Nothing found for “{}”. Check the spelling, or try fewer words.",
                 search.query.trim()
             ))
         } else {
+            None
+        };
+        let body = if shortcuts.is_empty()
+            && let Some(text) = messages_note.clone()
+        {
+            note(text)
+        } else {
+            let heading = |text: &'static str| {
+                div()
+                    .px(px(16.))
+                    .pt(px(10.))
+                    .pb(px(4.))
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(INK_SOFT))
+                    .child(text)
+                    .into_any_element()
+            };
+            let people = shortcuts
+                .iter()
+                .filter(|s| matches!(s, Shortcut::Person(_)))
+                .count();
+            let mut rows: Vec<AnyElement> = Vec::new();
+            for (ix, shortcut) in shortcuts.iter().enumerate() {
+                if ix == 0 && people > 0 {
+                    rows.push(heading("People"));
+                }
+                if ix == people {
+                    rows.push(heading("Channels"));
+                }
+                rows.push(self.render_shortcut(ix, shortcut, cx));
+            }
+            if !shortcuts.is_empty() {
+                rows.push(heading("Messages"));
+            }
             div()
                 .id("search-results")
                 .flex_1()
@@ -11150,6 +11299,14 @@ impl Chat {
                 .overflow_y_scroll()
                 .track_scroll(&self.search_scroll)
                 .py(px(6.))
+                .children(rows)
+                .children(messages_note.map(|text| {
+                    div()
+                        .px(px(16.))
+                        .py(px(8.))
+                        .text_color(rgb(INK_SOFT))
+                        .child(text)
+                }))
                 .children(
                     search
                         .results
@@ -11189,10 +11346,122 @@ impl Chat {
             .into_any_element()
     }
 
+    /// Someone to message, or a channel to open, above what a search found.
+    fn render_shortcut(
+        &self,
+        ix: usize,
+        shortcut: &Shortcut,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let chosen = self.search.shortcut == Some(ix);
+        let open = shortcut.clone();
+        let row =
+            div()
+                .id(ElementId::NamedInteger("shortcut".into(), ix as u64))
+                .mx(px(8.))
+                .px(px(8.))
+                .h(px(36.))
+                .rounded(px(8.))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .cursor_pointer()
+                .map(|row| {
+                    if chosen {
+                        row.bg(rgb(BLUE_WASH))
+                    } else {
+                        row.hover(|style| style.bg(rgb(BLUE_TINT)))
+                    }
+                })
+                .on_click(cx.listener(move |chat, _, window, cx| {
+                    chat.open_shortcut(open.clone(), window, cx)
+                }));
+        let hint = |text: &'static str| {
+            div()
+                .flex_none()
+                .text_size(px(12.))
+                .text_color(rgb(if chosen { BLUE_DEEP } else { INK_SOFT }))
+                .child(text)
+        };
+        match shortcut {
+            Shortcut::Person(user_id) => row
+                .child(self.avatar_online(user_id, 24., if chosen { BLUE_WASH } else { PAPER }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(self.name(user_id)),
+                        )
+                        .children(self.status_badge(
+                            user_id,
+                            ElementId::Name(format!("shortcut-status-{user_id}").into()),
+                        ))
+                        .when(self.is_agent(user_id), |line| line.child(agent_badge(11.))),
+                )
+                .child(hint(if self.direct_with(user_id).is_some() {
+                    "Direct message"
+                } else {
+                    "Message"
+                }))
+                .into_any_element(),
+            Shortcut::Channel(channel_id) => {
+                let Some(channel) = self.channel(channel_id) else {
+                    return row.into_any_element();
+                };
+                let left = self.left.contains(&channel.id);
+                row.child(
+                    div().w(px(24.)).flex_none().flex().justify_center().child(
+                        icon(
+                            if channel.kind == ChannelKind::Private {
+                                "lock"
+                            } else {
+                                "hash"
+                            },
+                            15.,
+                        )
+                        .text_color(rgb(INK_SOFT)),
+                    ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_baseline()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_none()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(channel.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(rgb(INK_SOFT))
+                                .child(channel.topic.clone()),
+                        ),
+                )
+                .child(hint(if left { "Not in it · Join" } else { "Channel" }))
+                .into_any_element()
+            }
+        }
+    }
+
     /// One message a search found: where and when, who, and its text and
     /// files with what was looked for lit up.
     fn render_result(&self, ix: usize, found: &Message, cx: &mut Context<Self>) -> AnyElement {
-        let chosen = ix == self.search.chosen;
+        let chosen = ix == self.search.chosen && self.search.shortcut.is_none();
         let channel = self.channel(&found.channel_id);
         let place = match channel {
             Some(channel) if channel.kind == ChannelKind::Direct => {
@@ -17151,6 +17420,57 @@ fn local(sent_at_ms: i64) -> DateTime<Local> {
 /// `body`, cut down to about [`RESULT_CHARS`] from a little before the
 /// first of `found` if it's longer, with "…" where it was cut, and where
 /// `found` falls in what's left.
+/// What the search box offers above the messages for what's typed (see
+/// `Chat::search_shortcuts`): `people` (id, name) as an @mention finds
+/// them, then channels whose name, or a word of it, starts with what's
+/// typed, those it starts first; archived ones and direct messages aside.
+/// Up to [`MOST_SHORTCUTS`] of each, and none while the search is narrowed
+/// with `in:`, `from:` or a phrase.
+fn find_shortcuts(typed: &str, people: &[(&str, &str)], channels: &[&Channel]) -> Vec<Shortcut> {
+    let typed = typed.trim();
+    if typed.is_empty() || typed.contains(':') || typed.contains('"') {
+        return Vec::new();
+    }
+    let mut found: Vec<Shortcut> = mention::suggestions(typed.trim_start_matches('@'), people)
+        .into_iter()
+        .take(MOST_SHORTCUTS)
+        .map(|(id, _)| Shortcut::Person(id.to_string()))
+        .collect();
+    let wanted = typed
+        .trim_start_matches('#')
+        .to_lowercase()
+        .replace(' ', "-");
+    if wanted.is_empty() {
+        return found;
+    }
+    let mut fitting: Vec<(bool, &Channel)> = channels
+        .iter()
+        .filter(|channel| channel.kind != ChannelKind::Direct && !channel.archived)
+        .filter_map(|channel| {
+            if channel.name.starts_with(&wanted) {
+                Some((true, *channel))
+            } else if channel
+                .name
+                .split('-')
+                .skip(1)
+                .any(|word| word.starts_with(&wanted))
+            {
+                Some((false, *channel))
+            } else {
+                None
+            }
+        })
+        .collect();
+    fitting.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+    found.extend(
+        fitting
+            .into_iter()
+            .take(MOST_SHORTCUTS)
+            .map(|(_, channel)| Shortcut::Channel(channel.id.clone())),
+    );
+    found
+}
+
 fn snippet(body: &str, found: &[Range<usize>]) -> (String, Vec<Range<usize>>) {
     if body.chars().count() <= RESULT_CHARS {
         return (body.to_string(), found.to_vec());
@@ -17557,6 +17877,46 @@ mod tests {
             and_list(&["a".into(), "b".into(), "c".into()]),
             "a, b and c"
         );
+    }
+
+    #[test]
+    fn the_search_offers_people_then_channels() {
+        let channel = |id: &str, name: &str, kind: ChannelKind, archived: bool| Channel {
+            id: id.into(),
+            kind,
+            name: name.into(),
+            member_ids: Vec::new(),
+            topic: String::new(),
+            archived,
+            created_by: String::new(),
+            group: false,
+        };
+        let plans = channel("c1", "plans", ChannelKind::Public, false);
+        let team_plans = channel("c2", "team-plans", ChannelKind::Private, false);
+        let old = channel("c3", "plans-2024", ChannelKind::Public, true);
+        let direct = channel("c4", "plans", ChannelKind::Direct, false);
+        let channels = [&plans, &team_plans, &old, &direct];
+        let people = [("u1", "Ana Lopez"), ("u2", "Bob"), ("u3", "Planner Pat")];
+        let found = find_shortcuts("pla", &people, &channels);
+        assert_eq!(
+            found,
+            vec![
+                Shortcut::Person("u3".into()),
+                Shortcut::Channel("c1".into()),
+                Shortcut::Channel("c2".into()),
+            ]
+        );
+        assert_eq!(
+            find_shortcuts("@lop", &people, &channels),
+            vec![Shortcut::Person("u1".into())]
+        );
+        assert_eq!(
+            find_shortcuts("#team pl", &people, &channels),
+            vec![Shortcut::Channel("c2".into())]
+        );
+        assert!(find_shortcuts("from:ana", &people, &channels).is_empty());
+        assert!(find_shortcuts("\"plans\"", &people, &channels).is_empty());
+        assert!(find_shortcuts("  ", &people, &channels).is_empty());
     }
 
     #[test]
