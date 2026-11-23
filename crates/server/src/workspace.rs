@@ -35,6 +35,7 @@ use yaklet_protocol::{
     is_runtime_id, tidy_work, visible,
 };
 
+mod balances;
 mod guests;
 use guests::Guestness;
 mod models;
@@ -152,7 +153,9 @@ const SCHEMA: &str = "
         source TEXT NOT NULL DEFAULT 'off',
         key_sealed TEXT,
         key_set_at_ms INTEGER,
-        key_set_by TEXT
+        key_set_by TEXT,
+        search_on INTEGER NOT NULL DEFAULT 1,
+        pages_on INTEGER NOT NULL DEFAULT 1
     );
     -- Each person's agents' searches and pages read, by the day (UTC),
     -- counted in days since the Unix epoch.
@@ -376,7 +379,7 @@ enum Page {
 
 /// Changes to tables made by earlier versions, run after [`SCHEMA`]. Each
 /// runs once: it's skipped when what it adds is already there.
-const MIGRATIONS: [(&str, &str, &str); 25] = [
+const MIGRATIONS: [(&str, &str, &str); 27] = [
     (
         "messages",
         "client_id",
@@ -529,6 +532,17 @@ const MIGRATIONS: [(&str, &str, &str); 25] = [
         "vault",
         "value_set_at_ms",
         "ALTER TABLE vault ADD COLUMN value_set_at_ms INTEGER",
+    ),
+    // What agents may do with web search: search, read pages, or both.
+    (
+        "web_tools",
+        "search_on",
+        "ALTER TABLE web_tools ADD COLUMN search_on INTEGER NOT NULL DEFAULT 1",
+    ),
+    (
+        "web_tools",
+        "pages_on",
+        "ALTER TABLE web_tools ADD COLUMN pages_on INTEGER NOT NULL DEFAULT 1",
     ),
 ];
 
@@ -1376,6 +1390,7 @@ impl Workspace {
                 let body: NewModelToken = body(&mut req).await?;
                 json(&self.model_token(&caller, body)?)
             }
+            (Method::Get, ["balances"]) => json(&self.balances(&caller).await?),
             (Method::Get, ["web"]) => json(&self.web_tools(&caller)?),
             (Method::Put, ["web"]) => {
                 let body: SetWebTools = body(&mut req).await?;
@@ -1515,7 +1530,7 @@ impl Workspace {
             muted: self.muted_channels(&caller.user_id)?,
             closed,
             labels,
-            web_tools: self.web_on(),
+            web_tools: self.web_tool_set(),
             paused_until: self.paused_until(&caller.user_id)?,
             saved,
             people,

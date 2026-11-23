@@ -116,6 +116,7 @@ export function StatusMark({ status }: { status?: Status }) {
 // --- Icons, as the app draws them ---
 
 type IconName =
+  | "plug"
   | "lock"
   | "pin"
   | "bookmark"
@@ -136,6 +137,13 @@ type IconName =
   | "mic";
 
 const PATHS: Record<IconName, ReactNode> = {
+  plug: (
+    <>
+      <path d="M6 1.5v3.5M10 1.5v3.5" />
+      <path d="M4 5h8v2.5a4 4 0 0 1-8 0V5Z" />
+      <path d="M8 11.5v3" />
+    </>
+  ),
   lock: (
     <>
       <rect x="3" y="7" width="10" height="7" rx="1.5" />

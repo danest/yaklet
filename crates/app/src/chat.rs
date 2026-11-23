@@ -10,7 +10,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Datelike, Local, TimeZone};
@@ -35,9 +35,9 @@ use yaklet_protocol::{
     LabelChange, LinkPreview, MAX_BIO_CHARS, MAX_BODY_CHARS, MAX_DIRECT_PEOPLE,
     MAX_FILES_PER_MESSAGE, MAX_IMAGES_PER_MESSAGE, MAX_LABELS, MAX_NAME_CHARS, MAX_STATUS_MS,
     MAX_TOPIC_CHARS, MAX_UNREAD_COUNTED, Message, Person, Reaction, Replies, SearchQuery,
-    ServerMsg, Status, TYPING_EVERY_MS, TYPING_FOR_MS, Unread, change_labels, channel_name,
-    find_links, find_mentions, is_broadcast, link_url, parse_search, search_matches, tidy_bio,
-    tidy_labels, tidy_status, tidy_topic, visible,
+    ServerMsg, Status, TYPING_EVERY_MS, TYPING_FOR_MS, Unread, WebToolSet, change_labels,
+    channel_name, find_links, find_mentions, is_broadcast, link_url, parse_search, search_matches,
+    tidy_bio, tidy_labels, tidy_status, tidy_topic, visible,
 };
 use yaklet_protocol::{StepStatus, Work, WorkState};
 
@@ -48,6 +48,10 @@ actions!(
         FocusSearch
     ]
 );
+
+mod integrations;
+
+use integrations::Integration;
 
 use crate::ToggleNetwork;
 use crate::agent_host::{AgentHost, Ask, HeadsUp, SettingsKnown, Setup};
@@ -648,7 +652,9 @@ enum Pane {
     NewAgent,
     /// Renaming an agent of yours, or changing its picture.
     EditAgent,
-    /// The secrets the workspace's agents use.
+    /// The services the workspace's agents use, set up once for everyone.
+    Integrations,
+    /// The secrets the workspace's agents use: other keys, on Integrations.
     Vault,
     /// What's deployed in the company's Cloudflare account.
     Sites,
@@ -988,11 +994,38 @@ pub struct Chat {
     tool_shares: HashMap<String, std::sync::mpsc::Sender<Result<String, String>>>,
     /// What's in the vault, once it's been fetched.
     vault: Option<Vec<Secret>>,
-    /// Whether the workspace's agents can search the web: the server says,
-    /// and the tools offered to each conversation follow (see mcp.rs).
-    web_tools: Arc<AtomicBool>,
-    /// The workspace's web search, as the Vault shows it, once fetched.
+    /// Which web tools the workspace's agents have: the server says, and
+    /// the tools offered to each conversation follow (see mcp.rs).
+    web_tools: Arc<mcp::WebFlags>,
+    /// The workspace's web search, as the Integrations page shows it, once
+    /// fetched.
     web_settings: Option<WebTools>,
+    /// What TinyFish will let agents do once it's set up.
+    web_draft: WebToolSet,
+    /// Where the workspace's agents get models, once fetched.
+    models_settings: Option<yaklet_protocol::api::Models>,
+    /// Whether the models form has what's chosen in it yet.
+    models_form_filled: bool,
+    /// What's left to spend at each service with the workspace's own key:
+    /// owners and admins.
+    balances: Option<Vec<yaklet_protocol::api::Balance>>,
+    balances_loading: bool,
+    /// Whether this is the server we host, so what it provides is yaklet's.
+    hosted: bool,
+    /// The integration open on the Integrations page, if one is.
+    integration_open: Option<Integration>,
+    /// Whether the integrations to add are listed.
+    integrations_picking: bool,
+    /// Whether removing the open integration is being asked about.
+    integration_removing: bool,
+    /// The models form: a Cloudflare AI Gateway's account and gateway, and
+    /// the most tokens a month.
+    gateway_account_input: Entity<TextInput>,
+    gateway_id_input: Entity<TextInput>,
+    models_limit_input: Entity<TextInput>,
+    /// The Cloudflare integration's account, if its token reaches more
+    /// than one.
+    cloudflare_account_input: Entity<TextInput>,
     /// A new secret's name and note, and the agents it's for, or `None` for
     /// the agents of owners and admins.
     vault_name_input: Entity<TextInput>,
@@ -1351,15 +1384,15 @@ impl Chat {
                 workspace_id.clone(),
             )
         });
-        let vault_name_input =
-            cx.new(|cx| TextInput::new("CLOUDFLARE_API_TOKEN", input_colors(), cx));
-        let vault_note_input = cx.new(|cx| {
-            TextInput::new(
-                "Deploys to the company Cloudflare account",
-                input_colors(),
-                cx,
-            )
-        });
+        let vault_name_input = cx.new(|cx| TextInput::new("GITHUB_TOKEN", input_colors(), cx));
+        let gateway_account_input =
+            cx.new(|cx| TextInput::new("32 letters and digits", input_colors(), cx));
+        let gateway_id_input = cx.new(|cx| TextInput::new("my-gateway", input_colors(), cx));
+        let models_limit_input = cx.new(|cx| TextInput::new("No limit", input_colors(), cx));
+        let cloudflare_account_input =
+            cx.new(|cx| TextInput::new("Not needed for one account", input_colors(), cx));
+        let vault_note_input =
+            cx.new(|cx| TextInput::new("Opens pull requests on our GitHub", input_colors(), cx));
         let model_filter_input = cx.new(|cx| TextInput::new("Find a model", input_colors(), cx));
         cx.subscribe(&model_filter_input, |_, _, _: &Typed, cx| cx.notify())
             .detach();
@@ -1484,7 +1517,20 @@ impl Chat {
             topic_input,
             rename_input,
             details_from: (String::new(), String::new()),
-            web_tools: Arc::new(AtomicBool::new(false)),
+            web_tools: Arc::default(),
+            web_draft: WebToolSet::all(true),
+            models_settings: None,
+            models_form_filled: false,
+            balances: None,
+            balances_loading: false,
+            hosted: false,
+            integration_open: None,
+            integrations_picking: false,
+            integration_removing: false,
+            gateway_account_input,
+            gateway_id_input,
+            models_limit_input,
+            cloudflare_account_input,
             web_settings: None,
             archiving: false,
             muted: HashSet::new(),
@@ -2349,10 +2395,10 @@ impl Chat {
                 self.saved = saved;
                 self.saved_list = Some(messages);
             }
-            NetEvent::Server(ServerMsg::WebTools { on }) => {
-                self.set_web_flag(on);
-                if self.pane == Pane::Vault {
-                    self.load_web_settings(cx);
+            NetEvent::Server(ServerMsg::WebTools { tools }) => {
+                self.set_web_flag(tools);
+                if self.pane == Pane::Integrations {
+                    self.load_integrations(cx);
                 }
             }
             NetEvent::Server(ServerMsg::Closed { channel_id, closed }) => {
@@ -2411,7 +2457,7 @@ impl Chat {
                 self.agent_host
                     .update(cx, |host, _| host.vault_changed(vault));
                 // The token may have changed: the server reads them again.
-                if self.pane == Pane::Sites {
+                if matches!(self.pane, Pane::Sites | Pane::Integrations) {
                     self.load_sites(false, cx);
                 }
             }
@@ -6729,10 +6775,19 @@ impl Chat {
                 cx,
             ),
             "web_search" | "read_web_page" => {
-                if !self.web_tools.load(Ordering::Relaxed) {
+                let on = self.web_tools.get();
+                if !on.any() {
                     return refuse(
                         "Web search is off in this workspace. An owner or admin can turn it on \
-                         in Settings, or in the desktop app's Vault.",
+                         in Integrations.",
+                    );
+                }
+                if (call.tool == "web_search" && !on.search)
+                    || (call.tool == "read_web_page" && !on.pages)
+                {
+                    return refuse(
+                        "This workspace doesn't let agents do that: an owner or admin chose what \
+                         they can do with web search, in Integrations.",
                     );
                 }
                 let addresses = session.addresses.clone();
@@ -7495,7 +7550,7 @@ impl Chat {
     /// it's served and the answer it came from.
     fn render_sites(&self, cx: &mut Context<Self>) -> AnyElement {
         let when = |ms: i64| local(ms).format("%b %-d, %-I:%M %p").to_string();
-        let mut pane = self.pane("Sites").child(
+        let mut pane = self.pane_in_integrations("Sites", cx).child(
             div()
                 .flex()
                 .items_center()
@@ -8612,206 +8667,10 @@ impl Chat {
 
     /// Whether the workspace's agents have web search: tells conversations
     /// already going that their tools changed, if they did.
-    fn set_web_flag(&mut self, on: bool) {
-        if self.web_tools.swap(on, Ordering::Relaxed) != on {
+    fn set_web_flag(&mut self, on: WebToolSet) {
+        if self.web_tools.set(on) {
             mcp::tools_changed(&self.web_tools);
         }
-    }
-
-    /// Fetches the workspace's web search, for the Vault.
-    fn load_web_settings(&mut self, cx: &mut Context<Self>) {
-        let (api, workspace) = (self.api.clone(), self.workspace_id.clone());
-        cx.spawn(async move |this, cx| {
-            let fetched = cx
-                .background_executor()
-                .spawn(async move { api.web_tools(&workspace) })
-                .await;
-            this.update(cx, |chat, cx| {
-                // A server from before web search has none to show.
-                chat.web_settings = fetched.ok();
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    /// Turns web search on with `source`: with the workspace's own key, the
-    /// clipboard's text, which is never shown and is off the clipboard once
-    /// it's saved.
-    fn set_web(&mut self, source: WebSource, window: &mut Window, cx: &mut Context<Self>) {
-        let key = if source == WebSource::Own {
-            let key = cx
-                .read_from_clipboard()
-                .and_then(|item| item.text())
-                .map(|text| text.trim().to_string())
-                // Printable ASCII, as a key is; not the address of the page that
-                // makes them.
-                .filter(|text| {
-                    !text.is_empty()
-                        && text.bytes().all(|b| b.is_ascii_graphic())
-                        && !text.contains("://")
-                });
-            match key {
-                Some(key) => Some(key),
-                None => {
-                    self.problem = Some(
-                        "Copy the TinyFish key first: the clipboard has no key on it.".to_string(),
-                    );
-                    cx.notify();
-                    return;
-                }
-            }
-        } else {
-            None
-        };
-        let set = SetWebTools {
-            source,
-            key: key.clone(),
-        };
-        self.run(
-            window,
-            cx,
-            move |api, workspace| api.set_web_tools(&workspace, &set),
-            move |chat, web, _, cx| {
-                // Agents' tools follow the server's word to everyone, not
-                // this answer, which could come after another admin's change.
-                chat.web_settings = Some(web);
-                if let Some(key) = &key {
-                    let still = cx
-                        .read_from_clipboard()
-                        .and_then(|item| item.text())
-                        .is_some_and(|text| text.trim() == key);
-                    if still {
-                        cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
-                    }
-                }
-            },
-        );
-    }
-
-    /// Web search for agents, at the top of the Vault: whether it's on and
-    /// with whose key, today's use for owners and admins, and turning it on
-    /// or off for them.
-    fn render_web_settings(&self, cx: &mut Context<Self>) -> AnyElement {
-        let manager = self.role.manages_people();
-        let when = |ms: i64| local(ms).format("%b %-d, %-I:%M %p").to_string();
-        let mut section = div()
-            .w_full()
-            .max_w(px(560.))
-            .pt(px(6.))
-            .pb(px(10.))
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .child(section_title("Web search"));
-        let Some(web) = &self.web_settings else {
-            // Not loaded yet, or a server from before web search.
-            return div().into_any_element();
-        };
-        let status = match web.source {
-            WebSource::Off => "Off: agents search the web only with what they bring.".to_string(),
-            WebSource::Provided if !web.on => "Off: this server no longer provides a TinyFish \
-                key. Use the workspace’s own instead."
-                .to_string(),
-            WebSource::Provided => "On, with this server’s TinyFish key.".to_string(),
-            WebSource::Own => match (&web.key_set_by, web.key_set_at_ms) {
-                (Some(by), Some(at)) => format!(
-                    "On, with the workspace’s TinyFish key, saved by {} on {}.",
-                    self.name(by),
-                    when(at)
-                ),
-                _ => "On, with the workspace’s TinyFish key.".to_string(),
-            },
-        };
-        // The server's key is shared with every workspace on the server.
-        let shared = match (
-            web.source,
-            web.provided_daily_searches,
-            web.provided_daily_pages,
-        ) {
-            (WebSource::Provided, Some(searches), Some(pages)) => format!(
-                "The server’s key is shared with every workspace here: this one may use \
-                 {searches} searches and read {pages} pages a day with it. Today: {} and {}.",
-                web.searches_today, web.pages_today
-            ),
-            _ => "TinyFish’s search and page reading are free within its limits, which everyone \
-                  here using one key shares."
-                .to_string(),
-        };
-        section = section.child(div().child(status)).child(
-            div()
-                .text_size(px(12.))
-                .text_color(rgb(INK_SOFT))
-                .child(format!(
-                    "With it on, every agent here can search the web and read pages through \
-                     TinyFish (tinyfish.ai), whatever its owner has installed. The key stays on \
-                     the server. {shared}"
-                )),
-        );
-        if manager && !web.used_today.is_empty() {
-            let used = web
-                .used_today
-                .iter()
-                .map(|used| {
-                    format!(
-                        "{}: {} {}, {} {}",
-                        self.name(&used.user_id),
-                        used.searches,
-                        if used.searches == 1 {
-                            "search"
-                        } else {
-                            "searches"
-                        },
-                        used.pages,
-                        if used.pages == 1 { "page" } else { "pages" }
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(" · ");
-            section = section.child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(rgb(INK_SOFT))
-                    .child(format!("Today’s use by each person’s agents: {used}")),
-            );
-        }
-        if manager {
-            let mut actions = div().pt(px(4.)).flex().items_center().gap(px(16.)).child(
-                primary_button(
-                    "web-save-key",
-                    if self.busy {
-                        "One sec…"
-                    } else if web.source == WebSource::Own {
-                        "Replace key from clipboard"
-                    } else {
-                        "Save TinyFish key from clipboard"
-                    },
-                )
-                .on_click(
-                    cx.listener(|chat, _, window, cx| chat.set_web(WebSource::Own, window, cx)),
-                ),
-            );
-            if web.provided && web.source != WebSource::Provided {
-                actions = actions.child(
-                    link_button("web-use-provided", "Use this server’s").on_click(cx.listener(
-                        |chat, _, window, cx| chat.set_web(WebSource::Provided, window, cx),
-                    )),
-                );
-            }
-            if web.source != WebSource::Off {
-                actions = actions.child(link_button("web-off", "Turn off").on_click(
-                    cx.listener(|chat, _, window, cx| chat.set_web(WebSource::Off, window, cx)),
-                ));
-            }
-            section = section.child(actions).child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(rgb(INK_SOFT))
-                    .child("Make a key at agent.tinyfish.ai/api-keys, copy it, then press Save."),
-            );
-        }
-        section.into_any_element()
     }
 
     /// The clipboard's text, as a secret's value: or what's wrong with it.
@@ -8914,18 +8773,17 @@ impl Chat {
     fn render_vault(&self, cx: &mut Context<Self>) -> AnyElement {
         let manager = self.role.manages_people();
         let when = |ms: i64| local(ms).format("%b %-d, %-I:%M %p").to_string();
-        let mut pane =
-            self.pane("Vault")
-                .child(div().max_w(px(560.)).text_color(rgb(INK_SOFT)).child(
-                    "Secrets your agents use, such as an API token for your company’s Cloudflare \
-                 account. Nobody sees a value here once it’s saved. As an agent starts, its \
-                 owner’s app gets the ones it may use, as environment variables, and they’re \
-                 hidden in whatever agents write here. An agent that runs commands can use them \
-                 as it likes, so give each token only what it needs.",
-                ));
-        pane = pane
-            .child(self.render_web_settings(cx))
-            .child(section_title("Secrets"));
+        let mut pane = self.pane_in_integrations("Vault", cx).child(
+            div().max_w(px(560.)).text_color(rgb(INK_SOFT)).child(
+                "Other keys and tokens your agents’ tools use, given to them as environment \
+                     variables by these names: a tool’s docs say which name it looks for, such as \
+                     GITHUB_TOKEN for GitHub’s gh. TinyFish, models and Cloudflare are set up in \
+                     Integrations, with no names to know. Nobody sees a value here once it’s \
+                     saved, and they’re hidden in whatever agents write here. An agent that runs \
+                     commands can use them as it likes, so give each token only what it needs.",
+            ),
+        );
+        pane = pane.child(section_title("Secrets"));
         match &self.vault {
             None => {
                 pane = pane.child(div().text_color(rgb(INK_SOFT)).child("Opening the vault…"));
@@ -9691,11 +9549,16 @@ impl Chat {
         if pane == Pane::NewAgent && self.pane != Pane::NewAgent {
             self.start_adding_agent(window, cx);
         }
+        if pane == Pane::Integrations && self.pane != Pane::Integrations {
+            self.integration_open = None;
+            self.integrations_picking = false;
+            self.integration_removing = false;
+            self.load_integrations(cx);
+        }
         if pane == Pane::Vault && self.pane != Pane::Vault {
             self.vault_removing = None;
             self.vault_replacing = None;
             self.load_vault(cx);
-            self.load_web_settings(cx);
         }
         if pane == Pane::Sites && self.pane != Pane::Sites && !self.sites_loading {
             self.load_sites(false, cx);
@@ -10475,8 +10338,7 @@ impl Chat {
                         list.child(self.section_heading("Agents", "new-agent", Pane::NewAgent, cx))
                             .children(agent_rows.iter().map(|agent| self.agent_row(agent, cx)))
                             .when(agents.is_empty(), |list| list.child(self.add_agent_row(cx)))
-                            .child(self.vault_row(cx))
-                            .child(self.sites_row(cx))
+                            .child(self.integrations_row(cx))
                     })
                     .when(self.can_invite() && !self.guest, |list| {
                         list.child(self.invite_row(cx))
@@ -11144,11 +11006,12 @@ impl Chat {
             .into_any_element()
     }
 
-    /// "Vault", under Agents: the secrets they use.
-    fn vault_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let chosen = self.pane == Pane::Vault;
+    /// "Integrations", under Agents: the services they use, with the vault
+    /// and what's deployed, which it leads to.
+    fn integrations_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let chosen = matches!(self.pane, Pane::Integrations | Pane::Vault | Pane::Sites);
         div()
-            .id("vault-row")
+            .id("integrations-row")
             .mx(px(8.))
             .h(px(26.))
             .px(px(8.))
@@ -11161,45 +11024,16 @@ impl Chat {
             .when(chosen, |row| row.bg(rgb(BLUE_WASH)))
             .hover(|style| style.bg(rgb(SIDEBAR_HOVER)))
             .active(|style| style.bg(rgb(SIDEBAR_PRESSED)))
-            .on_click(cx.listener(|chat, _, window, cx| chat.show(Pane::Vault, window, cx)))
+            .on_click(cx.listener(|chat, _, window, cx| chat.show(Pane::Integrations, window, cx)))
             .child(
                 div()
                     .w(px(20.))
                     .flex_none()
                     .flex()
                     .justify_center()
-                    .child(icon("lock", 14.).text_color(rgb(INK_SOFT))),
+                    .child(icon("plug", 14.).text_color(rgb(INK_SOFT))),
             )
-            .child("Vault")
-    }
-
-    /// "Sites", under Agents: what's deployed.
-    fn sites_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let chosen = self.pane == Pane::Sites;
-        div()
-            .id("sites-row")
-            .mx(px(8.))
-            .h(px(26.))
-            .px(px(8.))
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .rounded(px(6.))
-            .cursor_pointer()
-            .text_color(rgb(if chosen { BLUE_DEEP } else { INK_SOFT }))
-            .when(chosen, |row| row.bg(rgb(BLUE_WASH)))
-            .hover(|style| style.bg(rgb(SIDEBAR_HOVER)))
-            .active(|style| style.bg(rgb(SIDEBAR_PRESSED)))
-            .on_click(cx.listener(|chat, _, window, cx| chat.show(Pane::Sites, window, cx)))
-            .child(
-                div()
-                    .w(px(20.))
-                    .flex_none()
-                    .flex()
-                    .justify_center()
-                    .child(icon("globe", 14.).text_color(rgb(INK_SOFT))),
-            )
-            .child("Sites")
+            .child("Integrations")
     }
 
     /// "Add an agent", under Agents while you have none.
@@ -12127,6 +11961,7 @@ impl Chat {
             Pane::Saved => self.render_saved(cx),
             Pane::NewAgent => self.render_new_agent(cx),
             Pane::EditAgent => self.render_edit_agent(cx),
+            Pane::Integrations => self.render_integrations(cx),
             Pane::Vault => self.render_vault(cx),
             Pane::Sites => self.render_sites(cx),
         }

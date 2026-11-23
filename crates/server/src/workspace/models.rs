@@ -26,8 +26,8 @@ use futures_util::Stream;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use yaklet_protocol::api::{
-    MAX_GATEWAY_KEY_BYTES, ModelGateway, ModelSource, ModelToken, ModelUse, Models, NewModelToken,
-    SetModels,
+    Balance, MAX_GATEWAY_KEY_BYTES, ModelGateway, ModelSource, ModelToken, ModelUse, Models,
+    NewModelToken, SetModels,
 };
 
 use super::*;
@@ -915,6 +915,52 @@ impl Workspace {
         }))
     }
 
+    /// What's left to spend with the workspace's own gateway key, as the
+    /// gateway says: OpenRouter, the key's limit; Vercel, the team's AI
+    /// Gateway Credits. `None` without a key of its own, or with
+    /// Cloudflare's, which bills the account and doesn't say.
+    pub(super) async fn gateway_balance(&self) -> Api<Option<Balance>> {
+        let Some(upstream) = self.upstream()? else {
+            return Ok(None);
+        };
+        if upstream.source != ModelSource::Own {
+            return Ok(None);
+        }
+        let url = match upstream.gateway {
+            ModelGateway::OpenRouter => format!("{}/key", upstream.base),
+            ModelGateway::Vercel => format!("{}/credits", upstream.base),
+            ModelGateway::Cloudflare => return Ok(None),
+        };
+        let name = upstream.gateway.name();
+        let asked = async {
+            let mut answer = send_to(&upstream, &url, None).await?;
+            let status = answer.status_code();
+            let text = answer.text().await.unwrap_or_default();
+            Ok::<_, Failure>((status, text))
+        };
+        let (said, low) = match balances::within(asked).await {
+            Some(Ok((200, text))) => match upstream.gateway {
+                ModelGateway::OpenRouter => open_router_left(&text),
+                _ => vercel_left(&text),
+            },
+            Some(Ok((401 | 403, _))) => (
+                format!("{name} turned down the workspace’s key. Paste a new one."),
+                true,
+            ),
+            Some(Ok(_)) => (format!("{name} couldn’t say what’s left just now."), false),
+            Some(Err(_)) => (
+                format!("{name} couldn’t be reached to say what’s left."),
+                false,
+            ),
+            None => (format!("{name} took too long to say what’s left."), false),
+        };
+        Ok(Some(Balance {
+            integration: "models".to_string(),
+            said,
+            low,
+        }))
+    }
+
     /// On a development server, a pretend gateway on this computer to call
     /// instead, such as `script/fake-gateway`: its `MODELS_BASE` setting, an
     /// address without a path.
@@ -1169,9 +1215,118 @@ fn gateway_name(gateway: ModelGateway) -> &'static str {
     }
 }
 
+/// What's left with an OpenRouter key, from its `/key` answer: of the
+/// key's limit, if it has one, and whether it needs seeing to. The
+/// account's own credits are shown only to a management key.
+fn open_router_left(text: &str) -> (String, bool) {
+    let answer: Value = serde_json::from_str(text).unwrap_or_default();
+    let key = &answer["data"];
+    if !key.is_object() {
+        return (
+            "OpenRouter’s answer about the key couldn’t be read.".to_string(),
+            false,
+        );
+    }
+    let again = match key["limit_reset"].as_str() {
+        Some("daily") => ", which starts again each day",
+        Some("weekly") => ", which starts again each week",
+        Some("monthly") => ", which starts again each month",
+        _ => "",
+    };
+    match (key["limit"].as_f64(), key["limit_remaining"].as_f64()) {
+        (Some(limit), Some(left)) => (
+            format!(
+                "{} left of this key’s {} limit{again}.",
+                balances::dollars(left.max(0.0)),
+                balances::dollars(limit)
+            ),
+            left <= 0.0,
+        ),
+        _ if key["is_free_tier"].as_bool() == Some(true) => (
+            "This key is on OpenRouter’s free tier: only free models, until the account buys \
+             credits at openrouter.ai/settings/credits."
+                .to_string(),
+            false,
+        ),
+        _ => (
+            format!(
+                "No spending limit on this key; {} spent with it this month. The account’s \
+                 credits are at openrouter.ai/settings/credits.",
+                balances::dollars(key["usage_monthly"].as_f64().unwrap_or(0.0))
+            ),
+            false,
+        ),
+    }
+}
+
+/// What's left of a Vercel team's AI Gateway Credits, from its `/credits`
+/// answer, and whether it needs seeing to.
+fn vercel_left(text: &str) -> (String, bool) {
+    let answer: Value = serde_json::from_str(text).unwrap_or_default();
+    let number = |value: &Value| {
+        value
+            .as_f64()
+            .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+    };
+    match number(&answer["balance"]) {
+        Some(left) if left > 0.0 => (
+            format!(
+                "{} of AI Gateway Credits left{}.",
+                balances::dollars(left),
+                number(&answer["total_used"])
+                    .map(|used| format!("; {} used in all", balances::dollars(used)))
+                    .unwrap_or_default()
+            ),
+            false,
+        ),
+        Some(_) => (
+            "No AI Gateway Credits left. Add some in the AI Gateway tab of Vercel’s dashboard."
+                .to_string(),
+            true,
+        ),
+        None => (
+            "Vercel’s answer about its credits couldn’t be read.".to_string(),
+            false,
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whats_left_at_a_gateway_is_said_plainly() {
+        let (said, low) = open_router_left(
+            r#"{"data":{"limit":100,"limit_remaining":74.5,"limit_reset":"monthly","usage_monthly":25.5}}"#,
+        );
+        assert_eq!(
+            said,
+            "$74.50 left of this key’s $100.00 limit, which starts again each month."
+        );
+        assert!(!low);
+        let (said, low) =
+            open_router_left(r#"{"data":{"limit":10,"limit_remaining":-0.5,"limit_reset":null}}"#);
+        assert_eq!(said, "$0.00 left of this key’s $10.00 limit.");
+        assert!(low);
+        let (said, _) = open_router_left(
+            r#"{"data":{"limit":null,"limit_remaining":null,"usage_monthly":3.25}}"#,
+        );
+        assert!(said.starts_with("No spending limit on this key; $3.25 spent"));
+        let (said, _) = open_router_left(r#"{"data":{"limit":null,"is_free_tier":true}}"#);
+        assert!(said.contains("free tier"));
+        assert!(open_router_left("nope").0.contains("couldn’t be read"));
+        let (said, low) = vercel_left(r#"{"balance":"95.50","total_used":"4.50"}"#);
+        assert_eq!(
+            said,
+            "$95.50 of AI Gateway Credits left; $4.50 used in all."
+        );
+        assert!(!low);
+        let (said, low) = vercel_left(r#"{"balance":"0.00","total_used":"10"}"#);
+        assert!(said.starts_with("No AI Gateway Credits left"));
+        assert!(low);
+        assert!(vercel_left("{}").0.contains("couldn’t be read"));
+    }
 
     #[test]
     fn a_streamed_answer_says_what_it_used_at_the_end() {

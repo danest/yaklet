@@ -15,12 +15,13 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use yaklet_protocol::WebToolSet;
 
 /// The MCP versions the app speaks, newest first.
 const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -45,13 +46,38 @@ struct Server {
     routes: Mutex<HashMap<String, Route>>,
 }
 
+/// Which web tools a window's conversations are offered, as its workspace
+/// says: shared by every conversation the window runs.
+#[derive(Default)]
+pub struct WebFlags(AtomicU8);
+
+impl WebFlags {
+    const SEARCH: u8 = 1;
+    const PAGES: u8 = 2;
+
+    pub fn get(&self) -> WebToolSet {
+        let bits = self.0.load(Ordering::Relaxed);
+        WebToolSet {
+            search: bits & Self::SEARCH != 0,
+            pages: bits & Self::PAGES != 0,
+        }
+    }
+
+    /// Sets them, saying whether they changed.
+    pub fn set(&self, set: WebToolSet) -> bool {
+        let bits =
+            if set.search { Self::SEARCH } else { 0 } | if set.pages { Self::PAGES } else { 0 };
+        self.0.swap(bits, Ordering::Relaxed) != bits
+    }
+}
+
 /// Where a conversation's calls go, and what it's offered.
 #[derive(Clone)]
 struct Route {
     calls: async_channel::Sender<Call>,
-    /// Whether its workspace lets agents search the web: its window says,
-    /// as that changes, and the tools it's offered follow.
-    web: Arc<AtomicBool>,
+    /// Which web tools its workspace lets agents use: its window says, as
+    /// that changes, and the tools it's offered follow.
+    web: Arc<WebFlags>,
     /// Its agent's bridges connected now, to tell when its tools change.
     bridges: Arc<Mutex<Vec<Arc<Mutex<UnixStream>>>>>,
 }
@@ -60,7 +86,7 @@ struct Route {
 /// their tools changed, as MCP's `notifications/tools/list_changed` does,
 /// so they ask for them again: an agent already talking gets the web tools
 /// as they're turned on, and loses them as they're turned off.
-pub fn tools_changed(web: &Arc<AtomicBool>) {
+pub fn tools_changed(web: &Arc<WebFlags>) {
     let Some(Ok(server)) = SERVER.get() else {
         return;
     };
@@ -88,7 +114,7 @@ static SERVER: OnceLock<Result<Server, String>> = OnceLock::new();
 /// tools are offered while `web` says so.
 pub fn register(
     calls: async_channel::Sender<Call>,
-    web: Arc<AtomicBool>,
+    web: Arc<WebFlags>,
 ) -> Result<(String, Value), String> {
     let server = SERVER.get_or_init(start).as_ref().map_err(Clone::clone)?;
     let token = random_token()?;
@@ -251,15 +277,11 @@ fn answer(message: &Value, token: &str, route: &Route) -> Option<Value> {
             // Its tools change as web search is turned on or off.
             "capabilities": { "tools": { "listChanged": true } },
             "serverInfo": { "name": "yaklet", "version": env!("CARGO_PKG_VERSION") },
-            "instructions": if route.web.load(Ordering::Relaxed) {
-                crate::agent_tools::INSTRUCTIONS_WITH_WEB
-            } else {
-                crate::agent_tools::INSTRUCTIONS
-            },
+            "instructions": crate::agent_tools::instructions(route.web.get()),
         }),
         "ping" => json!({}),
         "tools/list" => {
-            json!({ "tools": crate::agent_tools::tools(route.web.load(Ordering::Relaxed)) })
+            json!({ "tools": crate::agent_tools::tools(route.web.get()) })
         }
         "tools/call" => {
             let params = &message["params"];
@@ -349,7 +371,7 @@ mod tests {
     #[test]
     fn calls_reach_the_window_and_answers_come_back() {
         let (calls, incoming) = async_channel::unbounded();
-        let (token, entry) = register(calls, Arc::new(AtomicBool::new(false))).unwrap();
+        let (token, entry) = register(calls, Arc::default()).unwrap();
         assert_eq!(entry["args"][0], "--mcp-bridge");
         // The window: answers one call.
         std::thread::spawn(move || {
@@ -397,7 +419,7 @@ mod tests {
     #[test]
     fn web_tools_are_offered_only_while_web_search_is_on() {
         let (calls, _incoming) = async_channel::unbounded();
-        let web = Arc::new(AtomicBool::new(false));
+        let web = Arc::new(WebFlags::default());
         let (token, entry) = register(calls, web.clone()).unwrap();
         let socket = entry["env"][0]["value"].as_str().unwrap().to_string();
         let mut stream = UnixStream::connect(&socket).unwrap();
@@ -432,7 +454,7 @@ mod tests {
             !off.iter()
                 .any(|name| name == "web_search" || name == "read_web_page")
         );
-        web.store(true, Ordering::Relaxed);
+        assert!(web.set(WebToolSet::all(true)));
         tools_changed(&web);
         let (on, told) = names(2);
         assert!(told, "its agent was told its tools changed");
@@ -445,7 +467,7 @@ mod tests {
     #[test]
     fn a_wrong_token_is_turned_away() {
         let (calls, _incoming) = async_channel::unbounded();
-        let (token, entry) = register(calls, Arc::new(AtomicBool::new(false))).unwrap();
+        let (token, entry) = register(calls, Arc::default()).unwrap();
         let socket = entry["env"][0]["value"].as_str().unwrap().to_string();
         let mut stream = UnixStream::connect(&socket).unwrap();
         writeln!(stream, r#"{{"token":"guess"}}"#).unwrap();

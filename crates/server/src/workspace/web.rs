@@ -4,8 +4,9 @@
 //!
 //! - **Whose key:** the workspace's own, kept sealed with the vault's key,
 //!   or the one whoever runs the server provides as its `TINYFISH_API_KEY`
-//!   secret ("use yaklet's" when we host it). Owners and admins choose, in
-//!   Settings; it's off until they do.
+//!   secret ("use yaklet's" when we host it). Owners and admins choose, on
+//!   the Integrations page, and whether agents may search, read pages or
+//!   both; it's off until they do.
 //! - **Agents' calls:** an agent's yaklet tools ask its owner's app, which
 //!   asks here with its session: `POST web/search` and `POST web/pages`.
 //!   Guests have no agents, so they can't.
@@ -21,10 +22,11 @@
 
 use futures_util::StreamExt;
 use serde_json::{Value, json};
+use yaklet_protocol::WebToolSet;
 use yaklet_protocol::api::{
-    MAX_WEB_KEY_BYTES, MAX_WEB_PAGES, MAX_WEB_PAGES_CHARS, MAX_WEB_QUERY_CHARS, PageFailure,
-    PagesRead, ReadPages, SetWebTools, WebFound, WebPage, WebResult, WebSearch, WebSource,
-    WebTools, WebUse,
+    Balance, MAX_WEB_KEY_BYTES, MAX_WEB_PAGES, MAX_WEB_PAGES_CHARS, MAX_WEB_QUERY_CHARS,
+    PageFailure, PagesRead, ReadPages, SetWebTools, WebFound, WebPage, WebResult, WebSearch,
+    WebSource, WebTools, WebUse,
 };
 
 use super::*;
@@ -35,6 +37,8 @@ const SEALED_KEY_NAME: &str = "web:tinyfish-key";
 
 const SEARCH_URL: &str = "https://api.search.tinyfish.ai";
 const FETCH_URL: &str = "https://api.fetch.tinyfish.ai";
+/// What's in the key's account's wallet.
+const WALLET_URL: &str = "https://agent.tinyfish.ai/v1/wallet";
 
 /// The furthest page of results TinyFish gives.
 const LAST_PAGE: u32 = 10;
@@ -62,6 +66,19 @@ struct WebRow {
     key_sealed: Option<String>,
     key_set_at_ms: Option<i64>,
     key_set_by: Option<String>,
+    /// What owners and admins let agents do: 1 or 0, 1 when not chosen.
+    search_on: Option<i64>,
+    pages_on: Option<i64>,
+}
+
+impl WebRow {
+    /// What owners and admins chose agents may do, key or no key.
+    fn chosen(&self) -> WebToolSet {
+        WebToolSet {
+            search: self.search_on.unwrap_or(1) != 0,
+            pages: self.pages_on.unwrap_or(1) != 0,
+        }
+    }
 }
 
 impl Workspace {
@@ -74,9 +91,15 @@ impl Workspace {
         let provided = self.provided_web_key().is_some();
         let (searches_today, pages_today) = self.web_used_today()?;
         let (daily_searches, daily_pages) = self.provided_daily();
+        let chosen = row
+            .as_ref()
+            .map(WebRow::chosen)
+            .unwrap_or(WebToolSet::all(true));
         Ok(WebTools {
             source,
             on: self.web_on(),
+            search: chosen.search,
+            pages: chosen.pages,
             provided,
             provided_daily_searches: provided.then_some(daily_searches),
             provided_daily_pages: provided.then_some(daily_pages),
@@ -98,17 +121,32 @@ impl Workspace {
         })
     }
 
-    /// Turns web search on or off, or changes whose key it uses, and tells
-    /// everyone connected if their agents gained or lost it.
+    /// Turns web search on or off, changes whose key it uses or what agents
+    /// may do with it, and tells everyone connected if their agents' tools
+    /// changed.
     pub(super) fn set_web_tools(&self, caller: &Identity, body: SetWebTools) -> Api<WebTools> {
         if !caller.role.unwrap_or_default().manages_people() {
             return fail(403, "Only owners and admins can turn web search on or off.");
         }
-        let was_on = self.web_on();
+        let was = self.web_tool_set();
         let row = self.web_row()?;
         let mut sealed = row.as_ref().and_then(|row| row.key_sealed.clone());
         let mut set_at = row.as_ref().and_then(|row| row.key_set_at_ms);
         let mut set_by = row.as_ref().and_then(|row| row.key_set_by.clone());
+        let chosen = row
+            .as_ref()
+            .map(WebRow::chosen)
+            .unwrap_or(WebToolSet::all(true));
+        let chosen = WebToolSet {
+            search: body.search.unwrap_or(chosen.search),
+            pages: body.pages.unwrap_or(chosen.pages),
+        };
+        if body.source != WebSource::Off && !chosen.any() {
+            return fail(
+                400,
+                "Choose what agents can do: search the web, read pages, or both.",
+            );
+        }
         match body.source {
             WebSource::Off | WebSource::Provided => {
                 if body.source == WebSource::Provided && self.provided_web_key().is_none() {
@@ -132,21 +170,25 @@ impl Workspace {
             },
         }
         self.sql.exec(
-            "INSERT INTO web_tools (id, source, key_sealed, key_set_at_ms, key_set_by)
-             VALUES (1, ?, ?, ?, ?)
+            "INSERT INTO web_tools
+                 (id, source, key_sealed, key_set_at_ms, key_set_by, search_on, pages_on)
+             VALUES (1, ?, ?, ?, ?, ?, ?)
              ON CONFLICT (id) DO UPDATE SET source = excluded.source,
                  key_sealed = excluded.key_sealed, key_set_at_ms = excluded.key_set_at_ms,
-                 key_set_by = excluded.key_set_by",
+                 key_set_by = excluded.key_set_by, search_on = excluded.search_on,
+                 pages_on = excluded.pages_on",
             vec![
                 source_name(body.source).into(),
                 sealed.into(),
                 set_at.into(),
                 set_by.into(),
+                i64::from(chosen.search).into(),
+                i64::from(chosen.pages).into(),
             ],
         )?;
-        let on = self.web_on();
-        if on != was_on {
-            let frame = ServerMsg::WebTools { on }.to_json();
+        let now = self.web_tool_set();
+        if now != was {
+            let frame = ServerMsg::WebTools { tools: now }.to_json();
             let sockets = self.member_sockets();
             self.trace_sending(&sockets, &frame);
             for (socket, _) in sockets {
@@ -156,16 +198,27 @@ impl Workspace {
         self.web_tools(caller)
     }
 
-    /// Whether the workspace's agents can search the web: it's on, with a
-    /// key to do it with.
+    /// Whether the workspace's agents can search the web or read pages:
+    /// it's on, with a key to do it with.
     pub(super) fn web_on(&self) -> bool {
-        match self.web_row() {
-            Ok(Some(row)) => match source_of(&row) {
-                WebSource::Off => false,
-                WebSource::Provided => self.provided_web_key().is_some(),
-                WebSource::Own => row.key_sealed.is_some(),
-            },
-            _ => false,
+        self.web_tool_set().any()
+    }
+
+    /// What the workspace's agents can do with web search now: what owners
+    /// and admins chose, while it's on with a key to do it with.
+    pub(super) fn web_tool_set(&self) -> WebToolSet {
+        let Ok(Some(row)) = self.web_row() else {
+            return WebToolSet::default();
+        };
+        let keyed = match source_of(&row) {
+            WebSource::Off => false,
+            WebSource::Provided => self.provided_web_key().is_some(),
+            WebSource::Own => row.key_sealed.is_some(),
+        };
+        if keyed {
+            row.chosen()
+        } else {
+            WebToolSet::default()
         }
     }
 
@@ -177,6 +230,13 @@ impl Workspace {
         };
         let page = body.page.unwrap_or(0).min(LAST_PAGE);
         let (key, source) = self.web_key(caller)?;
+        if !self.web_tool_set().search {
+            return fail(
+                409,
+                "Searching the web is off in this workspace: agents may only read pages. An \
+                 owner or admin can change that in Integrations.",
+            );
+        }
         self.within_share(source, 1, 0)?;
         let (search_url, _) = self.web_endpoints();
         let url = Url::parse_with_params(
@@ -213,6 +273,13 @@ impl Workspace {
             from => from.unwrap_or(0) as usize,
         };
         let (key, source) = self.web_key(caller)?;
+        if !self.web_tool_set().pages {
+            return fail(
+                409,
+                "Reading web pages is off in this workspace: agents may only search. An owner \
+                 or admin can change that in Integrations.",
+            );
+        }
         self.within_share(source, 0, urls.len() as u32)?;
         let (_, fetch_url) = self.web_endpoints();
         // Each page on its own, all at once: so one huge page is turned
@@ -280,7 +347,7 @@ impl Workspace {
                 &format!(
                     "This workspace has used its share of the server’s web search for today \
                      ({daily_searches} searches). It starts again at midnight UTC, or an owner \
-                     or admin can use the workspace’s own TinyFish key, in Settings."
+                     or admin can use the workspace’s own TinyFish key, in Integrations."
                 ),
             );
         }
@@ -290,7 +357,7 @@ impl Workspace {
                 &format!(
                     "This workspace has read its share of pages with the server’s key for today \
                      ({daily_pages} pages). It starts again at midnight UTC, or an owner or \
-                     admin can use the workspace’s own TinyFish key, in Settings."
+                     admin can use the workspace’s own TinyFish key, in Integrations."
                 ),
             );
         }
@@ -319,7 +386,7 @@ impl Workspace {
             return fail(403, "Guests can’t use web search.");
         }
         let off = "Web search is off in this workspace. An owner or admin can turn it on in \
-                   Settings.";
+                   Integrations.";
         let Some(row) = self.web_row()? else {
             return fail(409, off);
         };
@@ -330,7 +397,7 @@ impl Workspace {
                 None => fail(
                     409,
                     "This server no longer provides web search. An owner or admin can use the \
-                     workspace’s own TinyFish key instead, in Settings.",
+                     workspace’s own TinyFish key instead, in Integrations.",
                 ),
             },
             WebSource::Own => match row.key_sealed.as_deref() {
@@ -341,6 +408,36 @@ impl Workspace {
                 None => fail(409, off),
             },
         }
+    }
+
+    /// What's in the TinyFish wallet of the workspace's own key, as TinyFish
+    /// says: `None` without a key of its own.
+    pub(super) async fn tinyfish_balance(&self) -> Api<Option<Balance>> {
+        let Some(row) = self.web_row()? else {
+            return Ok(None);
+        };
+        let sealed = match (source_of(&row), row.key_sealed.as_deref()) {
+            (WebSource::Own, Some(sealed)) => sealed,
+            _ => return Ok(None),
+        };
+        let key = vault::open(&self.vault_cipher()?, SEALED_KEY_NAME, sealed)?;
+        let (said, low) = match balances::within(send(&self.wallet_url(), &key, None)).await {
+            Some(Ok((200, text))) => wallet_said(&text),
+            Some(Ok((status, _))) => wallet_refused(status),
+            Some(Err(_)) => (
+                "TinyFish couldn’t be reached to say what’s in its wallet.".to_string(),
+                false,
+            ),
+            None => (
+                "TinyFish took too long to say what’s in its wallet.".to_string(),
+                false,
+            ),
+        };
+        Ok(Some(Balance {
+            integration: "tinyfish".to_string(),
+            said,
+            low,
+        }))
     }
 
     /// The TinyFish key whoever runs this server provides, if any.
@@ -370,11 +467,28 @@ impl Workspace {
         }
     }
 
+    /// Where TinyFish's wallet is: its own, or on a development server, the
+    /// pretend TinyFish's.
+    fn wallet_url(&self) -> String {
+        match self
+            .env
+            .var("TINYFISH_BASE")
+            .ok()
+            .map(|base| base.to_string())
+        {
+            Some(base) if self.trace && sites::on_this_computer(&base) => {
+                format!("{}/v1/wallet", base.trim_end_matches('/'))
+            }
+            _ => WALLET_URL.to_string(),
+        }
+    }
+
     fn web_row(&self) -> Api<Option<WebRow>> {
         Ok(self
             .sql
             .exec(
-                "SELECT source, key_sealed, key_set_at_ms, key_set_by FROM web_tools WHERE id = 1",
+                "SELECT source, key_sealed, key_set_at_ms, key_set_by, search_on, pages_on
+                 FROM web_tools WHERE id = 1",
                 None,
             )?
             .to_array::<WebRow>()?
@@ -655,7 +769,7 @@ fn refusal(status: u16, source: WebSource, text: &str) -> Failure {
                                         server can change it."
                     .to_string(),
                 _ => "TinyFish turned down the workspace’s key. An owner or admin can paste a new \
-                      one in Settings."
+                      one in Integrations."
                     .to_string(),
             },
         ),
@@ -674,6 +788,74 @@ fn refusal(status: u16, source: WebSource, text: &str) -> Failure {
         _ => Failure(
             502,
             "TinyFish didn’t answer. Try again in a moment.".to_string(),
+        ),
+    }
+}
+
+/// What's in a TinyFish wallet, from its answer, and whether it needs
+/// seeing to.
+fn wallet_said(text: &str) -> (String, bool) {
+    let answer: Value = serde_json::from_str(text).unwrap_or_default();
+    let Some(left) = answer["available_balance"]
+        .as_str()
+        .and_then(|left| left.parse::<f64>().ok())
+        .or_else(|| answer["available_balance"].as_f64())
+    else {
+        return (
+            "TinyFish’s answer about its wallet couldn’t be read.".to_string(),
+            false,
+        );
+    };
+    if left < 0.0 {
+        (
+            format!(
+                "TinyFish’s wallet is overdrawn: {}. Add money at agent.tinyfish.ai/wallet.",
+                balances::dollars(left)
+            ),
+            true,
+        )
+    } else if left == 0.0 {
+        (
+            "Nothing in TinyFish’s wallet: searches and pages are free within its daily \
+             allowance, and stop for the day past it."
+                .to_string(),
+            false,
+        )
+    } else {
+        (
+            format!(
+                "{} in TinyFish’s wallet, for searches and pages past its free daily allowance.",
+                balances::dollars(left)
+            ),
+            false,
+        )
+    }
+}
+
+/// What to say when TinyFish won't say what's in its wallet, and whether it
+/// needs seeing to.
+fn wallet_refused(status: u16) -> (String, bool) {
+    match status {
+        401 => (
+            "TinyFish turned down the workspace’s key. Paste a new one.".to_string(),
+            true,
+        ),
+        // An account from before wallets.
+        404 => (
+            "This TinyFish account has no wallet: searches and pages are free within its daily \
+             allowance."
+                .to_string(),
+            false,
+        ),
+        // An organization's: its wallet isn't shown to its keys.
+        403 => (
+            "TinyFish doesn’t show an organization’s wallet here. See it at agent.tinyfish.ai."
+                .to_string(),
+            false,
+        ),
+        _ => (
+            "TinyFish couldn’t say what’s in its wallet just now.".to_string(),
+            false,
         ),
     }
 }
@@ -784,6 +966,24 @@ mod tests {
         assert_eq!(on.pages[0].from, 25_000);
         assert_eq!(on.pages[0].text.chars().count(), 5_000);
         assert!(pages_read("not json", 0, 10).is_none());
+    }
+
+    #[test]
+    fn wallets_are_said_plainly() {
+        let (said, low) = wallet_said(r#"{"available_balance":"21.44","currency":"USD"}"#);
+        assert!(said.starts_with("$21.44 in TinyFish’s wallet"));
+        assert!(!low);
+        let (said, low) = wallet_said(r#"{"available_balance":"0","currency":"USD"}"#);
+        assert!(said.starts_with("Nothing in TinyFish’s wallet"));
+        assert!(!low);
+        let (said, low) = wallet_said(r#"{"available_balance":"-1.2","currency":"USD"}"#);
+        assert!(said.contains("overdrawn: -$1.20"));
+        assert!(low);
+        let (said, _) = wallet_said("not json");
+        assert!(said.contains("couldn’t be read"));
+        assert!(wallet_refused(401).1);
+        assert!(wallet_refused(404).0.contains("no wallet"));
+        assert!(!wallet_refused(503).1);
     }
 
     #[test]

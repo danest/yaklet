@@ -327,6 +327,36 @@ pub fn tidy_bio(typed: &str) -> Option<String> {
     (bio.chars().count() <= MAX_BIO_CHARS).then_some(bio)
 }
 
+/// Which web tools the workspace's agents have, while web search is on:
+/// owners and admins choose (see `api::WebTools`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebToolSet {
+    /// `web_search`.
+    #[serde(default)]
+    pub search: bool,
+    /// `read_web_page`.
+    #[serde(default)]
+    pub pages: bool,
+}
+
+impl WebToolSet {
+    /// Both, or neither.
+    pub fn all(on: bool) -> Self {
+        Self {
+            search: on,
+            pages: on,
+        }
+    }
+
+    pub fn any(self) -> bool {
+        self.search || self.pages
+    }
+
+    pub fn none(&self) -> bool {
+        !self.any()
+    }
+}
+
 /// A label in someone's sidebar, theirs alone: a name, and the channels
 /// and direct messages they've put under it, in order, as Slack's sidebar
 /// sections. A conversation is under one label at most; those under none
@@ -1071,10 +1101,10 @@ pub enum ServerMsg {
         /// them.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         labels: Vec<Label>,
-        /// Whether the workspace's agents can search the web and read pages
-        /// (see `api::WebTools`).
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        web_tools: bool,
+        /// Which web tools the workspace's agents have: searching the web,
+        /// reading pages, both or neither (see `api::WebTools`).
+        #[serde(default, skip_serializing_if = "WebToolSet::none")]
+        web_tools: WebToolSet,
     },
     /// Someone pinned a message, or with `pinned_by: None` unpinned it.
     Pinned {
@@ -1113,9 +1143,9 @@ pub enum ServerMsg {
     },
     /// You muted or unmuted a channel, maybe on another device.
     Muted { channel_id: String, muted: bool },
-    /// Web search for the workspace's agents was turned on or off, to
-    /// everyone in it.
-    WebTools { on: bool },
+    /// Which web tools the workspace's agents have changed: web search
+    /// was turned on or off, or what they can do with it, to everyone in it.
+    WebTools { tools: WebToolSet },
     /// You paused your notifications until then, or resumed them with
     /// `None`, maybe on another device.
     Paused {
@@ -2047,7 +2077,7 @@ mod tests {
             saved: vec![],
             closed: Vec::new(),
             labels: Vec::new(),
-            web_tools: false,
+            web_tools: WebToolSet::default(),
         };
         assert_eq!(
             hello.to_json(),
@@ -2573,6 +2603,27 @@ mod tests {
             },
         );
         assert_eq!(deleted.len(), 1);
+    }
+
+    #[test]
+    fn web_tools_say_which() {
+        let tools = ServerMsg::WebTools {
+            tools: WebToolSet {
+                search: true,
+                pages: false,
+            },
+        };
+        assert_eq!(
+            tools.to_json(),
+            r#"{"type":"web_tools","tools":{"search":true,"pages":false}}"#
+        );
+        let off: ServerMsg = serde_json::from_str(r#"{"type":"web_tools","tools":{}}"#).unwrap();
+        assert_eq!(
+            off,
+            ServerMsg::WebTools {
+                tools: WebToolSet::default()
+            }
+        );
     }
 
     #[test]
