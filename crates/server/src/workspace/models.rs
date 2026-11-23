@@ -29,6 +29,7 @@ use yaklet_protocol::api::{
     Balance, MAX_GATEWAY_KEY_BYTES, ModelGateway, ModelSource, ModelToken, ModelUse, Models,
     NewModelToken, SetModels,
 };
+use yaklet_protocol::plain_id;
 
 use super::*;
 
@@ -1176,15 +1177,6 @@ fn own_limit(row: Option<&ModelsRow>) -> Option<u64> {
 fn month_start(at_ms: i64) -> i64 {
     let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(at_ms as f64));
     js_sys::Date::utc(date.get_utc_full_year() as f64, date.get_utc_month() as f64) as i64
-}
-
-/// Whether `id` could be a Cloudflare account or gateway id.
-fn plain_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 64
-        && id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 fn source_of(row: &ModelsRow) -> ModelSource {

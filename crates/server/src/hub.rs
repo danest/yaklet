@@ -16,6 +16,8 @@
 //!   company's own deployment. With `CONNECT_HUB_KEY` set, making a share
 //!   needs that key.
 
+use std::cell::Cell;
+
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use worker::*;
@@ -23,7 +25,7 @@ use yaklet_protocol::connect::{
     EVENTS_KEPT_MS, Event, EventAdded, Events, INVITE_MS, InviteMade, JoinShare, MAX_EVENTS_PAGE,
     MAX_ORG_CHARS, NewShare, ShareJoined, ShareMade, ShareMember, What,
 };
-use yaklet_protocol::{MAX_BODY_CHARS, MAX_NAME_CHARS, visible};
+use yaklet_protocol::{MAX_BODY_CHARS, MAX_NAME_CHARS, one_line};
 
 use crate::http::*;
 
@@ -37,9 +39,7 @@ const EVENTS_PER_MINUTE: i64 = 300;
 const CLEAN_EVERY_MS: i64 = 24 * 60 * 60 * 1000;
 /// Longest a shared channel's name can be.
 const MAX_SHARE_NAME_CHARS: usize = 80;
-/// Longest a message's text can be: a workspace's longest, and its note
-/// of files that weren't shared.
-const MAX_SHARED_BODY_CHARS: usize = MAX_BODY_CHARS + 40;
+
 /// Longest an event's id, or the id of the message it's about.
 const MAX_EVENT_ID_CHARS: usize = 200;
 /// Most workspaces in one share, and open invites to it.
@@ -85,6 +85,8 @@ pub struct Hub {
     state: State,
     env: Env,
     sql: SqlStorage,
+    /// Its tables are known to be there.
+    made: Cell<bool>,
 }
 
 #[derive(Deserialize)]
@@ -107,10 +109,16 @@ struct EventRow {
 }
 
 impl DurableObject for Hub {
+    /// Its tables are made with the share, so a call naming a share that
+    /// was never made keeps nothing.
     fn new(state: State, env: Env) -> Self {
         let sql = state.storage().sql();
-        sql.exec(SCHEMA, None).expect("create hub tables");
-        Self { state, env, sql }
+        Self {
+            state,
+            env,
+            sql,
+            made: Cell::new(false),
+        }
     }
 
     async fn fetch(&self, req: Request) -> Result<Response> {
@@ -124,6 +132,9 @@ impl DurableObject for Hub {
     /// ends a share nobody joined once no invite's left, and lets go of an
     /// ended one's members and events once the window's past.
     async fn alarm(&self) -> Result<Response> {
+        if !self.made() {
+            return Response::empty();
+        }
         let now = now_ms();
         self.sql.exec(
             "DELETE FROM events WHERE at_ms < ?",
@@ -257,11 +268,13 @@ impl Hub {
                 json(&self.join(&share_id, join)?)
             }
             _ => {
-                // Ended long ago: nothing's left to sign for.
-                if self.share()?.is_some_and(|share| {
-                    share.ended != 0 && now_ms() - share.ended > EVENTS_KEPT_MS
-                }) {
-                    return fail(410, "This shared channel has ended.");
+                match self.share()? {
+                    None => return fail(404, "No such shared channel."),
+                    // Ended long ago: nothing's left to sign for.
+                    Some(share) if share.ended != 0 && now_ms() - share.ended > EVENTS_KEPT_MS => {
+                        return fail(410, "This shared channel has ended.");
+                    }
+                    Some(_) => {}
                 }
                 let bytes = if req.method() == Method::Post {
                     read_body(&mut req).await?
@@ -299,10 +312,11 @@ impl Hub {
     /// Makes the share, with its maker as its first member and an invite
     /// for the next.
     async fn create(&self, share_id: &str, new: NewShare) -> Api<ShareMade> {
+        self.sql.exec(SCHEMA, None)?;
         if self.share()?.is_some() {
             return fail(409, "That share is made already.");
         }
-        let name = tidy(&new.name, MAX_SHARE_NAME_CHARS);
+        let name = one_line(&new.name, MAX_SHARE_NAME_CHARS);
         if name.is_empty() {
             return fail(400, "A shared channel needs a name.");
         }
@@ -440,9 +454,9 @@ impl Hub {
             }
             What::Message { author, body, .. } => {
                 tidy_author(author);
-                *body = body.chars().take(MAX_SHARED_BODY_CHARS).collect();
+                *body = body.chars().take(MAX_BODY_CHARS).collect();
             }
-            What::Edit { body, .. } => *body = body.chars().take(MAX_SHARED_BODY_CHARS).collect(),
+            What::Edit { body, .. } => *body = body.chars().take(MAX_BODY_CHARS).collect(),
             What::React { author, emoji, .. } | What::Unreact { author, emoji, .. } => {
                 tidy_author(author);
                 *emoji = emoji.chars().take(16).collect();
@@ -660,7 +674,24 @@ impl Hub {
             .collect())
     }
 
+    /// Whether the share was made here, with its tables.
+    fn made(&self) -> bool {
+        if !self.made.get() {
+            self.made.set(
+                self.count(
+                    "SELECT COUNT(*) AS n FROM pragma_table_info('share')",
+                    Vec::new(),
+                )
+                .is_ok_and(|n| n > 0),
+            );
+        }
+        self.made.get()
+    }
+
     fn share(&self) -> Api<Option<ShareRow>> {
+        if !self.made() {
+            return Ok(None);
+        }
         Ok(self
             .sql
             .exec("SELECT name, ended FROM share WHERE id = 1", None)?
@@ -713,20 +744,9 @@ fn hash(text: &str) -> String {
     hex(&Sha256::digest(text.as_bytes()))
 }
 
-/// `text` on one line, without hidden characters, at most `most` long.
-fn tidy(text: &str, most: usize) -> String {
-    visible(text)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(most)
-        .collect()
-}
-
 /// An organization's name, tidied, and needed.
 fn org_name(org: &str) -> Api<String> {
-    let org = tidy(org, MAX_ORG_CHARS);
+    let org = one_line(org, MAX_ORG_CHARS);
     if org.is_empty() {
         return fail(400, "Say which organization this is.");
     }
@@ -734,7 +754,7 @@ fn org_name(org: &str) -> Api<String> {
 }
 
 fn tidy_author(author: &mut yaklet_protocol::connect::Author) {
-    author.name = tidy(&author.name, MAX_NAME_CHARS);
+    author.name = one_line(&author.name, MAX_NAME_CHARS);
     author.id = author.id.chars().take(64).collect();
 }
 
@@ -773,7 +793,7 @@ mod tests {
 
     #[test]
     fn names_are_one_line_and_needed() {
-        assert_eq!(tidy("  Acme\n Inc  ", 80), "Acme Inc");
+        assert_eq!(one_line("  Acme\n Inc  ", 80), "Acme Inc");
         assert!(org_name(" \n ").is_err());
         assert_eq!(org_name("Acme  Inc").ok(), Some("Acme Inc".into()));
     }

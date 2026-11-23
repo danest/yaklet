@@ -49,12 +49,14 @@ One Durable Object per shared channel (`Hub`, named by the share's id), behind
   directly, not over the internet (a Worker can't always fetch its own
   address).
 - **Limits:** 300 events a minute from each member; messages as long as a
-  workspace's (4,000 characters) and its note of files; 50 members and 20
-  unused invites a share; a page of events about 1 MB at most.
+  workspace's (4,000 characters, its note of files included); 50 members
+  and 20 unused invites a share; a page of events about 1 MB at most.
 - **Tidying up:** expired invites go every day. A share nobody joined ends
   once its invites have run out. An ended share keeps its events for the
   window, for a member that was away to hear the end; then everything goes
-  but a note that it ended, which answers 410.
+  but a note that it ended, which answers 410. A share's object makes its
+  tables only when the share's made, so a call naming one that never was
+  keeps nothing.
 
 **Members prove who they are** with the secret the hub gave them when they
 made or joined the share: each request carries `X-Connect-Member`,
@@ -99,7 +101,8 @@ host and a port, nothing more.
 
 - **Sharing:** an owner or admin shares a channel, any but #general or a
   direct message. The workspace makes a share at its hub (`CONNECT_HUB_URL`)
-  and shows an invite link.
+  and shows an invite link. A private channel's share is seen, and changed,
+  only by owners and admins in it.
 - **Joining:** an owner or admin of the other workspace pastes the link. Their
   workspace joins at the hub and makes the channel on its side, private, with
   whoever joined it in it, to add others to.
@@ -109,7 +112,8 @@ host and a port, nothing more.
   they're in that channel alone: no direct messages, no other channels.
   They can be mentioned by name there; they get no email from this side.
   A name that reads as `@here` or `@channel` gets their organization's
-  after it.
+  after it. A share makes at most 2,000 of them; past that, the rest from
+  a workspace are one, "Others at" it, so a hub can't flood a workspace.
 - **Live while anyone's here:** while someone in the workspace is connected,
   it keeps a WebSocket open to the hub for each share. When the last person
   leaves it closes them, so the workspace can sleep; when someone comes back,
@@ -117,9 +121,10 @@ host and a port, nothing more.
 - **Sending:** a message, edit, deletion or reaction in a shared channel is
   saved here first, as any is, then sent to the hub, in order. If the hub
   can't be reached it waits, and the workspace tries again a little later
-  each time (2 seconds, then 5, 15, 30, then every minute) while anyone's
-  connected, and when someone next connects. Files stay here: the others'
-  copy says how many there were. A reply to something said before the
+  each time (2 seconds, then 5, 15, 30, then every minute), by its alarm, so
+  even after it's left memory; with nobody connected, after a few tries,
+  every 10 minutes. Files stay here: the others' copy says how many there
+  were, the text shortened if need be to fit the note. A reply to something said before the
   channel was shared goes on its own. One share's hub being away doesn't
   hold up another's.
 - **Hearing:** a workspace applies the hub's events in `seq` order, each
@@ -127,12 +132,15 @@ host and a port, nothing more.
   arrives with some missing before it waits while the workspace asks for
   those first.
 - **Leaving:** either side's owner or admin stops sharing, even with the hub
-  away. Each keeps its copy of what was said; the channel becomes an
+  away, which is told when it's back. A share ends here only when the hub
+  itself says so, not when something in front of it refuses a request.
+  Each keeps its copy of what was said; the channel becomes an
   ordinary one there, and the people from elsewhere leave it. A shared
   channel is archived only once it's stopped. A workspace that joins again
   starts where it left off, in a new channel, and never hears its own old
   messages as someone else's.
-- **AI:** agents stay out of shared channels.
+- **AI:** agents stay out of shared channels: they can't post there, and
+  the desktop app doesn't hand them what's said there.
 
 In the apps, owners and admins share a channel from its details (**Other
 organizations**) and join one from **Create a channel**. Through the API:
