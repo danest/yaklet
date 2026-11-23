@@ -933,7 +933,7 @@ impl Workspace {
         if !app.may("users:read") {
             return Ok(Err(missing("users:read")));
         }
-        let mut people = self.people()?;
+        let mut people = self.people_for(&app.user_id)?;
         people.sort_by(|a, b| a.user_id.cmp(&b.user_id));
         let (page, next) = page_of(people, params);
         Ok(Ok(json!({
@@ -949,9 +949,12 @@ impl Workspace {
         let Some(user) = string(params, "user") else {
             return Ok(Err(refused("user_not_found")));
         };
+        let hidden = self.externals_hidden_from(&app.user_id)?;
         Ok(match self.person(&user)? {
-            Some(person) => Ok(json!({ "user": slack_user(&person) })),
-            None => Err(refused("user_not_found")),
+            Some(person) if !hidden.contains(&person.user_id) => {
+                Ok(json!({ "user": slack_user(&person) }))
+            }
+            _ => Err(refused("user_not_found")),
         })
     }
 
@@ -976,6 +979,7 @@ impl Workspace {
                 client_id: None,
                 parent_id,
                 agent: None,
+                sent_at_ms: None,
             },
         )?;
         let Some((channel, message)) = posted else {
@@ -1472,6 +1476,7 @@ fn slack_user(person: &Person) -> Value {
         "is_admin": person.role.manages_people(),
         "is_owner": person.role == Role::Owner,
         "is_restricted": person.guest.is_some(),
+        "is_stranger": person.external.is_some(),
         "profile": {
             "real_name": person.name,
             "display_name": person.name,

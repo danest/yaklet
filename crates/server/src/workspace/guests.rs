@@ -472,9 +472,13 @@ impl Workspace {
     }
 
     /// The people `user_id` can see: everyone, or for a guest, those in
-    /// their channels.
+    /// their channels; and those from other workspaces in shared channels
+    /// they see.
     pub(super) fn people_for(&self, user_id: &str) -> Api<Vec<Person>> {
-        let people = self.people()?;
+        // Not those from elsewhere in shared channels they don't see.
+        let hidden = self.externals_hidden_from(user_id)?;
+        let mut people = self.people()?;
+        people.retain(|person| !hidden.contains(&person.user_id));
         if !self.is_guest(user_id)? {
             return Ok(people);
         }

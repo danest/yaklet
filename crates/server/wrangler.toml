@@ -19,7 +19,8 @@ HOSTED = "false"
 # CONNECT_HUB_URL is the hub this server's workspaces share channels
 # through; joining one needs none, as its invite says where. Set
 # CONNECT_HUB = "on" to be a hub yourself, with CONNECT_HUB_URL this
-# server's own address.
+# server's own address. A hub with a CONNECT_HUB_KEY secret makes shares
+# only for servers that send it (they set the same secret).
 # CONNECT_HUB_URL = "https://yaklet.example.com"
 # CONNECT_HUB = "on"
 

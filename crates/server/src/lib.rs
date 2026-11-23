@@ -158,17 +158,7 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         ["api", method] => bot_call(req, &env, method).await,
         // A Connect hub, where this server is one (docs/connect.md): a new
         // share, or one share's calls, each share its own object.
-        ["connect", "shares"] if req.method() == Method::Post && hub_on(&env) => {
-            new_share(req, &env).await
-        }
-        ["connect", "shares", share, rest @ ..]
-            if hub_on(&env) && plain(share) && rest.first() != Some(&"create") =>
-        {
-            env.durable_object("HUB")?
-                .get_by_name(share)?
-                .fetch_with_request(req)
-                .await
-        }
+        ["connect", "shares", ..] if hub_on(&env) => hub::call(req, &env, false).await,
         ["workspaces", workspace, rest @ ..]
             if !plain(workspace) || !rest.iter().all(|s| plain(s)) =>
         {
@@ -226,7 +216,7 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
 
 /// Only ids and route names in a workspace path; anything else could steer
 /// the request.
-fn plain(segment: &str) -> bool {
+pub(crate) fn plain(segment: &str) -> bool {
     !segment.is_empty()
         && segment
             .chars()
@@ -373,31 +363,9 @@ async fn models_call(
 }
 
 /// Whether this server is a Connect hub: its `CONNECT_HUB` is "on".
-fn hub_on(env: &Env) -> bool {
+pub(crate) fn hub_on(env: &Env) -> bool {
     env.var("CONNECT_HUB")
         .is_ok_and(|value| value.to_string().trim() == "on")
-}
-
-/// Makes a share at this hub, in a new object of its own.
-async fn new_share(mut req: Request, env: &Env) -> Result<Response> {
-    let bytes = match http::read_body(&mut req).await {
-        Ok(bytes) => bytes,
-        Err(failure) => return http::failure_response(failure),
-    };
-    let share = http::random_hex(12)?;
-    let headers = Headers::new();
-    headers.set("Content-Type", "application/json")?;
-    let mut init = RequestInit::new();
-    init.with_method(Method::Post)
-        .with_headers(headers)
-        .with_body(Some(js_sys::Uint8Array::from(bytes.as_slice()).into()));
-    env.durable_object("HUB")?
-        .get_by_name(&share)?
-        .fetch_with_request(Request::new_with_init(
-            &format!("https://hub/connect/shares/{share}/create"),
-            &init,
-        )?)
-        .await
 }
 
 /// The most an app's call or a webhook's message can be.

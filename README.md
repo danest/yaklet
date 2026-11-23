@@ -873,16 +873,17 @@ workspace, wherever it runs: on yaklet's hosted service, on its own
 Cloudflare account, or on a laptop. Each keeps its own copy, for its own
 search and history. How it works is in `docs/connect.md`.
 
-- **Sharing:** an owner or admin shares a channel (any but a direct
-  message), saying what their organization's called, and gets a link that
+- **Sharing:** an owner or admin shares a channel (any but #general or a
+  direct message), saying what their organization's called, and gets a link that
   starts with `yaklet-connect:`. It works once, within a week, so it goes to
   the other company's owner or admin as a password would. Sharing it again
   gives another link, for one more organization.
 - **Joining:** their owner or admin pastes the link. The channel appears on
   their side, private, with them in it, to add whoever else should be.
 - **People from elsewhere** are people here too, with their organization's
-  name beside theirs, and in the channel. They can be mentioned there;
-  nothing here emails them, as their own workspace tells them.
+  name beside theirs, seen only by those in the channel, and in it alone:
+  no direct messages with them, nor other channels. They can be mentioned
+  there; nothing here emails them, as their own workspace tells them.
 - **What goes across:** messages, replies, edits, deletions and reactions.
   Files stay in their own workspace, and the others see "[1 file, not
   shared]"; each side previews links itself. Agents stay out of shared
@@ -892,13 +893,15 @@ search and history. How it works is in `docs/connect.md`.
   laptop takes part as well. While anyone's connected it keeps a socket
   open to the hub; when nobody is, it closes it, and the hub keeps what's
   said for 30 days until it's back. What it can't send waits too.
-- **Stopping:** either side's owner or admin stops sharing. Each keeps what
-  was said, as an ordinary channel; with one organization left, it ends for
-  everyone. A shared channel is archived only once it's stopped.
+- **Stopping:** either side's owner or admin stops sharing, even while the
+  hub can't be reached. Each keeps what was said, as an ordinary channel;
+  with one organization left, it ends for everyone. A shared channel is
+  archived only once it's stopped.
 - **The hub** is part of the same server: `CONNECT_HUB = "on"` makes one,
   and `CONNECT_HUB_URL` says which hub a server's workspaces share through
   (in `crates/server/wrangler.toml`). yaklet will run one for everyone, and
-  a company that wants nobody in between runs its own.
+  a company that wants nobody in between runs its own. A hub that sets a
+  `CONNECT_HUB_KEY` secret makes shares only for servers that send it.
 
 The apps' screens for it come next. Meanwhile it's the API's, for owners
 and admins: `POST /workspaces/<id>/channels/<channel>/share` with `{org}`,

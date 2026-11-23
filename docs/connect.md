@@ -23,6 +23,9 @@ This is the protocol, version 1. The research behind it is
 - **A hub keeps a rolling window** of each channel's events, 30 days, enough
   for a workspace that was away to catch up. The long history lives in each
   workspace's own copy.
+- **A hub is someone else's server** to every workspace but its own, so a
+  workspace reads what one says with a limit, tidies it, and keeps it to
+  the shared channel.
 
 ## Hub
 
@@ -39,6 +42,20 @@ One Durable Object per shared channel (`Hub`, named by the share's id), behind
 | `GET /connect/shares/{id}/live` | a member | A WebSocket: every new event, as it's added |
 | `POST /connect/shares/{id}/leave` | a member | Leaves; the share ends when one member is left |
 
+- **Making a share** is open to any server, unless the hub sets a
+  `CONNECT_HUB_KEY` secret: then it needs `Authorization: Bearer <key>`,
+  which a server sharing through it sends from its own `CONNECT_HUB_KEY`.
+  Joining needs only an invite. A server whose hub is itself calls it
+  directly, not over the internet (a Worker can't always fetch its own
+  address).
+- **Limits:** 300 events a minute from each member; messages as long as a
+  workspace's (4,000 characters) and its note of files; 50 members and 20
+  unused invites a share; a page of events about 1 MB at most.
+- **Tidying up:** expired invites go every day. A share nobody joined ends
+  once its invites have run out. An ended share keeps its events for the
+  window, for a member that was away to hear the end; then everything goes
+  but a note that it ended, which answers 410.
+
 **Members prove who they are** with the secret the hub gave them when they
 made or joined the share: each request carries `X-Connect-Member`,
 `X-Connect-Time` (milliseconds) and `X-Connect-Signature`, an HMAC-SHA256 of
@@ -50,8 +67,10 @@ more than five minutes off and compares signatures in constant time. The
 workspace keeps its secret sealed with its vault key.
 
 An invite link is `yaklet-connect:<hub address>/<share id>/<invite code>`. The
-code is all it takes to join, once, within a week, so it's shared like a
-password, to the other company's owner or admin.
+code is all it takes to join, once, within a week, while whoever made it is
+still in the share, so it's shared like a password, to the other company's
+owner or admin. The hub's address in a link is only that: `http(s)://`, a
+host and a port, nothing more.
 
 ## Events
 
@@ -71,20 +90,26 @@ password, to the other company's owner or admin.
   - `delete`: `of`;
   - `react` and `unreact`: `of`, `author`, `emoji`;
   - `joined` and `left`: a member's `org`, from the hub; `member` says which.
+  - A kind a workspace doesn't know (a later version's) is skipped, its
+    `seq` counted.
 - Only the workspace that sent a message edits or deletes it. Each workspace
   applies an event to its own copy once, by `id`.
 
 ## A workspace
 
-- **Sharing:** an owner or admin shares a channel. The workspace makes a share
-  at its hub (`CONNECT_HUB_URL`, yaklet's by default) and shows an invite link.
+- **Sharing:** an owner or admin shares a channel, any but #general or a
+  direct message. The workspace makes a share at its hub (`CONNECT_HUB_URL`)
+  and shows an invite link.
 - **Joining:** an owner or admin of the other workspace pastes the link. Their
   workspace joins at the hub and makes the channel on its side, private, with
   whoever joined it in it, to add others to.
 - **People from elsewhere** appear as people with their company's name beside
   theirs, each with an id made from the share, their workspace's member id
-  and their id there. They can be mentioned by name in the shared channel;
-  they get no email from this side.
+  and their id there. Only those who see the shared channel see them, and
+  they're in that channel alone: no direct messages, no other channels.
+  They can be mentioned by name there; they get no email from this side.
+  A name that reads as `@here` or `@channel` gets their organization's
+  after it.
 - **Live while anyone's here:** while someone in the workspace is connected,
   it keeps a WebSocket open to the hub for each share. When the last person
   leaves it closes them, so the workspace can sleep; when someone comes back,
@@ -95,14 +120,18 @@ password, to the other company's owner or admin.
   each time (2 seconds, then 5, 15, 30, then every minute) while anyone's
   connected, and when someone next connects. Files stay here: the others'
   copy says how many there were. A reply to something said before the
-  channel was shared goes on its own.
+  channel was shared goes on its own. One share's hub being away doesn't
+  hold up another's.
 - **Hearing:** a workspace applies the hub's events in `seq` order, each
-  once, its own only counted. One that arrives with some missing before it
-  waits while the workspace asks for those first.
-- **Leaving:** either side's owner or admin stops sharing. Each keeps its copy
-  of what was said; the channel becomes an ordinary one there, and the
-  people from elsewhere leave it. A shared channel is archived only once
-  it's stopped.
+  once, its own only counted, with the time they were said. One that
+  arrives with some missing before it waits while the workspace asks for
+  those first.
+- **Leaving:** either side's owner or admin stops sharing, even with the hub
+  away. Each keeps its copy of what was said; the channel becomes an
+  ordinary one there, and the people from elsewhere leave it. A shared
+  channel is archived only once it's stopped. A workspace that joins again
+  starts where it left off, in a new channel, and never hears its own old
+  messages as someone else's.
 - **AI:** agents stay out of shared channels.
 
 A workspace's owners and admins share and join through its API (the

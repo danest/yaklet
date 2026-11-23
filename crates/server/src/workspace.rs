@@ -193,6 +193,7 @@ const SCHEMA: &str = "
         share_id TEXT NOT NULL,
         event TEXT NOT NULL
     );
+    CREATE INDEX IF NOT EXISTS share_outbox_by_share ON share_outbox (share_id, id);
     -- Apps: bots that post through the API and webhooks (see apps.rs).
     -- Each is a person too, whose row says who added it (app_by).
     CREATE TABLE IF NOT EXISTS apps (
@@ -426,6 +427,8 @@ struct Posting<'a> {
     parent_id: Option<i64>,
     /// For an agent's message, its work on it so far, and its owner.
     agent: Option<(Work, String)>,
+    /// When it was said, if not now: elsewhere, in a shared channel.
+    sent_at_ms: Option<i64>,
 }
 
 /// Which page of a channel's history to send.
@@ -439,7 +442,7 @@ enum Page {
 
 /// Changes to tables made by earlier versions, run after [`SCHEMA`]. Each
 /// runs once: it's skipped when what it adds is already there.
-const MIGRATIONS: [(&str, &str, &str); 30] = [
+const MIGRATIONS: [(&str, &str, &str); 31] = [
     (
         "messages",
         "client_id",
@@ -621,6 +624,13 @@ const MIGRATIONS: [(&str, &str, &str); 30] = [
         "people",
         "external_share",
         "ALTER TABLE people ADD COLUMN external_share TEXT",
+    ),
+    // The member ids a workspace had in a share before it left and joined
+    // again, whose events are its own.
+    (
+        "shares",
+        "former_members",
+        "ALTER TABLE shares ADD COLUMN former_members TEXT NOT NULL DEFAULT '[]'",
     ),
 ];
 
@@ -1176,6 +1186,7 @@ impl DurableObject for Workspace {
                     client_id,
                     parent_id,
                     agent,
+                    sent_at_ms: None,
                 };
                 match self.post(Some(&ws), author, posting) {
                     Ok(Some((channel, message))) => {
@@ -2767,6 +2778,7 @@ impl Workspace {
             client_id,
             parent_id,
             agent,
+            sent_at_ms,
         } = posting;
         let channel = self.writable_channel(channel_id, user_id)?;
         if let Some(gone) = self.removed_from_direct(&channel, user_id)? {
@@ -2854,7 +2866,7 @@ impl Workspace {
                     user_id.into(),
                     author.into(),
                     body.into(),
-                    now_ms().into(),
+                    sent_at_ms.unwrap_or_else(now_ms).into(),
                     client_id.into(),
                     parent_id.into(),
                     work_json.into(),
@@ -5425,7 +5437,12 @@ impl Workspace {
     fn tell(&self, person: &Person) {
         let frame = ServerMsg::Person(person.clone()).to_json();
         let sockets = self.live(self.state.get_websockets());
-        for (socket, _) in self.sockets_seeing(sockets, &person.user_id) {
+        let mut sockets = self.sockets_seeing(sockets, &person.user_id);
+        // Someone from elsewhere, to those who see the channel they're in.
+        if person.external.is_some() {
+            sockets = self.sockets_seeing_external(sockets, &person.user_id);
+        }
+        for (socket, _) in sockets {
             let _ = socket.send_with_str(&frame);
         }
     }
@@ -5587,9 +5604,11 @@ impl Workspace {
     }
 
     /// Whether `user_id` is in the workspace, and not removed.
+    /// Whether `user_id` is in the workspace: not removed, and not from
+    /// another workspace, who's only in the channel shared with it.
     fn is_person(&self, user_id: &str) -> Api<bool> {
         Ok(self.count(
-            "SELECT COUNT(*) AS n FROM people WHERE user_id = ?
+            "SELECT COUNT(*) AS n FROM people WHERE user_id = ? AND external_share IS NULL
                  AND (removed_at_ms IS NULL OR removed_at_ms <= COALESCE(joined_at_ms, 0))",
             vec![user_id.into()],
         )? > 0)

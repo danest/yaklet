@@ -4,16 +4,20 @@
 //! - **Owners and admins** share a channel, which makes a share at this
 //!   server's hub (`CONNECT_HUB_URL`) and gives a link for the other
 //!   organization, and join one with a link they're sent, which makes a
-//!   private channel here.
+//!   private channel here. Stopping always works here, hub or no hub.
 //! - **What's said here goes to the hub** through `share_outbox`, in order,
 //!   each message named by an event id of its own (`share_events`). What
-//!   can't reach the hub waits for the next try.
+//!   can't reach a hub waits, and is tried again a little later each time.
 //! - **What's said elsewhere comes from the hub,** over a WebSocket kept
 //!   open while anyone's connected here, and asked for when it opens. Its
 //!   people are people here too, marked with their organization and share
-//!   (`external_org`, `external_share`), and they're never told anything.
+//!   (`external_org`, `external_share`): seen only by those who see the
+//!   channel, in it alone, and never told anything.
+//! - **A hub is someone else's server,** so what it says is read with a
+//!   limit, tidied, and kept to the shared channel.
 //! - **The object calls itself** for whatever waits on a hub, so neither a
-//!   socket opening nor a message sent waits for one.
+//!   socket opening nor a message sent waits for one. A hub on this same
+//!   server is called directly, not over the internet.
 
 use std::time::Duration;
 
@@ -23,8 +27,8 @@ use worker::wasm_bindgen::JsValue;
 use worker::wasm_bindgen_futures::spawn_local;
 use yaklet_protocol::api::{JoinShared, ShareChannel, ShareInvite, Shared};
 use yaklet_protocol::connect::{
-    Author, Event, Events, InviteMade, JoinShare, MAX_EVENTS_PAGE, NewShare, ShareJoined,
-    ShareMade, ShareMember, What, invite_link, parse_invite,
+    Author, Event, Events, InviteMade, JoinShare, MAX_ORG_CHARS, NewShare, ShareJoined, ShareMade,
+    ShareMember, What, invite_link, is_hub_address, parse_invite,
 };
 use yaklet_protocol::{MAX_CHANNEL_NAME_CHARS, api::ApiError};
 
@@ -34,10 +38,19 @@ use crate::hub::sign;
 /// How often a message from someone connected checks that every share is
 /// live, in case this object was away from memory and lost its sockets.
 const CHECK_LIVE_EVERY_MS: i64 = 30_000;
-/// How long to wait before trying a hub again, after one failure, two, …
+/// How long to wait before trying the hubs again, after one failure, two, …
 const RETRY_AFTER_SECS: [u64; 5] = [2, 5, 15, 30, 60];
-/// Most events sent to hubs in one go, before looking for more.
-const SEND_AT_ONCE: i64 = 100;
+/// With nobody here, how many tries in a row before waiting for someone.
+const RETRIES_ALONE: u32 = 8;
+/// Most of a share's events sent to its hub in one go.
+const SEND_AT_ONCE: i64 = 50;
+/// Most pages of events one catch-up asks for; a gap asks again.
+const CATCH_UP_PAGES: usize = 20;
+/// The most a hub's answer is read: a page of events, or anything else.
+const MOST_PAGE_BYTES: usize = 4 * 1024 * 1024;
+const MOST_ANSWER_BYTES: usize = 64 * 1024;
+/// Most other workspaces a share's kept with.
+const MOST_MEMBERS: usize = 50;
 /// Who's from an organization this workspace hasn't heard the name of.
 const SOMEWHERE_ELSE: &str = "another organization";
 
@@ -46,9 +59,10 @@ const SOMEWHERE_ELSE: &str = "another organization";
 pub(super) struct Hubs {
     /// Each share's live socket to its hub.
     sockets: RefCell<HashMap<String, WebSocket>>,
-    /// Opening them now.
+    /// Opening them now, and whether to look again once done.
     opening: Cell<bool>,
-    /// A try at opening them again is waiting.
+    open_again: Cell<bool>,
+    /// A try at the hubs again is waiting.
     retrying: Cell<bool>,
     /// Tries in a row that couldn't reach a hub.
     failures: Cell<u32>,
@@ -58,6 +72,9 @@ pub(super) struct Hubs {
     /// The shares being caught up, each with whether more was heard of
     /// meanwhile.
     catching_up: RefCell<HashMap<String, bool>>,
+    /// Channels being shared and shares being joined just now, so doing
+    /// it twice at once can't make two.
+    busy: RefCell<HashSet<String>>,
     /// When it last checked that every share's live.
     checked_at_ms: Cell<i64>,
 }
@@ -71,12 +88,13 @@ pub(super) struct ShareRow {
     secret_sealed: String,
     last_seq: i64,
     members: String,
+    former_members: String,
     made_here: i64,
     ended: i64,
 }
 
-const SHARE_COLUMNS: &str =
-    "share_id, hub, channel_id, member_id, secret_sealed, last_seq, members, made_here, ended";
+const SHARE_COLUMNS: &str = "share_id, hub, channel_id, member_id, secret_sealed, last_seq,
+    members, former_members, made_here, ended";
 
 impl ShareRow {
     /// The other workspaces in it.
@@ -101,13 +119,31 @@ impl ShareRow {
             .find(|member| member.member_id == member_id)
             .map_or_else(|| SOMEWHERE_ELSE.to_string(), |member| member.org)
     }
+
+    /// Whether an event came from this workspace: as its member now, or
+    /// before it left and joined again.
+    fn ours(&self, member_id: &str) -> bool {
+        member_id == self.member_id
+            || serde_json::from_str::<Vec<String>>(&self.former_members)
+                .is_ok_and(|former| former.iter().any(|id| id == member_id))
+    }
+}
+
+/// How a request is signed as a member of a share.
+struct Signer {
+    member_id: String,
+    secret: String,
 }
 
 #[derive(Deserialize)]
 struct OutboxRow {
     id: i64,
-    share_id: String,
     event: String,
+}
+
+#[derive(Deserialize)]
+struct ShareIdRow {
+    share_id: String,
 }
 
 #[derive(Deserialize)]
@@ -120,10 +156,24 @@ struct AuthorIdRow {
     author_id: String,
 }
 
+#[derive(Deserialize)]
+struct ExternalRow {
+    user_id: String,
+    channel_id: String,
+}
+
 /// Something a hub's event did here, to finish once they're all applied.
 enum Applied {
     Posted(Channel, Message),
     Edited(Channel, Message),
+}
+
+/// What became of a share's waiting events.
+enum Sent {
+    /// All gone, or let go of.
+    All,
+    /// Some wait for its hub.
+    Waiting,
 }
 
 impl Workspace {
@@ -146,10 +196,17 @@ impl Workspace {
                 "Direct messages can’t be shared with another organization.",
             );
         }
+        if channel.is_general() {
+            return fail(
+                400,
+                "#general is everyone’s here, so it can’t be shared. Share another channel.",
+            );
+        }
         if let Some(share) = self.share_in(&channel.id)? {
             return self.new_invite(caller, &share.share_id).await;
         }
         let hub = self.hub_address()?;
+        let _busy = self.busy(&channel.id, "That channel is being shared just now.")?;
         let new = NewShare {
             name: channel.name.clone(),
             org: share.org,
@@ -158,9 +215,10 @@ impl Workspace {
             .hub_json(
                 self.to_hub(&hub, Method::Post, "/connect/shares", Some(&new), None)
                     .await?,
+                MOST_ANSWER_BYTES,
             )
             .await?;
-        if !plain_id(&made.share_id) || !plain_id(&made.member_id) {
+        if !plain_id(&made.share_id) || !plain_id(&made.member_id) || !plain_id(&made.invite) {
             return fail(502, "The Connect hub answered with something odd.");
         }
         self.sql.exec(
@@ -191,10 +249,14 @@ impl Workspace {
             return fail(404, "That channel isn’t shared.");
         };
         let path = format!("/connect/shares/{share_id}/invites");
+        let signer = self.signer(&share)?;
         let response = self
-            .to_hub(&share.hub, Method::Post, &path, None::<&()>, Some(&share))
+            .to_hub(&share.hub, Method::Post, &path, None::<&()>, Some(&signer))
             .await?;
-        let made: InviteMade = self.hub_json(response).await?;
+        let made: InviteMade = self.hub_json(response, MOST_ANSWER_BYTES).await?;
+        if !plain_id(&made.invite) {
+            return fail(502, "The Connect hub answered with something odd.");
+        }
         Ok(ShareInvite {
             link: invite_link(&share.hub, share_id, &made.invite),
             share_id: share_id.to_string(),
@@ -214,14 +276,11 @@ impl Workspace {
         if !hub.starts_with("https://") && !self.trace {
             return fail(400, "A Connect hub’s address starts with https://.");
         }
-        match self.share_row(&share_id)? {
-            Some(share) if share.ended == 0 => {
-                return fail(409, "This workspace is in that channel already.");
-            }
-            // Left before: what it knew of that share goes.
-            Some(_) => self.forget_share(&share_id)?,
-            None => {}
+        let earlier = self.share_row(&share_id)?;
+        if earlier.as_ref().is_some_and(|share| share.ended == 0) {
+            return fail(409, "This workspace is in that channel already.");
         }
+        let _busy = self.busy(&share_id, "That channel is being joined just now.")?;
         let path = format!("/connect/shares/{share_id}/join");
         let body = JoinShare {
             invite: code,
@@ -231,11 +290,59 @@ impl Workspace {
             .hub_json(
                 self.to_hub(&hub, Method::Post, &path, Some(&body), None)
                     .await?,
+                MOST_ANSWER_BYTES,
             )
             .await?;
         if !plain_id(&joined.member_id) {
             return fail(502, "The Connect hub answered with something odd.");
         }
+        let signer = Signer {
+            member_id: joined.member_id.clone(),
+            secret: joined.secret.clone(),
+        };
+        match self.keep_joined(caller, &hub, &share_id, earlier, joined) {
+            Ok(channel) => {
+                self.send_to_channel(&channel, &ServerMsg::Channel(channel.clone()).to_json());
+                // Live, and with what was said since it was shared.
+                self.wake("live");
+                Ok(channel)
+            }
+            // Joined at the hub but not here: it's left again, so the
+            // share doesn't keep a member that isn't there.
+            Err(failure) => {
+                let path = format!("/connect/shares/{share_id}/leave");
+                if let Err(Failure(_, error)) = self
+                    .to_hub(&hub, Method::Post, &path, None::<&()>, Some(&signer))
+                    .await
+                {
+                    console_error!("leaving a share that couldn't be kept: {error}");
+                }
+                Err(failure)
+            }
+        }
+    }
+
+    /// Makes the channel for a share just joined, and keeps the share. One
+    /// this workspace left before keeps its place, so what it said then
+    /// isn't heard again as someone else's.
+    fn keep_joined(
+        &self,
+        caller: &Identity,
+        hub: &str,
+        share_id: &str,
+        earlier: Option<ShareRow>,
+        joined: ShareJoined,
+    ) -> Api<Channel> {
+        let (last_seq, former) = match &earlier {
+            Some(share) => {
+                let mut former: Vec<String> =
+                    serde_json::from_str(&share.former_members).unwrap_or_default();
+                former.push(share.member_id.clone());
+                (share.last_seq, former)
+            }
+            None => (0, Vec::new()),
+        };
+        let secret = self.seal(&secret_name(share_id), &joined.secret)?;
         let name = self.free_channel_name(&joined.name)?;
         let channel_id = random_hex(8)?;
         self.insert_channel(
@@ -246,47 +353,55 @@ impl Workspace {
             &caller.user_id,
         )?;
         self.add_member(&channel_id, &caller.user_id)?;
-        let others: Vec<ShareMember> = joined
-            .members
-            .into_iter()
-            .filter(|member| member.member_id != joined.member_id)
-            .collect();
+        let others = tidy_members(joined.members, &joined.member_id);
+        if earlier.is_some() {
+            self.forget_share(share_id)?;
+        }
         self.sql.exec(
             "INSERT INTO shares
-                 (share_id, hub, channel_id, member_id, secret_sealed, members, created_at_ms)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
+                 (share_id, hub, channel_id, member_id, secret_sealed, last_seq, members,
+                  former_members, created_at_ms)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             vec![
-                share_id.clone().into(),
+                share_id.into(),
                 hub.into(),
                 channel_id.clone().into(),
                 joined.member_id.into(),
-                self.seal(&secret_name(&share_id), &joined.secret)?.into(),
+                secret.into(),
+                last_seq.into(),
                 to_json(&others)?.into(),
+                to_json(&former)?.into(),
                 now_ms().into(),
             ],
         )?;
-        let channel = self.channel(&channel_id)?;
-        self.send_to_channel(&channel, &ServerMsg::Channel(channel.clone()).to_json());
-        // Live, and with what was said since it was shared.
-        self.wake("live");
-        Ok(channel)
+        self.channel(&channel_id)
     }
 
     /// Stops sharing a channel, here: it leaves the hub's share, and keeps
-    /// what was said as an ordinary channel.
+    /// what was said as an ordinary channel. If the hub can't be told, it's
+    /// stopped here all the same.
     pub(super) async fn leave_share(&self, caller: &Identity, share_id: &str) -> Api<()> {
         manages_shares(caller)?;
         let Some(share) = self.active_share(share_id)? else {
             return fail(404, "That channel isn’t shared.");
         };
         let path = format!("/connect/shares/{share_id}/leave");
-        let response = self
-            .to_hub(&share.hub, Method::Post, &path, None::<&()>, Some(&share))
-            .await?;
-        // Gone from it already, or it's gone: left all the same.
-        let status = response.status_code();
-        if status >= 300 && !matches!(status, 401 | 403 | 404 | 410) {
-            return Err(self.hub_failure(response).await);
+        let told = match self.signer(&share) {
+            Ok(signer) => {
+                self.to_hub(&share.hub, Method::Post, &path, None::<&()>, Some(&signer))
+                    .await
+            }
+            Err(failure) => Err(failure),
+        };
+        match told {
+            Ok(response) if response.status_code() < 300 => {}
+            Ok(response) => console_error!(
+                "a Connect hub answered {} to leaving; left here anyway",
+                response.status_code()
+            ),
+            Err(Failure(_, error)) => {
+                console_error!("couldn't tell a Connect hub of leaving: {error}");
+            }
         }
         self.end_share(share_id)
     }
@@ -320,6 +435,18 @@ impl Workspace {
                 })
             })
             .collect()
+    }
+
+    /// Marks `key` busy until what's returned is dropped, unless it's busy
+    /// already.
+    fn busy(&self, key: &str, already: &str) -> Api<Busy<'_>> {
+        if !self.hubs.busy.borrow_mut().insert(key.to_string()) {
+            return fail(409, already);
+        }
+        Ok(Busy {
+            hubs: &self.hubs,
+            key: key.to_string(),
+        })
     }
 
     // --- Sending what's said here ---
@@ -405,8 +532,9 @@ impl Workspace {
         Ok(())
     }
 
-    /// Sends what's waiting, in order. A share whose hub can't be reached
-    /// keeps its events for the next try; the others' go.
+    /// Sends what's waiting, each share's in order. A share whose hub can't
+    /// be reached keeps its events, and doesn't hold up the others'; the
+    /// hubs are tried again later.
     async fn send_outbox(&self) -> Api<()> {
         if self.hubs.sending.replace(true) {
             self.hubs.send_again.set(true);
@@ -418,33 +546,57 @@ impl Workspace {
     }
 
     async fn send_waiting(&self) -> Api<()> {
-        let mut stuck: HashSet<String> = HashSet::new();
         loop {
             self.hubs.send_again.set(false);
+            let shares: Vec<ShareIdRow> = self
+                .sql
+                .exec("SELECT DISTINCT share_id FROM share_outbox", None)?
+                .to_array()?;
+            let mut waiting = false;
+            for row in shares {
+                if let Sent::Waiting = self.send_share(&row.share_id).await? {
+                    waiting = true;
+                }
+            }
+            if self.hubs.send_again.get() {
+                continue;
+            }
+            if waiting {
+                self.retry_later();
+            }
+            return Ok(());
+        }
+    }
+
+    async fn send_share(&self, share_id: &str) -> Api<Sent> {
+        loop {
+            let Some(share) = self.active_share(share_id)? else {
+                self.sql.exec(
+                    "DELETE FROM share_outbox WHERE share_id = ?",
+                    vec![share_id.into()],
+                )?;
+                return Ok(Sent::All);
+            };
             let rows: Vec<OutboxRow> = self
                 .sql
                 .exec(
-                    "SELECT id, share_id, event FROM share_outbox ORDER BY id LIMIT ?",
-                    vec![SEND_AT_ONCE.into()],
+                    "SELECT id, event FROM share_outbox WHERE share_id = ? ORDER BY id LIMIT ?",
+                    vec![share_id.into(), SEND_AT_ONCE.into()],
                 )?
                 .to_array()?;
-            let mut sent_any = false;
-            for row in &rows {
-                if stuck.contains(&row.share_id) {
-                    continue;
-                }
-                let Some(share) = self.active_share(&row.share_id)? else {
-                    self.unqueue(row.id)?;
-                    continue;
-                };
-                let path = format!("/connect/shares/{}/events", share.share_id);
+            if rows.is_empty() {
+                return Ok(Sent::All);
+            }
+            let signer = self.signer(&share)?;
+            let path = format!("/connect/shares/{share_id}/events");
+            for row in rows {
                 let sent = self
                     .to_hub_raw(
                         &share.hub,
                         Method::Post,
                         &path,
-                        row.event.as_bytes().to_vec(),
-                        Some(&share),
+                        row.event.into_bytes(),
+                        Some(&signer),
                     )
                     .await;
                 let status = match sent {
@@ -452,30 +604,21 @@ impl Workspace {
                     Err(_) => 0,
                 };
                 match status {
-                    200..=299 => {
-                        self.unqueue(row.id)?;
-                        sent_any = true;
-                    }
+                    200..=299 => self.unqueue(row.id)?,
                     // Not in it any more, or it's over.
                     403 | 410 => {
-                        self.end_share(&share.share_id)?;
-                        stuck.insert(share.share_id.clone());
+                        self.end_share(share_id)?;
+                        return Ok(Sent::All);
                     }
                     // Wait: the hub's away, busy, or can't tell who this is
                     // just now.
-                    0 | 401 | 404 | 429 | 500.. => {
-                        stuck.insert(share.share_id.clone());
-                    }
+                    0 | 401 | 404 | 429 | 500.. => return Ok(Sent::Waiting),
                     // Never will be taken.
                     _ => {
                         console_error!("a Connect hub refused an event ({status})");
                         self.unqueue(row.id)?;
                     }
                 }
-            }
-            let more = rows.len() as i64 == SEND_AT_ONCE && sent_any;
-            if !more && !self.hubs.send_again.get() {
-                return Ok(());
             }
         }
     }
@@ -544,7 +687,7 @@ impl Workspace {
             .sockets
             .borrow_mut()
             .drain()
-            .map(|(_, s)| s)
+            .map(|(_, socket)| socket)
             .collect();
         for socket in sockets {
             let _ = socket.close(Some(1000), Some("away"));
@@ -579,20 +722,36 @@ impl Workspace {
         no_content()
     }
 
-    /// Opens a live socket for each share that hasn't one, while anyone's
-    /// here, asks for what it missed, and sends what's waiting.
+    /// While anyone's here, opens a live socket for each share that hasn't
+    /// one and asks for what it missed; and sends what's waiting.
     async fn go_live(&self) -> Api<()> {
         self.hubs.retrying.set(false);
-        if !self.anyone_here(None) || self.hubs.opening.replace(true) {
-            return Ok(());
-        }
-        let opened = self.open_sockets().await;
-        self.hubs.opening.set(false);
+        let opened = if self.anyone_here(None) {
+            self.open_sockets().await
+        } else {
+            Ok(())
+        };
         self.send_outbox().await?;
         opened
     }
 
     async fn open_sockets(&self) -> Api<()> {
+        if self.hubs.opening.replace(true) {
+            self.hubs.open_again.set(true);
+            return Ok(());
+        }
+        let opened = loop {
+            self.hubs.open_again.set(false);
+            let opened = self.open_missing().await;
+            if !self.hubs.open_again.get() || opened.is_err() {
+                break opened;
+            }
+        };
+        self.hubs.opening.set(false);
+        opened
+    }
+
+    async fn open_missing(&self) -> Api<()> {
         let shares: Vec<ShareRow> = self
             .sql
             .exec(
@@ -616,6 +775,11 @@ impl Workspace {
                     failed = true;
                 }
             }
+            // Everyone left while it opened: it closes again.
+            if !self.anyone_here(None) {
+                self.quiet_if_alone(None);
+                return Ok(());
+            }
             if let Err(Failure(_, error)) = self.catch_up(&share.share_id).await {
                 console_error!("catching up with a Connect hub: {error}");
                 failed = true;
@@ -631,18 +795,16 @@ impl Workspace {
 
     async fn open_live(&self, share: &ShareRow) -> Api<()> {
         let path = format!("/connect/shares/{}/live", share.share_id);
+        let signer = self.signer(share)?;
         let request = self.hub_request(
             &share.hub,
             Method::Get,
             &path,
             Vec::new(),
-            Some(share),
+            Some(&signer),
             true,
         )?;
-        let response = Fetch::Request(request)
-            .send()
-            .await
-            .map_err(|_| unreachable())?;
+        let response = self.send_to_hub(&share.hub, request).await?;
         if response.status_code() != 101 {
             return Err(self.hub_failure(response).await);
         }
@@ -735,18 +897,23 @@ impl Workspace {
     }
 
     /// Tries the hubs again after a while: longer, the more tries in a row
-    /// have failed.
+    /// have failed. With nobody here, only a few times, for what's waiting
+    /// to be sent; someone connecting tries again.
     fn retry_later(&self) {
+        let failures = self.hubs.failures.get();
+        if !self.anyone_here(None) && failures >= RETRIES_ALONE {
+            return;
+        }
         if self.hubs.retrying.replace(true) {
             return;
         }
-        let failures = self.hubs.failures.get();
         self.hubs.failures.set(failures.saturating_add(1));
         let wait = RETRY_AFTER_SECS[(failures as usize).min(RETRY_AFTER_SECS.len() - 1)];
         if self.trace {
             console_log!("connect: trying the hubs again in {wait}s");
         }
         let Ok(Some(workspace)) = self.workspace_name() else {
+            self.hubs.retrying.set(false);
             return;
         };
         let env = self.env.clone();
@@ -780,7 +947,7 @@ impl Workspace {
     }
 
     /// Asks the hub for every event since the last applied, and applies
-    /// them, until there are no more.
+    /// them, a page at a time, while there's more.
     async fn catch_up(&self, share_id: &str) -> Api<()> {
         {
             let mut catching_up = self.hubs.catching_up.borrow_mut();
@@ -796,7 +963,7 @@ impl Workspace {
     }
 
     async fn catch_up_now(&self, share_id: &str) -> Api<()> {
-        loop {
+        for _ in 0..CATCH_UP_PAGES {
             let Some(share) = self.active_share(share_id)? else {
                 return Ok(());
             };
@@ -804,24 +971,22 @@ impl Workspace {
                 *again = false;
             }
             let path = format!("/connect/shares/{share_id}/events?after={}", share.last_seq);
+            let signer = self.signer(&share)?;
             let response = self
-                .to_hub(&share.hub, Method::Get, &path, None::<&()>, Some(&share))
+                .to_hub(&share.hub, Method::Get, &path, None::<&()>, Some(&signer))
                 .await?;
             match response.status_code() {
                 403 | 410 => return self.end_share(share_id),
                 300.. => return Err(self.hub_failure(response).await),
                 _ => {}
             }
-            let mut response = response;
-            let page: Events = response
-                .json()
-                .await
-                .map_err(|_| Failure(502, "The Connect hub answered with something odd.".into()))?;
-            let full = page.events.len() >= MAX_EVENTS_PAGE;
+            let page: Events = self.hub_json(response, MOST_PAGE_BYTES).await?;
+            let more = !page.events.is_empty();
             self.apply(share_id, page.events).await?;
-            if let Some(share) = self.active_share(share_id)? {
-                self.set_members(&share, page.members)?;
-            }
+            let Some(after) = self.active_share(share_id)? else {
+                return Ok(());
+            };
+            self.set_members(&after, page.members)?;
             if page.ended {
                 return self.end_share(share_id);
             }
@@ -832,10 +997,13 @@ impl Workspace {
                 .get(share_id)
                 .copied()
                 .unwrap_or(false);
-            if !full && !again {
+            // Done once a page brings nothing new; a hub that sends the
+            // same page again gets nowhere.
+            if !(more && after.last_seq > share.last_seq) && !again {
                 return Ok(());
             }
         }
+        Ok(())
     }
 
     /// Applies a hub's events here, in order, each once: what other
@@ -855,7 +1023,7 @@ impl Workspace {
                 "UPDATE shares SET last_seq = ? WHERE share_id = ?",
                 vec![(event.seq as i64).into(), share_id.into()],
             )?;
-            if event.member == share.member_id {
+            if share.ours(&event.member) {
                 continue;
             }
             match self.apply_one(&share, event).await {
@@ -909,6 +1077,8 @@ impl Workspace {
                     client_id: None,
                     parent_id,
                     agent: None,
+                    // When it was said there, if that's believable.
+                    sent_at_ms: (event.at_ms > 0).then(|| event.at_ms.min(now_ms())),
                 };
                 let Some((channel, message)) = self.post(None, &author_id, posting)? else {
                     return Ok(None);
@@ -965,9 +1135,22 @@ impl Workspace {
                 self.set_members(share, members)?;
                 Ok(None)
             }
-            // Someone else's message, which only its sender changes.
-            What::Edit { .. } | What::Delete { .. } => Ok(None),
+            // Someone else's message, which only its sender changes, or a
+            // kind from a later version.
+            What::Edit { .. } | What::Delete { .. } | What::Other => Ok(None),
         }
+    }
+}
+
+/// Keeps a channel or share busy while it's alive.
+struct Busy<'a> {
+    hubs: &'a Hubs,
+    key: String,
+}
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.hubs.busy.borrow_mut().remove(&self.key);
     }
 }
 
@@ -979,10 +1162,7 @@ impl Workspace {
     fn external_person(&self, share: &ShareRow, member: &str, author: &Author) -> Api<String> {
         let user_id = external_id(&share.share_id, member, &author.id);
         let org = share.org_of(member);
-        let name = match author.name.trim() {
-            "" => "someone",
-            name => name,
-        };
+        let name = external_name(&author.name, &org);
         let known = self.person_row(&user_id)?;
         let changed = known.as_ref().is_none_or(|row| {
             row.name != name || row.external_org.as_deref() != Some(org.as_str())
@@ -1105,6 +1285,69 @@ impl Workspace {
             .collect())
     }
 
+    /// People from other workspaces `user_id` doesn't see: those of shares
+    /// whose channel they can't see.
+    pub(super) fn externals_hidden_from(&self, user_id: &str) -> Api<HashSet<String>> {
+        let rows: Vec<ExternalRow> = self
+            .sql
+            .exec(
+                "SELECT p.user_id, s.channel_id FROM people p
+                 JOIN shares s ON s.share_id = p.external_share",
+                None,
+            )?
+            .to_array()?;
+        let mut seen: HashMap<String, bool> = HashMap::new();
+        let mut hidden = HashSet::new();
+        for row in rows {
+            let sees = match seen.get(&row.channel_id) {
+                Some(sees) => *sees,
+                None => {
+                    let sees = self
+                        .channel(&row.channel_id)
+                        .and_then(|channel| self.sees(&channel, user_id))
+                        .unwrap_or(false);
+                    seen.insert(row.channel_id.clone(), sees);
+                    sees
+                }
+            };
+            if !sees {
+                hidden.insert(row.user_id);
+            }
+        }
+        Ok(hidden)
+    }
+
+    /// Of `sockets`, those whose people see `external`, someone from
+    /// another workspace: those who see their share's channel.
+    pub(super) fn sockets_seeing_external(
+        &self,
+        sockets: Vec<(WebSocket, Option<Identity>)>,
+        external: &str,
+    ) -> Vec<(WebSocket, Option<Identity>)> {
+        let channel = self
+            .sql
+            .exec(
+                "SELECT p.user_id, s.channel_id FROM people p
+                 JOIN shares s ON s.share_id = p.external_share WHERE p.user_id = ?",
+                vec![external.into()],
+            )
+            .and_then(|rows| rows.to_array::<ExternalRow>())
+            .ok()
+            .and_then(|mut rows| rows.pop())
+            .and_then(|row| self.channel(&row.channel_id).ok());
+        let Some(channel) = channel else {
+            return Vec::new();
+        };
+        sockets
+            .into_iter()
+            .filter(|(_, identity)| {
+                identity
+                    .as_ref()
+                    .is_some_and(|identity| self.sees(&channel, &identity.user_id).unwrap_or(false))
+            })
+            .collect()
+    }
+
     // --- Shares ---
 
     fn share_row(&self, share_id: &str) -> Api<Option<ShareRow>> {
@@ -1137,11 +1380,7 @@ impl Workspace {
     /// The other workspaces in a share now; its channel's people hear, if
     /// that's news.
     fn set_members(&self, share: &ShareRow, members: Vec<ShareMember>) -> Api<()> {
-        let others: Vec<ShareMember> = members
-            .into_iter()
-            .filter(|member| member.member_id != share.member_id)
-            .collect();
-        let others = to_json(&others)?;
+        let others = to_json(&tidy_members(members, &share.member_id))?;
         if others == share.members {
             return Ok(());
         }
@@ -1226,38 +1465,52 @@ impl Workspace {
 
     // --- Talking to hubs ---
 
-    /// This server's hub, where its channels are shared.
-    fn hub_address(&self) -> Api<String> {
-        let hub = self
-            .env
-            .var("CONNECT_HUB_URL")
-            .map(|value| value.to_string())
-            .unwrap_or_default();
+    /// This server's hub, where its channels are shared, if it's set.
+    fn own_hub(&self) -> Option<String> {
+        let hub = self.env.var("CONNECT_HUB_URL").ok()?.to_string();
         let hub = hub.trim().trim_end_matches('/');
-        if hub.starts_with("https://") || (self.trace && hub.starts_with("http://")) {
-            return Ok(hub.to_string());
-        }
-        fail(
-            503,
-            "This server has no Connect hub to share channels through: whoever runs it sets CONNECT_HUB_URL.",
+        (is_hub_address(hub) && (hub.starts_with("https://") || self.trace))
+            .then(|| hub.to_string())
+    }
+
+    fn hub_address(&self) -> Api<String> {
+        self.own_hub().map_or_else(
+            || {
+                fail(
+                    503,
+                    "This server has no Connect hub to share channels through: whoever runs it sets CONNECT_HUB_URL.",
+                )
+            },
+            Ok,
         )
     }
 
-    /// Calls a hub, with `body` as JSON, signed as this workspace's member
-    /// of `share`, if there's one.
+    /// How a share's requests are signed: as its member, with its secret.
+    fn signer(&self, share: &ShareRow) -> Api<Signer> {
+        Ok(Signer {
+            member_id: share.member_id.clone(),
+            secret: vault::open(
+                &self.vault_cipher()?,
+                &secret_name(&share.share_id),
+                &share.secret_sealed,
+            )?,
+        })
+    }
+
+    /// Calls a hub, with `body` as JSON, signed by `signer`, if there's one.
     async fn to_hub<T: serde::Serialize>(
         &self,
         hub: &str,
         method: Method,
         path: &str,
         body: Option<&T>,
-        share: Option<&ShareRow>,
+        signer: Option<&Signer>,
     ) -> Api<Response> {
         let bytes = match body {
             Some(body) => to_json(body)?.into_bytes(),
             None => Vec::new(),
         };
-        self.to_hub_raw(hub, method, path, bytes, share).await
+        self.to_hub_raw(hub, method, path, bytes, signer).await
     }
 
     async fn to_hub_raw(
@@ -1266,10 +1519,22 @@ impl Workspace {
         method: Method,
         path: &str,
         body: Vec<u8>,
-        share: Option<&ShareRow>,
+        signer: Option<&Signer>,
     ) -> Api<Response> {
-        let request = self.hub_request(hub, method, path, body, share, false)?;
-        Fetch::Request(request).send().await.map_err(|error| {
+        let request = self.hub_request(hub, method, path, body, signer, false)?;
+        self.send_to_hub(hub, request).await
+    }
+
+    /// Sends a request to a hub: this server's own directly, as a Worker
+    /// can't always fetch its own address, and any other over the internet.
+    async fn send_to_hub(&self, hub: &str, request: Request) -> Api<Response> {
+        let own = crate::hub_on(&self.env) && self.own_hub().as_deref() == Some(hub);
+        let sent = if own {
+            crate::hub::call(request, &self.env, true).await
+        } else {
+            Fetch::Request(request).send().await
+        };
+        sent.map_err(|error| {
             console_error!("reaching a Connect hub: {error}");
             unreachable()
         })
@@ -1281,7 +1546,7 @@ impl Workspace {
         method: Method,
         path: &str,
         body: Vec<u8>,
-        share: Option<&ShareRow>,
+        signer: Option<&Signer>,
         websocket: bool,
     ) -> Api<Request> {
         let url = format!("{hub}{path}");
@@ -1292,12 +1557,17 @@ impl Workspace {
         if websocket {
             headers.set("Upgrade", "websocket")?;
         }
-        if let Some(share) = share {
-            let secret = vault::open(
-                &self.vault_cipher()?,
-                &secret_name(&share.share_id),
-                &share.secret_sealed,
+        // Making a share, at this server's hub, which may ask for its key.
+        // Never to another's: joining needs only the invite.
+        if path == "/connect/shares"
+            && let Ok(key) = self.env.secret("CONNECT_HUB_KEY")
+        {
+            headers.set(
+                "Authorization",
+                &format!("Bearer {}", key.to_string().trim()),
             )?;
+        }
+        if let Some(signer) = signer {
             let parsed =
                 Url::parse(&url).map_err(|_| Failure(500, "A hub’s address is wrong.".into()))?;
             let signed_path = match parsed.query() {
@@ -1305,11 +1575,11 @@ impl Workspace {
                 None => parsed.path().to_string(),
             };
             let at = now_ms();
-            headers.set("X-Connect-Member", &share.member_id)?;
+            headers.set("X-Connect-Member", &signer.member_id)?;
             headers.set("X-Connect-Time", &at.to_string())?;
             headers.set(
                 "X-Connect-Signature",
-                &sign(&secret, method.as_ref(), &signed_path, at, &body),
+                &sign(&signer.secret, method.as_ref(), &signed_path, at, &body),
             )?;
         }
         let mut init = RequestInit::new();
@@ -1320,23 +1590,27 @@ impl Workspace {
         Ok(Request::new_with_init(&url, &init)?)
     }
 
-    async fn hub_json<T: serde::de::DeserializeOwned>(&self, mut response: Response) -> Api<T> {
+    /// A hub's answer, as `T`, read up to `most` bytes.
+    async fn hub_json<T: serde::de::DeserializeOwned>(
+        &self,
+        response: Response,
+        most: usize,
+    ) -> Api<T> {
         if response.status_code() >= 300 {
             return Err(self.hub_failure(response).await);
         }
-        response
-            .json()
-            .await
-            .map_err(|_| Failure(502, "The Connect hub answered with something odd.".into()))
+        let bytes = read_capped(response, most).await?;
+        serde_json::from_slice(&bytes).map_err(|_| odd())
     }
 
     /// What a hub refused, as it said why.
-    async fn hub_failure(&self, mut response: Response) -> Failure {
+    async fn hub_failure(&self, response: Response) -> Failure {
         let status = response.status_code();
-        let said = response
-            .json::<ApiError>()
+        let said = read_capped(response, MOST_ANSWER_BYTES)
             .await
-            .map(|error| error.error)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<ApiError>(&bytes).ok())
+            .map(|error| tidy_line(&error.error, 300))
             .unwrap_or_default();
         match status {
             400..=499 if !said.is_empty() => Failure(status, said),
@@ -1346,6 +1620,23 @@ impl Workspace {
             }
         }
     }
+}
+
+/// Reads at most `most` bytes of an answer, or fails.
+async fn read_capped(mut response: Response, most: usize) -> Api<Vec<u8>> {
+    let mut stream = response.stream().map_err(|_| odd())?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| unreachable())?;
+        if bytes.len() + chunk.len() > most {
+            return Err(Failure(
+                502,
+                "The Connect hub answered with too much.".to_string(),
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 fn manages_shares(caller: &Identity) -> Api<()> {
@@ -1365,6 +1656,13 @@ fn unreachable() -> Failure {
     )
 }
 
+fn odd() -> Failure {
+    Failure(
+        502,
+        "The Connect hub answered with something odd.".to_string(),
+    )
+}
+
 /// An id from a hub, safe to keep and put in a path.
 fn plain_id(id: &str) -> bool {
     !id.is_empty()
@@ -1372,6 +1670,48 @@ fn plain_id(id: &str) -> bool {
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// `text` on one line, without hidden characters, at most `most` long.
+fn tidy_line(text: &str, most: usize) -> String {
+    visible(text)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(most)
+        .collect()
+}
+
+/// The other workspaces in a share, as a hub said, tidied: not this one,
+/// with plain ids and names of a sensible length, and not too many.
+fn tidy_members(members: Vec<ShareMember>, ours: &str) -> Vec<ShareMember> {
+    members
+        .into_iter()
+        .filter(|member| member.member_id != ours && plain_id(&member.member_id))
+        .take(MOST_MEMBERS)
+        .map(|member| ShareMember {
+            org: match tidy_line(&member.org, MAX_ORG_CHARS) {
+                org if org.is_empty() => SOMEWHERE_ELSE.to_string(),
+                org => org,
+            },
+            member_id: member.member_id,
+        })
+        .collect()
+}
+
+/// Someone from elsewhere's name here: tidied, and never one that reads as
+/// `@here` or `@channel`.
+fn external_name(name: &str, org: &str) -> String {
+    let name = match tidy_line(name, MAX_NAME_CHARS) {
+        name if name.is_empty() => "someone".to_string(),
+        name => name,
+    };
+    if is_broadcast_name(&name) {
+        format!("{name} ({org})")
+    } else {
+        name
+    }
 }
 
 /// What a share's secret is sealed as, in the vault's way.
@@ -1459,5 +1799,46 @@ mod tests {
         assert_eq!(with_files("Here", 0), "Here");
         assert_eq!(with_files("Here", 1), "Here\n[1 file, not shared]");
         assert_eq!(with_files("", 2), "[2 files, not shared]");
+    }
+
+    #[test]
+    fn names_from_elsewhere_are_tidied() {
+        assert_eq!(external_name("  Dana\n Ruiz\u{200b} ", "Acme"), "Dana Ruiz");
+        assert_eq!(external_name("", "Acme"), "someone");
+        assert_eq!(external_name("here", "Acme"), "here (Acme)");
+        assert_eq!(
+            external_name(&"a".repeat(500), "Acme").chars().count(),
+            MAX_NAME_CHARS
+        );
+    }
+
+    #[test]
+    fn a_hubs_members_are_tidied() {
+        let members = vec![
+            ShareMember {
+                member_id: "m1".into(),
+                org: "Us".into(),
+            },
+            ShareMember {
+                member_id: "m2".into(),
+                org: " Acme\n Inc ".into(),
+            },
+            ShareMember {
+                member_id: "m/3".into(),
+                org: "Odd".into(),
+            },
+            ShareMember {
+                member_id: "m4".into(),
+                org: "".into(),
+            },
+        ];
+        let tidied = tidy_members(members, "m1");
+        assert_eq!(
+            tidied
+                .iter()
+                .map(|m| (m.member_id.as_str(), m.org.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("m2", "Acme Inc"), ("m4", SOMEWHERE_ELSE)]
+        );
     }
 }

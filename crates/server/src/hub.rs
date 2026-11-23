@@ -9,9 +9,12 @@
 //!   `VAULT_KEY`, the share and the member, so nothing secret is kept:
 //!   it's made again to check each request's signature.
 //! - **It keeps a rolling window** of events, [`EVENTS_KEPT_MS`], for a
-//!   workspace that was away to catch up.
+//!   workspace that was away to catch up. A share nobody joined ends once
+//!   its invites have run out, and an ended one is let go of after the
+//!   window, all but a note that it ended.
 //! - **On** where `CONNECT_HUB` is "on": yaklet's hosted service, or any
-//!   company's own deployment.
+//!   company's own deployment. With `CONNECT_HUB_KEY` set, making a share
+//!   needs that key.
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -20,7 +23,7 @@ use yaklet_protocol::connect::{
     EVENTS_KEPT_MS, Event, EventAdded, Events, INVITE_MS, InviteMade, JoinShare, MAX_EVENTS_PAGE,
     MAX_ORG_CHARS, NewShare, ShareJoined, ShareMade, ShareMember, What,
 };
-use yaklet_protocol::{MAX_AGENT_BODY_CHARS, MAX_NAME_CHARS, visible};
+use yaklet_protocol::{MAX_BODY_CHARS, MAX_NAME_CHARS, visible};
 
 use crate::http::*;
 
@@ -30,10 +33,21 @@ pub(crate) const MEMBER_SECRETS: &str = "yaklet connect members";
 const CLOCK_SKEW_MS: i64 = 5 * 60 * 1000;
 /// Most events a member adds a minute.
 const EVENTS_PER_MINUTE: i64 = 300;
-/// How often old events are let go of.
+/// How often old events and invites are let go of.
 const CLEAN_EVERY_MS: i64 = 24 * 60 * 60 * 1000;
 /// Longest a shared channel's name can be.
 const MAX_SHARE_NAME_CHARS: usize = 80;
+/// Longest a message's text can be: a workspace's longest, and its note
+/// of files that weren't shared.
+const MAX_SHARED_BODY_CHARS: usize = MAX_BODY_CHARS + 40;
+/// Longest an event's id, or the id of the message it's about.
+const MAX_EVENT_ID_CHARS: usize = 200;
+/// Most workspaces in one share, and open invites to it.
+const MAX_MEMBERS: usize = 50;
+const MAX_OPEN_INVITES: i64 = 20;
+/// About the most a page of events comes to, in bytes, so catching up never
+/// holds much in memory, on either side.
+const PAGE_BYTES: usize = 1024 * 1024;
 
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS share (
@@ -41,6 +55,7 @@ const SCHEMA: &str = "
         share_id TEXT NOT NULL,
         name TEXT NOT NULL,
         created_at_ms INTEGER NOT NULL,
+        -- When it ended, or 0.
         ended INTEGER NOT NULL DEFAULT 0
     );
     CREATE TABLE IF NOT EXISTS members (
@@ -105,14 +120,43 @@ impl DurableObject for Hub {
         }
     }
 
-    /// Lets go of events past the window, now and then.
+    /// Lets go of events past the window and invites that have run out,
+    /// ends a share nobody joined once no invite's left, and lets go of an
+    /// ended one's members and events once the window's past.
     async fn alarm(&self) -> Result<Response> {
+        let now = now_ms();
         self.sql.exec(
             "DELETE FROM events WHERE at_ms < ?",
-            vec![(now_ms() - EVENTS_KEPT_MS).into()],
+            vec![(now - EVENTS_KEPT_MS).into()],
         )?;
-        if !self.ended() {
-            self.state.storage().set_alarm(CLEAN_EVERY_MS).await?;
+        self.sql.exec(
+            "DELETE FROM invites WHERE expires_at_ms < ?",
+            vec![now.into()],
+        )?;
+        let Ok(Some(share)) = self.share() else {
+            return Response::empty();
+        };
+        let storage = self.state.storage();
+        if share.ended != 0 {
+            let left = share.ended + EVENTS_KEPT_MS - now;
+            if left <= 0 {
+                for table in ["members", "invites", "events"] {
+                    self.sql.exec(&format!("DELETE FROM {table}"), None)?;
+                }
+            } else {
+                storage.set_alarm(left).await?;
+            }
+            return Response::empty();
+        }
+        let count = |table: &str| {
+            self.count(&format!("SELECT COUNT(*) AS n FROM {table}"), Vec::new())
+                .unwrap_or(1)
+        };
+        if count("members") < 2 && count("invites") == 0 {
+            self.end();
+            storage.set_alarm(EVENTS_KEPT_MS).await?;
+        } else {
+            storage.set_alarm(CLEAN_EVERY_MS).await?;
         }
         Response::empty()
     }
@@ -126,6 +170,73 @@ impl DurableObject for Hub {
     async fn websocket_close(&self, _: WebSocket, _: usize, _: String, _: bool) -> Result<()> {
         Ok(())
     }
+}
+
+/// A Connect call to this server's hub: makes a share, in an object of its
+/// own, or passes one share's call to its object. From the Worker, for any
+/// server; `trusted` from this server's own workspaces, which need no key.
+pub(crate) async fn call(req: Request, env: &Env, trusted: bool) -> Result<Response> {
+    let path = req.path();
+    let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
+    match segments.as_slice() {
+        ["connect", "shares"] if req.method() == Method::Post => {
+            if !trusted && !keyed(&req, env) {
+                return failure_response(Failure(
+                    403,
+                    "This hub makes shares only for the servers it's told of.".to_string(),
+                ));
+            }
+            new_share(req, env).await
+        }
+        // Made only as above, with an id of the hub's.
+        ["connect", "shares", share, rest @ ..]
+            if crate::plain(share) && rest.first() != Some(&"create") =>
+        {
+            env.durable_object("HUB")?
+                .get_by_name(share)?
+                .fetch_with_request(req)
+                .await
+        }
+        _ => Response::error("not found", 404),
+    }
+}
+
+/// Whether a request carries the hub's key, if it has one.
+fn keyed(req: &Request, env: &Env) -> bool {
+    let Ok(key) = env.secret("CONNECT_HUB_KEY").map(|key| key.to_string()) else {
+        return true;
+    };
+    let given = req
+        .headers()
+        .get("Authorization")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    given
+        .strip_prefix("Bearer ")
+        .is_some_and(|given| crate::same(given.trim(), key.trim()))
+}
+
+/// Makes a share, in a new object of its own.
+async fn new_share(mut req: Request, env: &Env) -> Result<Response> {
+    let bytes = match read_body(&mut req).await {
+        Ok(bytes) => bytes,
+        Err(failure) => return failure_response(failure),
+    };
+    let share = random_hex(12)?;
+    let headers = Headers::new();
+    headers.set("Content-Type", "application/json")?;
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post)
+        .with_headers(headers)
+        .with_body(Some(js_sys::Uint8Array::from(bytes.as_slice()).into()));
+    env.durable_object("HUB")?
+        .get_by_name(&share)?
+        .fetch_with_request(Request::new_with_init(
+            &format!("https://hub/connect/shares/{share}/create"),
+            &init,
+        )?)
+        .await
 }
 
 impl Hub {
@@ -146,6 +257,12 @@ impl Hub {
                 json(&self.join(&share_id, join)?)
             }
             _ => {
+                // Ended long ago: nothing's left to sign for.
+                if self.share()?.is_some_and(|share| {
+                    share.ended != 0 && now_ms() - share.ended > EVENTS_KEPT_MS
+                }) {
+                    return fail(410, "This shared channel has ended.");
+                }
                 let bytes = if req.method() == Method::Post {
                     read_body(&mut req).await?
                 } else {
@@ -190,13 +307,14 @@ impl Hub {
             return fail(400, "A shared channel needs a name.");
         }
         let org = org_name(&new.org)?;
-        let now = now_ms();
+        // Its secret first: nothing's kept if there's no key to make it.
+        let member_id = new_member_id()?;
+        let secret = self.secret(share_id, &member_id)?;
         self.sql.exec(
             "INSERT INTO share (id, share_id, name, created_at_ms) VALUES (1, ?, ?, ?)",
-            vec![share_id.into(), name.into(), now.into()],
+            vec![share_id.into(), name.into(), now_ms().into()],
         )?;
-        let member_id = self.add_member(&org)?;
-        let secret = self.secret(share_id, &member_id)?;
+        self.add_member(&member_id, &org)?;
         let invite = self.invite(&member_id)?.invite;
         self.state.storage().set_alarm(CLEAN_EVERY_MS).await?;
         Ok(ShareMade {
@@ -210,6 +328,16 @@ impl Hub {
     /// A new invite code, used once, for a week. Only its hash is kept.
     fn invite(&self, member_id: &str) -> Api<InviteMade> {
         self.open_share()?;
+        let open = self.count(
+            "SELECT COUNT(*) AS n FROM invites WHERE used = 0 AND expires_at_ms > ?",
+            vec![now_ms().into()],
+        )?;
+        if open >= MAX_OPEN_INVITES {
+            return fail(
+                429,
+                "There are enough unused invites to this channel: use those, or wait for them to run out.",
+            );
+        }
         let code = random_hex(16)?;
         self.sql.exec(
             "INSERT INTO invites (code_hash, made_by, expires_at_ms) VALUES (?, ?, ?)",
@@ -222,39 +350,64 @@ impl Hub {
         Ok(InviteMade { invite: code })
     }
 
-    /// Joins with an invite code, once, within a week.
+    /// Joins with an invite code, once, within a week, while whoever made
+    /// it is still in the share.
     fn join(&self, share_id: &str, join: JoinShare) -> Api<ShareJoined> {
         let share = self.open_share()?;
         let org = org_name(&join.org)?;
         #[derive(Deserialize)]
         struct InviteRow {
+            made_by: String,
             expires_at_ms: i64,
             used: i64,
         }
+        let code_hash = hash(join.invite.trim());
         let invite: Option<InviteRow> = self
             .sql
             .exec(
-                "SELECT expires_at_ms, used FROM invites WHERE code_hash = ?",
-                vec![hash(join.invite.trim()).into()],
+                "SELECT made_by, expires_at_ms, used FROM invites WHERE code_hash = ?",
+                vec![code_hash.clone().into()],
             )?
             .to_array()?
             .pop();
-        match invite {
-            Some(invite) if invite.used == 0 && invite.expires_at_ms > now_ms() => {}
+        let invite = match invite {
             Some(invite) if invite.used != 0 => {
                 return fail(410, "That invite has been used. Ask for a new one.");
             }
-            Some(_) => return fail(410, "That invite has run out. Ask for a new one."),
+            Some(invite) if invite.expires_at_ms <= now_ms() => {
+                return fail(410, "That invite has run out. Ask for a new one.");
+            }
+            Some(invite) => invite,
             None => return fail(404, "That invite isn't one of this channel's."),
+        };
+        if self
+            .member(&invite.made_by)
+            .is_ok_and(|maker| maker.left_at_ms.is_some())
+        {
+            return fail(
+                410,
+                "Whoever sent that invite has left the channel. Ask for a new one.",
+            );
         }
+        let members = self.members()?;
+        if members.len() >= MAX_MEMBERS {
+            return fail(
+                409,
+                "That channel is shared with as many organizations as it can be.",
+            );
+        }
+        // Everything that can fail first, so a failure leaves the invite
+        // as it was.
+        let member_id = new_member_id()?;
+        let secret = self.secret(share_id, &member_id)?;
         self.sql.exec(
             "UPDATE invites SET used = 1 WHERE code_hash = ?",
-            vec![hash(join.invite.trim()).into()],
+            vec![code_hash.into()],
         )?;
-        let member_id = self.add_member(&org)?;
+        self.add_member(&member_id, &org)?;
         self.announce(&member_id, What::Joined { org })?;
         Ok(ShareJoined {
-            secret: self.secret(share_id, &member_id)?,
+            secret,
             member_id,
             name: share.name,
             members: self.members()?,
@@ -265,18 +418,31 @@ impl Hub {
     /// listening.
     fn add(&self, member: &str, mut event: Event) -> Api<EventAdded> {
         self.open_share()?;
-        if !event.id.starts_with(&format!("{member}:")) || event.id.len() > 200 {
+        if !event.id.starts_with(&format!("{member}:")) || event.id.len() > MAX_EVENT_ID_CHARS {
             return fail(400, "An event's id starts with its member's.");
         }
+        let too_long = |id: &str| id.len() > MAX_EVENT_ID_CHARS;
         match &mut event.what {
             What::Joined { .. } | What::Left { .. } => {
                 return fail(400, "Only the hub says who joined or left.");
             }
+            What::Other => return fail(400, "This hub doesn't know that kind of event."),
+            What::Message { thread, .. } if thread.as_deref().is_some_and(too_long) => {
+                return fail(400, "That's not a message's id.");
+            }
+            What::Edit { of, .. }
+            | What::Delete { of }
+            | What::React { of, .. }
+            | What::Unreact { of, .. }
+                if too_long(of) =>
+            {
+                return fail(400, "That's not a message's id.");
+            }
             What::Message { author, body, .. } => {
                 tidy_author(author);
-                *body = body.chars().take(MAX_AGENT_BODY_CHARS).collect();
+                *body = body.chars().take(MAX_SHARED_BODY_CHARS).collect();
             }
-            What::Edit { body, .. } => *body = body.chars().take(MAX_AGENT_BODY_CHARS).collect(),
+            What::Edit { body, .. } => *body = body.chars().take(MAX_SHARED_BODY_CHARS).collect(),
             What::React { author, emoji, .. } | What::Unreact { author, emoji, .. } => {
                 tidy_author(author);
                 *emoji = emoji.chars().take(16).collect();
@@ -336,6 +502,8 @@ impl Hub {
         Ok(seq)
     }
 
+    /// Events after `after`, oldest first: at most [`MAX_EVENTS_PAGE`], and
+    /// about [`PAGE_BYTES`], but always one.
     fn events_after(&self, after: i64) -> Api<Events> {
         let rows: Vec<EventRow> = self
             .sql
@@ -344,14 +512,18 @@ impl Hub {
                 vec![after.into(), (MAX_EVENTS_PAGE as i64).into()],
             )?
             .to_array()?;
-        let events = rows
-            .into_iter()
-            .filter_map(|row| {
-                let mut event: Event = serde_json::from_str(&row.event).ok()?;
+        let mut bytes = 0;
+        let mut events = Vec::new();
+        for row in rows {
+            bytes += row.event.len();
+            if bytes > PAGE_BYTES && !events.is_empty() {
+                break;
+            }
+            if let Ok(mut event) = serde_json::from_str::<Event>(&row.event) {
                 event.seq = row.seq as u64;
-                Some(event)
-            })
-            .collect();
+                events.push(event);
+            }
+        }
         Ok(Events {
             events,
             ended: self.ended(),
@@ -385,12 +557,26 @@ impl Hub {
             self.announce(member, What::Left { org: row.org })?;
         }
         if self.members()?.len() < 2 {
-            self.sql.exec("UPDATE share SET ended = 1", None)?;
-            for socket in self.state.get_websockets() {
-                let _ = socket.close(Some(1000), Some("ended"));
-            }
+            self.end();
         }
         Ok(())
+    }
+
+    /// Ends the share: nothing more is said in it, and every socket closes.
+    /// The alarm lets go of it after the window.
+    fn end(&self) {
+        if self.ended() {
+            return;
+        }
+        if let Err(error) = self
+            .sql
+            .exec("UPDATE share SET ended = ?", vec![now_ms().into()])
+        {
+            console_error!("ending a share: {error}");
+        }
+        for socket in self.state.get_websockets() {
+            let _ = socket.close(Some(1000), Some("ended"));
+        }
     }
 
     /// The member a request is signed by, if its signature is good: an HMAC
@@ -437,13 +623,12 @@ impl Hub {
         )
     }
 
-    fn add_member(&self, org: &str) -> Api<String> {
-        let member_id = format!("m{}", random_hex(6)?);
+    fn add_member(&self, member_id: &str, org: &str) -> Api<()> {
         self.sql.exec(
             "INSERT INTO members (member_id, org, joined_at_ms) VALUES (?, ?, ?)",
-            vec![member_id.clone().into(), org.into(), now_ms().into()],
+            vec![member_id.into(), org.into(), now_ms().into()],
         )?;
-        Ok(member_id)
+        Ok(())
     }
 
     fn member(&self, member_id: &str) -> Api<MemberRow> {
@@ -518,6 +703,10 @@ impl Hub {
 pub(crate) fn sign(secret: &str, method: &str, path: &str, at_ms: i64, body: &[u8]) -> String {
     let text = format!("{method}\n{path}\n{at_ms}\n{}", hex(&Sha256::digest(body)));
     hex(&crate::hmac_sha256(secret.as_bytes(), text.as_bytes()))
+}
+
+fn new_member_id() -> Api<String> {
+    Ok(format!("m{}", random_hex(6)?))
 }
 
 fn hash(text: &str) -> String {

@@ -125,6 +125,9 @@ pub enum What {
     Left {
         org: String,
     },
+    /// A kind from a later version, which this one skips.
+    #[serde(other)]
+    Other,
 }
 
 /// An event added, with its place.
@@ -160,14 +163,29 @@ pub fn parse_invite(link: &str) -> Option<(String, String, String)> {
     let (hub, share) = rest.rsplit_once('/')?;
     let plain = |part: &str| {
         !part.is_empty()
+            && part.len() <= 64
             && part
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     };
-    (hub.starts_with("http://") || hub.starts_with("https://"))
-        .then_some(())
-        .filter(|()| plain(share) && plain(code))
-        .map(|()| (hub.to_string(), share.to_string(), code.to_string()))
+    (is_hub_address(hub) && plain(share) && plain(code))
+        .then(|| (hub.to_string(), share.to_string(), code.to_string()))
+}
+
+/// Whether `hub` is a hub's address: http or https, a host and maybe a
+/// port, and nothing else, so a link can't steer requests anywhere but
+/// `/connect/…` on it.
+pub fn is_hub_address(hub: &str) -> bool {
+    let Some(host) = hub
+        .strip_prefix("https://")
+        .or_else(|| hub.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    !host.is_empty()
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | ':' | '[' | ']'))
 }
 
 #[cfg(test)]
@@ -189,6 +207,11 @@ mod tests {
         assert_eq!(parse_invite("https://connect.yaklet.app/s1/c1"), None);
         assert_eq!(parse_invite("yaklet-connect:ftp://x/s/c"), None);
         assert_eq!(parse_invite("yaklet-connect:https://x/s/c?d"), None);
+        // Only a hub's address before the share: no path, query or user.
+        assert_eq!(parse_invite("yaklet-connect:https://x/any/path/s/c"), None);
+        assert_eq!(parse_invite("yaklet-connect:https://x/p?x=/s/c"), None);
+        assert_eq!(parse_invite("yaklet-connect:https://u@x/s/c"), None);
+        assert!(parse_invite("yaklet-connect:http://localhost:8788/s/c").is_some());
     }
 
     #[test]
@@ -213,5 +236,9 @@ mod tests {
             r#"{"seq":3,"id":"m1:42","member":"m1","at_ms":5,"kind":"message","author":{"id":"u1","name":"Ana"},"body":"hi"}"#
         );
         assert_eq!(serde_json::from_str::<Event>(&json).unwrap(), event);
+        // A later version's kind is skipped, not refused.
+        let later: Event =
+            serde_json::from_str(r#"{"seq":4,"id":"m1:43","kind":"pin","of":"m1:42"}"#).unwrap();
+        assert_eq!((later.seq, later.what), (4, What::Other));
     }
 }
