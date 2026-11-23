@@ -15,6 +15,7 @@ mod mcp;
 mod mention;
 mod net;
 mod notify;
+mod opencode;
 mod pdf;
 mod selectable_text;
 mod session;
