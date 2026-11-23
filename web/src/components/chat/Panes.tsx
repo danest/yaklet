@@ -4,7 +4,8 @@
 import { useEffect, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import type { Chat, ChatState } from "#/lib/chat";
-import { channelTitle } from "#/lib/chat";
+import { channelTitle, statusOf } from "#/lib/chat";
+import { mentionSuggestions } from "#/lib/emoji";
 import { formatBody } from "#/lib/format";
 import {
   MAX_DIRECT_PEOPLE,
@@ -27,6 +28,7 @@ import {
   PersonPicture,
   PrimaryButton,
   SectionTitle,
+  StatusMark,
   whenSaid,
 } from "./shared";
 
@@ -616,6 +618,94 @@ function Lit({ text, found }: { text: string; found: [number, number][] }) {
   return <>{parts}</>;
 }
 
+/** What the search box offers above the messages it finds, as Slack's
+ * does: someone to message, new or not, or a channel to open. */
+export type Shortcut = { kind: "person"; id: string } | { kind: "channel"; id: string };
+
+/** Most people, and most channels, offered above a search's messages. */
+const MOST_SHORTCUTS = 5;
+
+/** People and channels whose names fit what's typed, as the app finds them
+ * (find_shortcuts): people as an @mention does, those you could message
+ * (not someone else's agent); then channels whose name, or a word of it,
+ * starts with it, those it starts first, archived ones aside. Up to five of
+ * each, and none while the search is narrowed with in:, from: or a phrase. */
+export function findShortcuts(typed: string, state: ChatState): Shortcut[] {
+  const text = typed.trim();
+  if (!text || text.includes(":") || text.includes('"')) return [];
+  const people = Object.values(state.people)
+    .filter((p) => p.user_id !== state.me && !p.removed)
+    .filter((p) => !p.agent || p.agent.owner_id === state.me)
+    .map((p) => ({ id: p.user_id, name: p.name }));
+  const found: Shortcut[] = mentionSuggestions(text.replace(/^@/, ""), people)
+    .slice(0, MOST_SHORTCUTS)
+    .map((p) => ({ kind: "person", id: p.id }));
+  const wanted = text.replace(/^#+/, "").toLowerCase().replaceAll(" ", "-");
+  if (!wanted) return found;
+  const fitting: { first: boolean; channel: Channel }[] = [];
+  for (const channel of state.channels) {
+    if (channel.kind === "direct" || channel.archived) continue;
+    if (channel.name.startsWith(wanted)) fitting.push({ first: true, channel });
+    else if (channel.name.split("-").slice(1).some((word) => word.startsWith(wanted))) fitting.push({ first: false, channel });
+  }
+  fitting.sort((a, b) => Number(b.first) - Number(a.first) || (a.channel.name < b.channel.name ? -1 : a.channel.name > b.channel.name ? 1 : 0));
+  return [...found, ...fitting.slice(0, MOST_SHORTCUTS).map(({ channel }) => ({ kind: "channel" as const, id: channel.id }))];
+}
+
+/** Your direct message with just `userId`, if there is one. */
+export function directWith(state: ChatState, userId: string): Channel | undefined {
+  return state.channels.find(
+    (c) => c.kind === "direct" && !c.group && c.member_ids.includes(userId) && c.member_ids.every((id) => id === userId || id === state.me),
+  );
+}
+
+function ShortcutRow({
+  chat,
+  state,
+  shortcut,
+  chosen,
+  choose,
+  open,
+}: {
+  chat: Chat;
+  state: ChatState;
+  shortcut: Shortcut;
+  chosen: boolean;
+  choose: () => void;
+  open: () => void;
+}) {
+  const look = `flex min-h-10 w-full cursor-pointer items-center gap-2.5 rounded-lg px-3 text-left ${chosen ? "bg-blue-wash" : "hover:bg-blue-tint"}`;
+  const hint = (text: string) => <span className={`shrink-0 text-[12px] ${chosen ? "text-blue-deep" : "text-ink-soft"}`}>{text}</span>;
+  if (shortcut.kind === "person") {
+    const person = state.people[shortcut.id];
+    return (
+      <button type="button" onClick={open} onPointerEnter={choose} className={look}>
+        <PersonPicture person={person} workspaceId={chat.workspaceId} size={24} online={state.online.has(shortcut.id)} />
+        <span className="flex min-w-0 flex-1 items-center gap-1.5">
+          <span className="truncate font-semibold">{person?.name ?? "Someone"}</span>
+          <StatusMark status={statusOf(state, shortcut.id)} />
+          {person?.agent && <span className="rounded bg-[#e8ecf2] px-1 text-[11px] font-semibold text-ink-soft">Agent</span>}
+        </span>
+        {hint(directWith(state, shortcut.id) ? "Direct message" : "Message")}
+      </button>
+    );
+  }
+  const channel = state.channels.find((c) => c.id === shortcut.id);
+  if (!channel) return null;
+  return (
+    <button type="button" onClick={open} onPointerEnter={choose} className={look}>
+      <span className="flex w-6 justify-center text-ink-soft">{channel.kind === "private" ? <Icon name="lock" size={14} /> : "#"}</span>
+      <span className="flex min-w-0 flex-1 items-baseline gap-2">
+        {/* A long name is cut short rather than run over the hint; the
+            topic gives way first. */}
+        <span className="min-w-0 truncate font-semibold">{channel.name}</span>
+        {channel.topic && <span className="min-w-0 flex-1 truncate text-[12px] text-ink-soft">{channel.topic}</span>}
+      </span>
+      {hint(state.left.has(channel.id) ? "Not in it · Join" : "Channel")}
+    </button>
+  );
+}
+
 export function SearchResults({
   chat,
   state,
@@ -624,6 +714,10 @@ export function SearchResults({
   open,
   back,
   box,
+  shortcuts,
+  chosenShortcut,
+  setChosenShortcut,
+  openShortcut,
 }: {
   chat: Chat;
   state: ChatState;
@@ -633,9 +727,36 @@ export function SearchResults({
   back: () => void;
   /** The search box, on a phone, where the sidebar's is out of sight. */
   box?: ReactNode;
+  /** People and channels to open, above the messages. */
+  shortcuts: Shortcut[];
+  chosenShortcut?: number;
+  setChosenShortcut: (index?: number) => void;
+  openShortcut: (shortcut: Shortcut) => void;
 }) {
   const search = state.search;
   const parsed: SearchQuery | undefined = search?.parsed;
+  const people = shortcuts.filter((s) => s.kind === "person");
+  const channels = shortcuts.filter((s) => s.kind === "channel");
+  const section = (title: string, list: Shortcut[], offset: number) =>
+    list.length > 0 && (
+      <section className="mb-3">
+        <h3 className="mb-1 px-1 text-[12px] font-semibold text-ink-soft">{title}</h3>
+        <ul>
+          {list.map((shortcut, index) => (
+            <li key={`${shortcut.kind}-${shortcut.id}`}>
+              <ShortcutRow
+                chat={chat}
+                state={state}
+                shortcut={shortcut}
+                chosen={chosenShortcut === offset + index}
+                choose={() => setChosenShortcut(offset + index)}
+                open={() => openShortcut(shortcut)}
+              />
+            </li>
+          ))}
+        </ul>
+      </section>
+    );
   let body: ReactNode;
   if (!search || !parsed || searchIsEmpty(parsed)) body = <p className="text-ink-soft">Type a word to look for, or in:#channel or from:name.</p>;
   else if (!search.results.length && state.connection !== "open") body = <p className="text-ink-soft">You're offline. It searches once you're back.</p>;
@@ -652,8 +773,11 @@ export function SearchResults({
                 <button
                   type="button"
                   onClick={() => open(found)}
-                  onPointerEnter={() => setChosen(index)}
-                  className={`flex w-full cursor-pointer gap-2.5 rounded-lg border p-3 text-left ${index === chosen ? "border-blue bg-blue-tint" : "border-line"}`}
+                  onPointerEnter={() => {
+                    setChosenShortcut(undefined);
+                    setChosen(index);
+                  }}
+                  className={`flex w-full cursor-pointer gap-2.5 rounded-lg border p-3 text-left ${index === chosen && chosenShortcut === undefined ? "border-blue bg-blue-tint" : "border-line"}`}
                 >
                   <PersonPicture person={state.people[found.author_id]} workspaceId={chat.workspaceId} size={32} />
                   <span className="min-w-0 flex-1">
@@ -704,6 +828,9 @@ export function SearchResults({
     >
       {box && <div className="-mx-4 -mt-4 mb-1 md:hidden">{box}</div>}
       <p className="mb-3 text-[13px] text-ink-soft">Narrow it with in:#channel, from:name, or "exact words"</p>
+      {section("People", people, 0)}
+      {section("Channels", channels, people.length)}
+      {shortcuts.length > 0 && <h3 className="mb-1 px-1 text-[12px] font-semibold text-ink-soft">Messages</h3>}
       {body}
     </PaneFrame>
   );
