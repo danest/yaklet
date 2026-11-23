@@ -241,50 +241,71 @@ impl Chat {
             .map(|when| when.format("%a %-I:%M %p").to_string())
             .unwrap_or_default();
         let copied = self.links.copied.as_deref() == Some(key);
-        let (text, key) = (link.link.clone(), key.to_string());
-        div()
-            .px(px(12.))
-            .py(px(10.))
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .rounded(px(8.))
-            .bg(rgb(BLUE_WASH))
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(format!("{what}, until {until}. Treat it like a password.")),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .px(px(8.))
-                            .py(px(4.))
-                            .rounded(px(4.))
-                            .bg(rgb(PAPER))
-                            .text_size(px(12.))
-                            .font_family("Menlo")
-                            .child(link.link.clone()),
-                    )
-                    .child(
-                        link_button(
-                            ElementId::Name(format!("copy-link-{key}").into()),
-                            if copied { "Copied" } else { "Copy" },
-                        )
-                        .flex_none()
-                        .on_click(cx.listener(move |chat, _, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                            chat.links.copied = Some(key.clone());
-                            cx.notify();
-                        })),
-                    ),
-            )
+        let key_copied = key.to_string();
+        copy_box(
+            &format!("copy-link-{key}"),
+            format!("{what}, until {until}. Treat it like a password."),
+            &link.link,
+            copied,
+            move |chat| chat.links.copied = Some(key_copied.clone()),
+            cx,
+        )
     }
+}
+
+/// Something to send, such as a link, under what it's for, with a button
+/// that copies it and says so once `copied`.
+pub(super) fn copy_box(
+    id: &str,
+    heading: String,
+    text: &str,
+    copied: bool,
+    on_copy: impl Fn(&mut Chat) + 'static,
+    cx: &mut Context<Chat>,
+) -> Div {
+    let to_copy = text.to_string();
+    div()
+        .px(px(12.))
+        .py(px(10.))
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .rounded(px(8.))
+        .bg(rgb(BLUE_WASH))
+        .child(
+            div()
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(heading),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .px(px(8.))
+                        .py(px(4.))
+                        .rounded(px(4.))
+                        .bg(rgb(PAPER))
+                        .text_size(px(12.))
+                        .font_family("Menlo")
+                        .child(text.to_string()),
+                )
+                .child(
+                    link_button(
+                        ElementId::Name(id.to_string().into()),
+                        if copied { "Copied" } else { "Copy" },
+                    )
+                    .flex_none()
+                    .on_click(cx.listener(move |chat, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(to_copy.clone()));
+                        on_copy(chat);
+                        cx.notify();
+                    })),
+                ),
+        )
 }

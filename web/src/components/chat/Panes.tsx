@@ -19,6 +19,7 @@ import {
   tidyTopic,
 } from "#/lib/protocol";
 import type { Channel, Message, Person, SearchQuery, Shared } from "#/lib/protocol";
+import { CopyBox } from "#/components/ui";
 import type { Pane } from "./ChatApp";
 import {
   Icon,
@@ -201,7 +202,6 @@ function Sharing({ chat, channel, workspaceName }: { chat: Chat; channel: Channe
   const [stopping, setStopping] = useState(false);
   const [org, setOrg] = useState(workspaceName);
   const [link, setLink] = useState("");
-  const [copied, setCopied] = useState(false);
   const { busy, problem, setProblem, run } = useWork();
   const orgs = channel.shared_with ?? [];
   const sharedKey = orgs.join("\n");
@@ -222,7 +222,6 @@ function Sharing({ chat, channel, workspaceName }: { chat: Chat; channel: Channe
   }, [chat, channel.id, sharedKey, link]);
   const gotLink = (made: { link: string }) => {
     setLink(made.link);
-    setCopied(false);
     setAsking(false);
   };
   return (
@@ -244,22 +243,11 @@ function Sharing({ chat, channel, workspaceName }: { chat: Chat; channel: Channe
         share === null && <p className="text-[14px] text-ink-soft">Share #{channel.name} with another company's workspace, wherever it runs, as Slack Connect does.</p>
       )}
       {link && (
-        <div className="rounded-lg bg-mint-wash p-3 text-[13px]" data-share-link>
-          <p className="font-semibold">Send this to their owner or admin. It works once, for a week, so treat it like a password.</p>
-          <div className="mt-1.5 flex flex-wrap items-center gap-2">
-            <code className="min-w-0 flex-1 break-all rounded bg-paper px-2 py-1 font-mono text-[12px]">{link}</code>
-            <LinkButton
-              onClick={() =>
-                void navigator.clipboard
-                  .writeText(link)
-                  .then(() => setCopied(true))
-                  .catch(() => setCopied(false))
-              }
-            >
-              {copied ? "Copied" : "Copy"}
-            </LinkButton>
-          </div>
-        </div>
+        <CopyBox
+          heading="Send this to their owner or admin. It works once, for a week, so treat it like a password."
+          text={link}
+          data-share-link
+        />
       )}
       {share === null && !asking && (
         <LinkButton

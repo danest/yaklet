@@ -161,14 +161,7 @@ pub fn parse_invite(link: &str) -> Option<(String, String, String)> {
     let rest = link.trim().strip_prefix(INVITE_SCHEME)?;
     let (rest, code) = rest.rsplit_once('/')?;
     let (hub, share) = rest.rsplit_once('/')?;
-    let plain = |part: &str| {
-        !part.is_empty()
-            && part.len() <= 64
-            && part
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    };
-    (is_hub_address(hub) && plain(share) && plain(code))
+    (is_hub_address(hub) && crate::plain_id(share) && crate::plain_id(code))
         .then(|| (hub.to_string(), share.to_string(), code.to_string()))
 }
 

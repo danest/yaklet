@@ -1,3 +1,4 @@
+import { useState } from "react";
 import type {
   ButtonHTMLAttributes,
   InputHTMLAttributes,
@@ -96,6 +97,43 @@ export function Field({
         className={`min-h-10 w-full rounded-lg border border-field bg-paper px-3 text-base placeholder:text-ink-soft ${className}`}
       />
     </label>
+  );
+}
+
+/** Something to send, such as a link, under what it's for, with a button
+ * that copies it. Its `data-` attributes go on the box. */
+export function CopyBox({
+  heading,
+  text,
+  ...data
+}: {
+  heading: ReactNode;
+  text: string;
+  [attribute: `data-${string}`]: boolean | string | undefined;
+}) {
+  // Which text was copied, so a new one starts uncopied.
+  const [copied, setCopied] = useState<string | null>(null);
+  return (
+    <div className="rounded-lg bg-mint-wash p-3 text-sm" {...data}>
+      <p className="font-semibold">{heading}</p>
+      <div className="mt-1.5 flex flex-wrap items-center gap-2">
+        <code className="min-w-0 flex-1 rounded bg-paper px-2 py-1 font-mono text-[12px] break-all">
+          {text}
+        </code>
+        <Button
+          type="button"
+          variant="plain"
+          onClick={() =>
+            void navigator.clipboard
+              .writeText(text)
+              .then(() => setCopied(text))
+              .catch(() => setCopied(null))
+          }
+        >
+          {copied === text ? "Copied" : "Copy"}
+        </Button>
+      </div>
+    </div>
   );
 }
 

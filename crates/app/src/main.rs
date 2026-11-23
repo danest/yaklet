@@ -591,66 +591,66 @@ impl Shell {
     fn email_form(&self, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
         let dev = self.info.as_ref().is_some_and(|info| info.dev);
         // No email: a sign-in link, or, for a server still to be set up,
-        // its setup link in a browser. Only one being set up without a
-        // setup link sends a code, to its log.
+        // its setup link in a browser.
         if let Some(info) = self.info.as_ref().filter(|info| !info.sends_email) {
-            let code_to_log = info.can_create_workspace && !info.setup;
-            if !code_to_log {
-                let mut form = vec![heading("Sign in to yaklet")];
-                if info.setup {
-                    form.push(note(
-                        "Setting this server up? Open its setup link in a browser: the web \
-                         app’s address with /signin?setup= and the SETUP_TOKEN you gave the \
-                         server. Then make a sign-in link for this app there, in Settings."
-                            .into(),
-                    ));
-                } else {
-                    form.push(note(
-                        "This server doesn’t send email. Ask an owner or admin of your \
-                         workspace for a sign-in link, and paste it here."
-                            .into(),
-                    ));
-                }
-                form.extend(self.link_fields(cx));
-                if dev {
-                    form.push(or_divider("or, on this development server").into_any_element());
-                    form.push(self.dev_people(cx).into_any_element());
-                }
-                return form;
+            let unset = info.can_create_workspace && !info.hosted;
+            let mut form = vec![heading("Sign in to yaklet")];
+            if info.setup {
+                form.push(note(
+                    "Setting this server up? Open its setup link in a browser: the web app’s \
+                     address with /signin?setup= and the SETUP_TOKEN you gave the server. Then \
+                     make a sign-in link for this app there, in Settings."
+                        .into(),
+                ));
+            } else if unset {
+                form.push(note(
+                    "This server doesn’t send email, so it’s set up with a setup link. Whoever \
+                     runs it sets a SETUP_TOKEN secret, then opens the web app’s address with \
+                     /signin?setup= and the token in a browser."
+                        .into(),
+                ));
+            } else {
+                form.push(note(
+                    "This server doesn’t send email. Ask an owner or admin of your workspace \
+                     for a sign-in link, and paste it here."
+                        .into(),
+                ));
             }
+            // Set up in a browser, the link made there for this app is
+            // pasted here.
+            form.extend(self.link_fields(cx));
+            if dev {
+                form.push(or_divider("or, on this development server").into_any_element());
+                form.push(self.dev_people(cx).into_any_element());
+            }
+            return form;
         }
+        let mut form = vec![heading("Sign in to yaklet")];
         if dev {
-            return vec![
-                heading("Sign in to yaklet"),
+            form.extend([
                 note("This is a development server, so you can be anyone.".into()),
                 self.dev_people(cx).into_any_element(),
                 or_divider("or use email").into_any_element(),
-                Self::label("Email address").into_any_element(),
-                Self::field(&self.email_input).into_any_element(),
-                primary_button("send-code", self.busy_label("Send me a code"))
-                    .on_click(cx.listener(|this, _, window, cx| this.send_code(window, cx)))
-                    .into_any_element(),
-            ];
+            ]);
+        } else {
+            form.push(note(
+                "Enter your email and we’ll send you a 6-digit code.".into(),
+            ));
         }
-        let mut form = vec![
-            heading("Sign in to yaklet"),
-            note("Enter your email and we’ll send you a 6-digit code.".into()),
+        form.extend([
             Self::label("Email address").into_any_element(),
             Self::field(&self.email_input).into_any_element(),
             primary_button("send-code", self.busy_label("Send me a code"))
                 .on_click(cx.listener(|this, _, window, cx| this.send_code(window, cx)))
                 .into_any_element(),
-        ];
-        if self.info.as_ref().is_some_and(|info| info.links) {
-            form.push(
-                link_button("have-link", "Have a sign-in link?")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.problem = None;
-                        this.show(Screen::Link, window, cx);
-                    }))
-                    .into_any_element(),
-            );
-        }
+            // Anyone signed in elsewhere can make one for here.
+            link_button("have-link", "Have a sign-in link?")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.problem = None;
+                    this.show(Screen::Link, window, cx);
+                }))
+                .into_any_element(),
+        ]);
         form
     }
 

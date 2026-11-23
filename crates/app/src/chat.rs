@@ -6583,7 +6583,9 @@ impl Chat {
         else {
             return;
         };
-        if channel.archived {
+        // Nor in a channel shared with another organization, whose people
+        // didn't ask for their words to go to anyone's agent.
+        if channel.archived || !channel.shared_with.is_empty() {
             return;
         }
         for agent_id in self.hosting.clone() {
@@ -11676,11 +11678,11 @@ impl Chat {
                                             )
                                         } else {
                                             format!(
-                                                " {} {} an account here already, so there’s no \
-                                                 link: they’ll see the invitation when they sign \
-                                                 in as before.",
+                                                " {} {} in a workspace here already, so there’s \
+                                                 no link: they’ll see the invitation when they \
+                                                 sign in as before.",
                                                 and_list(&self.not_emailed),
-                                                if one { "has" } else { "have" },
+                                                if one { "is" } else { "are" },
                                             )
                                         })
                                     }),

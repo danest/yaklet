@@ -1663,8 +1663,8 @@ nothing: people sign in with links instead of codes.
 - **Invitations**, without email, are made by owners and admins, and each
   comes with a link to send however you like (chat, text, in person). It
   signs them in once, within a week, and stops working if the invitation is
-  taken back. Someone who already has an account here gets no link: they
-  sign in as before.
+  taken back. Someone already in a workspace here gets no link: they sign
+  in as before. Someone removed gets one, as they've no other way back.
 - **Someone signed out**, or on a new computer: an owner or admin makes them a
   sign-in link, under Settings in the web app or People in the desktop app.
   Admins make links for members and guests, owners for admins too, and the

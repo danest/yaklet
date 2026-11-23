@@ -583,6 +583,33 @@ impl Directory {
     async fn request_code(&self, body: RequestCode, req: &Request) -> Api<Response> {
         let email = clean_email(&body.email)?;
         let now = now_ms();
+        // A server to be set up, with a setup link, is set up with it, so
+        // nobody else gets there first. Without email, people sign in with
+        // links, and a server with no setup link can't be set up. Said the
+        // same for every address, so it tells nobody who has an account,
+        // and before the limits below, so asking twice gets the same answer.
+        let emailed = self.email_on(self.dev(req));
+        let setting_up = self.count("SELECT COUNT(*) AS n FROM workspaces", vec![])? == 0;
+        if setting_up && self.setup_token().is_some() {
+            return fail(
+                409,
+                "This server is set up with its setup link, which whoever runs it has.",
+            );
+        }
+        if !emailed && setting_up {
+            return fail(
+                409,
+                "This server doesn’t send email, so it’s set up with a setup link: whoever runs \
+                 it sets a SETUP_TOKEN secret first.",
+            );
+        }
+        if !emailed {
+            return fail(
+                409,
+                "This server doesn’t send email. Ask an owner or admin of your workspace for a \
+                 sign-in link.",
+            );
+        }
 
         if let Some(client) = client_of(req)
             && !self.allow(
@@ -613,29 +640,6 @@ impl Directory {
             return fail(
                 429,
                 "Too many codes have been sent to that address today. Try again tomorrow.",
-            );
-        }
-        // A server to be set up, with a setup link, is set up with it, so
-        // nobody else gets there first. Without email, people sign in with
-        // links, and a server with no setup link can't be set up. Said the
-        // same for every address, so it tells nobody who has an account.
-        let emailed = self.email_on(self.dev(req));
-        let setting_up = self.count("SELECT COUNT(*) AS n FROM workspaces", vec![])? == 0;
-        if setting_up && self.setup_token().is_some() {
-            return fail(409, "This server is set up with its setup link, which whoever runs it has.");
-        }
-        if !emailed && setting_up {
-            return fail(
-                409,
-                "This server doesn’t send email, so it’s set up with a setup link: whoever runs \
-                 it sets a SETUP_TOKEN secret first.",
-            );
-        }
-        if !emailed {
-            return fail(
-                409,
-                "This server doesn’t send email. Ask an owner or admin of your workspace for a \
-                 sign-in link.",
             );
         }
         if !self.may_sign_in(&email)? {
@@ -941,29 +945,42 @@ impl Directory {
                     return refused();
                 }
             }
-            // With an invitation: still waiting, for someone with no
-            // account yet.
+            // With an invitation: still waiting, for someone in no
+            // workspace here, as a new account or one that was in one.
             "invite" => {
                 let waiting = match &link.invite_id {
-                    Some(invite) => self.count(
-                        "SELECT COUNT(*) AS n FROM invites WHERE id = ? AND email = ?",
-                        vec![invite.clone().into(), link.email.clone().into()],
-                    )? > 0,
+                    Some(invite) => {
+                        self.count(
+                            "SELECT COUNT(*) AS n FROM invites WHERE id = ? AND email = ?",
+                            vec![invite.clone().into(), link.email.clone().into()],
+                        )? > 0
+                    }
                     None => false,
                 };
                 if !waiting {
                     return fail(403, "That invitation has been taken back, or used.");
                 }
-                if self.user_by_email(&link.email)?.is_some() {
+                if !self.in_no_workspace(&link.email)? {
                     return fail(
                         403,
-                        "That address has an account here already: sign in as you did before.",
+                        "That address is in a workspace here already: sign in as you did before.",
                     );
                 }
             }
             _ => return refused(),
         }
         self.sign_in_as(link.email)
+    }
+
+    /// Whether `email` has no account here, or one in no workspace: someone
+    /// removed, say. An invitation's link may sign them in: whoever sends
+    /// it could make them one once they've joined anyway.
+    fn in_no_workspace(&self, email: &str) -> Api<bool> {
+        Ok(self.count(
+            "SELECT COUNT(*) AS n FROM members m JOIN users u ON u.id = m.user_id
+             WHERE u.email = ?",
+            vec![email.into()],
+        )? == 0)
     }
 
     /// Whether `maker` may make sign-in links for `user` in `workspace`:
@@ -1724,8 +1741,7 @@ impl Directory {
         }
         // Allowed for before the invitation's made, so a refusal leaves
         // none behind.
-        let wants_link =
-            !self.hosted() && !emailing && self.user_by_email(&email)?.is_none();
+        let wants_link = !self.hosted() && !emailing && self.in_no_workspace(&email)?;
         if wants_link {
             self.link_allowance(&inviter.id)?;
         }
@@ -1842,7 +1858,7 @@ impl Directory {
             };
         invite.emailed = Some(emailed);
         // Without email, a link to send however they like, which signs them
-        // in: for someone with no account here yet, who has no other way.
+        // in: for someone in no workspace here, who has no other way.
         if wants_link {
             let link = LinkFor {
                 email: email.clone(),
@@ -1910,8 +1926,10 @@ impl Directory {
             }
             _ => Vec::new(),
         };
-        self.sql
-            .exec("DELETE FROM invites WHERE id = ?", vec![invite.id.clone().into()])?;
+        self.sql.exec(
+            "DELETE FROM invites WHERE id = ?",
+            vec![invite.id.clone().into()],
+        )?;
         self.sql.exec(
             "DELETE FROM one_time_links WHERE invite_id = ?",
             vec![invite.id.into()],
@@ -2602,7 +2620,10 @@ impl Directory {
                 "html": email.html,
             });
             let headers = Headers::new();
-            headers.set("Authorization", &format!("Bearer {}", key.to_string().trim()))?;
+            headers.set(
+                "Authorization",
+                &format!("Bearer {}", key.to_string().trim()),
+            )?;
             headers.set("Content-Type", "application/json")?;
             let mut init = RequestInit::new();
             init.with_method(Method::Post)
