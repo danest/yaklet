@@ -685,11 +685,17 @@ where it is, how yaklet shows what it writes, and how the thread began.
 
 ### Choosing an agent's model, mode and effort
 
-When editing an agent of yours in the window that runs it, you choose its
-settings from those it offers on this computer: its **Model** first (Opus
-or Sonnet for Claude Code, every provider's for OpenCode; a long list has
-a box to find one by name, and shows 60 at a time, the one chosen first),
-then whatever else it offers, in its own order, as its **Mode** (Claude
+**All agents**, under Agents in the sidebar, lists every agent in the
+workspace: yours first, each with what it is, where it runs, and its
+settings as dropdowns to change right there, then everyone else's. Editing
+one of yours (its name, picture and folder) has the same dropdowns.
+
+In the window that runs an agent of yours, you choose its settings from
+those it offers on this computer: its **Model** first (Opus or Sonnet for
+Claude Code, every provider's for OpenCode; a long list's dropdown has a
+box to find one by name, words in any order, grouped by provider, with the
+arrow keys and Return to choose), then whatever else it offers, in its own
+order, as its **Mode** (Claude
 Code's auto, plan, accept edits…; OpenCode's build and plan) and its
 **Effort**. Each is chosen at once, kept on this computer with the agent,
 and used from its next question, in conversations already going too,
