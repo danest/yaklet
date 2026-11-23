@@ -267,14 +267,7 @@ impl Workspace {
             return fail(400, "That channel is archived.");
         }
         if !channel.visible_to(app_id) {
-            self.add_member(&channel.id, app_id)?;
-            let newest = self.count(
-                "SELECT COALESCE(MAX(id), 0) AS n FROM messages WHERE channel_id = ?",
-                vec![channel.id.clone().into()],
-            )?;
-            self.save_read(app_id, &channel.id, newest)?;
-            let channel = self.channel(&channel.id)?;
-            self.send_to_channel(&channel, &ServerMsg::Channel(channel.clone()).to_json());
+            self.add_to_private(&channel, app_id)?;
         }
         let id = random_hex(8)?;
         let (path, hash) = self.make_hook_secret(&id)?;
@@ -471,7 +464,7 @@ impl Workspace {
         let Some(params) = read_params(&mut req).await else {
             return plain(400, "invalid_payload");
         };
-        let text = self.message_text(&params);
+        let text = self.message_text(&params, &row.app_id);
         if text.is_empty() {
             return plain(400, "no_text");
         }
@@ -481,7 +474,7 @@ impl Workspace {
             Err(_) => return plain(404, "channel_not_found"),
         };
         let parent = match string(&params, "thread_ts") {
-            Some(ts) => match self.message_at(&channel.id, &ts)? {
+            Some(ts) => match self.thread_at(&channel.id, &ts)? {
                 Some(id) => Some(id),
                 None => return plain(404, "thread_not_found"),
             },
@@ -552,10 +545,16 @@ impl Workspace {
         let Some(app) = app else {
             return answer(Err(refused("invalid_auth")));
         };
-        let limit_key = format!("api:{}:{method}", app.user_id);
-        if method != "chat.postMessage"
-            && let Some(wait) = self.limited(&limit_key, CALLS_BURST, CALLS_PER_SECOND)
-        {
+        if !METHODS.contains(&method) {
+            return answer(Err(refused("unknown_method")));
+        }
+        // One allowance for all of an app's calls, posts too; posting has a
+        // tighter one per channel as well.
+        if let Some(wait) = self.limited(
+            &format!("api:{}", app.user_id),
+            CALLS_BURST,
+            CALLS_PER_SECOND,
+        ) {
             return Ok(
                 Response::from_json(&json!({ "ok": false, "error": "ratelimited" }))?
                     .with_status(429)
@@ -629,12 +628,12 @@ impl Workspace {
         ) {
             return Ok(Err(Refused("ratelimited", Some(wait.to_string()))));
         }
-        let text = self.message_text(params);
+        let text = self.message_text(params, &app.user_id);
         if text.is_empty() {
             return Ok(Err(refused("no_text")));
         }
         let parent = match string(params, "thread_ts") {
-            Some(ts) => match self.message_at(&channel.id, &ts)? {
+            Some(ts) => match self.thread_at(&channel.id, &ts)? {
                 Some(id) => Some(id),
                 None => return Ok(Err(refused("thread_not_found"))),
             },
@@ -665,25 +664,28 @@ impl Workspace {
             Ok(found) => found,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let text = self.message_text(params);
+        if channel.archived {
+            return Ok(Err(refused("is_archived")));
+        }
+        let text = self.message_text(params, &app.user_id);
         if text.is_empty() {
             return Ok(Err(refused("no_text")));
         }
-        match self
-            .edit(&app.user_id, &channel.id, id, &safe_for_apps(&text))
-            .await
-        {
-            Ok(Some((channel, message))) => {
-                if let Err(Failure(_, error)) = self.add_previews(&channel, &message).await {
+        match self.edit(&app.user_id, &channel.id, id, &text).await {
+            Ok(edited) => {
+                if let Some((channel, message)) = edited
+                    && let Err(Failure(_, error)) = self.add_previews(&channel, &message).await
+                {
                     console_error!("previewing an app's links: {error}");
                 }
+                // As it is now, whether or not its links changed.
+                let message = self.message_in(&channel, id)?;
                 Ok(Ok(json!({
                     "channel": channel.id,
                     "ts": ts_of(&message),
                     "text": message.body,
                 })))
             }
-            Ok(None) => Ok(Ok(json!({ "channel": channel.id }))),
             Err(Failure(403, _)) => Ok(Err(refused("cant_update_message"))),
             Err(Failure(404, _)) => Ok(Err(refused("message_not_found"))),
             Err(failure) => Err(failure),
@@ -698,6 +700,9 @@ impl Workspace {
             Ok(found) => found,
             Err(refusal) => return Ok(Err(refusal)),
         };
+        if channel.archived {
+            return Ok(Err(refused("is_archived")));
+        }
         let ts = string(params, "ts").unwrap_or_default();
         match self.delete(&app.user_id, &channel.id, id).await {
             Ok(()) => Ok(Ok(json!({ "channel": channel.id, "ts": ts }))),
@@ -715,16 +720,33 @@ impl Workspace {
             Ok(found) => found,
             Err(refusal) => return Ok(Err(refusal)),
         };
+        if channel.archived {
+            return Ok(Err(refused("is_archived")));
+        }
         let Some(emoji) = string(params, "name").and_then(|name| emoji_named(&name)) else {
             return Ok(Err(refused("invalid_name")));
         };
+        let mine = self.count(
+            "SELECT COUNT(*) AS n FROM reactions WHERE message_id = ? AND emoji = ? AND user_id = ?",
+            vec![id.into(), emoji.clone().into(), app.user_id.clone().into()],
+        )?;
+        if on && mine > 0 {
+            return Ok(Err(refused("already_reacted")));
+        }
+        if !on && mine == 0 {
+            return Ok(Err(refused("no_reaction")));
+        }
         if on {
-            let already = self.count(
-                "SELECT COUNT(*) AS n FROM reactions WHERE message_id = ? AND emoji = ? AND user_id = ?",
-                vec![id.into(), emoji.clone().into(), app.user_id.clone().into()],
+            let kinds = self.count(
+                "SELECT COUNT(DISTINCT emoji) AS n FROM reactions WHERE message_id = ?",
+                vec![id.into()],
             )?;
-            if already > 0 {
-                return Ok(Err(refused("already_reacted")));
+            let used = self.count(
+                "SELECT COUNT(*) AS n FROM reactions WHERE message_id = ? AND emoji = ?",
+                vec![id.into(), emoji.clone().into()],
+            )?;
+            if used == 0 && kinds >= MAX_REACTIONS as i64 {
+                return Ok(Err(refused("too_many_reactions")));
             }
         }
         match self.react(&app.user_id, &channel.id, id, &emoji, on) {
@@ -808,8 +830,8 @@ impl Workspace {
             Err(refusal) => return Ok(Err(refusal)),
         };
         let inclusive = flag(params, "inclusive");
-        let latest = string(params, "latest").and_then(|ts| ms_of_ts(&ts));
-        let oldest = string(params, "oldest").and_then(|ts| ms_of_ts(&ts));
+        let latest = string(params, "latest").and_then(|ts| micros_of_ts(&ts));
+        let oldest = string(params, "oldest").and_then(|ts| micros_of_ts(&ts));
         let limit = page_size(params);
         let before = string(params, "cursor")
             .and_then(|cursor| cursor.strip_prefix("before:")?.parse::<i64>().ok())
@@ -821,13 +843,14 @@ impl Workspace {
                 &format!(
                     "SELECT {MESSAGE_COLUMNS} FROM messages
                      WHERE channel_id = ? AND parent_id IS NULL AND id < ?
-                       AND sent_at_ms {newest_ok} ? AND sent_at_ms {oldest_ok} ?
+                       AND sent_at_ms * 1000 + id % 1000 {newest_ok} ?
+                       AND sent_at_ms * 1000 + id % 1000 {oldest_ok} ?
                      ORDER BY id DESC LIMIT ?"
                 ),
                 vec![
                     channel.id.clone().into(),
                     before.into(),
-                    latest.unwrap_or(i64::MAX / 2).into(),
+                    latest.unwrap_or(i64::MAX / 4).into(),
                     oldest.unwrap_or(-1).into(),
                     (limit as i64 + 1).into(),
                 ],
@@ -872,18 +895,22 @@ impl Workspace {
             .one::<Count>()?
             .n;
         let limit = page_size(params);
+        let after = string(params, "cursor")
+            .and_then(|cursor| cursor.strip_prefix("after:")?.parse::<i64>().ok())
+            .unwrap_or(0);
         let mut messages: Vec<Message> = self
             .sql
             .exec(
                 &format!(
                     "SELECT {MESSAGE_COLUMNS} FROM messages
-                     WHERE channel_id = ? AND (id = ? OR parent_id = ?)
+                     WHERE channel_id = ? AND (id = ? OR parent_id = ?) AND id > ?
                      ORDER BY id LIMIT ?"
                 ),
                 vec![
                     channel.id.clone().into(),
                     parent.into(),
                     parent.into(),
+                    after.into(),
                     (limit as i64 + 1).into(),
                 ],
             )?
@@ -891,9 +918,14 @@ impl Workspace {
         let more = messages.len() > limit;
         messages.truncate(limit);
         self.attach_extras(&channel.id, &mut messages)?;
+        let next = match (more, messages.last()) {
+            (true, Some(last)) => format!("after:{}", last.id),
+            _ => String::new(),
+        };
         Ok(Ok(json!({
             "messages": messages.iter().map(|message| self.slack_message(message, &app.user_id)).collect::<Vec<_>>(),
             "has_more": more,
+            "response_metadata": { "next_cursor": next },
         })))
     }
 
@@ -933,13 +965,12 @@ impl Workspace {
         text: &str,
         parent_id: Option<i64>,
     ) -> Api<Option<Message>> {
-        let text = safe_for_apps(text);
         let posted = self.post(
             None,
             app_id,
             Posting {
                 channel_id,
-                body: &text,
+                body: text,
                 image_ids: &[],
                 file_ids: &[],
                 client_id: None,
@@ -995,6 +1026,23 @@ impl Workspace {
         }
     }
 
+    /// The thread a `thread_ts` names: the message's own, or for a reply,
+    /// its parent's, as Slack threads them.
+    fn thread_at(&self, channel_id: &str, ts: &str) -> Api<Option<i64>> {
+        let Some(id) = self.message_at(channel_id, ts)? else {
+            return Ok(None);
+        };
+        Ok(Some(
+            self.sql
+                .exec(
+                    "SELECT COALESCE(parent_id, id) AS n FROM messages WHERE id = ?",
+                    vec![id.into()],
+                )?
+                .one::<Count>()?
+                .n,
+        ))
+    }
+
     /// The message in a channel at Slack's `ts`, as [`ts_of`] makes them.
     fn message_at(&self, channel_id: &str, ts: &str) -> Api<Option<i64>> {
         let Some((seconds, fraction)) = ts.split_once('.') else {
@@ -1023,40 +1071,40 @@ impl Workspace {
             .map(|row| row.id))
     }
 
-    /// What a call or webhook says to post, as yaklet's text: `markdown_text`
-    /// as it is, else `text`, else what its blocks and attachments say, with
-    /// Slack's own markup turned into yaklet's.
-    fn message_text(&self, params: &Map<String, Value>) -> String {
+    /// What a call or webhook from `author_id` says to post, as yaklet's
+    /// text: `markdown_text` as it is, else what its blocks say (`text`
+    /// being only their fallback, as in Slack), else `text`, then its
+    /// attachments, with Slack's own markup turned into yaklet's.
+    fn message_text(&self, params: &Map<String, Value>, author_id: &str) -> String {
         if let Some(markdown) =
             string(params, "markdown_text").filter(|text| !text.trim().is_empty())
         {
-            return from_markdown(&markdown);
+            return from_markdown(&cut(&markdown));
         }
-        let mut parts: Vec<String> = Vec::new();
-        if let Some(text) = string(params, "text").filter(|text| !text.trim().is_empty()) {
+        let mut parts: Vec<String> = blocks_text(params.get("blocks"));
+        if parts.is_empty()
+            && let Some(text) = string(params, "text").filter(|text| !text.trim().is_empty())
+        {
             parts.push(text);
-        } else {
-            parts.extend(blocks_text(params.get("blocks")));
         }
         parts.extend(attachments_text(params.get("attachments")));
-        let people = self.people().unwrap_or_default();
-        let channels = self.channels_named();
-        let text = parts.join("\n\n");
-        from_mrkdwn(&text, &people, &channels)
-    }
-
-    /// Every channel's id and name, for `<#C…>` in what apps send.
-    fn channels_named(&self) -> Vec<(String, String)> {
-        #[derive(Deserialize)]
-        struct Named {
-            id: String,
-            name: String,
-        }
-        self.sql
-            .exec("SELECT id, name FROM channels WHERE kind != 'direct'", None)
-            .and_then(|cursor| cursor.to_array::<Named>())
-            .map(|rows| rows.into_iter().map(|row| (row.id, row.name)).collect())
+        // No more than could be posted, so a huge message costs no more.
+        let text = cut(&parts.join("\n\n"));
+        let people: HashMap<String, String> = self
+            .people()
             .unwrap_or_default()
+            .into_iter()
+            .map(|person| (person.user_id, person.name))
+            .collect();
+        // Only channels it can see go by their names.
+        let channels: HashMap<String, String> = self
+            .visible_channels(author_id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|channel| channel.kind != ChannelKind::Direct)
+            .map(|channel| (channel.id, channel.name))
+            .collect();
+        from_mrkdwn(&text, &people, &channels)
     }
 
     /// A message as Slack's API gives them.
@@ -1155,22 +1203,74 @@ impl Workspace {
     /// If it is, how many seconds to wait.
     fn limited(&self, key: &str, burst: f64, per_second: f64) -> Option<u32> {
         let now = now_ms() as f64 / 1000.0;
-        let mut buckets = self.app_limits.borrow_mut();
-        // Forgotten once full again, so the map stays small.
-        buckets.retain(|_, (tokens, at)| *tokens + (now - *at) * per_second < burst * 4.0);
-        let (tokens, at) = buckets.entry(key.to_string()).or_insert((burst, now));
-        *tokens = (*tokens + (now - *at) * per_second).min(burst);
-        *at = now;
-        if *tokens >= 1.0 {
-            *tokens -= 1.0;
+        let mut allowances = self.app_limits.borrow_mut();
+        // Forgotten once full again, each by its own limits, so the map
+        // stays small and nothing's forgotten early.
+        allowances.retain(|_, allowance| !allowance.full(now));
+        let allowance = allowances.entry(key.to_string()).or_insert(Allowance {
+            left: burst,
+            at: now,
+            burst,
+            per_second,
+        });
+        allowance.left =
+            (allowance.left + (now - allowance.at) * allowance.per_second).min(allowance.burst);
+        allowance.at = now;
+        if allowance.left >= 1.0 {
+            allowance.left -= 1.0;
             None
         } else {
-            Some(((1.0 - *tokens) / per_second).ceil().max(1.0) as u32)
+            Some(
+                ((1.0 - allowance.left) / allowance.per_second)
+                    .ceil()
+                    .max(1.0) as u32,
+            )
         }
     }
 }
 
 type Answer2<T> = std::result::Result<T, Refused>;
+
+/// What's left of an app's or webhook's allowance, and when it was
+/// counted: `burst` at once, then `per_second`.
+pub(super) struct Allowance {
+    left: f64,
+    at: f64,
+    burst: f64,
+    per_second: f64,
+}
+
+impl Allowance {
+    /// Whether it would be full by `now`, as if it had never been used.
+    fn full(&self, now: f64) -> bool {
+        self.left + (now - self.at) * self.per_second >= self.burst
+    }
+}
+
+/// The methods an app can call.
+const METHODS: [&str; 13] = [
+    "auth.test",
+    "chat.postMessage",
+    "chat.update",
+    "chat.delete",
+    "reactions.add",
+    "reactions.remove",
+    "conversations.list",
+    "conversations.info",
+    "conversations.members",
+    "conversations.history",
+    "conversations.replies",
+    "users.list",
+    "users.info",
+];
+
+/// Most characters of what an app sends that are read: more than a message
+/// can hold, so nothing that could be posted is lost.
+const MOST_READ_CHARS: usize = 2 * MAX_BODY_CHARS;
+
+fn cut(text: &str) -> String {
+    text.chars().take(MOST_READ_CHARS).collect()
+}
 
 /// Fails unless `caller` is an owner or admin, and not a guest.
 fn managing(caller: &Identity) -> Api<()> {
@@ -1232,13 +1332,14 @@ fn ts_from(sent_at_ms: i64, id: i64) -> String {
     )
 }
 
-/// The millisecond a `ts` is at, for comparing.
-fn ms_of_ts(ts: &str) -> Option<i64> {
+/// A `ts` as microseconds, as [`ts_from`] writes them: compared with
+/// `sent_at_ms * 1000 + id % 1000`.
+fn micros_of_ts(ts: &str) -> Option<i64> {
     let (seconds, fraction) = ts.split_once('.').unwrap_or((ts, "0"));
     let seconds: i64 = seconds.parse().ok()?;
     let fraction: String = format!("{fraction:0<6}").chars().take(6).collect();
     let micros: i64 = fraction.parse().ok()?;
-    Some(seconds * 1000 + micros / 1000)
+    Some(seconds * 1_000_000 + micros)
 }
 
 /// A call's or webhook's parameters: the query, then a JSON body, a form,
@@ -1265,7 +1366,9 @@ async fn read_params(req: &mut Request) -> Option<Map<String, Value>> {
     if body.trim().is_empty() {
         return Some(params);
     }
-    if kind.starts_with("application/x-www-form-urlencoded") {
+    // JSON sent as a form, as curl's -d does without a Content-Type.
+    if kind.starts_with("application/x-www-form-urlencoded") && !body.trim_start().starts_with('{')
+    {
         // Read as a query, which a form is written as.
         let form = Url::parse(&format!("http://form/?{}", body.trim())).ok()?;
         let pairs: Vec<(String, String)> = form
@@ -1451,7 +1554,7 @@ fn attachments_text(attachments: Option<&Value>) -> Vec<String> {
                 attachment["title"].as_str(),
                 attachment["title_link"].as_str(),
             ) {
-                (Some(title), Some(link)) => lines.push(format!("*<{link}|{title}>*")),
+                (Some(title), Some(link)) => lines.push(format!("*{title}* <{link}>")),
                 (Some(title), None) => lines.push(format!("*{title}*")),
                 _ => {}
             }
@@ -1476,7 +1579,13 @@ fn attachments_text(attachments: Option<&Value>) -> Vec<String> {
 
 /// Slack's mrkdwn as yaklet's text, which is mrkdwn's own markup: its
 /// `<…>` links, mentions and channels, and its `&amp;`, `&lt;` and `&gt;`.
-fn from_mrkdwn(text: &str, people: &[Person], channels: &[(String, String)]) -> String {
+/// A link with a label reads "label (address)", as yaklet shows links as
+/// they're written.
+fn from_mrkdwn(
+    text: &str,
+    people: &HashMap<String, String>,
+    channels: &HashMap<String, String>,
+) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(open) = rest.find('<') {
@@ -1493,18 +1602,19 @@ fn from_mrkdwn(text: &str, people: &[Person], channels: &[(String, String)]) -> 
             None => (inside, None),
         };
         let shown = if let Some(user) = target.strip_prefix('@') {
-            match people.iter().find(|person| person.user_id == user) {
-                Some(person) => format!("@{}", person.name),
+            match people.get(user) {
+                Some(name) => format!("@{name}"),
                 None => format!("@{}", label.unwrap_or_else(|| user.to_string())),
             }
         } else if let Some(channel) = target.strip_prefix('#') {
-            match channels.iter().find(|(id, _)| id == channel) {
-                Some((_, name)) => format!("#{name}"),
-                None => format!("#{}", label.unwrap_or_else(|| channel.to_string())),
+            match channels.get(channel) {
+                Some(name) => format!("#{name}"),
+                // Not one it can see: its label, or nothing of it.
+                None => label.map(|label| format!("#{label}")).unwrap_or_default(),
             }
         } else if let Some(special) = target.strip_prefix('!') {
-            // `<!here>` and the like: written, but reaching nobody (see
-            // `safe_for_apps`).
+            // `<!here>` and the like: written as words, reaching nobody, as
+            // nothing an app writes does.
             let word = special.split('^').next().unwrap_or(special);
             match word {
                 "here" | "channel" | "everyone" => format!("@{word}"),
@@ -1513,7 +1623,9 @@ fn from_mrkdwn(text: &str, people: &[Person], channels: &[(String, String)]) -> 
         } else {
             let target = unescape(target);
             match label {
-                Some(label) if label != target => format!("[{label}]({target})"),
+                Some(label) if !label.is_empty() && label != target => {
+                    format!("{label} ({target})")
+                }
                 _ => target,
             }
         };
@@ -1534,39 +1646,6 @@ fn unescape(text: &str) -> String {
 /// mrkdwn writes them.
 fn from_markdown(text: &str) -> String {
     text.replace("**", "*").replace("~~", "~")
-}
-
-/// What an app posts, never reaching everyone: `@here`, `@channel` and
-/// `@everyone` are kept from being mentions by a word joiner after the @.
-fn safe_for_apps(text: &str) -> String {
-    let mut out = text.to_string();
-    for word in ["here", "channel", "everyone"] {
-        for at in ["@", "＠"] {
-            out =
-                replace_ignoring_case(&out, &format!("{at}{word}"), &format!("{at}\u{2060}{word}"));
-        }
-    }
-    out
-}
-
-fn replace_ignoring_case(text: &str, find: &str, with: &str) -> String {
-    let lower = text.to_lowercase();
-    let find_lower = find.to_lowercase();
-    // Only where lowercasing keeps lengths, as it does for these words.
-    if lower.len() != text.len() {
-        return text.replace(find, with);
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut at = 0;
-    while let Some(found) = lower[at..].find(&find_lower) {
-        let start = at + found;
-        out.push_str(&text[at..start]);
-        out.push_str(&with[..with.len() - find.len() + 1]);
-        out.push_str(&text[start + 1..start + find.len()]);
-        at = start + find.len();
-    }
-    out.push_str(&text[at..]);
-    out
 }
 
 /// The emoji Slack's `name` stands for: an emoji itself, or one of the
@@ -1638,62 +1717,69 @@ const SLACK_EMOJI: [(&str, &str); 40] = [
 mod tests {
     use super::*;
 
-    fn person(id: &str, name: &str) -> Person {
-        Person {
-            user_id: id.to_string(),
-            name: name.to_string(),
-            bio: String::new(),
-            picture: None,
-            role: Role::Member,
-            removed: false,
-            status: None,
-            agent: None,
-            guest: None,
-            app: None,
-        }
-    }
-
     #[test]
     fn slacks_markup_becomes_yaklets() {
-        let people = [person("u1", "Ana Lopez")];
-        let channels = [("c1".to_string(), "deploys".to_string())];
+        let people = HashMap::from([("u1".to_string(), "Ana Lopez".to_string())]);
+        let channels = HashMap::from([("c1".to_string(), "deploys".to_string())]);
         assert_eq!(
             from_mrkdwn(
                 "Hi <@u1>, see <#c1|old-name> and <https://a.example/x?a=1&amp;b=2|the build> &lt;3",
                 &people,
                 &channels
             ),
-            "Hi @Ana Lopez, see #deploys and [the build](https://a.example/x?a=1&b=2) <3"
+            "Hi @Ana Lopez, see #deploys and the build (https://a.example/x?a=1&b=2) <3"
         );
         assert_eq!(
             from_mrkdwn(
-                "<https://a.example> <mailto:a@b.example|mail> <@u9|Bo>",
+                "<https://a.example|https://a.example> <mailto:a@b.example|mail> <@u9|Bo>",
                 &people,
                 &channels
             ),
-            "https://a.example [mail](mailto:a@b.example) @Bo"
+            "https://a.example mail (mailto:a@b.example) @Bo"
+        );
+        // A channel it can't see isn't named.
+        assert_eq!(
+            from_mrkdwn("<#secret> <#secret|guess>", &people, &channels),
+            " #guess"
         );
         assert_eq!(from_mrkdwn("<!here> now", &people, &channels), "@here now");
         assert_eq!(from_mrkdwn("a < b", &people, &channels), "a < b");
-    }
-
-    #[test]
-    fn apps_never_reach_everyone() {
-        let safe = safe_for_apps("@here @Channel and @everyone, @Ana");
-        assert!(
-            !safe.contains("@here") && !safe.contains("@Channel") && !safe.contains("@everyone")
+        // Text that once crashed a rewrite of it, as it is.
+        assert_eq!(
+            from_mrkdwn("＠here Ω@hereȺ İ @Here", &people, &channels),
+            "＠here Ω@hereȺ İ @Here"
         );
-        assert!(safe.contains("@Ana"));
-        assert!(safe.contains("@\u{2060}here") && safe.contains("@\u{2060}Channel"));
     }
 
     #[test]
     fn ts_finds_its_message_again() {
         assert_eq!(ts_from(1_700_000_000_123, 42), "1700000000.123042");
         assert_eq!(ts_from(1_700_000_000_123, 1042), "1700000000.123042");
-        assert_eq!(ms_of_ts("1700000000.123042"), Some(1_700_000_000_123));
-        assert_eq!(ms_of_ts("1700000000"), Some(1_700_000_000_000));
-        assert_eq!(ms_of_ts("nope"), None);
+        assert_eq!(
+            micros_of_ts("1700000000.123042"),
+            Some(1_700_000_000_123_042)
+        );
+        assert_eq!(micros_of_ts("1700000000"), Some(1_700_000_000_000_000));
+        assert_eq!(micros_of_ts("nope"), None);
+    }
+
+    #[test]
+    fn each_allowance_keeps_its_own_limits() {
+        let tight = Allowance {
+            left: 0.0,
+            at: 0.0,
+            burst: 5.0,
+            per_second: 1.0,
+        };
+        let loose = Allowance {
+            left: 20.0,
+            at: 0.0,
+            burst: 50.0,
+            per_second: 50.0 / 60.0,
+        };
+        // A second on, neither is full: neither may be forgotten.
+        assert!(!tight.full(1.0) && !loose.full(1.0));
+        assert!(tight.full(5.0) && loose.full(36.0));
     }
 
     #[test]
@@ -1715,7 +1801,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             attachments_text(Some(&attachments)),
-            ["*<https://a.example|Alert>*\nCPU high\n*Host:* web-1"]
+            ["*Alert* <https://a.example>\nCPU high\n*Host:* web-1"]
         );
     }
 

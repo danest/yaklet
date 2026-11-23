@@ -9646,6 +9646,12 @@ impl Chat {
         if pane == Pane::NewAgent && self.pane != Pane::NewAgent {
             self.start_adding_agent(window, cx);
         }
+        // A token or address shown once goes once the page is left.
+        if pane != Pane::Integrations {
+            self.app_shown = None;
+            self.app_removing = None;
+            self.webhook_picking = None;
+        }
         if pane == Pane::Integrations && self.pane != Pane::Integrations {
             self.integration_open = None;
             self.integrations_picking = false;

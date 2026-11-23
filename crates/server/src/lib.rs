@@ -418,8 +418,8 @@ async fn bot_call(mut req: Request, env: &Env, method: &str) -> Result<Response>
     {
         return api_refusal(404, "unknown_method");
     }
-    // A token in a form or the query, as Slack takes it, is left to the
-    // object: only the header is checked here.
+    // Only in the header, as Slack prefers: never in a form or the query,
+    // where it would end up in logs.
     let auth = req.headers().get("Authorization")?;
     let Some(token) = auth
         .as_deref()

@@ -943,9 +943,8 @@ pub struct Workspace {
     /// Likewise, when ten seconds began in which they last changed which
     /// agents their apps run, and how many times in them.
     hosts_passed: RefCell<HashMap<String, (i64, u32)>>,
-    /// How much of each app's and webhook's allowance is left, and when it
-    /// was counted (see apps.rs).
-    app_limits: RefCell<HashMap<String, (f64, f64)>>,
+    /// How much of each app's and webhook's allowance is left (see apps.rs).
+    app_limits: RefCell<HashMap<String, apps::Allowance>>,
     /// The company's sites, as last read from Cloudflare, and when.
     sites_kept: RefCell<Option<(i64, yaklet_protocol::api::Sites)>>,
     /// Cloudflare's being asked for them just now.
@@ -1705,29 +1704,35 @@ impl Workspace {
                 &format!("Only {owner} can add their agent to a channel."),
             );
         }
-        if !channel.visible_to(&body.user_id) {
-            self.add_member(&channel.id, &body.user_id)?;
+        json(&self.add_to_private(&channel, &body.user_id)?)
+    }
+
+    /// Adds `user_id` to a private channel, if they're not in it, and tells
+    /// those in it, introducing them to its guests.
+    pub(super) fn add_to_private(&self, channel: &Channel, user_id: &str) -> Api<Channel> {
+        if !channel.visible_to(user_id) {
+            self.add_member(&channel.id, user_id)?;
             // Added back to one they'd closed before being removed: it
             // shows again.
-            self.reopen(&body.user_id, &channel.id)?;
+            self.reopen(user_id, &channel.id)?;
             // Someone added to a channel starts with what was said before
             // them read, as someone joining the workspace does.
             let newest = self.count(
                 "SELECT COALESCE(MAX(id), 0) AS n FROM messages WHERE channel_id = ?",
                 vec![channel.id.clone().into()],
             )?;
-            self.save_read(&body.user_id, &channel.id, newest)?;
+            self.save_read(user_id, &channel.id, newest)?;
         }
 
         let channel = self.channel(&channel.id)?;
         self.send_to_channel(&channel, &ServerMsg::Channel(channel.clone()).to_json());
         // The guests there meet whoever was added.
         for guest in self.guests_in(&channel)? {
-            if guest != body.user_id {
-                self.introduce(&guest, std::slice::from_ref(&body.user_id))?;
+            if guest != user_id {
+                self.introduce(&guest, &[user_id.to_string()])?;
             }
         }
-        json(&channel)
+        Ok(channel)
     }
 
     /// Renames a channel, changes its topic, or archives it or brings it
@@ -3509,7 +3514,14 @@ impl Workspace {
             .filter(|person| !person.removed)
             .map(|person| (person.user_id.as_str(), person.name.as_str()))
             .collect();
-        named.extend(BROADCASTS);
+        // An app mentions people, but never everyone: its @here, @channel
+        // and @everyone are words, as written.
+        let app = people
+            .iter()
+            .any(|person| person.user_id == author_id && person.app.is_some());
+        if !app {
+            named.extend(BROADCASTS);
+        }
         let ids: Vec<&str> = find_mentions(body, &named)
             .into_iter()
             .flat_map(|(_, ids)| ids)

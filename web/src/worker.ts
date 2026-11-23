@@ -144,7 +144,12 @@ async function passApp(request: Request, url: URL): Promise<Response> {
   const ip = request.headers.get("CF-Connecting-IP");
   if (ip) headers.set("CF-Connecting-IP", ip);
   const init: RequestInit = { method: request.method, headers };
-  if (request.method === "POST") init.body = await request.arrayBuffer();
+  // Streamed on as it comes: the API reads at most 1 MB of it, whatever
+  // it says its length is.
+  if (request.method === "POST") {
+    init.body = request.body;
+    (init as RequestInit & { duplex?: string }).duplex = "half";
+  }
   const target = `${url.pathname}${url.search}`;
   if (import.meta.env.DEV) {
     const base = import.meta.env.VITE_YAKLET_API ?? "http://localhost:8787";

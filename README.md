@@ -846,19 +846,21 @@ public channels, and private ones it's added to.
   set to `…/api/`. Scopes are Slack's: `chat:write`, `reactions:write`,
   `channels:read`, `channels:history` and `users:read`.
 - **Text** is yaklet's, which is Slack's mrkdwn, so `*bold*` and the rest
-  work; Slack's `<@U…>`, `<#C…>`, `<url|label>` and `&lt;` are turned into
-  yaklet's. An app can mention people, but never everyone: `@here`,
-  `@channel` and `@everyone` from an app reach nobody, and nobody gets an
-  email because an app mentioned them.
+  work; Slack's `<@U…>`, `<#C…>` (for channels the app can see),
+  `<url|label>` (as "label (address)") and `&lt;` are turned into yaklet's.
+  With `blocks`, `text` is only their fallback, as in Slack. An app can
+  mention people, but never everyone: `@here`, `@channel` and `@everyone`
+  from an app reach nobody, and nobody gets an email because an app
+  mentioned them.
 - **Secrets:** a token or webhook address is shown once, when it's made
   (with **Copy**), and only its hash is kept. **New token** and **New
   address** replace one that leaked; removing an app stops its token and
   webhooks, and an app that never said anything leaves nothing behind.
   The Worker checks a token's or address's signature before the workspace
   wakes up.
-- **Limits:** each app posts to a channel in a burst of 5, then one a
-  second, and makes other calls in a burst of 50, then 50 a minute; each
-  webhook posts in a burst of 5, then one a second.
+- **Limits:** each app makes its calls, posts included, in a burst of 50,
+  then 50 a minute, and posts to a channel in a burst of 5, then one a
+  second; each webhook posts in a burst of 5, then one a second.
 
 Next, apps will hear what happens (events, signed as Slack's are), and
 slash commands and buttons will follow; see

@@ -1048,6 +1048,10 @@ impl Chat {
         }
         self.integration_open = integration;
         self.integration_removing = false;
+        // A token or address shown once goes once it's been left.
+        self.app_shown = None;
+        self.app_removing = None;
+        self.webhook_picking = None;
         self.problem = None;
         if matches!(
             integration,
