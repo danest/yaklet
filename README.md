@@ -873,15 +873,19 @@ workspace, wherever it runs: on yaklet's hosted service, on its own
 Cloudflare account, or on a laptop. Each keeps its own copy, for its own
 search and history. How it works is in `docs/connect.md`.
 
-- **Sharing:** an owner or admin shares a channel (any but #general or a
-  direct message), saying what their organization's called, and gets a link that
-  starts with `yaklet-connect:`. It works once, within a week, so it goes to
+- **Sharing:** an owner or admin opens a channel's details (ⓘ, any channel
+  but #general or a direct message) and, under **Other organizations**,
+  chooses **Share with another organization…**, says what their
+  organization's called, and gets a link that starts with
+  `yaklet-connect:`, with **Copy**. It works once, within a week, so it goes to
   the other company's owner or admin as a password would. Sharing it again
   gives another link, for one more organization.
-- **Joining:** their owner or admin pastes the link. The channel appears on
-  their side, private, with them in it, to add whoever else should be.
+- **Joining:** their owner or admin pastes the link under **Join another
+  organization's channel**, in **Create a channel** (the + by Channels). The
+  channel appears on their side, private, with them in it, to add whoever
+  else should be. Either side's header says **Shared with** whom.
 - **People from elsewhere** are people here too, with their organization's
-  name beside theirs, seen only by those in the channel, and in it alone:
+  name in a badge beside theirs, seen only by those in the channel, and in it alone:
   no direct messages with them, nor other channels. They can be mentioned
   there; nothing here emails them, as their own workspace tells them.
 - **What goes across:** messages, replies, edits, deletions and reactions.
@@ -903,11 +907,13 @@ search and history. How it works is in `docs/connect.md`.
   a company that wants nobody in between runs its own. A hub that sets a
   `CONNECT_HUB_KEY` secret makes shares only for servers that send it.
 
-The apps' screens for it come next. Meanwhile it's the API's, for owners
-and admins: `POST /workspaces/<id>/channels/<channel>/share` with `{org}`,
-`POST /workspaces/<id>/shares/join` with `{link, org}`, `GET
-/workspaces/<id>/shares`, `POST /workspaces/<id>/shares/<share>/invites`
-and `DELETE /workspaces/<id>/shares/<share>`.
+The same channel details make another link, for one more organization, say
+what's waiting while the hub can't be reached, and **Stop sharing**. It's
+the API's too, for owners and admins: `POST
+/workspaces/<id>/channels/<channel>/share` with `{org}`, `POST
+/workspaces/<id>/shares/join` with `{link, org}`, `GET
+/workspaces/<id>/shares`, `POST /workspaces/<id>/shares/<share>/invites` and
+`DELETE /workspaces/<id>/shares/<share>`.
 
 ### The vault
 
@@ -1577,7 +1583,7 @@ The next sign-in as Ana, Bob or Cara creates them and Dev Team again.
 | Voice messages | `send_voice_message`, `post_voice_message`, `sound_card`, `toggle_sound` and `play_sound` in `chat.rs`; `write_wav`, `read_sound` (off the main thread, panics caught) and `Playing` (rodio) in `voice.rs` |
 | Choosing an agent's model, mode and effort | `read_settings` and `set_setting` in `acp.rs`; `find_settings` in `agent_host.rs`; `settings_picker` in `chat.rs`; the model's name in `update_agent` in `crates/server/src/workspace.rs` |
 | Apps and webhooks        | `crates/server/src/workspace/apps.rs` (managing apps, the API's methods, webhooks, Slack's text); `hook_call` and `bot_call` in `crates/server/src/lib.rs`; `passApp` in `web/src/worker.ts`; `Apps` in `web/src/routes/w.$workspaceId.integrations.tsx`; `render_apps` in `crates/app/src/chat/integrations.rs` |
-| Sharing channels (Connect) | `crates/server/src/hub.rs` (the hub); `crates/server/src/workspace/connect.rs` (sharing, joining, sending to and hearing from the hub); `crates/protocol/src/connect.rs` (what they say); `docs/connect.md` |
+| Sharing channels (Connect) | `crates/server/src/hub.rs` (the hub); `crates/server/src/workspace/connect.rs` (sharing, joining, sending to and hearing from the hub); `crates/protocol/src/connect.rs` (what they say); `docs/connect.md`; in the apps, `crates/app/src/chat/sharing.rs` and `Sharing` and `JoinShared` in `web/src/components/chat/Panes.tsx` |
 | Turning AI off           | `crates/server/src/workspace/ai.rs` (`agents_on` is the server's check); `set_ai` and `render_ai_switches` in `crates/app/src/chat.rs` and `chat/integrations.rs`; `web/src/components/AiCard.tsx` |
 | Integrations             | `crates/app/src/chat/integrations.rs`; `web/src/routes/w.$workspaceId.integrations.tsx`; what's left to spend in `crates/server/src/workspace/balances.rs`, with each service's in `web.rs` and `models.rs` |
 | Sites                    | `crates/server/src/workspace/sites.rs`; the **Sites** pane in `chat.rs`; `SitesList` in `web/src/routes/w.$workspaceId.integrations.tsx`; `script/fake-cloudflare` |

@@ -102,11 +102,18 @@ export function ProfileCard({
           <div className="flex flex-wrap justify-center gap-1">
             {person?.role && person.role !== "member" && <Pill tone="blue">{roleName(person.role)}</Pill>}
             {person?.guest && <Pill tone="amber">{guestLabel(person.guest)}</Pill>}
+            {person?.external && <Pill tone="blue">From {person.external}</Pill>}
           </div>
-          <p className="flex items-center gap-1.5 text-[14px] text-ink-soft">
-            <span className={`inline-block size-2 rounded-full ${online ? "bg-[#2e8540]" : "border border-field"}`} />
-            {presence}
-          </p>
+          {person?.external ? (
+            <p className="text-[14px] text-ink-soft" data-external>
+              In {person.external}'s own workspace, met in a channel shared with {workspaceName}.
+            </p>
+          ) : (
+            <p className="flex items-center gap-1.5 text-[14px] text-ink-soft">
+              <span className={`inline-block size-2 rounded-full ${online ? "bg-[#2e8540]" : "border border-field"}`} />
+              {presence}
+            </p>
+          )}
           {status && <p className="pt-1 text-[14px]">{statusLine(status)}</p>}
         </div>
         {agent ? (
@@ -123,6 +130,8 @@ export function ProfileCard({
         <div className="pt-1">
           {person?.removed ? (
             <p className="text-ink-soft">No longer in {workspaceName}.</p>
+          ) : person?.external ? (
+            <p className="text-ink-soft">There's no direct message with {name}: they're in another organization.</p>
           ) : agent && !mine ? (
             <p className="text-ink-soft">
               Only {state.people[agent.owner_id]?.name ?? "its owner"} can message {name} for now.

@@ -322,6 +322,11 @@ export const MessageItem = memo(function MessageItem({
             </button>
             <StatusMark status={status} />
             {(author?.agent || author?.app) && <span className="rounded bg-[#e8ecf2] px-1 text-[11px] font-semibold text-ink-soft">{author.agent ? "Agent" : "App"}</span>}
+            {author?.external && (
+              <span data-org className="truncate rounded bg-blue-wash px-1 text-[11px] font-semibold text-blue-deep" title={`From ${author.external}, another organization`}>
+                {author.external}
+              </span>
+            )}
             <time className="shrink-0 text-[12px] text-ink-soft" dateTime={new Date(message.sent_at_ms).toISOString()}>
               {timeOf(message.sent_at_ms)}
             </time>

@@ -121,6 +121,8 @@ export function Composer({
   function people(typed: string): Suggestion[] {
     const here = Object.values(state.people)
       .filter((p) => p.user_id !== state.me && !p.removed && visibleTo(channel, p.user_id))
+      // Someone from elsewhere only where their organization is.
+      .filter((p) => !p.external || !!channel.shared_with?.includes(p.external))
       .map((p) => ({ id: p.user_id, name: p.name }));
     const broadcasts = channel.kind === "direct" ? [] : mentionSuggestions(typed, BROADCASTS);
     const found = mentionSuggestions(typed, here).slice(0, Math.max(0, MAX_SUGGESTIONS - broadcasts.length));

@@ -12,11 +12,11 @@ use serde_json::json;
 use yaklet_protocol::api::{
     AddToChannel, AgentSecrets, AiSettings, ApiError, App, AppMade, AppToken, Balance,
     CreateChannel, CreateInvite, CreateWorkspace, DevSignIn, ExportPage, ExportStart, GuestInvite,
-    Invite, Me, Member, Models, NewAgent, NewApp, NewWebhook, OpenDirect, PagesRead, ReadPages,
-    RequestCode, Role, Secret, ServerInfo, Session, SetAi, SetModels, SetSecret, SetStatus,
-    SetWebTools, TransferOwnership, UpdateAgent, UpdateApp, UpdateChannel, UpdateMe, UpdateMember,
-    UpdateProfile, UpdateWorkspace, User, VerifyCode, WebFound, WebSearch, WebTools, Webhook,
-    Workspace,
+    Invite, JoinShared, Me, Member, Models, NewAgent, NewApp, NewWebhook, OpenDirect, PagesRead,
+    ReadPages, RequestCode, Role, Secret, ServerInfo, Session, SetAi, SetModels, SetSecret,
+    SetStatus, SetWebTools, ShareChannel, ShareInvite, Shared, TransferOwnership, UpdateAgent,
+    UpdateApp, UpdateChannel, UpdateMe, UpdateMember, UpdateProfile, UpdateWorkspace, User,
+    VerifyCode, WebFound, WebSearch, WebTools, Webhook, Workspace,
 };
 use yaklet_protocol::{Channel, FileInfo, ImageInfo, MAX_FILE_BYTES, MAX_IMAGE_BYTES, Person};
 
@@ -379,6 +379,52 @@ impl Api {
     ) -> Result<Channel> {
         let path = format!("/workspaces/{workspace}/channels/{channel}");
         json(self.send("PATCH", &path, Some(update))?)
+    }
+
+    // --- Channels shared with other organizations (docs/connect.md) ---
+
+    /// Shares a channel with another organization, as `org`: a link to send
+    /// them. A channel shared already gets another link.
+    pub fn share_channel(&self, workspace: &str, channel: &str, org: &str) -> Result<ShareInvite> {
+        let body = ShareChannel {
+            org: org.to_string(),
+        };
+        let path = format!("/workspaces/{workspace}/channels/{channel}/share");
+        json(self.send("POST", &path, Some(&body))?)
+    }
+
+    /// Another link to a shared channel, for one more organization.
+    pub fn new_share_invite(&self, workspace: &str, share: &str) -> Result<ShareInvite> {
+        let path = format!("/workspaces/{workspace}/shares/{share}/invites");
+        json(self.send("POST", &path, None::<&()>)?)
+    }
+
+    /// The channels shared here, for owners and admins.
+    pub fn shares(&self, workspace: &str) -> Result<Vec<Shared>> {
+        json(self.send(
+            "GET",
+            &format!("/workspaces/{workspace}/shares"),
+            None::<&()>,
+        )?)
+    }
+
+    /// Joins a channel another organization shared, with the link it sent.
+    pub fn join_shared(&self, workspace: &str, link: &str, org: &str) -> Result<Channel> {
+        let body = JoinShared {
+            link: link.to_string(),
+            org: org.to_string(),
+        };
+        json(self.send(
+            "POST",
+            &format!("/workspaces/{workspace}/shares/join"),
+            Some(&body),
+        )?)
+    }
+
+    /// Stops sharing a channel here; it stays, as an ordinary channel.
+    pub fn stop_sharing(&self, workspace: &str, share: &str) -> Result<()> {
+        let path = format!("/workspaces/{workspace}/shares/{share}");
+        self.send("DELETE", &path, None::<&()>).map(drop)
     }
 
     /// Takes someone out of a channel: with your own id, leaves it.

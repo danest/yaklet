@@ -372,7 +372,7 @@ export function ChatApp({ userId, workspaceId, workspaceName, guest }: { userId:
         )}
         {pane.kind === "none" && <p className="flex flex-1 items-center justify-center p-6 text-ink-soft">Pick a channel, or someone to talk to.</p>}
         {pane.kind === "browse" && <Browse chat={chat} state={state} show={show} back={back} />}
-        {pane.kind === "new-channel" && <NewChannel chat={chat} show={show} back={back} />}
+        {pane.kind === "new-channel" && <NewChannel chat={chat} state={state} show={show} back={back} workspaceName={workspaceName} />}
         {pane.kind === "new-direct" && <NewDirect chat={chat} state={state} show={show} back={back} />}
         {pane.kind === "saved" && <Saved chat={chat} state={state} back={back} open={goTo} />}
         {pane.kind === "profile" && <ProfilePane chat={chat} state={state} workspaceName={workspaceName} back={back} />}
@@ -480,7 +480,7 @@ function ChannelPane({
     [chat, channel, people, workspaceId, showProfile],
   );
 
-  if (view === "details") return <ChannelDetails chat={chat} state={state} channel={channel} show={show} back={toMessages} guest={guest} />;
+  if (view === "details") return <ChannelDetails chat={chat} state={state} channel={channel} show={show} back={toMessages} guest={guest} workspaceName={workspaceName} />;
   if (view === "add-people") return <AddPeople chat={chat} state={state} channel={channel} back={toMessages} />;
   if (view === "pins") return <Pins chat={chat} state={state} channel={channel} back={toMessages} open={goTo} />;
 
@@ -601,6 +601,11 @@ function ChannelMessages({
           )}
         </button>
         {channel.archived && <Pill>Archived</Pill>}
+        {!!channel.shared_with?.length && (
+          <span data-shared-with title={`Shared with ${channel.shared_with.join(", ")}: people there see what's said here`}>
+            <Pill tone="blue">Shared with {channel.shared_with.join(", ")}</Pill>
+          </span>
+        )}
         <span className="hidden min-w-0 flex-1 truncate text-[13px] text-ink-soft sm:block">{channel.topic}</span>
         <span className="flex-1 sm:hidden" />
         {channel.kind === "private" && !channel.archived && !guest && (
@@ -706,7 +711,10 @@ function PeopleList({
     <li key={id}>
       <button type="button" onClick={() => open(id)} className="flex w-full cursor-pointer items-center gap-2.5 rounded-md px-2 py-1.5 text-left hover:bg-blue-tint">
         <PersonPicture person={state.people[id]} workspaceId={workspaceId} size={24} online={state.online.has(id)} />
-        <span className="min-w-0 flex-1 truncate font-semibold">{state.people[id]?.name ?? "Someone"}</span>
+        <span className="min-w-0 flex-1 truncate font-semibold">
+          {state.people[id]?.name ?? "Someone"}
+          {state.people[id]?.external && <span className="ml-1.5 text-[12px] font-normal text-ink-soft">{state.people[id]?.external}</span>}
+        </span>
         <StatusMark status={statusOf(state, id)} />
         {id === state.me && <span className="text-[12px] text-ink-soft">you</span>}
       </button>
