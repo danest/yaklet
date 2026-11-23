@@ -125,6 +125,20 @@ export function Sidebar({
             ))}
           </>
         )}
+        {/* The services agents use, set up once for everyone. */}
+        {!guest && (
+          <Link
+            to="/w/$workspaceId/integrations"
+            params={{ workspaceId }}
+            search={{}}
+            className="mx-2 mt-2 flex min-h-8 w-[calc(100%-1rem)] items-center gap-2 rounded-md px-2 text-[14px] text-ink-soft no-underline hover:bg-[#e9eef6]"
+          >
+            <span className="flex w-4 justify-center">
+              <Icon name="plug" size={14} />
+            </span>{" "}
+            Integrations
+          </Link>
+        )}
         {/* As the app's: owners and admins manage people, and members
             invite them if the workspace lets everyone. In Settings. */}
         {!guest && (managesPeople(role) || state.membersCanInvite) && (

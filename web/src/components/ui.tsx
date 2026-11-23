@@ -2,6 +2,7 @@ import type {
   ButtonHTMLAttributes,
   InputHTMLAttributes,
   ReactNode,
+  Ref,
 } from "react";
 
 /** The narrow column the signed-in pages sit in. */
@@ -39,6 +40,8 @@ export function Card({
 type ButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & {
   variant?: "primary" | "plain" | "quiet";
   busy?: boolean;
+  /** Passed on to the button, as React 19 passes refs. */
+  ref?: Ref<HTMLButtonElement>;
 };
 
 export function Button({

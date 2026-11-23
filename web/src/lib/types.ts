@@ -114,6 +114,9 @@ export interface WebTools {
   /** Whether agents can search now: off if the server stopped providing the
    * key the workspace chose. */
   on: boolean;
+  /** What owners and admins let agents do: search the web, read pages. */
+  search: boolean;
+  pages: boolean;
   /** Whether this server provides a TinyFish key of its own. */
   provided: boolean;
   /** With the server's key, the most a day this workspace may use of it. */
@@ -124,6 +127,15 @@ export interface WebTools {
   key_set_at_ms?: number;
   key_set_by?: string;
   used_today?: { user_id: string; searches: number; pages: number }[];
+}
+
+/** What's left to spend at a service the workspace uses with its own key,
+ * as the service says. Owners and admins. */
+export interface Balance {
+  /** "tinyfish" or "models". */
+  integration: string;
+  said: string;
+  low?: boolean;
 }
 
 /** A workspace's models; only owners and admins get `usage`. */

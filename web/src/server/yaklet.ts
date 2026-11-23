@@ -14,6 +14,7 @@ import {
 import { env } from "cloudflare:workers";
 import { SOMETHING_WRONG, UNREACHABLE } from "#/lib/messages";
 import type {
+  Balance,
   Channel,
   GuestInvite,
   Invite,
@@ -206,42 +207,20 @@ export const getWorkspace = createServerFn({ method: "GET" })
     }): Promise<{
       members: Member[];
       invites: Invite[];
-      vault: Secret[] | null;
-      sites: Sites | null;
-      models: Models | null;
-      web: WebTools | null;
-      hosted: boolean;
       channels: Channel[];
     } | null> => {
       const id = encodeURIComponent(data.workspaceId);
-      // All at once: the sites can take a few seconds when Cloudflare's
-      // asked afresh.
-      const [members, invites, vault, sites, models, web, info, channels] =
-        await Promise.all([
-          read<Member[]>(`/workspaces/${id}/members`),
-          // Only owners and admins may list invites; everyone else is refused.
-          read<Invite[]>(`/workspaces/${id}/invites`),
-          // A server without a vault key, or from before vaults, has none.
-          read<Secret[]>(`/workspaces/${id}/vault`).catch(() => null),
-          // Read with the vault's token: none without a vault.
-          read<Sites>(`/workspaces/${id}/sites`).catch(() => null),
-          // Where its agents get models: none from a server before models.
-          read<Models>(`/workspaces/${id}/models`).catch(() => null),
-          // Web search for agents: none from a server before it.
-          read<WebTools>(`/workspaces/${id}/web`).catch(() => null),
-          read<ServerInfo>("/info").catch(() => null),
-          // Where a guest can be invited to.
-          read<Channel[]>(`/workspaces/${id}/channels`).catch(() => null),
-        ]);
+      const [members, invites, channels] = await Promise.all([
+        read<Member[]>(`/workspaces/${id}/members`),
+        // Only owners and admins may list invites; everyone else is refused.
+        read<Invite[]>(`/workspaces/${id}/invites`),
+        // Where a guest can be invited to.
+        read<Channel[]>(`/workspaces/${id}/channels`).catch(() => null),
+      ]);
       if (!members.ok) return null;
       return {
         members: members.value,
         invites: invites.ok ? invites.value : [],
-        vault: vault?.ok ? vault.value : null,
-        sites: vault?.ok && sites?.ok ? sites.value : null,
-        models: models?.ok ? models.value : null,
-        web: web?.ok ? web.value : null,
-        hosted: info?.ok ? info.value.hosted : false,
         // Only what a guest can be invited into, and only what the form shows.
         channels: channels?.ok
           ? channels.value
@@ -252,6 +231,64 @@ export const getWorkspace = createServerFn({ method: "GET" })
           : [],
       };
     },
+  );
+
+/** What the Integrations page shows: web search, models, the vault and
+ * what's deployed, with people's names for who set what. */
+export const getIntegrations = createServerFn({ method: "GET" })
+  .validator((data: { workspaceId: string }) => ({
+    workspaceId: text(data?.workspaceId),
+  }))
+  .handler(
+    async ({
+      data,
+    }): Promise<{
+      names: Record<string, string>;
+      vault: Secret[] | null;
+      sites: Sites | null;
+      models: Models | null;
+      web: WebTools | null;
+      hosted: boolean;
+    } | null> => {
+      const id = encodeURIComponent(data.workspaceId);
+      // All at once: the sites can take a few seconds when Cloudflare's
+      // asked afresh.
+      const [members, vault, sites, models, web, info] = await Promise.all([
+        read<Member[]>(`/workspaces/${id}/members`),
+        // A server without a vault key has none.
+        read<Secret[]>(`/workspaces/${id}/vault`).catch(() => null),
+        // Read with the vault's token: none without a vault.
+        read<Sites>(`/workspaces/${id}/sites`).catch(() => null),
+        read<Models>(`/workspaces/${id}/models`).catch(() => null),
+        read<WebTools>(`/workspaces/${id}/web`).catch(() => null),
+        read<ServerInfo>("/info").catch(() => null),
+      ]);
+      if (!members.ok) return null;
+      return {
+        names: Object.fromEntries(
+          members.value.map((member) => [member.user_id, member.name]),
+        ),
+        vault: vault?.ok ? vault.value : null,
+        sites: vault?.ok && sites?.ok ? sites.value : null,
+        models: models?.ok ? models.value : null,
+        web: web?.ok ? web.value : null,
+        hosted: info?.ok ? info.value.hosted : false,
+      };
+    },
+  );
+
+/** What's left to spend at each service the workspace uses with its own
+ * key, as each says: owners and admins. Asked after the page shows, as
+ * the services can take a few seconds. */
+export const getBalances = createServerFn({ method: "GET" })
+  .validator((data: { workspaceId: string }) => ({
+    workspaceId: text(data?.workspaceId),
+  }))
+  .handler(({ data }) =>
+    api<Balance[]>(
+      "GET",
+      `/workspaces/${encodeURIComponent(data.workspaceId)}/balances`,
+    ),
   );
 
 /** Changes where the workspace's agents get models. Owners and admins only. */
@@ -301,25 +338,103 @@ export const setModels = createServerFn({ method: "POST" })
     ),
   );
 
-/** Turns web search on or off for the workspace's agents, or changes whose
- * TinyFish key it uses. Owners and admins only. */
+/** Turns web search on or off for the workspace's agents, changes whose
+ * TinyFish key it uses, or what agents may do with it. Owners and admins
+ * only. */
 export const setWebTools = createServerFn({ method: "POST" })
   .validator(
-    (data: { workspaceId: string; source: WebSource; key?: string }) => ({
+    (data: {
+      workspaceId: string;
+      source: WebSource;
+      key?: string;
+      search?: boolean;
+      pages?: boolean;
+    }) => ({
       workspaceId: text(data?.workspaceId),
       source: (["off", "provided", "own"] as const).includes(data?.source)
         ? data.source
         : "off",
       key: data?.key ? text(data.key) : undefined,
+      search: typeof data?.search === "boolean" ? data.search : undefined,
+      pages: typeof data?.pages === "boolean" ? data.pages : undefined,
     }),
   )
   .handler(({ data }) =>
     api<WebTools>(
       "PUT",
       `/workspaces/${encodeURIComponent(data.workspaceId)}/web`,
-      { source: data.source, key: data.key },
+      {
+        source: data.source,
+        key: data.key,
+        search: data.search,
+        pages: data.pages,
+      },
     ),
   );
+
+/** The vault's names for the Cloudflare integration's token and account,
+ * as wrangler and Sites look for them. */
+const CLOUDFLARE_TOKEN = "CLOUDFLARE_API_TOKEN";
+const CLOUDFLARE_ACCOUNT = "CLOUDFLARE_ACCOUNT_ID";
+const CLOUDFLARE_NOTE =
+  "From the Cloudflare integration: deploys to the company’s account.";
+
+/** Sets up Cloudflare: its token, and the account if the token reaches
+ * more than one, kept in the vault by the names its tools look for. A new
+ * one is for owners' and admins' agents; one there keeps who may use it.
+ * The token is saved first: if the account then isn't, it says why.
+ * Owners and admins only. */
+export const setCloudflare = createServerFn({ method: "POST" })
+  .validator(
+    (data: { workspaceId: string; token: string; account?: string }) => ({
+      workspaceId: text(data?.workspaceId),
+      token: text(data?.token).trim(),
+      account: data?.account ? text(data.account).trim() : undefined,
+    }),
+  )
+  .handler(async ({ data }): Promise<Result<{ accountProblem?: string }>> => {
+    const id = encodeURIComponent(data.workspaceId);
+    const vault = await api<Secret[]>("GET", `/workspaces/${id}/vault`);
+    if (!vault.ok) return vault;
+    const there = new Set(vault.value.map((secret) => secret.name));
+    const put = (name: string, value: string) =>
+      api<Secret>(
+        "PUT",
+        `/workspaces/${id}/vault/${name}`,
+        there.has(name)
+          ? { value }
+          : { value, note: CLOUDFLARE_NOTE, agents: "admins" },
+      );
+    const token = await put(CLOUDFLARE_TOKEN, data.token);
+    if (!token.ok) return token;
+    if (data.account) {
+      const account = await put(CLOUDFLARE_ACCOUNT, data.account);
+      if (!account.ok)
+        return { ok: true, value: { accountProblem: account.error } };
+    }
+    return { ok: true, value: {} };
+  });
+
+/** Takes the Cloudflare integration's token and account out of the vault.
+ * Owners and admins only. */
+export const removeCloudflare = createServerFn({ method: "POST" })
+  .validator((data: { workspaceId: string }) => ({
+    workspaceId: text(data?.workspaceId),
+  }))
+  .handler(async ({ data }): Promise<Result<void>> => {
+    const id = encodeURIComponent(data.workspaceId);
+    const vault = await api<Secret[]>("GET", `/workspaces/${id}/vault`);
+    if (!vault.ok) return vault;
+    for (const name of [CLOUDFLARE_TOKEN, CLOUDFLARE_ACCOUNT]) {
+      if (!vault.value.some((secret) => secret.name === name)) continue;
+      const removed = await api<void>(
+        "DELETE",
+        `/workspaces/${id}/vault/${name}`,
+      );
+      if (!removed.ok) return removed;
+    }
+    return { ok: true, value: undefined };
+  });
 
 /** Adds a secret to the vault or changes one. Owners and admins only. */
 export const setSecret = createServerFn({ method: "POST" })

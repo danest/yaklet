@@ -10,11 +10,12 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use yaklet_protocol::api::{
-    AddToChannel, AgentSecrets, ApiError, CreateChannel, CreateInvite, CreateWorkspace, DevSignIn,
-    ExportPage, ExportStart, GuestInvite, Invite, Me, Member, NewAgent, OpenDirect, PagesRead,
-    ReadPages, RequestCode, Role, Secret, ServerInfo, Session, SetSecret, SetStatus, SetWebTools,
-    TransferOwnership, UpdateAgent, UpdateChannel, UpdateMe, UpdateMember, UpdateProfile,
-    UpdateWorkspace, User, VerifyCode, WebFound, WebSearch, WebTools, Workspace,
+    AddToChannel, AgentSecrets, ApiError, Balance, CreateChannel, CreateInvite, CreateWorkspace,
+    DevSignIn, ExportPage, ExportStart, GuestInvite, Invite, Me, Member, Models, NewAgent,
+    OpenDirect, PagesRead, ReadPages, RequestCode, Role, Secret, ServerInfo, Session, SetModels,
+    SetSecret, SetStatus, SetWebTools, TransferOwnership, UpdateAgent, UpdateChannel, UpdateMe,
+    UpdateMember, UpdateProfile, UpdateWorkspace, User, VerifyCode, WebFound, WebSearch, WebTools,
+    Workspace,
 };
 use yaklet_protocol::{Channel, FileInfo, ImageInfo, MAX_FILE_BYTES, MAX_IMAGE_BYTES, Person};
 
@@ -452,6 +453,27 @@ impl Api {
     /// admins.
     pub fn set_web_tools(&self, workspace: &str, set: &SetWebTools) -> Result<WebTools> {
         json(self.send("PUT", &format!("/workspaces/{workspace}/web"), Some(set))?)
+    }
+
+    /// What's left to spend at each service the workspace uses with its own
+    /// key. Owners and admins; each service is waited for a while.
+    pub fn balances(&self, workspace: &str) -> Result<Vec<Balance>> {
+        let path = format!("/workspaces/{workspace}/balances");
+        json(self.send_within("GET", &path, None::<&()>, TIMEOUT * 2)?)
+    }
+
+    /// Where `workspace`'s agents get models, and with whose key.
+    pub fn models(&self, workspace: &str) -> Result<Models> {
+        json(self.send(
+            "GET",
+            &format!("/workspaces/{workspace}/models"),
+            None::<&()>,
+        )?)
+    }
+
+    /// Changes where the workspace's agents get models. Owners and admins.
+    pub fn set_models(&self, workspace: &str, set: &SetModels) -> Result<Models> {
+        json(self.send("PUT", &format!("/workspaces/{workspace}/models"), Some(set))?)
     }
 
     /// Searches the web, for one of your agents.

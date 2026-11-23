@@ -216,6 +216,12 @@ export type ClientMsg =
   | { type: "change_labels"; change: LabelChange; request?: string }
   | { type: "pause"; until_ms?: number };
 
+/** Which web tools the workspace's agents have (see Integrations). */
+export interface WebToolSet {
+  search?: boolean;
+  pages?: boolean;
+}
+
 export type ServerMsg =
   | {
       type: "hello";
@@ -230,7 +236,7 @@ export type ServerMsg =
       muted?: string[];
       closed?: string[];
       labels?: Label[];
-      web_tools?: boolean;
+      web_tools?: WebToolSet;
       paused_until?: number;
       saved?: number[];
     }
@@ -240,7 +246,7 @@ export type ServerMsg =
   | { type: "saved_messages"; messages: Message[] }
   | { type: "muted"; channel_id: string; muted: boolean }
   | { type: "closed"; channel_id: string; closed: boolean }
-  | { type: "web_tools"; on: boolean }
+  | { type: "web_tools"; tools: WebToolSet }
   | { type: "labels"; labels: Label[]; request?: string }
   | { type: "paused"; until_ms?: number }
   | { type: "joined"; channel_id: string; joined: boolean }

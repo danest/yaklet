@@ -819,6 +819,12 @@ pub struct WebTools {
     /// the server stopped providing the key the workspace chose.
     #[serde(default)]
     pub on: bool,
+    /// What owners and admins let agents do with it: search the web, and
+    /// read pages. Both, unless they chose otherwise.
+    #[serde(default = "yes")]
+    pub search: bool,
+    #[serde(default = "yes")]
+    pub pages: bool,
     /// Whether this server provides a TinyFish key of its own.
     #[serde(default)]
     pub provided: bool,
@@ -861,6 +867,25 @@ pub struct SetWebTools {
     /// keep the one there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    /// Whether agents may search the web, and read pages. Left out to keep
+    /// what's chosen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pages: Option<bool>,
+}
+
+/// What's left to spend at a service the workspace uses with its own key,
+/// as the service says: for owners and admins, on the Integrations page.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Balance {
+    /// Which integration: "tinyfish" or "models".
+    pub integration: String,
+    /// What's left, as someone would say it: "$21.44 in TinyFish’s wallet."
+    pub said: String,
+    /// Whether it needs seeing to: nothing left, or the key turned down.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub low: bool,
 }
 
 /// Longest a TinyFish key can be.

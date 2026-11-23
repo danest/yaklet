@@ -33,8 +33,8 @@ const MAX_LINKS_REMEMBERED: usize = 20;
 /// Most answers remembered linking to one address.
 const MAX_LINKS_PER_HOST: i64 = 20;
 /// What it says without a token.
-const ADD_A_TOKEN: &str = "Add CLOUDFLARE_API_TOKEN to the vault: an API token that can read \
-     your account's Workers and Pages.";
+const ADD_A_TOKEN: &str = "Add Cloudflare on the Integrations page, with an API token that can \
+     read your account's Workers and Pages.";
 
 #[derive(Deserialize)]
 struct LinkRow {

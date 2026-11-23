@@ -229,6 +229,7 @@ impl Workspace {
                 | ["sites", ..]
                 | ["models", ..]
                 | ["web", ..]
+                | ["balances", ..]
                 | ["export", ..]
         )
     }

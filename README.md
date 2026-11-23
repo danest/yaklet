@@ -208,7 +208,8 @@ a WebSocket ping, so it sends `ping` as text, and Cloudflare answers `pong`
 without waking the workspace.
 
 **Settings**, beside the workspace's name, is where owners and admins manage
-people, invitations, the vault, sites and models, as before.
+people and invitations. **Integrations**, in the sidebar, is where they set
+up what agents use (see Integrations, below).
 
 The page can't sign in to the API itself: the session cookie is
 `httpOnly`, and a browser can't set a WebSocket's `Authorization` header. So
@@ -217,8 +218,9 @@ the signed-in person's token. Only what the chat uses goes through (the
 live connection, channels and their members, direct messages, your profile,
 status and picture, sharing images and files, and fetching images, files and
 pictures), each route with only its own methods and query; the vault,
-models, sites, agents and export don't, which **Settings** reaches through
-the web app's own server functions instead. Anything that changes something
+models, web search, balances, sites, agents and export don't, which
+**Settings** and **Integrations** reach through the web app's own server
+functions instead. Anything that changes something
 or opens the live connection must come from the web app's own pages (its
 `Origin`), so another site can't use your session.
 
@@ -756,14 +758,56 @@ An agent's answer can be up to 20,000 characters, and keeps its latest 50
 steps. It mentions nobody, so it can't call on people. If yaklet closes on
 the computer running it, what it was writing is marked stopped.
 
+### Integrations
+
+**Integrations**, in the sidebar of both apps, is where a workspace sets up
+the services its agents use, once for everyone, so nobody needs them on
+their own computer: **TinyFish** for web search, models through **yaklet's
+models** (where the server provides them), **OpenRouter**, **Vercel AI
+Gateway** or **Cloudflare AI Gateway**, **Cloudflare** for deploying sites,
+and **Other keys** for anything else.
+
+- **What's set up** is listed first, each with how it's doing (on or off,
+  today's searches, this month's tokens, what's deployed) and, for owners and
+  admins, what's left to spend.
+- **Add an integration** lists the rest. Each opens to what it's for, then
+  how to get its key, step by step, with a link to the page where each step
+  is done, and the box for the key. A key is pasted into a password field on
+  the web; in the desktop app it's copied and taken from the clipboard, never
+  shown, and off the clipboard once saved, as the vault's are. Keys stay on
+  the server (TinyFish's and the gateways', sealed like the vault's
+  secrets), or in the vault by the names their tools look for (Cloudflare's),
+  so nobody has to know what to call them.
+- **What agents can do:** TinyFish asks whether they may search the web,
+  read pages, or both; the models ask for the most tokens a month.
+- **One place for models:** agents get models from one place at a time, so
+  each of the others says what it would take the place of, and that its key
+  would be removed. The monthly limit carries over from one to the next.
+- **Nothing removed by surprise:** yaklet's TinyFish key isn't offered over
+  the workspace's own (remove TinyFish first), removing anything asks first,
+  and each switch saves only itself, so two admins don't undo each other.
+- **What's left to spend** is asked of each service with a key of the
+  workspace's own, afresh each time the page opens, for up to 8 seconds
+  each: TinyFish's wallet, an OpenRouter key's limit (an account's own
+  credits are shown only to a management key, so a key without a limit says
+  what it's spent this month), and a Vercel team's AI Gateway Credits.
+  Cloudflare's gateway bills the account and doesn't say. Nothing left, or a
+  key turned down, shows in red. With yaklet's key or models, there's nothing
+  of the workspace's to show; what it may use of them is said instead.
+- **Members** see what's set up and how it's doing, not what's left, and
+  can't change anything. Guests have no agents, so there's nothing for them.
+
 ### The vault
 
 The vault keeps secrets your agents use, such as an API token for your
 company's Cloudflare account, so they can deploy without anyone pasting it
-into a chat. **Vault**, under Agents in the sidebar, and in the workspace's
-**Settings** in the web app, lists what's in it: each secret's name, what it's for,
-which agents may use it, who set it and when it was last given to an agent.
-Nobody sees a value there once it's saved.
+into a chat. **Other keys** on the Integrations page (**Vault**, in the
+desktop app) lists what's in it: each secret's name, what it's for, which
+agents may use it, who set it and when it was last given to an agent.
+Nobody sees a value there once it's saved. A secret's name is what its tool
+looks for, as its docs say (`GITHUB_TOKEN` for GitHub's `gh`, say); the
+integrations that keep theirs in the vault, such as Cloudflare, name them
+themselves.
 
 Owners and admins add, replace and remove secrets. In the desktop app you
 copy a secret's value, press **Save from clipboard** (or **Replace from
@@ -811,8 +855,8 @@ replacing them puts them right.
 
 ### Sites
 
-**Sites**, under Agents in the sidebar, and in the workspace's **Settings**
-in the web app, lists what's deployed in your company's Cloudflare account: its
+The **Cloudflare** integration (and **Sites**, which it leads to in the
+desktop app) lists what's deployed in your company's Cloudflare account: its
 Workers and Pages projects, newest first, with where each is served and
 when it was last deployed. So whatever an agent, or a person, deploys shows
 up, with a link. A Worker is at its custom domains and the hosts its routes
@@ -830,7 +874,10 @@ back to the next.
 
 The server reads them with the vault's `CLOUDFLARE_API_TOKEN`, which needs
 permission to read the account's Workers and Pages (add
-`CLOUDFLARE_ACCOUNT_ID` if the token reaches more than one account). It
+`CLOUDFLARE_ACCOUNT_ID` if the token reaches more than one account). Adding
+Cloudflare on the Integrations page saves both under those names, for
+owners' and admins' agents, where wrangler finds them too; removing it takes
+both out. It
 asks Cloudflare at most once a minute, or every 15 seconds when you press
 **Look again**, and requests at the same moment share one answer: the
 token's owner has 1,200 API calls in 5 minutes, everywhere, so nobody can
@@ -844,8 +891,7 @@ to add.
 Claude Code and Codex bring their own models, through each person's own
 subscription. For agents that don't, a workspace can offer models through
 an AI gateway: one key for models from many companies. Owners and admins
-choose under **Models for agents** in the workspace's **Settings** in the
-web app:
+set it up on the **Integrations** page, one at a time:
 - **None:** agents bring their own.
 - **This server's:** the gateway whoever runs the server provides. On
   yaklet's hosted service that's yaklet's own account ("Use yaklet's
@@ -923,13 +969,14 @@ OpenRouter's paid plugins.
 
 ### Web search for agents
 
-An owner or admin can give every agent in the workspace web search: in the
-web app's **Settings**, under **Web search for agents**, or in the desktop
-app's **Vault**. It goes through [TinyFish](https://www.tinyfish.ai), whose
+An owner or admin can give every agent in the workspace web search by
+adding **TinyFish** on the **Integrations** page. It goes through
+[TinyFish](https://www.tinyfish.ai), whose
 search and page reading are free within its limits. Then every agent yaklet
 starts has two more tools, `web_search` and `read_web_page`, whatever its
-owner has installed on their computer; with it off, they aren't offered at
-all. Turning it on or off reaches conversations already going: yaklet tells
+owner has installed on their computer, or one of them, if an owner or admin
+chose only searching or only reading pages; with it off, they aren't offered
+at all, and a tool that's left out is refused if it's called anyway. Turning it on or off reaches conversations already going: yaklet tells
 their agent its tools changed (MCP's `notifications/tools/list_changed`), and
 an agent that listens for that, as Claude Code does, asks again at once;
 one that doesn't, when its conversation starts again. A tool called while
@@ -1211,10 +1258,13 @@ MODELS_KEY=pretend-server-key
 MODELS_BASE=http://127.0.0.1:8798
 ```
 
-Then choose **Use yaklet's models** in the workspace's **Settings**. Only a
+Then add **yaklet's models** on the **Integrations** page. Only a
 development server follows `MODELS_BASE`, and only to an address on the same
 computer; it keeps each gateway's own path, so the pretend one can tell them
-apart, and a workspace's own key goes there too. `GET /__requests` shows
+apart, and a workspace's own key goes there too. It says what's left as the
+real ones do: an OpenRouter key has $74.50 of a $100 monthly limit, or no
+limit with `unlimited` in the key; a Vercel team has $95.50 of credits, or
+none with `broke` in the key; and `bad-key` is turned down. `GET /__requests` shows
 what the last calls were sent, headers and all. To try a real gateway, set
 `MODELS_GATEWAY` and `MODELS_KEY` to a real one and remove `MODELS_BASE`.
 For Cloudflare, that's an API token with Workers AI Read, and
@@ -1233,11 +1283,13 @@ TINYFISH_API_KEY=pretend-server-key
 TINYFISH_BASE=http://127.0.0.1:8799
 ```
 
-Then choose **Use yaklet's TinyFish key** in the workspace's **Settings**, or
-paste any key as the workspace's own. To see what goes wrong: a key of
-`bad-key` is turned down, a search with `busy` in it hits the per-minute
-limit and one with `spent` the day's allowance, and a page whose address has
-`missing` in it isn't found. Only a development server follows
+Then add **TinyFish** on the **Integrations** page and press **Use yaklet's
+key**, or paste any key as the workspace's own: its wallet has $21.44 in it.
+To see what goes wrong: a key of `bad-key` is turned down, a search with
+`busy` in it hits the per-minute limit and one with `spent` the day's
+allowance, and a page whose address has `missing` in it isn't found; a
+wallet's empty with `broke` in the key, overdrawn with `overdrawn`, and
+missing, as for an account from before wallets, with `legacy`. Only a development server follows
 `TINYFISH_BASE`, and only to an address on the same computer.
 `GET /__requests` shows what the last calls were sent, the key included.
 
@@ -1394,9 +1446,11 @@ The next sign-in as Ana, Bob or Cara creates them and Dev Team again.
 | Talking instead of typing | `crates/app/src/voice.rs` (the microphone, Whisper and the model); holding Space in `text_input.rs`; the mic button and strip in `chat.rs` |
 | Voice messages | `send_voice_message`, `post_voice_message`, `sound_card`, `toggle_sound` and `play_sound` in `chat.rs`; `write_wav`, `read_sound` (off the main thread, panics caught) and `Playing` (rodio) in `voice.rs` |
 | Choosing an agent's model, mode and effort | `read_settings` and `set_setting` in `acp.rs`; `find_settings` in `agent_host.rs`; `settings_picker` in `chat.rs`; the model's name in `update_agent` in `crates/server/src/workspace.rs` |
-| Sites                    | `crates/server/src/workspace/sites.rs`; the **Sites** pane in `chat.rs`; `SitesCard` in `web/src/routes/w.$workspaceId.settings.tsx`; `script/fake-cloudflare` |
-| Models for agents        | `crates/server/src/workspace/models.rs` (settings, tokens, the relay and its use); `models_call` in `crates/server/src/lib.rs`; `ModelsCard` in `web/src/routes/w.$workspaceId.settings.tsx`; `script/fake-gateway` |
-| The vault                | `crates/server/src/workspace/vault.rs`; the **Vault** pane in `chat.rs`; `Vault` in `web/src/routes/w.$workspaceId.settings.tsx` |
+| Integrations             | `crates/app/src/chat/integrations.rs`; `web/src/routes/w.$workspaceId.integrations.tsx`; what's left to spend in `crates/server/src/workspace/balances.rs`, with each service's in `web.rs` and `models.rs` |
+| Sites                    | `crates/server/src/workspace/sites.rs`; the **Sites** pane in `chat.rs`; `SitesList` in `web/src/routes/w.$workspaceId.integrations.tsx`; `script/fake-cloudflare` |
+| Models for agents        | `crates/server/src/workspace/models.rs` (settings, tokens, the relay and its use); `models_call` in `crates/server/src/lib.rs`; `Gateway` and `ProvidedModels` in `web/src/routes/w.$workspaceId.integrations.tsx`; `script/fake-gateway` |
+| Web search for agents    | `crates/server/src/workspace/web.rs`; the web tools in `crates/app/src/agent_tools.rs` and `mcp.rs`; `TinyFish` in `web/src/routes/w.$workspaceId.integrations.tsx`; `script/fake-tinyfish` |
+| The vault                | `crates/server/src/workspace/vault.rs`; the **Vault** pane in `chat.rs`; `Vault` in `web/src/routes/w.$workspaceId.integrations.tsx` |
 | Agents' yaklet tools     | `crates/app/src/mcp.rs` (the server and `--mcp-bridge`), `crates/app/src/agent_tools.rs` (what they see), answered in `chat.rs` |
 | The pretend Goose        | `script/fake-agents/goose`                                  |
 | The chat in the browser  | `web/src/components/chat/ChatApp.tsx` (the screens), `web/src/lib/chat.ts` (the live connection and what it's said), `web/src/lib/protocol.ts` (mirrors `crates/protocol`), `web/src/lib/format.tsx`; the `/api` pass-through in `web/src/worker.ts` |

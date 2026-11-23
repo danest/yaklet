@@ -6,6 +6,7 @@
 //
 //   GET  /search?query=…&page=…   three results about what was searched for
 //   POST /fetch {"urls": [...]}   each page as Markdown that says its address
+//   GET  /v1/wallet               $21.44 in the key's wallet
 //
 // To try what goes wrong:
 //   - a key of "bad-key": 401, as for a key TinyFish doesn't know
@@ -13,6 +14,8 @@
 //   - a search with "spent" in it: 429, the day's free allowance
 //   - a page whose address has "missing" in it: not found; "slow": timed out
 //   - a page whose address has "long" in it: 30,000 characters of text
+//   - the wallet of a key with "broke" in it: $0; "overdrawn": -$1.20;
+//     "legacy": none (404, an account from before wallets)
 //
 // GET /__requests says what the last calls were sent, headers and all, so
 // tests can check the key went with them; POST /__clear forgets them.
@@ -24,6 +27,23 @@ const seen = [];
 function send(res, status, body) {
   res.writeHead(status, { "Content-Type": "application/json" });
   res.end(JSON.stringify(body));
+}
+
+// What's in the key's account's wallet, as GET /v1/wallet says.
+function wallet(req, res) {
+  const key = req.headers["x-api-key"];
+  if (key.includes("legacy")) {
+    return send(res, 404, { error: { code: "FEATURE_NOT_AVAILABLE", message: "This account isn't on wallet billing" } });
+  }
+  const balance = key.includes("broke") ? "0" : key.includes("overdrawn") ? "-1.2" : "21.44";
+  send(res, 200, {
+    available_balance: balance,
+    currency: "USD",
+    as_of: new Date().toISOString(),
+    auto_reload: { state: "unconfigured" },
+    pending_top_up: null,
+    rates: null,
+  });
 }
 
 function refusedKey(req, res) {
@@ -98,6 +118,7 @@ http
       if (refusedKey(req, res)) return;
       if (url.pathname.endsWith("/search") && req.method === "GET") return search(url, res);
       if (url.pathname.endsWith("/fetch") && req.method === "POST") return fetchPages(body, res);
+      if (url.pathname === "/v1/wallet" && req.method === "GET") return wallet(req, res);
       send(res, 404, { error: { code: "NOT_FOUND", message: "No such endpoint" } });
     });
   })

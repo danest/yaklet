@@ -13,6 +13,7 @@ import { Route as IndexRouteImport } from './routes/index'
 import { Route as SigninRouteImport } from './routes/signin'
 import { Route as WWorkspaceIdRouteImport } from './routes/w.$workspaceId'
 import { Route as WWorkspaceIdIndexRouteImport } from './routes/w.$workspaceId.index'
+import { Route as WWorkspaceIdIntegrationsRouteImport } from './routes/w.$workspaceId.integrations'
 import { Route as WWorkspaceIdSettingsRouteImport } from './routes/w.$workspaceId.settings'
 
 const IndexRoute = IndexRouteImport.update({
@@ -35,6 +36,12 @@ const WWorkspaceIdIndexRoute = WWorkspaceIdIndexRouteImport.update({
   path: '/',
   getParentRoute: () => WWorkspaceIdRoute,
 } as any)
+const WWorkspaceIdIntegrationsRoute =
+  WWorkspaceIdIntegrationsRouteImport.update({
+    id: '/integrations',
+    path: '/integrations',
+    getParentRoute: () => WWorkspaceIdRoute,
+  } as any)
 const WWorkspaceIdSettingsRoute = WWorkspaceIdSettingsRouteImport.update({
   id: '/settings',
   path: '/settings',
@@ -45,12 +52,14 @@ export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/signin': typeof SigninRoute
   '/w/$workspaceId': typeof WWorkspaceIdRouteWithChildren
+  '/w/$workspaceId/integrations': typeof WWorkspaceIdIntegrationsRoute
   '/w/$workspaceId/settings': typeof WWorkspaceIdSettingsRoute
   '/w/$workspaceId/': typeof WWorkspaceIdIndexRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/signin': typeof SigninRoute
+  '/w/$workspaceId/integrations': typeof WWorkspaceIdIntegrationsRoute
   '/w/$workspaceId/settings': typeof WWorkspaceIdSettingsRoute
   '/w/$workspaceId': typeof WWorkspaceIdIndexRoute
 }
@@ -59,6 +68,7 @@ export interface FileRoutesById {
   '/': typeof IndexRoute
   '/signin': typeof SigninRoute
   '/w/$workspaceId': typeof WWorkspaceIdRouteWithChildren
+  '/w/$workspaceId/integrations': typeof WWorkspaceIdIntegrationsRoute
   '/w/$workspaceId/settings': typeof WWorkspaceIdSettingsRoute
   '/w/$workspaceId/': typeof WWorkspaceIdIndexRoute
 }
@@ -68,15 +78,22 @@ export interface FileRouteTypes {
     | '/'
     | '/signin'
     | '/w/$workspaceId'
+    | '/w/$workspaceId/integrations'
     | '/w/$workspaceId/settings'
     | '/w/$workspaceId/'
   fileRoutesByTo: FileRoutesByTo
-  to: '/' | '/signin' | '/w/$workspaceId/settings' | '/w/$workspaceId'
+  to:
+    | '/'
+    | '/signin'
+    | '/w/$workspaceId/integrations'
+    | '/w/$workspaceId/settings'
+    | '/w/$workspaceId'
   id:
     | '__root__'
     | '/'
     | '/signin'
     | '/w/$workspaceId'
+    | '/w/$workspaceId/integrations'
     | '/w/$workspaceId/settings'
     | '/w/$workspaceId/'
   fileRoutesById: FileRoutesById
@@ -117,6 +134,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof WWorkspaceIdIndexRouteImport
       parentRoute: typeof WWorkspaceIdRoute
     }
+    '/w/$workspaceId/integrations': {
+      id: '/w/$workspaceId/integrations'
+      path: '/integrations'
+      fullPath: '/w/$workspaceId/integrations'
+      preLoaderRoute: typeof WWorkspaceIdIntegrationsRouteImport
+      parentRoute: typeof WWorkspaceIdRoute
+    }
     '/w/$workspaceId/settings': {
       id: '/w/$workspaceId/settings'
       path: '/settings'
@@ -128,11 +152,13 @@ declare module '@tanstack/react-router' {
 }
 
 interface WWorkspaceIdRouteChildren {
+  WWorkspaceIdIntegrationsRoute: typeof WWorkspaceIdIntegrationsRoute
   WWorkspaceIdSettingsRoute: typeof WWorkspaceIdSettingsRoute
   WWorkspaceIdIndexRoute: typeof WWorkspaceIdIndexRoute
 }
 
 const WWorkspaceIdRouteChildren: WWorkspaceIdRouteChildren = {
+  WWorkspaceIdIntegrationsRoute: WWorkspaceIdIntegrationsRoute,
   WWorkspaceIdSettingsRoute: WWorkspaceIdSettingsRoute,
   WWorkspaceIdIndexRoute: WWorkspaceIdIndexRoute,
 }

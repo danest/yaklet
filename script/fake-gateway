@@ -3,7 +3,10 @@
 // server without an account or a key, on http://127.0.0.1:8798. It answers
 // OpenAI-style chat completions on any path ending in /chat/completions,
 // streamed or not, with what they used, and lists two models on any path
-// ending in /models. See "Models without a gateway account" in the README.
+// ending in /models. It says what's left as OpenRouter does at /api/v1/key
+// ($74.50 of a $100 limit, or no limit for a key with "unlimited" in it) and
+// as Vercel does at /v1/credits ($95.50, or none for a key with "broke").
+// See "Models without a gateway account" in the README.
 //
 // What it answers, from the last message:
 //   - from a tool: "The tool said: …"
@@ -77,6 +80,25 @@ http
       if (seen.length > 50) seen.shift();
       if (!auth || auth === "Bearer bad-key") return send(res, 401, { error: { message: "No such key." } });
 
+      // What's left: OpenRouter's key, with a limit unless the key has
+      // "unlimited" in it; Vercel's credits, none if the key has "broke".
+      if (req.method === "GET" && url.pathname === "/api/v1/key") {
+        const unlimited = auth.includes("unlimited");
+        return send(res, 200, {
+          data: {
+            label: "sk-or-v1-pre...tend",
+            limit: unlimited ? null : 100,
+            limit_remaining: unlimited ? null : 74.5,
+            limit_reset: unlimited ? null : "monthly",
+            usage: 25.5,
+            usage_monthly: 25.5,
+            is_free_tier: false,
+          },
+        });
+      }
+      if (req.method === "GET" && url.pathname === "/v1/credits") {
+        return send(res, 200, auth.includes("broke") ? { balance: "0.00", total_used: "10.00" } : { balance: "95.50", total_used: "4.50" });
+      }
       // Cloudflare's model search, in its own shape.
       if (req.method === "GET" && url.pathname.endsWith("/ai/models/search")) {
         return send(res, 200, {
