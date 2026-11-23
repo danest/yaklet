@@ -15,7 +15,7 @@ use gpui::{
     prelude::*, px, relative, rgb,
 };
 use serde_json::Value;
-use yaklet_protocol::{ClientMsg, Person, ServerMsg};
+use yaklet_protocol::{ClientMsg, LabelChange, Person, ServerMsg};
 
 use crate::ToggleNetwork;
 use crate::theme::*;
@@ -214,6 +214,21 @@ impl Logger {
             ClientMsg::LoadSaved => "load saved".to_string(),
             ClientMsg::Mute { muted: true, .. } => "mute".to_string(),
             ClientMsg::Mute { muted: false, .. } => "unmute".to_string(),
+            ClientMsg::Close { closed: true, .. } => "close".to_string(),
+            ClientMsg::Close { closed: false, .. } => "reopen".to_string(),
+            ClientMsg::ChangeLabels { change, .. } => match change {
+                LabelChange::Create { name, .. } => format!("new label “{name}”"),
+                LabelChange::Rename { name, .. } => format!("rename label to “{name}”"),
+                LabelChange::Delete { .. } => "delete label".to_string(),
+                LabelChange::Move {
+                    label_id: Some(_), ..
+                } => "move to label".to_string(),
+                LabelChange::Move { .. } => "remove from label".to_string(),
+                LabelChange::Fold {
+                    collapsed: true, ..
+                } => "fold label".to_string(),
+                LabelChange::Fold { .. } => "unfold label".to_string(),
+            },
             ClientMsg::Pause { until_ms: Some(_) } => "pause notifications".to_string(),
             ClientMsg::Pause { until_ms: None } => "resume notifications".to_string(),
             ClientMsg::Host { agent_ids } => format!("run {} agent(s)", agent_ids.len()),
@@ -375,6 +390,11 @@ impl Logger {
                 "{} channel {channel_id}",
                 if muted { "muted" } else { "unmuted" }
             ),
+            Ok(ServerMsg::Closed { channel_id, closed }) => format!(
+                "{} channel {channel_id}",
+                if closed { "closed" } else { "reopened" }
+            ),
+            Ok(ServerMsg::Labels { labels, .. }) => format!("labels · {}", labels.len()),
             Ok(ServerMsg::Paused { until_ms }) => match until_ms {
                 Some(_) => "notifications paused".to_string(),
                 None => "notifications resumed".to_string(),

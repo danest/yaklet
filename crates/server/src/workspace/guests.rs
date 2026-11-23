@@ -308,6 +308,8 @@ impl Workspace {
         } else {
             self.add_member(&channel.id, user_id)?;
         }
+        // Back in one they'd closed before being taken out: it shows again.
+        self.reopen(user_id, &channel.id)?;
         // What was said before them counts as read, as for anyone added.
         let newest = self.count(
             "SELECT COALESCE(MAX(id), 0) AS n FROM messages WHERE channel_id = ?",

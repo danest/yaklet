@@ -4,7 +4,7 @@
 import { useRouter } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import { attentionCount, channelTitle, chatFor, isGroup, statusOf, typingIn, useChat } from "#/lib/chat";
+import { attentionCount, channelTitle, chatFor, isGroup, landing, statusOf, typingIn, useChat } from "#/lib/chat";
 import type { Chat } from "#/lib/chat";
 import type { ChatState } from "#/lib/chat";
 import { managesPeople } from "#/lib/protocol";
@@ -69,8 +69,10 @@ export function ChatApp({ userId, workspaceId, workspaceName, guest }: { userId:
 
   useEffect(() => {
     chat.start();
+    // A notification clicked: chosen, so one you'd closed is back.
     chat.onOpen = (id) => {
       setCard(undefined);
+      chat.reopen(id);
       setPane({ kind: "channel", id });
     };
     // In development, to poke at from the console (and drop the connection
@@ -106,11 +108,12 @@ export function ChatApp({ userId, workspaceId, workspaceName, guest }: { userId:
     if (started.current || !state.channels.length) return;
     started.current = true;
     if (!wide()) return;
+    // Not one you've closed: opening it here isn't choosing it.
     const remembered = remember(workspaceId);
-    const open =
-      state.channels.find((c) => c.id === remembered && !c.archived) ?? state.channels.find((c) => c.kind === "public" && c.name === "general");
-    if (open) setPane({ kind: "channel", id: open.id });
-  }, [state.channels, workspaceId]);
+    const kept = state.channels.find((c) => c.id === remembered && !c.archived && !state.closed.has(c.id));
+    const open = kept?.id ?? landing(state);
+    if (open) setPane({ kind: "channel", id: open });
+  }, [state, workspaceId]);
 
   // The messages on screen: a channel's, unless one of its other views is.
   const openId = pane.kind === "channel" && !pane.view ? pane.id : undefined;
@@ -147,6 +150,8 @@ export function ChatApp({ userId, workspaceId, workspaceName, guest }: { userId:
         setSearchText("");
         chat.clearSearch();
       }
+      // Chosen, so one you'd closed is back in the sidebar.
+      if (next.kind === "channel") chat.reopen(next.id);
       setPane(next);
     },
     [chat, pane],
@@ -166,6 +171,7 @@ export function ChatApp({ userId, workspaceId, workspaceName, guest }: { userId:
       // Its channel gone since, or left: nothing to open.
       if (!chat.get().channels.some((c) => c.id === message.channel_id)) return;
       setCard(undefined);
+      chat.reopen(message.channel_id);
       chat.jumpTo(message.channel_id, message.parent_id ?? message.id);
       // A reply opens in its thread; anything else isn't hidden behind one.
       if (message.parent_id) chat.openThread(message.channel_id, message.parent_id, message.id);
@@ -320,7 +326,17 @@ export function ChatApp({ userId, workspaceId, workspaceName, guest }: { userId:
   return (
     <div className="flex h-[calc(100dvh-2.75rem)] min-h-0 bg-paper">
       <aside className={`${pane.kind === "none" ? "flex" : "hidden"} w-full shrink-0 flex-col border-r border-line bg-[#f5f7fb] md:flex md:w-60`}>
-        <Sidebar chat={chat} state={state} workspaceId={workspaceId} workspaceName={workspaceName} guest={guest} pane={pane} show={show} searchBox={searchBox} />
+        <Sidebar
+          chat={chat}
+          state={state}
+          workspaceId={workspaceId}
+          workspaceName={workspaceName}
+          guest={guest}
+          pane={pane}
+          show={show}
+          land={(id) => setPane(id ? { kind: "channel", id } : { kind: "none" })}
+          searchBox={searchBox}
+        />
       </aside>
       <section className={`${pane.kind === "none" ? "hidden" : "flex"} min-w-0 flex-1 flex-col md:flex`}>
         {state.connection !== "open" && (

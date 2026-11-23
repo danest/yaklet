@@ -129,6 +129,8 @@ type IconName =
   | "search"
   | "close"
   | "chevron-down"
+  | "chevron-right"
+  | "more"
   | "moon"
   | "paperclip"
   | "mic";
@@ -167,6 +169,8 @@ const PATHS: Record<IconName, ReactNode> = {
   ),
   close: <path d="m4 4 8 8M12 4l-8 8" />,
   "chevron-down": <path d="m4.5 6.5 3.5 3.5 3.5-3.5" />,
+  "chevron-right": <path d="m6.5 4.5 3.5 3.5-3.5 3.5" />,
+  more: <path d="M3.5 8h.01M8 8h.01M12.5 8h.01" strokeWidth="2.4" />,
   moon: <path d="M12.5 10A5.5 5.5 0 0 1 6 3.5a5.5 5.5 0 1 0 6.5 6.5Z" />,
   paperclip: <path d="m13 7.5-5.3 5.3a3 3 0 0 1-4.2-4.2l5.6-5.6a2 2 0 0 1 2.8 2.8L6.4 11.3a1 1 0 0 1-1.4-1.4l4.9-4.9" />,
   mic: (
