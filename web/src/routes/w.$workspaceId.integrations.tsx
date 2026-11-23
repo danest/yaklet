@@ -4,7 +4,7 @@ import {
   notFound,
   useRouter,
 } from "@tanstack/react-router";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import { Button, Card, Field, Page, Problem } from "#/components/ui";
 import { SOMETHING_WRONG } from "#/lib/messages";
@@ -248,7 +248,11 @@ function statusOf(id: IntegrationId, data: Data): string {
       return `On: ${what}, with the workspace’s key. Today, ${web.searches_today} ${web.searches_today === 1 ? "search" : "searches"} and ${web.pages_today} ${web.pages_today === 1 ? "page" : "pages"}.`;
     }
     case "provided-models":
+      if (models?.source === "own" && models.gateway)
+        return `Not set up. Agents use ${GATEWAY_NAMES[models.gateway]} now: this would take its place, and its key would be removed from the server.`;
       if (!models || models.source !== "provided") return "Not set up.";
+      if (!models.provided)
+        return `Off: ${whose} models aren’t provided any more. Use a gateway of your own instead.`;
       return `On, through ${models.provided ? GATEWAY_NAMES[models.provided] : "its gateway"}. ${modelsUsed(models)}`;
     case "cloudflare": {
       const sites = data.sites;
@@ -274,7 +278,7 @@ function statusOf(id: IntegrationId, data: Data): string {
       if (!models) return "Not set up.";
       if (models.source !== "own" || models.gateway !== gateway) {
         if (models.source === "own" && models.gateway)
-          return `Not set up. Agents use ${GATEWAY_NAMES[models.gateway]} now: this would take its place.`;
+          return `Not set up. Agents use ${GATEWAY_NAMES[models.gateway]} now: this would take its place, and its key would be removed from the server.`;
         if (models.source === "provided")
           return `Not set up. Agents use ${whose} models now: this would take their place.`;
         return "Not set up.";
@@ -303,8 +307,9 @@ function IntegrationsPage() {
   const [asking, setAsking] = useState(false);
   const router = useRouter();
   const [round, setRound] = useState(0);
+  const hasData = !!data;
   useEffect(() => {
-    if (!manager || !data) return;
+    if (!manager || !hasData) return;
     let current = true;
     setAsking(true);
     getBalances({ data: { workspaceId: workspace.id } })
@@ -320,7 +325,7 @@ function IntegrationsPage() {
     return () => {
       current = false;
     };
-  }, [manager, workspace.id, round, data]);
+  }, [manager, workspace.id, round, hasData]);
   /** After a change: the page's data again, and what's left. */
   const refresh = async () => {
     await router.invalidate();
@@ -358,6 +363,7 @@ function IntegrationsPage() {
         )}
         {open ? (
           <Detail
+            key={open}
             id={open}
             data={data}
             manager={manager}
@@ -556,7 +562,10 @@ function Detail({
   const added = addedOf(data).includes(id);
   const props = { data, manager, added, workspaceId, refresh };
   // Models come from one place at a time: what this would take the place of.
-  const replacing = statusOf(id, data).replace(/^Not set up\.\s*/, "");
+  const status = statusOf(id, data);
+  const replacing = status.startsWith("Not set up. ")
+    ? status.slice("Not set up. ".length)
+    : "";
   return (
     <>
       <div className="flex items-center gap-3">
@@ -722,6 +731,8 @@ function TinyFish({
   refresh,
 }: DetailProps & { web: WebTools }) {
   const { busy, problem, setProblem, save } = useSave(refresh);
+  // The switches say what went wrong beside them.
+  const switches = useSave(refresh);
   const [key, setKey] = useState("");
   // Before it's set up, what it will let agents do.
   const [draft, setDraft] = useState({ search: web.search, pages: web.pages });
@@ -732,13 +743,19 @@ function TinyFish({
   async function toggle(which: "search" | "pages") {
     const next = { ...chosen, [which]: !chosen[which] };
     if (!next.search && !next.pages) {
-      return setProblem(
+      return switches.setProblem(
         "Agents need to be able to do one of them: remove TinyFish instead.",
       );
     }
-    if (!added) return setDraft(next);
-    await save(() =>
-      setWebTools({ data: { workspaceId, source: web.source, ...next } }),
+    if (!added) {
+      switches.setProblem("");
+      return setDraft(next);
+    }
+    // Only the one changed, so another admin's change to the other stays.
+    await switches.save(() =>
+      setWebTools({
+        data: { workspaceId, source: web.source, [which]: next[which] },
+      }),
     );
   }
 
@@ -768,8 +785,9 @@ function TinyFish({
         <h2 className="text-[15px] font-semibold">What agents can do</h2>
         <fieldset
           className="mt-2 space-y-1.5 text-sm"
-          disabled={!manager || busy}
+          disabled={!manager || switches.busy}
         >
+          <legend className="sr-only">What agents can do</legend>
           <Check
             checked={chosen.search}
             onChange={() => void toggle("search")}
@@ -805,9 +823,10 @@ function TinyFish({
             </ul>
           </>
         )}
-        {!manager && <Problem>{problem}</Problem>}
+        <Problem>{switches.problem}</Problem>
       </Card>
-      {manager && web.provided && web.source !== "provided" && (
+      {/* Not over the workspace's own key: switching would remove it. */}
+      {manager && web.provided && web.source === "off" && (
         <Card>
           <h2 className="text-[15px] font-semibold">No TinyFish account?</h2>
           <p className="mt-1 text-sm">
@@ -986,10 +1005,10 @@ function Gateway({
   const [gatewayIdTyped, setGatewayId] = useState(
     added ? (models.gateway_id ?? "") : "",
   );
+  // The workspace's limit, whichever of these it was set with: saving
+  // without it would remove it.
   const [limit, setLimit] = useState(
-    added && models.monthly_tokens !== undefined
-      ? String(models.monthly_tokens)
-      : "",
+    models.monthly_tokens !== undefined ? String(models.monthly_tokens) : "",
   );
   if (!manager) return null;
   const name = GATEWAY_NAMES[gateway];
@@ -1090,10 +1109,10 @@ function ProvidedModels({
   refresh,
 }: DetailProps & { models: Models }) {
   const { busy, problem, setProblem, save } = useSave(refresh);
+  // The workspace's limit, whichever of these it was set with: saving
+  // without it would remove it.
   const [limit, setLimit] = useState(
-    added && models.monthly_tokens !== undefined
-      ? String(models.monthly_tokens)
-      : "",
+    models.monthly_tokens !== undefined ? String(models.monthly_tokens) : "",
   );
   if (!manager) return null;
   const whose = data.hosted ? "yaklet’s" : "this server’s";
@@ -1159,21 +1178,36 @@ function Cloudflare({
       return setProblem(
         "An account ID is 32 letters and digits, from the account’s home page.",
       );
-    if (
-      await save(() =>
-        setCloudflare({
-          data: {
-            workspaceId,
-            token: trimmed,
-            account: account.trim() || undefined,
-          },
-        }),
-      )
-    ) {
-      setToken("");
-      setAccount("");
-    }
+    // What the steps also have you copy, in the token's box.
+    if (/^[0-9a-f]{32}$/i.test(trimmed) || trimmed === account.trim())
+      return setProblem(
+        "That’s the account ID, not the API token: paste the token.",
+      );
+    let accountProblem = "";
+    const done = await save(async () => {
+      const result = await setCloudflare({
+        data: {
+          workspaceId,
+          token: trimmed,
+          account: account.trim() || undefined,
+        },
+      });
+      if (result.ok && result.value.accountProblem)
+        accountProblem = result.value.accountProblem;
+      return result;
+    });
+    if (!done) return;
+    setToken("");
+    if (accountProblem)
+      setProblem(
+        `The token’s saved, but not the account ID: ${accountProblem}`,
+      );
+    else setAccount("");
   }
+
+  const hasAccount = !!data.vault?.some(
+    (secret) => secret.name === CLOUDFLARE_ACCOUNT,
+  );
 
   return (
     <>
@@ -1183,6 +1217,26 @@ function Cloudflare({
           <h2 className="text-[15px] font-semibold">
             {added ? "Replace the token" : "Get your token"}
           </h2>
+          {hasAccount && (
+            <p className="mt-1 text-sm">
+              An account ID is saved, as <code>{CLOUDFLARE_ACCOUNT}</code>, for
+              a token that reaches more than one account.{" "}
+              <Button
+                type="button"
+                variant="quiet"
+                disabled={busy}
+                onClick={() =>
+                  void save(() =>
+                    removeSecret({
+                      data: { workspaceId, name: CLOUDFLARE_ACCOUNT },
+                    }),
+                  )
+                }
+              >
+                Remove the account ID
+              </Button>
+            </p>
+          )}
           <Steps
             steps={[
               {
@@ -1317,10 +1371,18 @@ function Remove({
     );
     if (done) setAsking(false);
   }
+  // Asked, focus goes to the answer; cancelled, back to the question.
+  const opener = useRef<HTMLButtonElement>(null);
+  const wasAsking = useRef(false);
+  useEffect(() => {
+    if (wasAsking.current && !asking) opener.current?.focus();
+    wasAsking.current = asking;
+  }, [asking]);
   return (
     <div>
       {!asking ? (
         <Button
+          ref={opener}
           type="button"
           variant="quiet"
           className="text-coral"
@@ -1329,11 +1391,20 @@ function Remove({
           Remove {nameOf(id, data.hosted)}
         </Button>
       ) : (
-        <div className="flex flex-wrap items-center gap-3 rounded-lg bg-coral-wash px-3 py-2 text-sm">
+        <div
+          role="group"
+          aria-label={`Remove ${nameOf(id, data.hosted)}`}
+          className="flex flex-wrap items-center gap-3 rounded-lg bg-coral-wash px-3 py-2 text-sm"
+        >
           <span className="min-w-0 flex-1">
             Remove {nameOf(id, data.hosted)}? {what}
           </span>
-          <Button type="button" busy={busy} onClick={() => void remove()}>
+          <Button
+            type="button"
+            autoFocus
+            busy={busy}
+            onClick={() => void remove()}
+          >
             Remove
           </Button>
           <Button

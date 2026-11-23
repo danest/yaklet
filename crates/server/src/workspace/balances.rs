@@ -26,7 +26,22 @@ impl Workspace {
         }
         let (tinyfish, models) =
             futures_util::join!(self.tinyfish_balance(), self.gateway_balance());
-        Ok([tinyfish?, models?].into_iter().flatten().collect())
+        // One that can't be asked doesn't keep the other from showing.
+        let said = |asked: Api<Option<Balance>>, integration: &str, name: &str| match asked {
+            Ok(balance) => balance,
+            Err(_) => Some(Balance {
+                integration: integration.to_string(),
+                said: format!("{name} couldn’t be asked what’s left just now."),
+                low: false,
+            }),
+        };
+        Ok([
+            said(tinyfish, "tinyfish", "TinyFish"),
+            said(models, "models", "The gateway"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect())
     }
 }
 

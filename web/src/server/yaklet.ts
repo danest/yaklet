@@ -382,6 +382,7 @@ const CLOUDFLARE_NOTE =
 /** Sets up Cloudflare: its token, and the account if the token reaches
  * more than one, kept in the vault by the names its tools look for. A new
  * one is for owners' and admins' agents; one there keeps who may use it.
+ * The token is saved first: if the account then isn't, it says why.
  * Owners and admins only. */
 export const setCloudflare = createServerFn({ method: "POST" })
   .validator(
@@ -391,7 +392,7 @@ export const setCloudflare = createServerFn({ method: "POST" })
       account: data?.account ? text(data.account).trim() : undefined,
     }),
   )
-  .handler(async ({ data }): Promise<Result<void>> => {
+  .handler(async ({ data }): Promise<Result<{ accountProblem?: string }>> => {
     const id = encodeURIComponent(data.workspaceId);
     const vault = await api<Secret[]>("GET", `/workspaces/${id}/vault`);
     if (!vault.ok) return vault;
@@ -408,9 +409,10 @@ export const setCloudflare = createServerFn({ method: "POST" })
     if (!token.ok) return token;
     if (data.account) {
       const account = await put(CLOUDFLARE_ACCOUNT, data.account);
-      if (!account.ok) return account;
+      if (!account.ok)
+        return { ok: true, value: { accountProblem: account.error } };
     }
-    return { ok: true, value: undefined };
+    return { ok: true, value: {} };
   });
 
 /** Takes the Cloudflare integration's token and account out of the vault.

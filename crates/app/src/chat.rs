@@ -1010,6 +1010,8 @@ pub struct Chat {
     /// owners and admins.
     balances: Option<Vec<yaklet_protocol::api::Balance>>,
     balances_loading: bool,
+    /// Counts asks for balances, so a slow answer can't replace a newer one.
+    balances_asked: u64,
     /// Whether this is the server we host, so what it provides is yaklet's.
     hosted: bool,
     /// The integration open on the Integrations page, if one is.
@@ -1523,6 +1525,7 @@ impl Chat {
             models_form_filled: false,
             balances: None,
             balances_loading: false,
+            balances_asked: 0,
             hosted: false,
             integration_open: None,
             integrations_picking: false,
@@ -2397,8 +2400,9 @@ impl Chat {
             }
             NetEvent::Server(ServerMsg::WebTools { tools }) => {
                 self.set_web_flag(tools);
+                // What's left to spend is asked by whoever changed it.
                 if self.pane == Pane::Integrations {
-                    self.load_integrations(cx);
+                    self.load_web_settings(cx);
                 }
             }
             NetEvent::Server(ServerMsg::Closed { channel_id, closed }) => {
@@ -11024,7 +11028,14 @@ impl Chat {
             .when(chosen, |row| row.bg(rgb(BLUE_WASH)))
             .hover(|style| style.bg(rgb(SIDEBAR_HOVER)))
             .active(|style| style.bg(rgb(SIDEBAR_PRESSED)))
-            .on_click(cx.listener(|chat, _, window, cx| chat.show(Pane::Integrations, window, cx)))
+            .on_click(cx.listener(|chat, _, window, cx| {
+                // Already there, with one open: back to the list.
+                if chat.pane == Pane::Integrations {
+                    chat.open_integration(None, window, cx)
+                } else {
+                    chat.show(Pane::Integrations, window, cx)
+                }
+            }))
             .child(
                 div()
                     .w(px(20.))

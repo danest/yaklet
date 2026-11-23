@@ -232,6 +232,8 @@ impl Chat {
             return;
         }
         self.balances_loading = true;
+        self.balances_asked += 1;
+        let asked = self.balances_asked;
         let (api, workspace) = (self.api.clone(), self.workspace_id.clone());
         cx.spawn(async move |this, cx| {
             let fetched = cx
@@ -239,6 +241,10 @@ impl Chat {
                 .spawn(async move { api.balances(&workspace) })
                 .await;
             this.update(cx, |chat, cx| {
+                // Overtaken by a newer ask, which knows the newer keys.
+                if chat.balances_asked != asked {
+                    return;
+                }
                 chat.balances_loading = false;
                 // A server from before balances has none to say.
                 chat.balances = fetched.ok();
@@ -386,7 +392,8 @@ impl Chat {
                 if models.source != ModelSource::Own || models.gateway != Some(gateway) {
                     return match (models.source, models.gateway) {
                         (ModelSource::Own, Some(other)) => format!(
-                            "Not set up. Agents use {} now: this would take its place.",
+                            "Not set up. Agents use {} now: this would take its place, and its \
+                             key would be removed from the server.",
                             other.name()
                         ),
                         (ModelSource::Provided, _) => format!(
@@ -403,7 +410,20 @@ impl Chat {
                     return String::new();
                 };
                 if models.source != ModelSource::Provided {
-                    return "Not set up.".to_string();
+                    return match (models.source, models.gateway) {
+                        (ModelSource::Own, Some(other)) => format!(
+                            "Not set up. Agents use {} now: this would take its place, and its \
+                             key would be removed from the server.",
+                            other.name()
+                        ),
+                        _ => "Not set up.".to_string(),
+                    };
+                }
+                if models.provided.is_none() {
+                    return format!(
+                        "Off: {whose} models aren’t provided any more. Use a gateway of your own \
+                         instead."
+                    );
                 }
                 format!(
                     "On, through {}. {}",
@@ -483,6 +503,14 @@ impl Chat {
             .ok_or_else(|| format!("Copy the {what} first: the clipboard has no key on it."))
     }
 
+    /// Whether `key` is what the steps also have you copy, an account or a
+    /// gateway ID, rather than a token: 32 hex digits, as Cloudflare's
+    /// account IDs are, or what's typed in `ids`.
+    fn an_id_not_a_token(key: &str, ids: &[&str]) -> bool {
+        (key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit()))
+            || ids.iter().any(|id| !id.is_empty() && *id == key)
+    }
+
     /// Takes `key` off the clipboard, if it's still there, once it's saved.
     fn forget_clipboard(key: &str, cx: &mut Context<Self>) {
         let still = cx
@@ -500,11 +528,12 @@ impl Chat {
     }
 
     /// Turns web search on with `source`, or off: with the workspace's own
-    /// key, the clipboard's. With `tools`, what agents may do with it.
+    /// key, the clipboard's. `search` and `pages` change what agents may do
+    /// with it; left out, they stay as they are.
     fn set_web(
         &mut self,
         source: WebSource,
-        tools: Option<WebToolSet>,
+        (search, pages): (Option<bool>, Option<bool>),
         new_key: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -520,8 +549,8 @@ impl Chat {
         let set = SetWebTools {
             source,
             key: key.clone(),
-            search: tools.map(|tools| tools.search),
-            pages: tools.map(|tools| tools.pages),
+            search,
+            pages,
         };
         self.run(
             window,
@@ -537,6 +566,17 @@ impl Chat {
                 chat.load_balances(cx);
             },
         );
+    }
+
+    /// What TinyFish will let agents do, chosen before it's set up: nothing
+    /// to send once it is.
+    fn draft_tools(&self) -> (Option<bool>, Option<bool>) {
+        match &self.web_settings {
+            Some(web) if web.source == WebSource::Off => {
+                (Some(self.web_draft.search), Some(self.web_draft.pages))
+            }
+            _ => (None, None),
+        }
     }
 
     /// What agents may do with web search: changed at once if it's set
@@ -569,8 +609,15 @@ impl Chat {
             self.web_draft = next;
             cx.notify();
         } else {
+            // Only the one changed, so another admin's change to the other
+            // stays.
             let source = web.source;
-            self.set_web(source, Some(next), false, window, cx);
+            let change = if search {
+                (Some(next.search), None)
+            } else {
+                (None, Some(next.pages))
+            };
+            self.set_web(source, change, false, window, cx);
         }
     }
 
@@ -658,6 +705,15 @@ impl Chat {
             None
         };
         let cloudflare = gateway == Some(ModelGateway::Cloudflare);
+        if cloudflare
+            && let Some(key) = &key
+            && Self::an_id_not_a_token(key, &[&account, &gateway_id])
+        {
+            return self.say(
+                "That’s an ID, not the API token: copy the token, then press the button.",
+                cx,
+            );
+        }
         if source == ModelSource::Own && cloudflare && (account.is_empty() || gateway_id.is_empty())
         {
             return self.say(
@@ -706,9 +762,17 @@ impl Chat {
             .text()
             .trim()
             .to_string();
-        if !account.is_empty() && !account.chars().all(|c| c.is_ascii_hexdigit()) {
+        if !account.is_empty()
+            && !(account.len() == 32 && account.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
             return self.say(
                 "An account ID is 32 letters and digits, from the account’s home page.",
+                cx,
+            );
+        }
+        if Self::an_id_not_a_token(&token, &[&account]) {
+            return self.say(
+                "That’s the account ID, not the API token: copy the token, then press the button.",
                 cx,
             );
         }
@@ -740,16 +804,43 @@ impl Chat {
             cx,
             move |api, workspace| {
                 api.set_secret(&workspace, CLOUDFLARE_TOKEN, &token_set)?;
-                if let Some(set) = &account_set {
-                    api.set_secret(&workspace, CLOUDFLARE_ACCOUNT, set)?;
-                }
-                api.vault(&workspace)
+                // The token's saved, whatever becomes of the account.
+                let account = match &account_set {
+                    Some(set) => api.set_secret(&workspace, CLOUDFLARE_ACCOUNT, set).err(),
+                    None => None,
+                };
+                Ok((api.vault(&workspace)?, account))
             },
-            move |chat, secrets, window, cx| {
+            move |chat, (secrets, account), window, cx| {
                 chat.vault = Some(secrets);
                 Self::forget_clipboard(&token, cx);
-                chat.cloudflare_account_input
-                    .update(cx, |input, cx| input.set_text("", window, cx));
+                match account {
+                    Some(problem) => {
+                        chat.problem = Some(format!(
+                            "The token’s saved, but not the account ID: {problem}"
+                        ))
+                    }
+                    None => chat
+                        .cloudflare_account_input
+                        .update(cx, |input, cx| input.set_text("", window, cx)),
+                }
+                chat.load_sites(true, cx);
+            },
+        );
+    }
+
+    /// Takes the Cloudflare integration's account ID out of the vault, for
+    /// a token that reaches only one.
+    fn remove_cloudflare_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.run(
+            window,
+            cx,
+            |api, workspace| {
+                api.remove_secret(&workspace, CLOUDFLARE_ACCOUNT)?;
+                api.vault(&workspace)
+            },
+            |chat, secrets, _, cx| {
+                chat.vault = Some(secrets);
                 chat.load_sites(true, cx);
             },
         );
@@ -1181,7 +1272,8 @@ impl Chat {
         } else {
             "this server’s"
         };
-        if web.provided && web.source != WebSource::Provided {
+        // Not over the workspace's own key: switching would remove it.
+        if web.provided && web.source == WebSource::Off {
             pane = pane.child(section_title("No TinyFish account?")).child(
                 div()
                     .max_w(px(560.))
@@ -1198,10 +1290,8 @@ impl Chat {
                         div().flex().child(
                             primary_button("tinyfish-use-provided", format!("Use {whose} key"))
                                 .on_click(cx.listener(|chat, _, window, cx| {
-                                    let tools = (chat.web_settings.as_ref())
-                                        .filter(|web| web.source == WebSource::Off)
-                                        .map(|_| chat.web_draft);
-                                    chat.set_web(WebSource::Provided, tools, false, window, cx)
+                                    let draft = chat.draft_tools();
+                                    chat.set_web(WebSource::Provided, draft, false, window, cx)
                                 })),
                         ),
                     ),
@@ -1247,10 +1337,8 @@ impl Chat {
                         },
                     )
                     .on_click(cx.listener(|chat, _, window, cx| {
-                        let tools = (chat.web_settings.as_ref())
-                            .filter(|web| web.source == WebSource::Off)
-                            .map(|_| chat.web_draft);
-                        chat.set_web(WebSource::Own, tools, true, window, cx)
+                        let draft = chat.draft_tools();
+                        chat.set_web(WebSource::Own, draft, true, window, cx)
                     })),
                 ),
             )
@@ -1456,6 +1544,29 @@ impl Chat {
         if !manager {
             return pane;
         }
+        // Kept from before, for a token that reaches more than one account.
+        if self.has_secret(CLOUDFLARE_ACCOUNT) {
+            pane = pane.child(
+                div()
+                    .max_w(px(560.))
+                    .pt(px(6.))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(14.))
+                    .child(format!(
+                        "An account ID is saved, as {CLOUDFLARE_ACCOUNT}, for a token that reaches \
+                         more than one account."
+                    ))
+                    .child(
+                        link_button("cloudflare-forget-account", "Remove the account ID").on_click(
+                            cx.listener(|chat, _, window, cx| {
+                                chat.remove_cloudflare_account(window, cx)
+                            }),
+                        ),
+                    ),
+            );
+        }
         pane.child(section_title(if added {
             "Replace the token"
         } else {
@@ -1575,7 +1686,7 @@ impl Chat {
                             chat.integration_removing = false;
                             match integration {
                                 Integration::TinyFish => {
-                                    chat.set_web(WebSource::Off, None, false, window, cx)
+                                    chat.set_web(WebSource::Off, (None, None), false, window, cx)
                                 }
                                 Integration::Gateway(_) | Integration::ProvidedModels => {
                                     chat.set_models(ModelSource::Off, None, false, window, cx)
@@ -1726,6 +1837,19 @@ mod tests {
         assert!(!looks_like_key("has space"));
         assert!(!looks_like_key("https://agent.tinyfish.ai/api-keys"));
         assert!(!looks_like_key("tf-ключ"));
+    }
+
+    #[test]
+    fn an_account_or_gateway_id_isnt_taken_for_a_token() {
+        let account = "0123456789abcdef0123456789abcdef";
+        assert!(Chat::an_id_not_a_token(account, &[]));
+        assert!(Chat::an_id_not_a_token("my-gateway", &["", "my-gateway"]));
+        // Cloudflare's tokens are 40 characters, not all hex.
+        assert!(!Chat::an_id_not_a_token(
+            "Hk3_pretend-token-forty-characters-long1",
+            &[account, "my-gateway"]
+        ));
+        assert!(!Chat::an_id_not_a_token("anything", &[""]));
     }
 
     #[test]

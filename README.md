@@ -781,7 +781,11 @@ and **Other keys** for anything else.
 - **What agents can do:** TinyFish asks whether they may search the web,
   read pages, or both; the models ask for the most tokens a month.
 - **One place for models:** agents get models from one place at a time, so
-  each of the others says what it would take the place of.
+  each of the others says what it would take the place of, and that its key
+  would be removed. The monthly limit carries over from one to the next.
+- **Nothing removed by surprise:** yaklet's TinyFish key isn't offered over
+  the workspace's own (remove TinyFish first), removing anything asks first,
+  and each switch saves only itself, so two admins don't undo each other.
 - **What's left to spend** is asked of each service with a key of the
   workspace's own, afresh each time the page opens, for up to 8 seconds
   each: TinyFish's wallet, an OpenRouter key's limit (an account's own
