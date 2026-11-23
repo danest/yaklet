@@ -18,11 +18,12 @@ use emojis::Emoji;
 use gpui::{
     Anchor, Animation, AnimationExt, AnyElement, Bounds, ClickEvent, ClipboardItem, Context,
     DispatchPhase, Div, ElementId, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable,
-    FontWeight, HighlightStyle, ImageSource, KeyDownEvent, ListAlignment, ListOffset, ListState,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, PathPromptOptions,
-    Pixels, Point, PromptButton, PromptLevel, RenderImage, ScrollHandle, SharedString, Stateful,
-    StyledImage, StyledText, Subscription, WeakEntity, Window, actions, anchored, canvas, deferred,
-    div, ease_out_quint, img, list, point, prelude::*, px, relative, rgb, rgba,
+    FontWeight, HighlightStyle, ImageSource, Img, KeyDownEvent, ListAlignment, ListOffset,
+    ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
+    PathPromptOptions, Pixels, Point, PromptButton, PromptLevel, RenderImage, ScrollHandle,
+    SharedString, Stateful, StyledImage, StyledText, Subscription, WeakEntity, Window, actions,
+    anchored, canvas, deferred, div, ease_out_quint, img, list, point, prelude::*, px, relative,
+    rgb, rgba,
 };
 use yaklet_protocol::api::{
     GuestAccess, GuestInvite, Invite, Member, Role, Secret, SecretFor, SetSecret, SiteFrom, Sites,
@@ -9592,8 +9593,7 @@ impl Chat {
                 }
             });
         match decoded {
-            Some(picture) => img(ImageSource::Render(picture))
-                .size(px(size))
+            Some(picture) => sized(img(ImageSource::Render(picture)), size, size)
                 .flex_none()
                 // As the figure's corners.
                 .rounded(px(size * 0.26))
@@ -13200,6 +13200,7 @@ impl Chat {
             .relative()
             .h(px(56.))
             .flex_none()
+            .overflow_hidden()
             .rounded(px(8.))
             .bg(rgb(GROUND))
             // A file is a small card with its name; an image, a square.
@@ -13212,8 +13213,7 @@ impl Chat {
                         .gap(px(8.))
                         .bg(rgb(PAPER))
                         .child(match attachment.thumbnail.clone() {
-                            Some(thumbnail) => img(ImageSource::Render(thumbnail))
-                                .size(px(36.))
+                            Some(thumbnail) => sized(img(ImageSource::Render(thumbnail)), 36., 36.)
                                 .flex_none()
                                 .rounded(px(6.))
                                 .object_fit(ObjectFit::Cover)
@@ -13249,8 +13249,7 @@ impl Chat {
                     .clone()
                     .filter(|_| !attachment.file)
                     .map(|thumbnail| {
-                        img(ImageSource::Render(thumbnail))
-                            .size_full()
+                        sized(img(ImageSource::Render(thumbnail)), 56., 56.)
                             .rounded(px(8.))
                             .object_fit(ObjectFit::Cover)
                     }),
@@ -13411,9 +13410,8 @@ impl Chat {
             let (width, height) = fitted(image.width, image.height, 360., 200.);
             let shown = match self.images.get(&image.id) {
                 Some(Loaded::Ready(decoded)) => Some(
-                    img(ImageSource::Render(decoded.clone()))
+                    sized(img(ImageSource::Render(decoded.clone())), width, height)
                         .id(ElementId::Name(format!("link-picture-{}", image.id).into()))
-                        .size_full()
                         .rounded(px(6.))
                         .object_fit(ObjectFit::Cover),
                 ),
@@ -13424,6 +13422,7 @@ impl Chat {
                 .relative()
                 .w(px(width))
                 .h(px(height))
+                .overflow_hidden()
                 .rounded(px(6.))
                 .bg(rgb(GROUND))
                 .children(shown)
@@ -13496,9 +13495,7 @@ impl Chat {
                     let (width, height) = fitted(preview.width, preview.height, 302., 200.);
                     let shown = match self.images.get(&preview.id) {
                         Some(Loaded::Ready(decoded)) => Some(
-                            img(ImageSource::Render(decoded.clone()))
-                                .w(px(width))
-                                .h(px(height))
+                            sized(img(ImageSource::Render(decoded.clone())), width, height)
                                 .object_fit(ObjectFit::Contain),
                         ),
                         _ => None,
@@ -13817,9 +13814,9 @@ impl Chat {
                     .h(px(height))
                     .bg(rgb(PAPER))
                     .shadow_md()
+                    .overflow_hidden()
                     .children(drawn.map(|image| {
-                        img(ImageSource::Render(image))
-                            .size_full()
+                        sized(img(ImageSource::Render(image)), width, height)
                             .object_fit(ObjectFit::Fill)
                     })),
             )
@@ -14046,9 +14043,7 @@ impl Chat {
                     .justify_center()
                     .gap(px(12.))
                     .child(
-                        img(ImageSource::Render(picture.clone()))
-                            .w(px(width))
-                            .h(px(height))
+                        sized(img(ImageSource::Render(picture.clone())), width, height)
                             .object_fit(ObjectFit::Contain),
                     )
                     .child(
@@ -14168,10 +14163,9 @@ impl Chat {
     ) -> Stateful<Div> {
         let content = match self.images.get(&image.id) {
             Some(Loaded::Ready(decoded)) => Some(
-                img(ImageSource::Render(decoded.clone()))
+                sized(img(ImageSource::Render(decoded.clone())), width, height)
                     // An id lets an animated GIF remember which frame it is on.
                     .id(ElementId::Name(format!("picture-{}", image.id).into()))
-                    .size_full()
                     .rounded(px(8.))
                     .object_fit(ObjectFit::Cover)
                     .into_any_element(),
@@ -14197,6 +14191,8 @@ impl Chat {
             .flex_none()
             .w(px(width))
             .h(px(height))
+            // Nothing drawn past it, whatever's in it.
+            .overflow_hidden()
             .rounded(px(8.))
             .bg(rgb(GROUND))
             .cursor_pointer()
@@ -17123,10 +17119,8 @@ impl Chat {
             f32::from(viewport.height) - TITLE_BAR_HEIGHT - 52. - 40.,
         );
         let picture = match shown {
-            Some(decoded) => img(ImageSource::Render(decoded))
+            Some(decoded) => sized(img(ImageSource::Render(decoded)), width, height)
                 .id(ElementId::Name(format!("preview-{}", image.id).into()))
-                .w(px(width))
-                .h(px(height))
                 .object_fit(ObjectFit::Contain)
                 .into_any_element(),
             None => div()
@@ -17358,6 +17352,17 @@ fn fitted(width: u32, height: u32, max_width: f32, max_height: f32) -> (f32, f32
     let (width, height) = (width.max(1) as f32, height.max(1) as f32);
     let scale = (max_width / width).min(max_height / height).min(1.);
     ((width * scale).max(32.), (height * scale).max(32.))
+}
+
+/// A picture made exactly `width` × `height`. Its size alone isn't enough:
+/// gpui gives a picture its own shape, and the layout lets that stretch it
+/// taller than it's told, so a picture taller than its box ran out of it,
+/// over the next message. Given the box's shape as well, it stays in.
+fn sized(picture: Img, width: f32, height: f32) -> Img {
+    picture
+        .w(px(width))
+        .h(px(height))
+        .aspect_ratio(width / height)
 }
 
 /// A faint edge over an image, so a white screenshot doesn't melt into the
