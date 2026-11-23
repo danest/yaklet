@@ -17,7 +17,8 @@ use serde::Deserialize;
 use worker::*;
 use yaklet_protocol::api::{
     AddToChannel, CreateChannel, EXPORT_PAGE, ExportPage, ExportStart, NewAgent, NewModelToken,
-    OpenDirect, Role, SetModels, SetSecret, SetStatus, UpdateAgent, UpdateChannel, UpdateProfile,
+    OpenDirect, ReadPages, Role, SetModels, SetSecret, SetStatus, SetWebTools, UpdateAgent,
+    UpdateChannel, UpdateProfile, WebSearch,
 };
 use yaklet_protocol::{
     Agent, BROADCASTS, Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, Label, LabelChange,
@@ -39,6 +40,7 @@ use guests::Guestness;
 mod models;
 mod sites;
 mod vault;
+mod web;
 
 use crate::http::*;
 use crate::images::Kind;
@@ -143,6 +145,24 @@ const SCHEMA: &str = "
         settled INTEGER NOT NULL DEFAULT 1
     );
     CREATE INDEX IF NOT EXISTS model_use_by_time ON model_use (at_ms);
+    -- Whether the workspace's agents search the web, and with whose
+    -- TinyFish key (see web.rs): one row.
+    CREATE TABLE IF NOT EXISTS web_tools (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        source TEXT NOT NULL DEFAULT 'off',
+        key_sealed TEXT,
+        key_set_at_ms INTEGER,
+        key_set_by TEXT
+    );
+    -- Each person's agents' searches and pages read, by the day (UTC),
+    -- counted in days since the Unix epoch.
+    CREATE TABLE IF NOT EXISTS web_use (
+        day INTEGER NOT NULL,
+        user_id TEXT NOT NULL,
+        searches INTEGER NOT NULL DEFAULT 0,
+        pages INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (day, user_id)
+    );
     -- Secrets the workspace's agents use, each value sealed (see vault.rs).
     CREATE TABLE IF NOT EXISTS vault (
         name TEXT PRIMARY KEY,
@@ -1356,6 +1376,19 @@ impl Workspace {
                 let body: NewModelToken = body(&mut req).await?;
                 json(&self.model_token(&caller, body)?)
             }
+            (Method::Get, ["web"]) => json(&self.web_tools(&caller)?),
+            (Method::Put, ["web"]) => {
+                let body: SetWebTools = body(&mut req).await?;
+                json(&self.set_web_tools(&caller, body)?)
+            }
+            (Method::Post, ["web", "search"]) => {
+                let body: WebSearch = body(&mut req).await?;
+                json(&self.web_search(&caller, body).await?)
+            }
+            (Method::Post, ["web", "pages"]) => {
+                let body: ReadPages = body(&mut req).await?;
+                json(&self.read_pages(&caller, body).await?)
+            }
             (Method::Get, ["sites"]) => json(&self.sites(&caller, false).await?),
             // Asks Cloudflare again now, rather than for what it said lately.
             (Method::Get, ["sites", "fresh"]) => json(&self.sites(&caller, true).await?),
@@ -1482,6 +1515,7 @@ impl Workspace {
             muted: self.muted_channels(&caller.user_id)?,
             closed,
             labels,
+            web_tools: self.web_on(),
             paused_until: self.paused_until(&caller.user_id)?,
             saved,
             people,

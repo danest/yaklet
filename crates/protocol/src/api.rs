@@ -795,6 +795,133 @@ pub struct ModelToken {
 /// Longest a gateway key can be.
 pub const MAX_GATEWAY_KEY_BYTES: usize = 512;
 
+/// Where a workspace's agents search the web and read pages, through
+/// TinyFish (tinyfish.ai), with a key that never leaves the server.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebSource {
+    /// Not at all: agents have only what they bring.
+    #[default]
+    Off,
+    /// The TinyFish key whoever runs this server provides: yaklet's, when
+    /// we host it.
+    Provided,
+    /// The workspace's own TinyFish key.
+    Own,
+}
+
+/// A workspace's web search for agents, as its people see it. Only owners
+/// and admins see who's used how much.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebTools {
+    pub source: WebSource,
+    /// Whether this server provides a TinyFish key of its own.
+    #[serde(default)]
+    pub provided: bool,
+    /// For the workspace's own key: when it was set, and by whom. Never the
+    /// key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_set_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_set_by: Option<String>,
+    /// What each person's agents have used today (UTC).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub used_today: Vec<WebUse>,
+}
+
+/// What one person's agents have used of web search today.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebUse {
+    pub user_id: String,
+    pub searches: u32,
+    pub pages: u32,
+}
+
+/// Turns web search on or off for the workspace's agents, or changes whose
+/// key it uses.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetWebTools {
+    pub source: WebSource,
+    /// The workspace's own TinyFish key, for [`WebSource::Own`]. Left out to
+    /// keep the one there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+}
+
+/// Longest a TinyFish key can be.
+pub const MAX_WEB_KEY_BYTES: usize = 512;
+/// Longest a web search can be.
+pub const MAX_WEB_QUERY_CHARS: usize = 400;
+/// Most pages read at once.
+pub const MAX_WEB_PAGES: usize = 5;
+/// Most of a page's text an agent gets, in characters; the rest is cut.
+pub const MAX_WEB_PAGE_CHARS: usize = 20_000;
+
+/// A web search, for one of your agents.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebSearch {
+    pub query: String,
+    /// Which page of results, from 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<u32>,
+}
+
+/// What a web search found, best first.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebFound {
+    pub results: Vec<WebResult>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebResult {
+    pub title: String,
+    pub url: String,
+    #[serde(default)]
+    pub snippet: String,
+    /// The site's name, as example.com.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub site: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+}
+
+/// Web pages to read, for one of your agents: at most [`MAX_WEB_PAGES`],
+/// each `http` or `https`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadPages {
+    pub urls: Vec<String>,
+}
+
+/// The pages read, as Markdown, and those that couldn't be.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PagesRead {
+    pub pages: Vec<WebPage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed: Vec<PageFailure>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebPage {
+    /// Where it was asked for.
+    pub url: String,
+    /// Where it ended up, if a redirect took it elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub text: String,
+    /// Whether the text was cut at [`MAX_WEB_PAGE_CHARS`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageFailure {
+    pub url: String,
+    /// Why, as someone would say it.
+    pub reason: String,
+}
+
 /// What's deployed in the company's Cloudflare account, as everyone in the
 /// workspace sees it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

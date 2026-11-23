@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -41,14 +42,27 @@ pub struct Call {
 struct Server {
     socket: PathBuf,
     /// Each conversation's token, and the window it's for.
-    routes: Mutex<HashMap<String, async_channel::Sender<Call>>>,
+    routes: Mutex<HashMap<String, Route>>,
+}
+
+/// Where a conversation's calls go, and what it's offered.
+#[derive(Clone)]
+struct Route {
+    calls: async_channel::Sender<Call>,
+    /// Whether its workspace lets agents search the web: its window says,
+    /// as that changes, and the tools it's offered follow.
+    web: Arc<AtomicBool>,
 }
 
 static SERVER: OnceLock<Result<Server, String>> = OnceLock::new();
 
 /// A conversation's way in: a token for it, whose calls go to `calls`, and
-/// how an agent starts the server, as ACP's `session/new` takes it.
-pub fn register(calls: async_channel::Sender<Call>) -> Result<(String, Value), String> {
+/// how an agent starts the server, as ACP's `session/new` takes it. The web
+/// tools are offered while `web` says so.
+pub fn register(
+    calls: async_channel::Sender<Call>,
+    web: Arc<AtomicBool>,
+) -> Result<(String, Value), String> {
     let server = SERVER.get_or_init(start).as_ref().map_err(Clone::clone)?;
     let token = random_token()?;
     {
@@ -59,7 +73,7 @@ pub fn register(calls: async_channel::Sender<Call>) -> Result<(String, Value), S
         if routes.contains_key(&token) {
             return Err("Two conversations drew the same token.".to_string());
         }
-        routes.insert(token.clone(), calls);
+        routes.insert(token.clone(), Route { calls, web });
     }
     let program = std::env::current_exe().map_err(|error| error.to_string())?;
     let entry = json!({
@@ -175,7 +189,7 @@ fn serve(stream: UnixStream) {
 
 /// The answer to one MCP message, if it wants one: not a notification,
 /// nor an answer to something asked of the agent.
-fn answer(message: &Value, token: &str, route: &async_channel::Sender<Call>) -> Option<Value> {
+fn answer(message: &Value, token: &str, route: &Route) -> Option<Value> {
     // Several at once: the app doesn't take them.
     if message.is_array() {
         return Some(json!({
@@ -195,10 +209,16 @@ fn answer(message: &Value, token: &str, route: &async_channel::Sender<Call>) -> 
                 .unwrap_or(&PROTOCOL_VERSIONS[0]),
             "capabilities": { "tools": {} },
             "serverInfo": { "name": "yaklet", "version": env!("CARGO_PKG_VERSION") },
-            "instructions": crate::agent_tools::INSTRUCTIONS,
+            "instructions": if route.web.load(Ordering::Relaxed) {
+                crate::agent_tools::INSTRUCTIONS_WITH_WEB
+            } else {
+                crate::agent_tools::INSTRUCTIONS
+            },
         }),
         "ping" => json!({}),
-        "tools/list" => json!({ "tools": crate::agent_tools::tools() }),
+        "tools/list" => {
+            json!({ "tools": crate::agent_tools::tools(route.web.load(Ordering::Relaxed)) })
+        }
         "tools/call" => {
             let params = &message["params"];
             let (answer, answered) = mpsc::channel();
@@ -208,7 +228,7 @@ fn answer(message: &Value, token: &str, route: &async_channel::Sender<Call>) -> 
                 args: params["arguments"].clone(),
                 answer,
             };
-            let outcome = if route.send_blocking(call).is_err() {
+            let outcome = if route.calls.send_blocking(call).is_err() {
                 Err("yaklet isn’t running this conversation any more.".to_string())
             } else {
                 answered
@@ -287,7 +307,7 @@ mod tests {
     #[test]
     fn calls_reach_the_window_and_answers_come_back() {
         let (calls, incoming) = async_channel::unbounded();
-        let (token, entry) = register(calls).unwrap();
+        let (token, entry) = register(calls, Arc::new(AtomicBool::new(false))).unwrap();
         assert_eq!(entry["args"][0], "--mcp-bridge");
         // The window: answers one call.
         std::thread::spawn(move || {
@@ -330,11 +350,48 @@ mod tests {
         unregister(&token);
     }
 
+    /// The web tools are offered only while the workspace has web search
+    /// on, and as soon as it's turned on, to a conversation already going.
+    #[test]
+    fn web_tools_are_offered_only_while_web_search_is_on() {
+        let (calls, _incoming) = async_channel::unbounded();
+        let web = Arc::new(AtomicBool::new(false));
+        let (token, entry) = register(calls, web.clone()).unwrap();
+        let socket = entry["env"][0]["value"].as_str().unwrap().to_string();
+        let mut stream = UnixStream::connect(&socket).unwrap();
+        let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+        writeln!(stream, "{}", json!({ "token": token })).unwrap();
+        let mut names = |id: u32| -> Vec<String> {
+            writeln!(
+                stream,
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/list"}}"#
+            )
+            .unwrap();
+            let list: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+            list["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tool| tool["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let off = names(1);
+        assert!(
+            !off.iter()
+                .any(|name| name == "web_search" || name == "read_web_page")
+        );
+        web.store(true, Ordering::Relaxed);
+        let on = names(2);
+        assert!(on.iter().any(|name| name == "web_search"));
+        assert!(on.iter().any(|name| name == "read_web_page"));
+        unregister(&token);
+    }
+
     /// Someone without a conversation's token gets nothing.
     #[test]
     fn a_wrong_token_is_turned_away() {
         let (calls, _incoming) = async_channel::unbounded();
-        let (token, entry) = register(calls).unwrap();
+        let (token, entry) = register(calls, Arc::new(AtomicBool::new(false))).unwrap();
         let socket = entry["env"][0]["value"].as_str().unwrap().to_string();
         let mut stream = UnixStream::connect(&socket).unwrap();
         writeln!(stream, r#"{{"token":"guess"}}"#).unwrap();

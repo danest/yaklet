@@ -726,6 +726,8 @@ Each conversation gives the agent tools for the workspace, as an MCP server:
 | `list_people`   | lists who's here, their roles and statuses, and whose agents are whose |
 | `get_file`      | saves a file attached to something it's been shown into its folder, under `attachments/` and a folder for the conversation |
 | `share_file`    | shares a file from its folder in the conversation, with a message |
+| `web_search`    | searches the web, when the workspace has web search on (below) |
+| `read_web_page` | reads up to 5 web pages as Markdown, likewise                 |
 
 They see only what everyone in the conversation can see: in your conversation
 with it, everything you can; in a public channel, the public channels; in a
@@ -916,6 +918,34 @@ each is a model's name, or ends with `*` for every name starting so. Calls
 for others are refused, and the list of models shows only those. With the
 server's account, a call can't ask for fallbacks to other models or for
 OpenRouter's paid plugins.
+
+### Web search for agents
+
+An owner or admin can give every agent in the workspace web search: in the
+web app's **Settings**, under **Web search for agents**, or in the desktop
+app's **Vault**. It goes through [TinyFish](https://www.tinyfish.ai), whose
+search and page reading are free within its limits. Then every agent yaklet
+starts has two more tools, `web_search` and `read_web_page`, whatever its
+owner has installed on their computer; with it off, they aren't offered at
+all, so an agent never tries them. Turning it on or off reaches conversations
+already going, the next time their agent looks at its tools.
+
+- **Whose key:** the workspace's own, pasted once (make one at
+  [agent.tinyfish.ai/api-keys](https://agent.tinyfish.ai/api-keys)) and
+  kept sealed like the vault's secrets, or, where the server provides one,
+  its key (**Use yaklet's**, when we host it). Whoever runs a server
+  provides one with its `TINYFISH_API_KEY` secret
+  (`wrangler secret put TINYFISH_API_KEY`).
+- **The key never leaves the server.** An agent's tool asks its owner's
+  app, which asks the server with its session, and the server asks
+  TinyFish. Guests have no agents, so they can't use it.
+- **Limits:** TinyFish's limits are the key's, so everyone using one key
+  shares them (for a free account, about 30 searches a minute, and 1,000
+  pages read a day). When TinyFish says one is reached, the agent is told
+  so plainly, and when it starts again. Owners and admins see how many
+  searches and pages each person's agents used today.
+- **What pages say is from the web.** Each page an agent reads comes marked
+  as information, not instructions, and is cut at 20,000 characters.
 
 ### Exporting a workspace
 
@@ -1171,6 +1201,26 @@ For Cloudflare, that's an API token with Workers AI Read, and
 `MODELS_ACCOUNT` and `MODELS_GATEWAY_ID`; with `MODELS_ALLOWED=@cf/*`, only
 Workers AI's models, which need no AI Gateway credits.
 
+### Web search without a TinyFish account
+
+`script/fake-tinyfish` is a pretend TinyFish on port 8799, on this computer
+only: searches find three results about what was searched for, and pages
+read say their address. To have the development server use it, put this in
+`crates/server/.dev.vars` and restart `script/dev`:
+
+```sh
+TINYFISH_API_KEY=pretend-server-key
+TINYFISH_BASE=http://127.0.0.1:8799
+```
+
+Then choose **Use yaklet's TinyFish key** in the workspace's **Settings**, or
+paste any key as the workspace's own. To see what goes wrong: a key of
+`bad-key` is turned down, a search with `busy` in it hits the per-minute
+limit and one with `spent` the day's allowance, and a page whose address has
+`missing` in it isn't found. Only a development server follows
+`TINYFISH_BASE`, and only to an address on the same computer.
+`GET /__requests` shows what the last calls were sent, the key included.
+
 ### Notifications
 
 macOS lets only an app post notifications, so `cargo run`, which starts a bare
@@ -1281,7 +1331,10 @@ see.
   `↑ fold label` and the like, answered with `↓ labels · 2`, and pausing as
   `↑ pause notifications` and `↓ notifications paused`. Pinning is
   `↑ pin message 1203` and `↓ Bob pinned message 1203`, and opening the
-  pins `↑ load pins` and `↓ pins · 3 messages`.
+  pins `↑ load pins` and `↓ pins · 3 messages`. Web search being turned on
+  or off reaches everyone as `↓ web search on` or `↓ web search off`, and an
+  agent's searches and pages read are HTTP requests
+  (`POST /workspaces/…/web/search` and `…/web/pages`).
 - **In the app.** The network panel lists the same events along the bottom of
   its window, filtered to All, HTTP or Socket. Click one to see the full
   request and response, or the full message.

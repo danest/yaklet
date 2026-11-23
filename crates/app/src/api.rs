@@ -11,10 +11,10 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 use yaklet_protocol::api::{
     AddToChannel, AgentSecrets, ApiError, CreateChannel, CreateInvite, CreateWorkspace, DevSignIn,
-    ExportPage, ExportStart, GuestInvite, Invite, Me, Member, NewAgent, OpenDirect, RequestCode,
-    Role, Secret, ServerInfo, Session, SetSecret, SetStatus, TransferOwnership, UpdateAgent,
-    UpdateChannel, UpdateMe, UpdateMember, UpdateProfile, UpdateWorkspace, User, VerifyCode,
-    Workspace,
+    ExportPage, ExportStart, GuestInvite, Invite, Me, Member, NewAgent, OpenDirect, PagesRead,
+    ReadPages, RequestCode, Role, Secret, ServerInfo, Session, SetSecret, SetStatus, SetWebTools,
+    TransferOwnership, UpdateAgent, UpdateChannel, UpdateMe, UpdateMember, UpdateProfile,
+    UpdateWorkspace, User, VerifyCode, WebFound, WebSearch, WebTools, Workspace,
 };
 use yaklet_protocol::{Channel, FileInfo, ImageInfo, MAX_FILE_BYTES, MAX_IMAGE_BYTES, Person};
 
@@ -23,6 +23,9 @@ use crate::images::{Upload, human_size};
 
 /// Most requests are small and should answer quickly.
 const TIMEOUT: Duration = Duration::from_secs(15);
+/// Reading web pages waits for each to load, at most 45 seconds, at
+/// TinyFish.
+const PAGES_TIMEOUT: Duration = Duration::from_secs(100);
 /// Images can take a while on a slow connection.
 const IMAGE_TIMEOUT: Duration = Duration::from_secs(300);
 /// And other files longer: up to 100 MB.
@@ -440,6 +443,29 @@ impl Api {
         )?)
     }
 
+    /// Whether `workspace`'s agents search the web, and with whose key.
+    pub fn web_tools(&self, workspace: &str) -> Result<WebTools> {
+        json(self.send("GET", &format!("/workspaces/{workspace}/web"), None::<&()>)?)
+    }
+
+    /// Turns web search on or off for the workspace's agents. Owners and
+    /// admins.
+    pub fn set_web_tools(&self, workspace: &str, set: &SetWebTools) -> Result<WebTools> {
+        json(self.send("PUT", &format!("/workspaces/{workspace}/web"), Some(set))?)
+    }
+
+    /// Searches the web, for one of your agents.
+    pub fn web_search(&self, workspace: &str, search: &WebSearch) -> Result<WebFound> {
+        let path = format!("/workspaces/{workspace}/web/search");
+        json(self.send_within("POST", &path, Some(search), TIMEOUT * 2)?)
+    }
+
+    /// Reads web pages, for one of your agents.
+    pub fn read_pages(&self, workspace: &str, pages: &ReadPages) -> Result<PagesRead> {
+        let path = format!("/workspaces/{workspace}/web/pages");
+        json(self.send_within("POST", &path, Some(pages), PAGES_TIMEOUT)?)
+    }
+
     /// Takes a secret out of the vault. Owners and admins.
     pub fn remove_secret(&self, workspace: &str, name: &str) -> Result<()> {
         let path = format!("/workspaces/{workspace}/vault/{name}");
@@ -621,9 +647,21 @@ impl Api {
 
     /// Makes a request and returns the response body.
     fn send(&self, method: &str, path: &str, body: Option<&impl Serialize>) -> Result<String> {
+        self.send_within(method, path, body, TIMEOUT)
+    }
+
+    /// Makes a request, waiting up to `timeout`, and returns the response
+    /// body.
+    fn send_within(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&impl Serialize>,
+        timeout: Duration,
+    ) -> Result<String> {
         let started = Instant::now();
         let body = body.and_then(|body| serde_json::to_value(body).ok());
-        let request = self.request(method, path, TIMEOUT);
+        let request = self.request(method, path, timeout);
         let result = match &body {
             Some(body) => request.send_json(body),
             None => request.call(),

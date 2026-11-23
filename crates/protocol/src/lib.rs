@@ -1071,6 +1071,10 @@ pub enum ServerMsg {
         /// them.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         labels: Vec<Label>,
+        /// Whether the workspace's agents can search the web and read pages
+        /// (see `api::WebTools`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        web_tools: bool,
     },
     /// Someone pinned a message, or with `pinned_by: None` unpinned it.
     Pinned {
@@ -1109,6 +1113,9 @@ pub enum ServerMsg {
     },
     /// You muted or unmuted a channel, maybe on another device.
     Muted { channel_id: String, muted: bool },
+    /// Web search for the workspace's agents was turned on or off, to
+    /// everyone in it.
+    WebTools { on: bool },
     /// You paused your notifications until then, or resumed them with
     /// `None`, maybe on another device.
     Paused {
@@ -2040,6 +2047,7 @@ mod tests {
             saved: vec![],
             closed: Vec::new(),
             labels: Vec::new(),
+            web_tools: false,
         };
         assert_eq!(
             hello.to_json(),

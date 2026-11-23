@@ -390,6 +390,9 @@ impl Logger {
                 "{} channel {channel_id}",
                 if muted { "muted" } else { "unmuted" }
             ),
+            Ok(ServerMsg::WebTools { on }) => {
+                format!("web search {}", if on { "on" } else { "off" })
+            }
             Ok(ServerMsg::Closed { channel_id, closed }) => format!(
                 "{} channel {channel_id}",
                 if closed { "closed" } else { "reopened" }

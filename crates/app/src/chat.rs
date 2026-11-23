@@ -10,7 +10,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Datelike, Local, TimeZone};
@@ -26,8 +26,9 @@ use gpui::{
     rgb, rgba,
 };
 use yaklet_protocol::api::{
-    GuestAccess, GuestInvite, Invite, Member, Role, Secret, SecretFor, SetSecret, SiteFrom, Sites,
-    UpdateAgent, UpdateChannel, Workspace,
+    GuestAccess, GuestInvite, Invite, Member, ReadPages, Role, Secret, SecretFor, SetSecret,
+    SetWebTools, SiteFrom, Sites, UpdateAgent, UpdateChannel, WebSearch, WebSource, WebTools,
+    Workspace,
 };
 use yaklet_protocol::{
     AGENT_RUNTIMES, Agent, BROADCASTS, Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, Label,
@@ -987,6 +988,11 @@ pub struct Chat {
     tool_shares: HashMap<String, std::sync::mpsc::Sender<Result<String, String>>>,
     /// What's in the vault, once it's been fetched.
     vault: Option<Vec<Secret>>,
+    /// Whether the workspace's agents can search the web: the server says,
+    /// and the tools offered to each conversation follow (see mcp.rs).
+    web_tools: Arc<AtomicBool>,
+    /// The workspace's web search, as the Vault shows it, once fetched.
+    web_settings: Option<WebTools>,
     /// A new secret's name and note, and the agents it's for, or `None` for
     /// the agents of owners and admins.
     vault_name_input: Entity<TextInput>,
@@ -1474,6 +1480,8 @@ impl Chat {
             topic_input,
             rename_input,
             details_from: (String::new(), String::new()),
+            web_tools: Arc::new(AtomicBool::new(false)),
+            web_settings: None,
             archiving: false,
             muted: HashSet::new(),
             closed: HashSet::new(),
@@ -1683,9 +1691,11 @@ impl Chat {
                 muted,
                 closed,
                 labels,
+                web_tools,
                 paused_until,
                 saved,
             }) => {
+                self.web_tools.store(web_tools, Ordering::Relaxed);
                 self.muted = muted.into_iter().collect();
                 self.closed = closed.into_iter().collect();
                 // What was changed here and not answered goes again.
@@ -2334,6 +2344,12 @@ impl Chat {
                 }
                 self.saved = saved;
                 self.saved_list = Some(messages);
+            }
+            NetEvent::Server(ServerMsg::WebTools { on }) => {
+                self.web_tools.store(on, Ordering::Relaxed);
+                if self.pane == Pane::Vault {
+                    self.load_web_settings(cx);
+                }
             }
             NetEvent::Server(ServerMsg::Closed { channel_id, closed }) => {
                 if closed {
@@ -6534,7 +6550,7 @@ impl Chat {
         let key = (agent_id.to_string(), channel.id.clone(), thread);
         let token = match self.tool_tokens.get(&key) {
             Some(token) => token.clone(),
-            None => match mcp::register(self.tool_calls.clone()) {
+            None => match mcp::register(self.tool_calls.clone(), self.web_tools.clone()) {
                 Ok((token, entry)) => {
                     let folder = self.folder_of(agent_id);
                     let conversation = match thread {
@@ -6704,6 +6720,42 @@ impl Chat {
                 reply,
                 cx,
             ),
+            "web_search" | "read_web_page" => {
+                if !self.web_tools.load(Ordering::Relaxed) {
+                    return refuse(
+                        "Web search is off in this workspace. An owner or admin can turn it on \
+                         in the Vault.",
+                    );
+                }
+                let (api, workspace) = (self.api.clone(), self.workspace_id.clone());
+                let (tool, args) = (call.tool.clone(), args.clone());
+                cx.background_executor()
+                    .spawn(async move {
+                        let answer = if tool == "web_search" {
+                            let query = args["query"].as_str().unwrap_or_default().to_string();
+                            let search = WebSearch {
+                                query: query.clone(),
+                                page: args["page"].as_u64().map(|page| page.min(10) as u32),
+                            };
+                            api.web_search(&workspace, &search)
+                                .map(|found| agent_tools::found_text(&query, &found))
+                        } else {
+                            // A list, or one address on its own.
+                            let urls = match &args["urls"] {
+                                serde_json::Value::Array(urls) => urls
+                                    .iter()
+                                    .filter_map(|url| url.as_str().map(str::to_string))
+                                    .collect(),
+                                serde_json::Value::String(url) => vec![url.clone()],
+                                _ => Vec::new(),
+                            };
+                            api.read_pages(&workspace, &ReadPages { urls })
+                                .map(|read| agent_tools::pages_text(&read))
+                        };
+                        let _ = reply.send(answer);
+                    })
+                    .detach();
+            }
             other => refuse(&format!("yaklet has no tool called {other}.")),
         }
     }
@@ -8487,6 +8539,179 @@ impl Chat {
         .detach();
     }
 
+    /// Fetches the workspace's web search, for the Vault.
+    fn load_web_settings(&mut self, cx: &mut Context<Self>) {
+        let (api, workspace) = (self.api.clone(), self.workspace_id.clone());
+        cx.spawn(async move |this, cx| {
+            let fetched = cx
+                .background_executor()
+                .spawn(async move { api.web_tools(&workspace) })
+                .await;
+            this.update(cx, |chat, cx| {
+                match fetched {
+                    Ok(web) => chat.web_settings = Some(web),
+                    Err(problem) => chat.problem = Some(problem),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Turns web search on with `source`: with the workspace's own key, the
+    /// clipboard's text, which is never shown and is off the clipboard once
+    /// it's saved.
+    fn set_web(&mut self, source: WebSource, window: &mut Window, cx: &mut Context<Self>) {
+        let key = if source == WebSource::Own {
+            let key = cx
+                .read_from_clipboard()
+                .and_then(|item| item.text())
+                .map(|text| text.trim().to_string())
+                .filter(|text| !text.is_empty() && !text.chars().any(char::is_whitespace));
+            match key {
+                Some(key) => Some(key),
+                None => {
+                    self.problem = Some(
+                        "Copy the TinyFish key first: the clipboard has no key on it.".to_string(),
+                    );
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let set = SetWebTools {
+            source,
+            key: key.clone(),
+        };
+        self.run(
+            window,
+            cx,
+            move |api, workspace| api.set_web_tools(&workspace, &set),
+            move |chat, web, _, cx| {
+                chat.web_tools
+                    .store(web.source != WebSource::Off, Ordering::Relaxed);
+                chat.web_settings = Some(web);
+                if let Some(key) = &key {
+                    let still = cx
+                        .read_from_clipboard()
+                        .and_then(|item| item.text())
+                        .is_some_and(|text| text.trim() == key);
+                    if still {
+                        cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+                    }
+                }
+            },
+        );
+    }
+
+    /// Web search for agents, at the top of the Vault: whether it's on and
+    /// with whose key, today's use for owners and admins, and turning it on
+    /// or off for them.
+    fn render_web_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+        let manager = self.role.manages_people();
+        let when = |ms: i64| local(ms).format("%b %-d, %-I:%M %p").to_string();
+        let mut section = div()
+            .w_full()
+            .max_w(px(560.))
+            .pt(px(6.))
+            .pb(px(10.))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(section_title("Web search"));
+        let Some(web) = &self.web_settings else {
+            return section
+                .child(div().text_color(rgb(INK_SOFT)).child("One sec…"))
+                .into_any_element();
+        };
+        let status = match web.source {
+            WebSource::Off => "Off: agents search the web only with what they bring.".to_string(),
+            WebSource::Provided => "On, with this server’s TinyFish key.".to_string(),
+            WebSource::Own => match (&web.key_set_by, web.key_set_at_ms) {
+                (Some(by), Some(at)) => format!(
+                    "On, with the workspace’s TinyFish key, saved by {} on {}.",
+                    self.name(by),
+                    when(at)
+                ),
+                _ => "On, with the workspace’s TinyFish key.".to_string(),
+            },
+        };
+        section = section.child(div().child(status)).child(
+            div().text_size(px(12.)).text_color(rgb(INK_SOFT)).child(
+                "With it on, every agent here can search the web and read pages through \
+                 TinyFish (tinyfish.ai), whatever its owner has installed. The key stays on the \
+                 server. TinyFish’s search and page reading are free within its limits, \
+                 shared by everyone here.",
+            ),
+        );
+        if manager && !web.used_today.is_empty() {
+            let used = web
+                .used_today
+                .iter()
+                .map(|used| {
+                    format!(
+                        "{}: {} {}, {} {}",
+                        self.name(&used.user_id),
+                        used.searches,
+                        if used.searches == 1 {
+                            "search"
+                        } else {
+                            "searches"
+                        },
+                        used.pages,
+                        if used.pages == 1 { "page" } else { "pages" }
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" · ");
+            section = section.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(INK_SOFT))
+                    .child(format!("Today’s use by each person’s agents: {used}")),
+            );
+        }
+        if manager {
+            let mut actions = div().pt(px(4.)).flex().items_center().gap(px(16.)).child(
+                primary_button(
+                    "web-save-key",
+                    if self.busy {
+                        "One sec…"
+                    } else if web.source == WebSource::Own {
+                        "Replace key from clipboard"
+                    } else {
+                        "Save TinyFish key from clipboard"
+                    },
+                )
+                .on_click(
+                    cx.listener(|chat, _, window, cx| chat.set_web(WebSource::Own, window, cx)),
+                ),
+            );
+            if web.provided && web.source != WebSource::Provided {
+                actions = actions.child(
+                    link_button("web-use-provided", "Use this server’s").on_click(cx.listener(
+                        |chat, _, window, cx| chat.set_web(WebSource::Provided, window, cx),
+                    )),
+                );
+            }
+            if web.source != WebSource::Off {
+                actions = actions.child(link_button("web-off", "Turn off").on_click(
+                    cx.listener(|chat, _, window, cx| chat.set_web(WebSource::Off, window, cx)),
+                ));
+            }
+            section = section.child(actions).child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(INK_SOFT))
+                    .child("Make a key at agent.tinyfish.ai/api-keys, copy it, then press Save."),
+            );
+        }
+        section.into_any_element()
+    }
+
     /// The clipboard's text, as a secret's value: or what's wrong with it.
     fn clipboard_secret(cx: &gpui::App) -> Result<String, String> {
         let value = cx
@@ -8596,6 +8821,9 @@ impl Chat {
                  hidden in whatever agents write here. An agent that runs commands can use them \
                  as it likes, so give each token only what it needs.",
                 ));
+        pane = pane
+            .child(self.render_web_settings(cx))
+            .child(section_title("Secrets"));
         match &self.vault {
             None => {
                 pane = pane.child(div().text_color(rgb(INK_SOFT)).child("Opening the vault…"));
@@ -9365,6 +9593,7 @@ impl Chat {
             self.vault_removing = None;
             self.vault_replacing = None;
             self.load_vault(cx);
+            self.load_web_settings(cx);
         }
         if pane == Pane::Sites && self.pane != Pane::Sites && !self.sites_loading {
             self.load_sites(false, cx);
