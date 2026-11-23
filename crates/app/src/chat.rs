@@ -49,6 +49,7 @@ actions!(
     ]
 );
 
+mod agents_pane;
 mod integrations;
 mod links;
 mod sharing;
@@ -660,6 +661,8 @@ enum Pane {
     NewAgent,
     /// Renaming an agent of yours, or changing its picture.
     EditAgent,
+    /// Every agent here, yours with their settings to change.
+    Agents,
     /// The services the workspace's agents use, set up once for everyone.
     Integrations,
     /// The secrets the workspace's agents use: other keys, on Integrations.
@@ -924,6 +927,10 @@ pub struct Chat {
     search: Search,
     /// Scrolls the results to keep the chosen one in view.
     search_scroll: ScrollHandle,
+    /// The dropdown open for one of an agent's settings, and its list's
+    /// scroll.
+    dropdown: Option<agents_pane::OpenDropdown>,
+    dropdown_scroll: ScrollHandle,
     /// Whether the server can search: one from before search can't, and
     /// the box isn't shown.
     server_searches: bool,
@@ -1452,8 +1459,11 @@ impl Chat {
         let vault_note_input =
             cx.new(|cx| TextInput::new("Opens pull requests on our GitHub", input_colors(), cx));
         let model_filter_input = cx.new(|cx| TextInput::new("Find a model", input_colors(), cx));
-        cx.subscribe(&model_filter_input, |_, _, _: &Typed, cx| cx.notify())
-            .detach();
+        // Typing in a dropdown's box starts its choices over, at the top.
+        cx.subscribe(&model_filter_input, |chat, _, _: &Typed, cx| {
+            chat.dropdown_typed(cx)
+        })
+        .detach();
         // What it's doing shows under its messages.
         cx.observe(&agent_host, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&agent_host, |chat, _, heads_up: &HeadsUp, _| {
@@ -1633,6 +1643,8 @@ impl Chat {
             search_edits: 0,
             search: Search::default(),
             search_scroll: ScrollHandle::new(),
+            dropdown: None,
+            dropdown_scroll: ScrollHandle::new(),
             server_searches: false,
             jump: None,
             lit: None,
@@ -4948,6 +4960,9 @@ impl Chat {
     // The search box sends these too, always, to choose among results.
 
     fn suggestion_up(&mut self, _: &SuggestionUp, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dropdown_has_keys(window, cx) {
+            return self.dropdown_move(-1, cx);
+        }
         if self.search_focused_now(window, cx) {
             return self.choose_result(-1, cx);
         }
@@ -4957,6 +4972,9 @@ impl Chat {
     }
 
     fn suggestion_down(&mut self, _: &SuggestionDown, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dropdown_has_keys(window, cx) {
+            return self.dropdown_move(1, cx);
+        }
         if self.search_focused_now(window, cx) {
             return self.choose_result(1, cx);
         }
@@ -4971,6 +4989,9 @@ impl Chat {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.dropdown_has_keys(window, cx) {
+            return self.dropdown_pick(None, window, cx);
+        }
         if self.search_focused_now(window, cx) {
             // A person or channel chosen above the messages opens.
             if self.pane == Pane::Search
@@ -5006,6 +5027,9 @@ impl Chat {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.dropdown_has_keys(window, cx) {
+            return self.close_dropdown(window, cx);
+        }
         if self.search_focused_now(window, cx) {
             // Back to the channel as it was left, even at a result, with
             // the search box emptied.
@@ -9735,6 +9759,7 @@ impl Chat {
             self.links.invites.clear();
             self.load_roster(window, cx);
         }
+        self.close_dropdown(window, cx);
         self.pane = pane;
         self.problem = None;
         self.people_open = false;
@@ -10513,6 +10538,7 @@ impl Chat {
                         list.child(self.section_heading("Agents", "new-agent", Pane::NewAgent, cx))
                             .children(agent_rows.iter().map(|agent| self.agent_row(agent, cx)))
                             .when(agents.is_empty(), |list| list.child(self.add_agent_row(cx)))
+                            .child(self.all_agents_row(cx))
                     })
                     .when(!self.guest, |list| list.child(self.integrations_row(cx)))
                     .when(self.can_invite() && !self.guest, |list| {
@@ -12163,6 +12189,7 @@ impl Chat {
             Pane::Saved => self.render_saved(cx),
             Pane::NewAgent => self.render_new_agent(cx),
             Pane::EditAgent => self.render_edit_agent(cx),
+            Pane::Agents => self.render_agents(cx),
             Pane::Integrations => self.render_integrations(cx),
             Pane::Vault => self.render_vault(cx),
             Pane::Sites => self.render_sites(cx),
@@ -16240,7 +16267,8 @@ impl Chat {
 
     /// Choosing an agent's settings, from those it offers on this computer:
     /// its model first, then the rest (its mode, effort…) in the agent's
-    /// order. Each is chosen at once, and used from its next question.
+    /// order, each a dropdown. Each is chosen at once, and used from its
+    /// next question.
     fn settings_picker(&self, agent_id: &str, kind: &str, cx: &mut Context<Self>) -> AnyElement {
         // Only the window running it can change it.
         if !self.hosting.iter().any(|id| id == agent_id) || !self.is_my_agent(agent_id) {
@@ -16257,47 +16285,23 @@ impl Chat {
                 .child(div().text_color(rgb(INK_SOFT)).child(elsewhere))
                 .into_any_element();
         }
-        let host = self.agent_host.read(cx);
-        let finding = host.finding_settings(agent_id);
-        let problem = host.find_problem(agent_id).map(str::to_string);
-        let offered = self.offered_settings(agent_id, cx);
+        let offered = self.offered_settings(agent_id, cx).to_vec();
         if offered.is_empty() {
             return div()
                 .flex()
                 .flex_col()
                 .gap(px(4.))
                 .child(label("Model"))
-                .child(div().text_color(rgb(INK_SOFT)).child(format!(
-                    "Whichever {kind} uses by default, until you choose: it says which models \
-                     and modes it offers once it’s started."
-                )))
-                .children(
-                    problem
-                        .filter(|_| !finding)
-                        .map(|problem| div().text_color(rgb(CORAL)).child(problem)),
-                )
-                .child(if finding {
-                    div()
-                        .text_color(rgb(INK_SOFT))
-                        .child("Finding its models and modes…")
-                        .into_any_element()
-                } else {
-                    let id = agent_id.to_string();
-                    link_button("find-settings", "Find its models and modes")
-                        .on_click(cx.listener(move |chat, _, _, cx| {
-                            chat.agent_host
-                                .update(cx, |host, cx| host.find_settings(&id, cx));
-                        }))
-                        .into_any_element()
-                })
+                .child(self.settings_unknown(agent_id, kind, cx))
                 .into_any_element();
         }
         let mut pane = div().flex().flex_col().gap(px(12.));
-        if let Some(model) = offered.iter().find(|setting| setting.is_model()) {
-            pane = pane.child(self.model_setting(agent_id, kind, model, cx));
-        }
-        for setting in offered.iter().filter(|setting| !setting.is_model()) {
-            pane = pane.child(self.other_setting(agent_id, kind, setting, cx));
+        for setting in offered
+            .iter()
+            .filter(|setting| setting.is_model())
+            .chain(offered.iter().filter(|setting| !setting.is_model()))
+        {
+            pane = pane.child(self.setting_field(agent_id, kind, setting, false, cx));
         }
         pane.child(
             div()
@@ -16315,238 +16319,6 @@ impl Chat {
     /// What's chosen for one of an agent's settings, if anything.
     fn chosen_setting(&self, agent_id: &str, setting: &str) -> Option<String> {
         self.hosted(agent_id)?.chosen.get(setting).cloned()
-    }
-
-    /// "Its default" for a setting: what a new session of it starts with,
-    /// by name, once that's known.
-    fn default_option(
-        &self,
-        agent_id: &str,
-        kind: &str,
-        setting: &crate::acp::Setting,
-        chosen: bool,
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
-        let default = self
-            .agent_host
-            .read(cx)
-            .default_of(agent_id, &setting.id)
-            .and_then(|value| setting.name_of(&value).map(str::to_string));
-        let (id, setting_id) = (agent_id.to_string(), setting.id.clone());
-        radio_option(
-            ElementId::Name(format!("setting-{}-default", setting.id).into()),
-            chosen,
-            "Its default",
-            match default {
-                Some(name) => format!("{name}, unless {kind} is set up otherwise"),
-                None => format!("Whichever {kind} uses unless told"),
-            },
-        )
-        .on_click(cx.listener(move |chat, _, _, cx| chat.choose(&id, &setting_id, None, cx)))
-    }
-
-    /// Choosing its model: a long list (OpenCode's has every provider's)
-    /// can be narrowed by name, and shows so many at once, the one chosen
-    /// first.
-    fn model_setting(
-        &self,
-        agent_id: &str,
-        kind: &str,
-        model: &crate::acp::Setting,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let chosen = self.chosen_setting(agent_id, &model.id);
-        // Nothing chosen, or what's chosen isn't offered: its default.
-        let offered = chosen.as_ref().is_some_and(|chosen| model.offers(chosen));
-        let gone = chosen.is_some() && !offered;
-        let long = model.values.len() > MODELS_LISTED_WHOLE;
-        let wanted = self
-            .model_filter_input
-            .read(cx)
-            .text()
-            .trim()
-            .to_lowercase();
-        let matches = |value: &&crate::acp::SettingValue| {
-            wanted.is_empty()
-                || value.name.to_lowercase().contains(&wanted)
-                || value.value.to_lowercase().contains(&wanted)
-                || value.group.to_lowercase().contains(&wanted)
-        };
-        let matching = model.values.iter().filter(matches).count();
-        // A long list, cut short, shows the one chosen first; a short one
-        // keeps the agent's order.
-        let mut shown: Vec<&crate::acp::SettingValue> = model
-            .values
-            .iter()
-            .filter(|value| long && chosen.as_ref() == Some(&value.value))
-            .collect();
-        shown.extend(
-            model
-                .values
-                .iter()
-                .filter(matches)
-                .filter(|value| !long || chosen.as_ref() != Some(&value.value))
-                .take(MODELS_SHOWN),
-        );
-        let hidden = matching.saturating_sub(MODELS_SHOWN);
-        let mut list = div()
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .child(self.default_option(agent_id, kind, model, !offered, cx));
-        let mut group = String::new();
-        for (n, value) in shown.iter().enumerate() {
-            if value.group != group {
-                group = value.group.clone();
-                list = list.child(
-                    div()
-                        .pt(px(6.))
-                        .pl(px(4.))
-                        .text_size(px(11.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(INK_SOFT))
-                        .child(group.clone()),
-                );
-            }
-            let (id, setting, chosen_value) =
-                (agent_id.to_string(), model.id.clone(), value.value.clone());
-            list = list.child(
-                radio_option(
-                    ElementId::Name(format!("model-{n}-{}", value.value).into()),
-                    chosen.as_ref() == Some(&value.value),
-                    value.name.clone(),
-                    value.description.clone(),
-                )
-                .on_click(cx.listener(move |chat, _, _, cx| {
-                    chat.choose(&id, &setting, Some(chosen_value.clone()), cx)
-                })),
-            );
-        }
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .child(label("Model"))
-            .when(long, |section| {
-                section.child(field(&self.model_filter_input))
-            })
-            .child(
-                div()
-                    .id("model-list")
-                    .max_h(px(280.))
-                    .overflow_y_scroll()
-                    .child(list),
-            )
-            .when(long && hidden > 0, |section| {
-                section.child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(rgb(INK_SOFT))
-                        .child(format!(
-                            "{hidden} more{}: type more of a name to narrow them.",
-                            if wanted.is_empty() { "" } else { " match" }
-                        )),
-                )
-            })
-            .when(gone, |section| {
-                section.child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(rgb(CORAL))
-                        .child(format!(
-                            "{kind} doesn’t offer the model chosen any more, so it uses its \
-                             default."
-                        )),
-                )
-            })
-            .into_any_element()
-    }
-
-    /// Choosing one of its other settings, as its mode or effort.
-    fn other_setting(
-        &self,
-        agent_id: &str,
-        kind: &str,
-        setting: &crate::acp::Setting,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let chosen = self.chosen_setting(agent_id, &setting.id);
-        let offered = chosen.as_ref().is_some_and(|chosen| setting.offers(chosen));
-        let gone = chosen.is_some() && !offered;
-        let unasking = chosen
-            .as_ref()
-            .filter(|_| offered)
-            .is_some_and(|chosen| skips_asking(chosen));
-        let mut list = div()
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .child(self.default_option(agent_id, kind, setting, !offered, cx));
-        for (n, value) in setting.values.iter().enumerate() {
-            let (id, setting_id, chosen_value) = (
-                agent_id.to_string(),
-                setting.id.clone(),
-                value.value.clone(),
-            );
-            list = list.child(
-                radio_option(
-                    ElementId::Name(format!("setting-{}-{n}", setting.id).into()),
-                    chosen.as_ref() == Some(&value.value),
-                    value.name.clone(),
-                    if skips_asking(&value.value) {
-                        format!("{} It won’t ask you first.", value.description)
-                            .trim()
-                            .to_string()
-                    } else {
-                        value.description.clone()
-                    },
-                )
-                .on_click(cx.listener(move |chat, _, _, cx| {
-                    chat.choose(&id, &setting_id, Some(chosen_value.clone()), cx)
-                })),
-            );
-        }
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .child(label(setting.name.clone()))
-            .when(!setting.description.is_empty(), |section| {
-                section.child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(rgb(INK_SOFT))
-                        .child(setting.description.clone()),
-                )
-            })
-            .child(
-                div()
-                    .id(ElementId::Name(
-                        format!("setting-list-{}", setting.id).into(),
-                    ))
-                    .max_h(px(280.))
-                    .overflow_y_scroll()
-                    .child(list),
-            )
-            .when(gone, |section| {
-                section.child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(rgb(CORAL))
-                        .child(format!(
-                            "{kind} doesn’t offer what was chosen any more, so it uses its \
-                             default."
-                        )),
-                )
-            })
-            .when(unasking, |section| {
-                section.child(div().text_size(px(12.)).text_color(rgb(CORAL)).child(
-                    "It won’t ask before running commands or changing files. A message \
-                             in a conversation it reads could lead it to do anything you could, \
-                             such as sharing a file with the vault’s secrets in it.",
-                ))
-            })
-            .into_any_element()
     }
 
     /// Chooses one of an agent of yours's settings (`None` for its
@@ -17885,6 +17657,12 @@ impl Render for Chat {
             .on_action(cx.listener(Self::focus_search))
             // Escape closes a sidebar row's menu, wherever the focus is.
             .capture_key_down(cx.listener(|chat, event: &KeyDownEvent, window, cx| {
+                // And an agent's settings dropdown.
+                if event.keystroke.key == "escape" && chat.dropdown.is_some() {
+                    chat.close_dropdown(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if event.keystroke.key == "escape" && chat.sidebar_menu.is_some() {
                     chat.sidebar_menu = None;
                     window.focus(&chat.composer.focus_handle(cx), cx);
@@ -18019,6 +17797,7 @@ impl Render for Chat {
                 )
                 .with_priority(1)
             }))
+            .children(self.render_dropdown(window.viewport_size(), cx))
             .children(preview)
             .children(file_view)
             .children(profile_card)
@@ -18479,11 +18258,6 @@ enum Said {
     Channel(String),
     Thread { channel_id: String, parent_id: i64 },
 }
-
-/// Most models listed whole, without a way to narrow them.
-const MODELS_LISTED_WHOLE: usize = 12;
-/// Most models shown at once in a long list.
-const MODELS_SHOWN: usize = 60;
 
 /// What kind of agent it is, and the model it uses if it says: "Claude
 /// Code · Opus".

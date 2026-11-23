@@ -424,8 +424,10 @@ const TYPING_PER_SECOND: u32 = 2;
 /// seconds: each change tells everyone connected.
 const HOSTS_PER_TEN_SECONDS: u32 = 10;
 /// Most agents one person can have added, removed ones that said something
-/// included, which are kept for what they said.
-const MAX_AGENTS_KEPT: i64 = 50;
+/// included, which are kept for what they said: enough that someone who
+/// tries agents out over the years never runs out, as those still here
+/// have a limit of their own (`MAX_AGENTS_EACH`).
+const MAX_AGENTS_KEPT: i64 = 500;
 
 /// What a [`ClientMsg::Send`] asks to post.
 struct Posting<'a> {
