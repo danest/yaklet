@@ -31,8 +31,8 @@ use yaklet_protocol::api::{
     Workspace,
 };
 use yaklet_protocol::{
-    AGENT_RUNTIMES, Agent, BROADCASTS, Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, Label,
-    LabelChange, LinkPreview, MAX_BIO_CHARS, MAX_BODY_CHARS, MAX_DIRECT_PEOPLE,
+    AGENT_RUNTIMES, Agent, AiFeatures, BROADCASTS, Channel, ChannelKind, ClientMsg, FileInfo,
+    ImageInfo, Label, LabelChange, LinkPreview, MAX_BIO_CHARS, MAX_BODY_CHARS, MAX_DIRECT_PEOPLE,
     MAX_FILES_PER_MESSAGE, MAX_IMAGES_PER_MESSAGE, MAX_LABELS, MAX_NAME_CHARS, MAX_STATUS_MS,
     MAX_TOPIC_CHARS, MAX_UNREAD_COUNTED, Message, Person, Reaction, Replies, SearchQuery,
     ServerMsg, Status, TYPING_EVERY_MS, TYPING_FOR_MS, Unread, WebToolSet, change_labels,
@@ -994,6 +994,13 @@ pub struct Chat {
     tool_shares: HashMap<String, std::sync::mpsc::Sender<Result<String, String>>>,
     /// What's in the vault, once it's been fetched.
     vault: Option<Vec<Secret>>,
+    /// Which AI features the workspace has on: the server says. With agents
+    /// off, none runs here and they're out of sight; with voice off, nothing
+    /// listens.
+    ai: AiFeatures,
+    /// The workspace's AI settings, as the Integrations page shows them,
+    /// once fetched.
+    ai_settings: Option<yaklet_protocol::api::AiSettings>,
     /// Which web tools the workspace's agents have: the server says, and
     /// the tools offered to each conversation follow (see mcp.rs).
     web_tools: Arc<mcp::WebFlags>,
@@ -1519,6 +1526,8 @@ impl Chat {
             topic_input,
             rename_input,
             details_from: (String::new(), String::new()),
+            ai: AiFeatures::default(),
+            ai_settings: None,
             web_tools: Arc::default(),
             web_draft: WebToolSet::all(true),
             models_settings: None,
@@ -1745,9 +1754,11 @@ impl Chat {
                 closed,
                 labels,
                 web_tools,
+                ai,
                 paused_until,
                 saved,
             }) => {
+                self.set_ai(ai, cx);
                 self.set_web_flag(web_tools);
                 self.muted = muted.into_iter().collect();
                 self.closed = closed.into_iter().collect();
@@ -2397,6 +2408,12 @@ impl Chat {
                 }
                 self.saved = saved;
                 self.saved_list = Some(messages);
+            }
+            NetEvent::Server(ServerMsg::Ai { features }) => {
+                self.set_ai(features, cx);
+                if self.pane == Pane::Integrations {
+                    self.load_integrations(cx);
+                }
             }
             NetEvent::Server(ServerMsg::WebTools { tools }) => {
                 self.set_web_flag(tools);
@@ -6367,7 +6384,12 @@ impl Chat {
         if !self.connected || self.me.is_none() {
             return;
         }
-        let mine = self.my_agents();
+        // With agents off, none runs here.
+        let mine = if self.ai.agents {
+            self.my_agents()
+        } else {
+            Vec::new()
+        };
         let here: Vec<String> = self
             .local_agents
             .iter()
@@ -6653,6 +6675,9 @@ impl Chat {
         let refuse = |problem: &str| {
             let _ = reply.send(Err(problem.to_string()));
         };
+        if !self.ai.agents {
+            return refuse("Agents are off in this workspace.");
+        }
         let Some(session) = self.tool_sessions.get(&call.token) else {
             return refuse("That conversation is over.");
         };
@@ -7396,6 +7421,9 @@ impl Chat {
 
     /// Opens an agent of yours for renaming and a new picture.
     fn edit_agent(&mut self, agent_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.ai.agents {
+            return;
+        }
         self.close_profile(window, cx);
         let name = self.name(&agent_id);
         self.want_large(&agent_id, window, cx);
@@ -7725,6 +7753,9 @@ impl Chat {
     }
 
     fn talk(&mut self, into: Writing, talk: &Talk, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.ai.voice && matches!(talk, Talk::Start) {
+            return;
+        }
         // Only the box that's listening stops it.
         let mine = self
             .listening
@@ -8671,6 +8702,33 @@ impl Chat {
 
     /// Whether the workspace's agents have web search: tells conversations
     /// already going that their tools changed, if they did.
+    /// Which AI features the workspace has on, as the server says: with
+    /// agents off, those running here stop; with voice off, listening
+    /// stops and holding Space types a space.
+    fn set_ai(&mut self, ai: AiFeatures, cx: &mut Context<Self>) {
+        let was = std::mem::replace(&mut self.ai, ai);
+        if was.agents != ai.agents {
+            self.host_agents(cx);
+            if !ai.agents && matches!(self.pane, Pane::NewAgent | Pane::EditAgent) {
+                self.pane = Pane::Messages;
+            }
+            if !ai.agents && self.integration_open.is_some_and(Self::for_agents) {
+                self.integration_open = None;
+            }
+        }
+        if !ai.voice {
+            if self.listening.is_some() {
+                self.cancel_listening(cx);
+            }
+            self.voice_asking = None;
+            self.voice_note = None;
+        }
+        for input in [&self.composer, &self.reply_input] {
+            input.update(cx, |input, cx| input.set_talks(ai.voice, cx));
+        }
+        cx.notify();
+    }
+
     fn set_web_flag(&mut self, on: WebToolSet) {
         if self.web_tools.set(on) {
             mcp::tools_changed(&self.web_tools);
@@ -10278,9 +10336,10 @@ impl Chat {
             .iter()
             .filter(|channel| channel.kind == ChannelKind::Direct)
             .filter(|channel| self.in_sidebar(channel) && !labelled.contains(channel.id.as_str()))
-            // Those with your agents are under Agents.
+            // Those with your agents are under Agents, while it shows.
             .filter(|channel| {
-                Self::is_group(channel)
+                !self.ai.agents
+                    || Self::is_group(channel)
                     || !self
                         .other_person(channel)
                         .is_some_and(|other| agents.contains(&other))
@@ -10338,12 +10397,12 @@ impl Chat {
                             .map(|channel| self.sidebar_row(channel, cx)),
                     )
                     // A guest has none of these.
-                    .when(!self.guest, |list| {
+                    .when(!self.guest && self.ai.agents, |list| {
                         list.child(self.section_heading("Agents", "new-agent", Pane::NewAgent, cx))
                             .children(agent_rows.iter().map(|agent| self.agent_row(agent, cx)))
                             .when(agents.is_empty(), |list| list.child(self.add_agent_row(cx)))
-                            .child(self.integrations_row(cx))
                     })
+                    .when(!self.guest, |list| list.child(self.integrations_row(cx)))
                     .when(self.can_invite() && !self.guest, |list| {
                         list.child(self.invite_row(cx))
                     }),
@@ -12757,7 +12816,9 @@ impl Chat {
                                 .py(px(4.))
                                 .child(self.composer.clone()),
                         )
-                        .child(self.mic_button(Writing::Message, cx))
+                        .when(self.ai.voice, |row| {
+                            row.child(self.mic_button(Writing::Message, cx))
+                        })
                         .child(
                             composer_button("emoji", "smile")
                                 .relative()
@@ -13037,7 +13098,9 @@ impl Chat {
                     .pl(px(6.))
                     .child(self.reply_input.clone()),
             )
-            .child(self.mic_button(Writing::Reply, cx))
+            .when(self.ai.voice, |row| {
+                row.child(self.mic_button(Writing::Reply, cx))
+            })
             .child(
                 composer_button("reply-emoji", "smile")
                     .relative()
@@ -16571,6 +16634,12 @@ impl Chat {
                 .id("profile-removed")
                 .text_color(rgb(INK_SOFT))
                 .child(format!("No longer in {}.", self.workspace_name))
+        } else if agent.is_some() && !self.ai.agents {
+            div()
+                .id("profile-agents-off")
+                .text_size(px(13.))
+                .text_color(rgb(INK_SOFT))
+                .child("Agents are off in this workspace.")
         } else if let Some(agent) = &agent
             && !mine
         {

@@ -156,7 +156,7 @@ export function NewDirect({ chat, state, show, back }: { chat: Chat; state: Chat
   // has it (open_direct); other people's agents aren't listed.
   const people = Object.values(state.people)
     .filter((p) => p.user_id !== state.me && !p.removed)
-    .filter((p) => !p.agent || p.agent.owner_id === state.me)
+    .filter((p) => !p.agent || (state.agentsOn && p.agent.owner_id === state.me))
     .filter((p) => !search.trim() || p.name.toLowerCase().includes(search.trim().toLowerCase()))
     .sort((a, b) => a.name.localeCompare(b.name));
   const agentChosen = chosen.some((id) => state.people[id]?.agent);
@@ -422,8 +422,8 @@ export function AddPeople({ chat, state, channel, back }: { chat: Chat; state: C
   const isPublic = channel.kind === "public";
   const addable = Object.values(state.people)
     .filter((p) => p.user_id !== me && !p.removed && !members.includes(p.user_id))
-    // Agents only by their owners.
-    .filter((p) => !p.agent || p.agent.owner_id === me)
+    // Agents only by their owners, while agents are on.
+    .filter((p) => !p.agent || (state.agentsOn && p.agent.owner_id === me))
     .filter((p) => !isPublic || !!p.guest)
     // Only owners and admins add guests.
     .filter((p) => managesPeople(role) || !p.guest)
@@ -635,7 +635,7 @@ export function findShortcuts(typed: string, state: ChatState): Shortcut[] {
   if (!text || text.includes(":") || text.includes('"')) return [];
   const people = Object.values(state.people)
     .filter((p) => p.user_id !== state.me && !p.removed)
-    .filter((p) => !p.agent || p.agent.owner_id === state.me)
+    .filter((p) => !p.agent || (state.agentsOn && p.agent.owner_id === state.me))
     .map((p) => ({ id: p.user_id, name: p.name }));
   const found: Shortcut[] = mentionSuggestions(text.replace(/^@/, ""), people)
     .slice(0, MOST_SHORTCUTS)

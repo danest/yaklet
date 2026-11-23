@@ -10,12 +10,12 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use yaklet_protocol::api::{
-    AddToChannel, AgentSecrets, ApiError, Balance, CreateChannel, CreateInvite, CreateWorkspace,
-    DevSignIn, ExportPage, ExportStart, GuestInvite, Invite, Me, Member, Models, NewAgent,
-    OpenDirect, PagesRead, ReadPages, RequestCode, Role, Secret, ServerInfo, Session, SetModels,
-    SetSecret, SetStatus, SetWebTools, TransferOwnership, UpdateAgent, UpdateChannel, UpdateMe,
-    UpdateMember, UpdateProfile, UpdateWorkspace, User, VerifyCode, WebFound, WebSearch, WebTools,
-    Workspace,
+    AddToChannel, AgentSecrets, AiSettings, ApiError, Balance, CreateChannel, CreateInvite,
+    CreateWorkspace, DevSignIn, ExportPage, ExportStart, GuestInvite, Invite, Me, Member, Models,
+    NewAgent, OpenDirect, PagesRead, ReadPages, RequestCode, Role, Secret, ServerInfo, Session,
+    SetAi, SetModels, SetSecret, SetStatus, SetWebTools, TransferOwnership, UpdateAgent,
+    UpdateChannel, UpdateMe, UpdateMember, UpdateProfile, UpdateWorkspace, User, VerifyCode,
+    WebFound, WebSearch, WebTools, Workspace,
 };
 use yaklet_protocol::{Channel, FileInfo, ImageInfo, MAX_FILE_BYTES, MAX_IMAGE_BYTES, Person};
 
@@ -453,6 +453,16 @@ impl Api {
     /// admins.
     pub fn set_web_tools(&self, workspace: &str, set: &SetWebTools) -> Result<WebTools> {
         json(self.send("PUT", &format!("/workspaces/{workspace}/web"), Some(set))?)
+    }
+
+    /// The workspace's AI features, and whether the server has AI off.
+    pub fn ai_settings(&self, workspace: &str) -> Result<AiSettings> {
+        json(self.send("GET", &format!("/workspaces/{workspace}/ai"), None::<&()>)?)
+    }
+
+    /// Turns the workspace's AI features on or off. Owners and admins.
+    pub fn set_ai(&self, workspace: &str, set: &SetAi) -> Result<AiSettings> {
+        json(self.send("PUT", &format!("/workspaces/{workspace}/ai"), Some(set))?)
     }
 
     /// What's left to spend at each service the workspace uses with its own

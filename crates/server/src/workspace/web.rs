@@ -141,6 +141,9 @@ impl Workspace {
             search: body.search.unwrap_or(chosen.search),
             pages: body.pages.unwrap_or(chosen.pages),
         };
+        if body.source != WebSource::Off {
+            self.agents_on()?;
+        }
         if body.source != WebSource::Off && !chosen.any() {
             return fail(
                 400,
@@ -207,6 +210,10 @@ impl Workspace {
     /// What the workspace's agents can do with web search now: what owners
     /// and admins chose, while it's on with a key to do it with.
     pub(super) fn web_tool_set(&self) -> WebToolSet {
+        // They're agents' tools: off with them.
+        if !self.ai().agents {
+            return WebToolSet::default();
+        }
         let Ok(Some(row)) = self.web_row() else {
             return WebToolSet::default();
         };
@@ -385,6 +392,7 @@ impl Workspace {
         if caller.guest {
             return fail(403, "Guests can’t use web search.");
         }
+        self.agents_on()?;
         let off = "Web search is off in this workspace. An owner or admin can turn it on in \
                    Integrations.";
         let Some(row) = self.web_row()? else {

@@ -355,6 +355,9 @@ impl Workspace {
                 "Only owners and admins can choose the workspace’s models.",
             );
         }
+        if body.source != ModelSource::Off {
+            self.agents_on()?;
+        }
         let row = self.models_row()?;
         let mut sealed = row.as_ref().and_then(|row| row.key_sealed.clone());
         let mut set_at = row.as_ref().and_then(|row| row.key_set_at_ms);
@@ -438,6 +441,7 @@ impl Workspace {
 
     /// A token for `caller`'s, or their agent's, model calls.
     pub(super) fn model_token(&self, caller: &Identity, body: NewModelToken) -> Api<ModelToken> {
+        self.agents_on()?;
         if let Some(agent) = &body.agent_id {
             self.own_agent(caller, agent)?;
         }
@@ -496,6 +500,7 @@ impl Workspace {
 
     async fn relay(&self, mut req: Request, rest: &[&str]) -> Api<Response> {
         let (user_id, agent_id) = self.model_caller(&req)?;
+        self.agents_on()?;
         let Some(upstream) = self.upstream()? else {
             return fail(409, "This workspace hasn’t set up models yet.");
         };

@@ -390,6 +390,11 @@ impl Logger {
                 "{} channel {channel_id}",
                 if muted { "muted" } else { "unmuted" }
             ),
+            Ok(ServerMsg::Ai { features }) => format!(
+                "AI: agents {}, voice {}",
+                if features.agents { "on" } else { "off" },
+                if features.voice { "on" } else { "off" }
+            ),
             Ok(ServerMsg::WebTools { tools }) => match (tools.search, tools.pages) {
                 (false, false) => "web search off".to_string(),
                 (search, pages) => format!(

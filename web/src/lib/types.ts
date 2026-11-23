@@ -129,6 +129,13 @@ export interface WebTools {
   used_today?: { user_id: string; searches: number; pages: number }[];
 }
 
+/** A workspace's AI features: what's on, and whether the server has AI off
+ * for every workspace on it. */
+export interface AiSettings {
+  features: { agents?: boolean; voice?: boolean };
+  server_off?: boolean;
+}
+
 /** What's left to spend at a service the workspace uses with its own key,
  * as the service says. Owners and admins. */
 export interface Balance {

@@ -17,7 +17,7 @@ use serde::Deserialize;
 use worker::*;
 use yaklet_protocol::api::{
     AddToChannel, CreateChannel, EXPORT_PAGE, ExportPage, ExportStart, NewAgent, NewModelToken,
-    OpenDirect, ReadPages, Role, SetModels, SetSecret, SetStatus, SetWebTools, UpdateAgent,
+    OpenDirect, ReadPages, Role, SetAi, SetModels, SetSecret, SetStatus, SetWebTools, UpdateAgent,
     UpdateChannel, UpdateProfile, WebSearch,
 };
 use yaklet_protocol::{
@@ -35,6 +35,7 @@ use yaklet_protocol::{
     is_runtime_id, tidy_work, visible,
 };
 
+mod ai;
 mod balances;
 mod guests;
 use guests::Guestness;
@@ -1368,11 +1369,18 @@ impl Workspace {
                 let body: OpenDirect = body(&mut req).await?;
                 self.open_direct(&caller, body)
             }
+            (Method::Get, ["ai"]) => json(&self.ai_settings()?),
+            (Method::Put, ["ai"]) => {
+                let body: SetAi = body(&mut req).await?;
+                json(&self.set_ai(&caller, body)?)
+            }
             (Method::Post, ["agents"]) => {
+                self.agents_on()?;
                 let body: NewAgent = body(&mut req).await?;
                 json(&self.create_agent(&caller, body)?)
             }
             (Method::Patch, ["agents", agent]) => {
+                self.agents_on()?;
                 let body: UpdateAgent = body(&mut req).await?;
                 json(&self.update_agent(&caller, agent, body)?)
             }
@@ -1433,6 +1441,7 @@ impl Workspace {
             (Method::Delete, ["pictures"]) => json(&self.set_picture(&caller.user_id, None).await?),
             // An agent's, by its owner.
             (Method::Post, ["pictures", "agents", agent]) => {
+                self.agents_on()?;
                 let picture: ImageInfo = body(&mut req).await?;
                 self.own_agent(&caller, agent)?;
                 json(&self.set_picture(agent, Some(picture)).await?)
@@ -1531,6 +1540,7 @@ impl Workspace {
             closed,
             labels,
             web_tools: self.web_tool_set(),
+            ai: self.ai(),
             paused_until: self.paused_until(&caller.user_id)?,
             saved,
             people,
@@ -5572,6 +5582,12 @@ impl Workspace {
     /// Makes those of `agent_ids` that are `sender`'s agents the ones `ws`
     /// runs, telling everyone of any that came online or went offline.
     fn host(&self, ws: &WebSocket, sender: &Identity, agent_ids: Vec<String>) -> Api<()> {
+        // With agents off, none runs: those running go offline.
+        let agent_ids = if self.ai().agents {
+            agent_ids
+        } else {
+            Vec::new()
+        };
         // A misbehaving app can't make everyone hear of it over and over:
         // past the limit, what it runs still changes, so it can speak for
         // them, but nobody's told till next time.
@@ -5644,6 +5660,7 @@ impl Workspace {
     /// Whether `sender` may speak for `agent_id`: an agent of theirs, still
     /// here.
     fn speaking_for(&self, sender: &Identity, agent_id: &str) -> Api<()> {
+        self.agents_on()?;
         // Any of their apps: one that's just reconnected, say, may send
         // what it was writing before it says again which agents it runs.
         let theirs = self.agents_of(&sender.user_id)?;
@@ -5705,14 +5722,39 @@ impl Workspace {
     /// Nothing runs `agent_id` now: everyone hears it's offline, and what
     /// it was writing stops where it got to, as nothing will finish it.
     fn agent_offline(&self, agent_id: &str) {
+        self.agent_stopped(agent_id, "yaklet closed on the computer running it.");
+    }
+
+    /// As [`Self::agent_offline`], saying why what it was writing stopped.
+    pub(super) fn agent_stopped(&self, agent_id: &str, why: &str) {
         self.tell_presence(agent_id, false);
-        if let Err(Failure(_, error)) = self.stop_work(agent_id) {
+        if let Err(Failure(_, error)) = self.stop_work(agent_id, why) {
             console_error!("stopping an agent's work: {error}");
         }
     }
 
-    /// Marks what `agent_id` was writing stopped, and tells each channel.
-    fn stop_work(&self, agent_id: &str) -> Api<()> {
+    /// Stops every socket running any agent, and takes the agents offline,
+    /// saying why: whether or not their apps hear of it.
+    pub(super) fn stop_all_hosting(&self, why: &str) {
+        let mut agents: Vec<String> = Vec::new();
+        for socket in self.state.get_websockets() {
+            if let Ok(Some(mut identity)) = socket.deserialize_attachment::<Identity>()
+                && !identity.hosting.is_empty()
+            {
+                agents.append(&mut identity.hosting);
+                let _ = socket.serialize_attachment(&identity);
+            }
+        }
+        agents.sort();
+        agents.dedup();
+        for agent in agents {
+            self.agent_stopped(&agent, why);
+        }
+    }
+
+    /// Marks what `agent_id` was writing stopped, saying `why`, and tells
+    /// each channel.
+    fn stop_work(&self, agent_id: &str, why: &str) -> Api<()> {
         #[derive(Deserialize)]
         struct WorkingRow {
             id: i64,
@@ -5733,7 +5775,7 @@ impl Workspace {
             };
             work.state = yaklet_protocol::WorkState::Stopped;
             work.asking = None;
-            work.note = Some("yaklet closed on the computer running it.".to_string());
+            work.note = Some(why.to_string());
             let json =
                 serde_json::to_string(&work).map_err(|error| Failure(500, error.to_string()))?;
             self.sql.exec(

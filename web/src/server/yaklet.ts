@@ -14,6 +14,7 @@ import {
 import { env } from "cloudflare:workers";
 import { SOMETHING_WRONG, UNREACHABLE } from "#/lib/messages";
 import type {
+  AiSettings,
   Balance,
   Channel,
   GuestInvite,
@@ -208,19 +209,22 @@ export const getWorkspace = createServerFn({ method: "GET" })
       members: Member[];
       invites: Invite[];
       channels: Channel[];
+      ai: AiSettings | null;
     } | null> => {
       const id = encodeURIComponent(data.workspaceId);
-      const [members, invites, channels] = await Promise.all([
+      const [members, invites, channels, ai] = await Promise.all([
         read<Member[]>(`/workspaces/${id}/members`),
         // Only owners and admins may list invites; everyone else is refused.
         read<Invite[]>(`/workspaces/${id}/invites`),
         // Where a guest can be invited to.
         read<Channel[]>(`/workspaces/${id}/channels`).catch(() => null),
+        read<AiSettings>(`/workspaces/${id}/ai`).catch(() => null),
       ]);
       if (!members.ok) return null;
       return {
         members: members.value,
         invites: invites.ok ? invites.value : [],
+        ai: ai?.ok ? ai.value : null,
         // Only what a guest can be invited into, and only what the form shows.
         channels: channels?.ok
           ? channels.value
@@ -249,11 +253,12 @@ export const getIntegrations = createServerFn({ method: "GET" })
       models: Models | null;
       web: WebTools | null;
       hosted: boolean;
+      ai: AiSettings | null;
     } | null> => {
       const id = encodeURIComponent(data.workspaceId);
       // All at once: the sites can take a few seconds when Cloudflare's
       // asked afresh.
-      const [members, vault, sites, models, web, info] = await Promise.all([
+      const [members, vault, sites, models, web, info, ai] = await Promise.all([
         read<Member[]>(`/workspaces/${id}/members`),
         // A server without a vault key has none.
         read<Secret[]>(`/workspaces/${id}/vault`).catch(() => null),
@@ -262,9 +267,11 @@ export const getIntegrations = createServerFn({ method: "GET" })
         read<Models>(`/workspaces/${id}/models`).catch(() => null),
         read<WebTools>(`/workspaces/${id}/web`).catch(() => null),
         read<ServerInfo>("/info").catch(() => null),
+        read<AiSettings>(`/workspaces/${id}/ai`).catch(() => null),
       ]);
       if (!members.ok) return null;
       return {
+        ai: ai?.ok ? ai.value : null,
         names: Object.fromEntries(
           members.value.map((member) => [member.user_id, member.name]),
         ),
@@ -275,6 +282,24 @@ export const getIntegrations = createServerFn({ method: "GET" })
         hosted: info?.ok ? info.value.hosted : false,
       };
     },
+  );
+
+/** Turns the workspace's AI features on or off: what's left out stays as
+ * it is. Owners and admins only. */
+export const setAi = createServerFn({ method: "POST" })
+  .validator(
+    (data: { workspaceId: string; agents?: boolean; voice?: boolean }) => ({
+      workspaceId: text(data?.workspaceId),
+      agents: typeof data?.agents === "boolean" ? data.agents : undefined,
+      voice: typeof data?.voice === "boolean" ? data.voice : undefined,
+    }),
+  )
+  .handler(({ data }) =>
+    api<AiSettings>(
+      "PUT",
+      `/workspaces/${encodeURIComponent(data.workspaceId)}/ai`,
+      { agents: data.agents, voice: data.voice },
+    ),
   );
 
 /** What's left to spend at each service the workspace uses with its own

@@ -187,6 +187,7 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
                         | &"models"
                         | &"web"
                         | &"balances"
+                        | &"ai"
                         | &"profile"
                         | &"status"
                         | &"export"

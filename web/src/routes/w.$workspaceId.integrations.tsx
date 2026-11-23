@@ -6,10 +6,12 @@ import {
 } from "@tanstack/react-router";
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
+import { AiCard } from "#/components/AiCard";
 import { Button, Card, Field, Page, Problem } from "#/components/ui";
 import { SOMETHING_WRONG } from "#/lib/messages";
 import { GATEWAY_NAMES } from "#/lib/types";
 import type {
+  AiSettings,
   Balance,
   ModelGateway,
   ModelSource,
@@ -91,7 +93,7 @@ const ABOUT: Record<IntegrationId, string> = {
   "provided-models":
     "Agents here can use models without a key of your own, up to a monthly limit.",
   cloudflare:
-    "Agents can deploy Workers and Pages sites to your company’s Cloudflare account, and everyone sees what’s deployed.",
+    "Everyone sees what’s deployed in your company’s Cloudflare account, and agents can deploy Workers and Pages sites to it.",
   "other-keys":
     "Any other key or token agents use, given to them by a name their tools look for.",
 };
@@ -146,7 +148,15 @@ interface Data {
   models: Models | null;
   web: WebTools | null;
   hosted: boolean;
+  ai: AiSettings | null;
 }
+
+/** Whether the workspace's agents are on: off, what they use is out of
+ * sight. */
+const agentsOn = (data: Data) => data.ai?.features.agents !== false;
+
+/** Whether an integration is for agents: all but Cloudflare's sites. */
+const forAgents = (id: IntegrationId) => id !== "cloudflare";
 
 export const Route = createFileRoute("/w/$workspaceId/integrations")({
   head: () => ({ meta: [{ title: "Integrations · yaklet" }] }),
@@ -179,7 +189,7 @@ function addedOf(data: Data): IntegrationId[] {
   if (data.vault?.some((secret) => secret.name === CLOUDFLARE_TOKEN))
     added.push("cloudflare");
   if (otherKeys(data.vault).length > 0) added.push("other-keys");
-  return added;
+  return agentsOn(data) ? added : added.filter((id) => !forAgents(id));
 }
 
 /** What could be set up here, set up or not. */
@@ -191,7 +201,7 @@ function availableOf(data: Data): IntegrationId[] {
     all.push("openrouter", "vercel", "cloudflare-ai");
   }
   if (data.vault) all.push("cloudflare", "other-keys");
-  return all;
+  return agentsOn(data) ? all : all.filter((id) => !forAgents(id));
 }
 
 /** The vault's secrets that aren't an integration's. */
@@ -361,7 +371,18 @@ function IntegrationsPage() {
         ) : (
           <BackToChat workspaceId={workspace.id} />
         )}
-        {open ? (
+        {open && !agentsOn(data) && forAgents(open) ? (
+          <Card>
+            <h1 className="text-[22px] font-bold">
+              {nameOf(open, data.hosted)}
+            </h1>
+            <p className="mt-1 text-sm text-ink-soft">
+              Agents are off in this workspace, so what they use is out of
+              sight. An owner or admin can turn them back on under AI, on
+              Integrations or in Settings.
+            </p>
+          </Card>
+        ) : open ? (
           <Detail
             key={open}
             id={open}
@@ -441,6 +462,9 @@ function List({
           server, or in the vault for tools agents run themselves.
         </p>
       </div>
+      {data.ai && (
+        <AiCard workspaceId={workspaceId} ai={data.ai} manager={manager} />
+      )}
       {added.length > 0 ? (
         <Card>
           <h2 className="text-[15px] font-semibold">Set up</h2>

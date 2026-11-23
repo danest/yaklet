@@ -216,6 +216,12 @@ export type ClientMsg =
   | { type: "change_labels"; change: LabelChange; request?: string }
   | { type: "pause"; until_ms?: number };
 
+/** Which AI features a workspace has on: each, unless it says otherwise. */
+export interface AiFeatures {
+  agents?: boolean;
+  voice?: boolean;
+}
+
 /** Which web tools the workspace's agents have (see Integrations). */
 export interface WebToolSet {
   search?: boolean;
@@ -237,6 +243,7 @@ export type ServerMsg =
       closed?: string[];
       labels?: Label[];
       web_tools?: WebToolSet;
+      ai?: AiFeatures;
       paused_until?: number;
       saved?: number[];
     }
@@ -247,6 +254,7 @@ export type ServerMsg =
   | { type: "muted"; channel_id: string; muted: boolean }
   | { type: "closed"; channel_id: string; closed: boolean }
   | { type: "web_tools"; tools: WebToolSet }
+  | { type: "ai"; features: AiFeatures }
   | { type: "labels"; labels: Label[]; request?: string }
   | { type: "paused"; until_ms?: number }
   | { type: "joined"; channel_id: string; joined: boolean }

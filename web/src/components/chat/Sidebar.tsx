@@ -105,7 +105,7 @@ export function Sidebar({
         <Heading label="Direct messages" add={() => show({ kind: "new-direct" })} addLabel="Message someone" />
         {directs.map(row)}
         {/* Your agents, to message. They're added, and run, in the desktop app. */}
-        {!guest && agents.length > 0 && (
+        {!guest && state.agentsOn && agents.length > 0 && (
           <>
             <Heading label="Agents" addLabel="" />
             {agents.map((agent) => (

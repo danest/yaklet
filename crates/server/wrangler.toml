@@ -14,6 +14,11 @@ watch_dir = ["src", "../protocol/src"]
 # "true":  a hosted service. Anyone can sign up and create workspaces.
 HOSTED = "false"
 
+# "off": no AI in any workspace on this server: no agents, models, web
+# search or talking instead of typing, and nobody can turn them on. Left
+# out, each workspace's owners and admins choose.
+# AI = "off"
+
 # Where the web app is, for the "Join" button in invitation emails, such as
 # "https://chat.yourdomain.com". Without it the email says how to sign in.
 # APP_URL = "https://chat.yourdomain.com"

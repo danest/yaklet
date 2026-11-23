@@ -112,6 +112,8 @@ export interface ChatState {
   pausedUntil?: number;
   saved: Set<number>;
   membersCanInvite: boolean;
+  /** Whether the workspace's agents are on: off, they're out of sight. */
+  agentsOn: boolean;
   /** Whether the server searches, and loads pages around a message. */
   searches: boolean;
   /** Each channel's messages, oldest first, without thread replies. */
@@ -160,6 +162,7 @@ const EMPTY: ChatState = {
   labels: [],
   saved: new Set(),
   membersCanInvite: false,
+  agentsOn: true,
   searches: false,
   messages: {},
   older: {},
@@ -480,6 +483,7 @@ export class Chat {
           pausedUntil: msg.paused_until,
           saved: new Set(msg.saved ?? []),
           membersCanInvite: msg.members_can_invite ?? false,
+          agentsOn: msg.ai?.agents ?? true,
           searches: msg.search ?? false,
           messages: {},
           older: {},
@@ -700,6 +704,9 @@ export class Chat {
       }
       case "settings":
         this.set({ membersCanInvite: msg.members_can_invite });
+        return;
+      case "ai":
+        this.set({ agentsOn: msg.features.agents ?? true });
         return;
       case "error": {
         if (msg.client_id) {

@@ -14,7 +14,7 @@
 //! Keys are taken from the clipboard, as the vault's are, so they're never
 //! on screen, and are off the clipboard once saved.
 
-use yaklet_protocol::api::{Balance, ModelGateway, ModelSource, Models, SetModels};
+use yaklet_protocol::api::{Balance, ModelGateway, ModelSource, Models, SetAi, SetModels};
 
 use super::*;
 
@@ -99,8 +99,8 @@ impl Integration {
                 "Agents here can use models without a key of your own, up to a monthly limit."
             }
             Integration::Cloudflare => {
-                "Agents can deploy Workers and Pages sites to your company’s Cloudflare account, \
-                 and everyone sees what’s deployed."
+                "Everyone sees what’s deployed in your company’s Cloudflare account, and agents \
+                 can deploy Workers and Pages sites to it."
             }
             Integration::OtherKeys => {
                 "Any other key or token agents use, given to them by a name their tools look for."
@@ -154,6 +154,7 @@ impl Chat {
     /// the vault, the sites, and for owners and admins, what's left to
     /// spend.
     pub(super) fn load_integrations(&mut self, cx: &mut Context<Self>) {
+        self.load_ai_settings(cx);
         self.load_web_settings(cx);
         self.load_models(cx);
         self.load_vault(cx);
@@ -176,6 +177,37 @@ impl Chat {
             .ok();
         })
         .detach();
+    }
+
+    /// Fetches the workspace's AI settings.
+    fn load_ai_settings(&mut self, cx: &mut Context<Self>) {
+        let (api, workspace) = (self.api.clone(), self.workspace_id.clone());
+        cx.spawn(async move |this, cx| {
+            let fetched = cx
+                .background_executor()
+                .spawn(async move { api.ai_settings(&workspace) })
+                .await;
+            this.update(cx, |chat, cx| {
+                chat.ai_settings = fetched.ok();
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Turns AI features on or off: what's left out stays as it is.
+    fn set_ai_features(&mut self, set: SetAi, window: &mut Window, cx: &mut Context<Self>) {
+        self.run(
+            window,
+            cx,
+            move |api, workspace| api.set_ai(&workspace, &set),
+            |chat, settings, _, cx| {
+                // The apps follow the server's word to everyone.
+                chat.ai_settings = Some(settings);
+                cx.notify();
+            },
+        );
     }
 
     /// Fetches the workspace's web search.
@@ -257,8 +289,22 @@ impl Chat {
 
     // --- What's set up ---
 
+    /// Whether `integration` is for agents, so out of sight while they're
+    /// off.
+    pub(super) fn for_agents(integration: Integration) -> bool {
+        !matches!(integration, Integration::Cloudflare)
+    }
+
     /// What's set up, in the order the page lists it.
     fn integrations_added(&self) -> Vec<Integration> {
+        let mut added = self.integrations_set_up();
+        if !self.ai.agents {
+            added.retain(|&integration| !Self::for_agents(integration));
+        }
+        added
+    }
+
+    fn integrations_set_up(&self) -> Vec<Integration> {
         let mut added = Vec::new();
         if self
             .web_settings
@@ -307,6 +353,9 @@ impl Chat {
             all.extend([Integration::Cloudflare, Integration::OtherKeys]);
         }
         all.retain(|one| !added.contains(one));
+        if !self.ai.agents {
+            all.retain(|&integration| !Self::for_agents(integration));
+        }
         all
     }
 
@@ -943,6 +992,7 @@ impl Chat {
         if !loaded {
             return pane.child(div().pt(px(6.)).text_color(rgb(INK_SOFT)).child("One sec…"));
         }
+        pane = pane.child(self.render_ai_switches(cx));
         if added.is_empty() {
             pane = pane.child(
                 div()
@@ -1006,6 +1056,110 @@ impl Chat {
                     rows
                 }),
         )
+    }
+
+    /// AI in this workspace: on or off, all at once or each part, for owners
+    /// and admins; what's on, for everyone else.
+    fn render_ai_switches(&self, cx: &mut Context<Self>) -> Div {
+        let manager = self.role.manages_people();
+        let ai = self.ai;
+        let mut section = div()
+            .w_full()
+            .max_w(px(560.))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(section_title("AI"));
+        if self.ai_settings.is_some_and(|settings| settings.server_off) {
+            return section.child(div().text_color(rgb(INK_SOFT)).child(
+                "Whoever runs this server has turned AI off for every workspace on it: no \
+                 agents, and no talking instead of typing.",
+            ));
+        }
+        let state = match (ai.agents, ai.voice) {
+            (true, true) => "On: agents, and talking instead of typing.",
+            (true, false) => "Agents are on; talking instead of typing is off.",
+            (false, true) => "Agents are off; talking instead of typing is on.",
+            (false, false) => "Off: no agents, and no talking instead of typing.",
+        };
+        if !manager {
+            return section.child(div().text_color(rgb(INK_SOFT)).child(state));
+        }
+        section = section
+            .child(
+                check_row(
+                    "ai-all",
+                    ai.any(),
+                    "AI features",
+                    "Everything below. Off, nobody here sees or uses AI.",
+                    true,
+                )
+                .on_click(cx.listener(move |chat, _, window, cx| {
+                    let on = !chat.ai.any();
+                    chat.set_ai_features(
+                        SetAi {
+                            agents: Some(on),
+                            voice: Some(on),
+                        },
+                        window,
+                        cx,
+                    )
+                })),
+            )
+            .child(
+                div().pl(px(24.)).flex().flex_col().children([
+                    check_row(
+                        "ai-agents",
+                        ai.agents,
+                        "Agents",
+                        "Agents people add, and what they use: models, web search, their \
+                         tools and the vault.",
+                        true,
+                    )
+                    .on_click(cx.listener(move |chat, _, window, cx| {
+                        let on = !chat.ai.agents;
+                        chat.set_ai_features(
+                            SetAi {
+                                agents: Some(on),
+                                voice: None,
+                            },
+                            window,
+                            cx,
+                        )
+                    })),
+                    check_row(
+                        "ai-voice",
+                        ai.voice,
+                        "Talking instead of typing",
+                        "And voice messages: Whisper writes down what’s said, on each computer.",
+                        true,
+                    )
+                    .on_click(cx.listener(move |chat, _, window, cx| {
+                        let on = !chat.ai.voice;
+                        chat.set_ai_features(
+                            SetAi {
+                                agents: None,
+                                voice: Some(on),
+                            },
+                            window,
+                            cx,
+                        )
+                    })),
+                ]),
+            );
+        if !ai.agents {
+            section = section.child(
+                div()
+                    .pt(px(4.))
+                    .text_size(px(12.))
+                    .text_color(rgb(INK_SOFT))
+                    .child(
+                        "With agents off, what they use is out of sight: TinyFish, models and \
+                         other keys stay as they were set up, for when they're back.",
+                    ),
+            );
+        }
+        section
     }
 
     /// An integration in the list: what's set up, with how it's doing, or
@@ -1765,6 +1919,8 @@ fn check_row(
         )
         .child(
             div()
+                .flex_1()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(title))

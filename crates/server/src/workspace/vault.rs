@@ -250,6 +250,7 @@ impl Workspace {
     /// their app to start it with; each notes the use. One that can't be
     /// opened is left out.
     pub(super) fn secrets_for(&self, caller: &Identity, agent_id: &str) -> Api<AgentSecrets> {
+        self.agents_on()?;
         self.own_agent(caller, agent_id)?;
         let manages = caller.role.unwrap_or_default().manages_people();
         let cipher = self.vault_cipher()?;
