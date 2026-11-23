@@ -1,15 +1,24 @@
 import { createFileRoute, redirect, useRouter } from "@tanstack/react-router";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { Button, Card, Field, Page, Problem } from "#/components/ui";
 import { forgetChats, forgetDrafts } from "#/lib/chat";
 import { SOMETHING_WRONG } from "#/lib/messages";
 import {
   getServerInfo,
+  peekSignInLink,
   requestCode,
+  setUpServer,
   signOut,
+  signInWithLink,
   verifyCode,
 } from "#/server/yaklet";
+
+/** A sign-in link's or setup link's token: plain, so a made-up link can't
+ * put other words on the page or in a request. */
+function looksLikeToken(value: unknown): value is string {
+  return typeof value === "string" && /^[A-Za-z0-9_.~-]{1,200}$/.test(value);
+}
 
 function looksLikeEmail(value: unknown): value is string {
   return (
@@ -23,11 +32,18 @@ export const Route = createFileRoute("/signin")({
   // An invitation email links here with the invited address filled in.
   // Anything that isn't shaped like an email address is ignored, so a
   // made-up link can't put other words on the page.
-  validateSearch: (search: Record<string, unknown>): { email?: string } => ({
+  validateSearch: (
+    search: Record<string, unknown>,
+  ): { email?: string; link?: string; setup?: string } => ({
     email: looksLikeEmail(search.email) ? search.email : undefined,
+    // A sign-in link someone made, and the server's setup link.
+    link: looksLikeToken(search.link) ? search.link : undefined,
+    setup: looksLikeToken(search.setup) ? search.setup : undefined,
   }),
   beforeLoad: ({ context, search }) => {
     if (!context.me) return;
+    // A link opened while signed in: the page offers to sign out first.
+    if (search.link || search.setup) return;
     // Someone already signed in has nothing to do here, unless they followed
     // an invitation for a different address. Then the page offers to sign out.
     const invited = search.email?.toLowerCase();
@@ -41,18 +57,178 @@ export const Route = createFileRoute("/signin")({
 
 function SignIn() {
   const { me } = Route.useRouteContext();
-  const invited = Route.useSearch().email;
+  const { email: invited, link, setup: inAddress } = Route.useSearch();
+  // Kept once read, as the page takes it out of the address.
+  const [setup] = useState(inAddress);
+  if (me && (link || setup)) {
+    return <SignOutFirst current={me.user.email} />;
+  }
   if (me && invited) {
     return <SignOutFirst invited={invited} current={me.user.email} />;
   }
+  if (link) return <OpenLink token={link} />;
+  if (setup) return <SetUp token={setup} />;
   return <SignInForm invited={invited} />;
+}
+
+/** A sign-in link opened: says whose account it is, and signs in only
+ * when asked, so a link sent to trick someone into another's account, or
+ * opened by a mail scanner, does nothing. */
+function OpenLink({ token }: { token: string }) {
+  const router = useRouter();
+  const [email, setEmail] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState("");
+  const asked = useRef(false);
+  useEffect(() => {
+    if (asked.current) return;
+    asked.current = true;
+    void (async () => {
+      try {
+        const result = await peekSignInLink({ data: { link: token } });
+        if (!result.ok) return setProblem(result.error);
+        setEmail(result.value.email);
+      } catch {
+        setProblem(SOMETHING_WRONG);
+      }
+    })();
+  }, [token]);
+  async function signIn() {
+    setBusy(true);
+    setProblem("");
+    try {
+      const result = await signInWithLink({ data: { link: token } });
+      if (!result.ok) return setProblem(result.error);
+      await router.navigate({ to: "/" });
+    } catch {
+      setProblem(SOMETHING_WRONG);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <Page centered>
+      <Card className="mx-auto max-w-sm">
+        <h1 className="text-[22px] font-bold">
+          {problem ? "That link didn’t work" : "Sign in with a link"}
+        </h1>
+        {email && !problem && (
+          <>
+            <p className="mt-1 text-sm text-ink-soft" data-link-for>
+              This link signs you in as <strong className="text-ink">{email}</strong>. Use it only if that’s you.
+            </p>
+            <Button busy={busy} className="mt-4 w-full" onClick={() => void signIn()}>
+              Sign in as {email}
+            </Button>
+          </>
+        )}
+        <Problem>{problem}</Problem>
+        {problem && <PasteLink />}
+      </Card>
+    </Page>
+  );
+}
+
+/** The server's setup link: its first owner signs in, as an address of
+ * theirs, to make its workspace. */
+function SetUp({ token }: { token: string }) {
+  const router = useRouter();
+  const [email, setEmail] = useState("");
+  // Out of the address bar and history once read: it signs in owners.
+  useEffect(() => {
+    void router.navigate({ to: "/signin", search: {}, replace: true });
+  }, [router]);
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState("");
+  async function start(event: FormEvent) {
+    event.preventDefault();
+    setBusy(true);
+    setProblem("");
+    try {
+      const result = await setUpServer({ data: { token, email } });
+      if (!result.ok) return setProblem(result.error);
+      await router.navigate({ to: "/" });
+    } catch {
+      setProblem(SOMETHING_WRONG);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <Page centered>
+      <Card className="mx-auto max-w-sm">
+        <h1 className="text-[22px] font-bold">Set up yaklet</h1>
+        <p className="mt-1 text-sm text-ink-soft">
+          Your email address is your account here. Nothing is sent to it: this
+          link signs you in.
+        </p>
+        <form onSubmit={start} className="mt-4 space-y-3">
+          <Field
+            label="Your email address"
+            type="email"
+            name="email"
+            autoComplete="email"
+            placeholder="you@company.com"
+            required
+            autoFocus
+            value={email}
+            onChange={(event) => setEmail(event.target.value)}
+          />
+          <Button type="submit" busy={busy} className="w-full">
+            Sign in
+          </Button>
+        </form>
+        <Problem>{problem}</Problem>
+      </Card>
+    </Page>
+  );
+}
+
+/** Signs in with a sign-in link pasted here. */
+function PasteLink({ autoFocus = false }: { autoFocus?: boolean }) {
+  const router = useRouter();
+  const [link, setLink] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState("");
+  async function use(event: FormEvent) {
+    event.preventDefault();
+    setBusy(true);
+    setProblem("");
+    try {
+      const result = await signInWithLink({ data: { link } });
+      if (!result.ok) return setProblem(result.error);
+      await router.navigate({ to: "/" });
+    } catch {
+      setProblem(SOMETHING_WRONG);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <form onSubmit={use} className="mt-4 space-y-3" data-paste-link>
+      <Field
+        label="Sign-in link"
+        name="link"
+        autoComplete="off"
+        placeholder="https://…/signin?link=…"
+        required
+        autoFocus={autoFocus}
+        value={link}
+        onChange={(event) => setLink(event.target.value)}
+      />
+      <Button type="submit" busy={busy} className="w-full">
+        Sign in with the link
+      </Button>
+      <Problem>{problem}</Problem>
+    </form>
+  );
 }
 
 function SignOutFirst({
   invited,
   current,
 }: {
-  invited: string;
+  invited?: string;
   current: string;
 }) {
   const router = useRouter();
@@ -81,8 +257,17 @@ function SignOutFirst({
     <Page centered>
       <Card className="mx-auto max-w-sm">
         <p className="text-[15px]">
-          This invitation is for <strong>{invited}</strong>, but you’re signed
-          in as <strong>{current}</strong>. Sign out to continue.
+          {invited ? (
+            <>
+              This invitation is for <strong>{invited}</strong>, but you’re
+              signed in as <strong>{current}</strong>. Sign out to continue.
+            </>
+          ) : (
+            <>
+              You’re signed in as <strong>{current}</strong>. To sign in with
+              this link, sign out first.
+            </>
+          )}
         </p>
         <Button busy={busy} onClick={leave} className="mt-4 w-full">
           Sign out
@@ -135,6 +320,33 @@ function SignInForm({ invited }: { invited?: string }) {
     }
   }
 
+  // No email: people sign in with links an owner or admin sends. Only a
+  // server still to be set up, with no setup link, takes an address, and
+  // writes the code to its log.
+  const noEmail = !info.sends_email && !info.dev_inbox;
+  if (noEmail && !codeSent && !(info.can_create_workspace && !info.setup)) {
+    return (
+      <Page centered>
+        <Card className="mx-auto max-w-sm">
+          <h1 className="text-[22px] font-bold">Welcome to yaklet</h1>
+          {info.setup ? (
+            <p className="mt-1 text-sm text-ink-soft" data-setup-note>
+              Setting it up? Open the setup link: this page’s address with{" "}
+              <code className="text-ink">?setup=</code> and the SETUP_TOKEN you
+              gave the server after it.
+            </p>
+          ) : (
+            <p className="mt-1 text-sm text-ink-soft">
+              This server doesn’t send email. Ask an owner or admin of your
+              workspace for a sign-in link, and open it, or paste it here.
+            </p>
+          )}
+          {!info.setup && <PasteLink autoFocus />}
+        </Card>
+      </Page>
+    );
+  }
+
   if (!codeSent) {
     return (
       <Page centered>
@@ -161,6 +373,14 @@ function SignInForm({ invited }: { invited?: string }) {
             </Button>
           </form>
           <Problem>{problem}</Problem>
+          {info.links && !noEmail && (
+            <details className="mt-4 text-sm" data-have-link>
+              <summary className="cursor-pointer text-blue">
+                Have a sign-in link?
+              </summary>
+              <PasteLink />
+            </details>
+          )}
         </Card>
       </Page>
     );
@@ -190,8 +410,8 @@ function SignInForm({ invited }: { invited?: string }) {
         ) : (
           !info.sends_email && (
             <p className="mt-3 rounded-lg bg-blue-wash px-3 py-2 text-sm">
-              This server has no email set up yet, so the code is in the server
-              log instead.
+              This server doesn’t send email, so while it’s being set up, the
+              code is in its log instead (wrangler tail).
             </p>
           )
         )}

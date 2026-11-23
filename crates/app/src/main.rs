@@ -64,6 +64,8 @@ enum Screen {
     Loading,
     Email,
     Code,
+    /// Pasting a sign-in link someone made.
+    Link,
     /// Signed in, but not in a workspace yet.
     Setup,
     Chat(Entity<Chat>),
@@ -81,6 +83,7 @@ struct Shell {
     info: Option<ServerInfo>,
     email_input: Entity<TextInput>,
     code_input: Entity<TextInput>,
+    link_input: Entity<TextInput>,
     name_input: Entity<TextInput>,
     /// See [`title_bar`].
     moving: Rc<Cell<bool>>,
@@ -109,6 +112,7 @@ impl Shell {
         };
         let email_input = input("you@company.com", cx);
         let code_input = input("6-digit code", cx);
+        let link_input = input("https://…/signin?link=…", cx);
         let name_input = input("Acme Bakery", cx);
         cx.subscribe_in(
             &email_input,
@@ -118,6 +122,10 @@ impl Shell {
         .detach();
         cx.subscribe_in(&code_input, window, |this, _, _: &Submitted, window, cx| {
             this.check_code(window, cx)
+        })
+        .detach();
+        cx.subscribe_in(&link_input, window, |this, _, _: &Submitted, window, cx| {
+            this.use_link(window, cx)
         })
         .detach();
         cx.subscribe_in(&name_input, window, |this, _, _: &Submitted, window, cx| {
@@ -163,6 +171,7 @@ impl Shell {
             info: None,
             email_input,
             code_input,
+            link_input,
             name_input,
             session_key,
             log,
@@ -334,6 +343,7 @@ impl Shell {
         let focus = match &screen {
             Screen::Email => Some(&self.email_input),
             Screen::Code => Some(&self.code_input),
+            Screen::Link => Some(&self.link_input),
             Screen::Setup => Some(&self.name_input),
             Screen::Loading | Screen::Chat(_) => None,
         };
@@ -378,6 +388,49 @@ impl Shell {
                     input.take_text(window, cx);
                 });
                 this.signed_in(session, me, info, window, cx);
+            },
+        );
+    }
+
+    /// Signs in with a sign-in link someone made, pasted here.
+    fn use_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let link = self.link_input.read(cx).text().trim().to_string();
+        if link.is_empty() {
+            return;
+        }
+        if link.contains("setup=") {
+            self.problem = Some(
+                "That’s the server’s setup link: open it in a browser, then make a sign-in \
+                 link for this app there, in Settings."
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let api = self.api();
+        self.run(
+            window,
+            cx,
+            move || {
+                let session = api.use_link(&link)?;
+                let signed_in = api.with_token(session.token.clone());
+                // The link is spent: the session is kept even if what
+                // follows can't be read just now.
+                let account = signed_in.me().and_then(|me| Ok((me, signed_in.info()?)));
+                Ok((session, account))
+            },
+            |this, (session, account), window, cx| {
+                this.link_input.update(cx, |input, cx| {
+                    input.take_text(window, cx);
+                });
+                match account {
+                    Ok((me, info)) => this.signed_in(session, me, info, window, cx),
+                    Err(_) => {
+                        Sessions::set(this.session_key, Some(session.token.clone()), cx);
+                        this.token = Some(session.token);
+                        this.load_account(window, cx);
+                    }
+                }
             },
         );
     }
@@ -536,6 +589,35 @@ impl Shell {
 
     fn email_form(&self, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
         let dev = self.info.as_ref().is_some_and(|info| info.dev);
+        // No email: a sign-in link, or, for a server still to be set up,
+        // its setup link in a browser. Only one being set up without a
+        // setup link sends a code, to its log.
+        if let Some(info) = self.info.as_ref().filter(|info| !info.sends_email) {
+            let code_to_log = info.can_create_workspace && !info.setup;
+            if !code_to_log {
+                let mut form = vec![heading("Sign in to yaklet")];
+                if info.setup {
+                    form.push(note(
+                        "Setting this server up? Open its setup link in a browser: the web \
+                         app’s address with /signin?setup= and the SETUP_TOKEN you gave the \
+                         server. Then make a sign-in link for this app there, in Settings."
+                            .into(),
+                    ));
+                } else {
+                    form.push(note(
+                        "This server doesn’t send email. Ask an owner or admin of your \
+                         workspace for a sign-in link, and paste it here."
+                            .into(),
+                    ));
+                }
+                form.extend(self.link_fields(cx));
+                if dev {
+                    form.push(or_divider("or, on this development server").into_any_element());
+                    form.push(self.dev_people(cx).into_any_element());
+                }
+                return form;
+            }
+        }
         if dev {
             return vec![
                 heading("Sign in to yaklet"),
@@ -549,7 +631,7 @@ impl Shell {
                     .into_any_element(),
             ];
         }
-        vec![
+        let mut form = vec![
             heading("Sign in to yaklet"),
             note("Enter your email and we’ll send you a 6-digit code.".into()),
             Self::label("Email address").into_any_element(),
@@ -557,7 +639,49 @@ impl Shell {
             primary_button("send-code", self.busy_label("Send me a code"))
                 .on_click(cx.listener(|this, _, window, cx| this.send_code(window, cx)))
                 .into_any_element(),
+        ];
+        if self.info.as_ref().is_some_and(|info| info.links) {
+            form.push(
+                link_button("have-link", "Have a sign-in link?")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.problem = None;
+                        this.show(Screen::Link, window, cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
+        form
+    }
+
+    /// Where a sign-in link is pasted.
+    fn link_fields(&self, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+        vec![
+            Self::label("Sign-in link").into_any_element(),
+            Self::field(&self.link_input).into_any_element(),
+            primary_button("use-link", self.busy_label("Sign in with the link"))
+                .on_click(cx.listener(|this, _, window, cx| this.use_link(window, cx)))
+                .into_any_element(),
         ]
+    }
+
+    fn link_form(&self, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+        let mut form = vec![
+            heading("Sign in with a link"),
+            note(
+                "Paste the sign-in link someone sent you, or one you made on another device."
+                    .into(),
+            ),
+        ];
+        form.extend(self.link_fields(cx));
+        form.push(
+            link_button("use-email", "Use a code by email instead")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.problem = None;
+                    this.show(Screen::Email, window, cx);
+                }))
+                .into_any_element(),
+        );
+        form
     }
 
     /// One button per made-up person on a development server.
@@ -735,6 +859,7 @@ impl Shell {
             Screen::Chat(_) | Screen::Loading => vec![note("Signing you in…".into())],
             Screen::Email => self.email_form(cx),
             Screen::Code => self.code_form(cx),
+            Screen::Link => self.link_form(cx),
             Screen::Setup => self.setup_form(cx),
         };
 

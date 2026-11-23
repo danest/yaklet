@@ -30,6 +30,7 @@ import type {
   Secret,
   Sites,
   ServerInfo,
+  SignInLink,
   User,
   WebSource,
   WebTools,
@@ -160,15 +161,72 @@ export const verifyCode = createServerFn({ method: "POST" })
       data,
     );
     if (!session.ok) return session;
-    setCookie(COOKIE, session.value.token, {
-      httpOnly: true,
-      sameSite: "lax",
-      secure: !import.meta.env.DEV,
-      path: "/",
-      maxAge: NINETY_DAYS,
-    });
-    return { ok: true, value: session.value.user };
+    return { ok: true, value: keepSession(session.value) };
   });
+
+/** Signs in with a session the API gave, keeping it in the cookie. */
+function keepSession(session: { token: string; user: User }): User {
+  setCookie(COOKIE, session.token, {
+    httpOnly: true,
+    sameSite: "lax",
+    secure: !import.meta.env.DEV,
+    path: "/",
+    maxAge: NINETY_DAYS,
+  });
+  return session.user;
+}
+
+/** Signs in with a sign-in link someone made, or the token in one. */
+export const signInWithLink = createServerFn({ method: "POST" })
+  .validator((data: { link: string }) => ({ link: text(data?.link) }))
+  .handler(async ({ data }): Promise<Result<User>> => {
+    const session = await api<{ token: string; user: User }>(
+      "POST",
+      "/auth/link",
+      data,
+    );
+    if (!session.ok) return session;
+    return { ok: true, value: keepSession(session.value) };
+  });
+
+/** Whose account a sign-in link is for, without using it. */
+export const peekSignInLink = createServerFn({ method: "POST" })
+  .validator((data: { link: string }) => ({ link: text(data?.link) }))
+  .handler(({ data }) => api<{ email: string }>("POST", "/auth/link/peek", data));
+
+/** Signs in with the server's setup link, as `email`. */
+export const setUpServer = createServerFn({ method: "POST" })
+  .validator((data: { token: string; email: string }) => ({
+    token: text(data?.token),
+    email: text(data?.email),
+  }))
+  .handler(async ({ data }): Promise<Result<User>> => {
+    const session = await api<{ token: string; user: User }>(
+      "POST",
+      "/auth/setup",
+      data,
+    );
+    if (!session.ok) return session;
+    return { ok: true, value: keepSession(session.value) };
+  });
+
+/** A sign-in link for yourself, to sign in on another device. */
+export const makeOwnLink = createServerFn({ method: "POST" }).handler(() =>
+  api<SignInLink>("POST", "/me/sign-in-link"),
+);
+
+/** A sign-in link for someone in the workspace, by an owner or admin. */
+export const makeMemberLink = createServerFn({ method: "POST" })
+  .validator((data: { workspaceId: string; userId: string }) => ({
+    workspaceId: text(data?.workspaceId),
+    userId: text(data?.userId),
+  }))
+  .handler(({ data }) =>
+    api<SignInLink>(
+      "POST",
+      `/workspaces/${encodeURIComponent(data.workspaceId)}/members/${encodeURIComponent(data.userId)}/sign-in-link`,
+    ),
+  );
 
 export const signOut = createServerFn({ method: "POST" }).handler(async () => {
   await api<void>("POST", "/auth/logout");

@@ -492,7 +492,8 @@ fn redact(value: &mut Value) {
     match value {
         Value::Object(fields) => {
             for (key, field) in fields.iter_mut() {
-                if key == "token" || key == "code" || key == "value" || key == "key" {
+                // A sign-in link, or a shared channel's, signs someone in.
+                if matches!(key.as_str(), "token" | "code" | "value" | "key" | "link") {
                     *field = Value::String("•••".to_string());
                 } else {
                     redact(field);

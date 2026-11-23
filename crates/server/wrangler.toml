@@ -29,18 +29,30 @@ HOSTED = "false"
 # out, each workspace's owners and admins choose.
 # AI = "off"
 
-# Where the web app is, for the "Join" button in invitation emails, such as
-# "https://chat.yourdomain.com". Without it the email says how to sign in.
+# Where the web app is, for the "Join" button in invitation emails and for
+# sign-in links, such as "https://chat.yourdomain.com". Without it a link is
+# "yaklet-sign-in:…", to paste on the sign-in page.
 # APP_URL = "https://chat.yourdomain.com"
 
-# Sign-in codes and invitations are sent by email, through Cloudflare Email
-# Service. Until you set this up they are written to the server log instead
-# (see them with `wrangler tail`). `script/dev` never sends: its emails go to
-# the inbox at http://localhost:8787/dev/mail. To send real email:
-#   1. Onboard your domain for sending: `wrangler email sending enable
-#      yourdomain.com`, or in the dashboard under Compute > Email Service >
-#      Email Sending > Onboard Domain. It adds the SPF, DKIM and DMARC records.
-#   2. Uncomment the lines below, using an address on that domain.
+# Email is optional. Without it, people sign in with links: owners and
+# admins invite people with one to send however they like, and make one for
+# anyone below them who's signed out (Settings, or People in the desktop
+# app); anyone makes one for their own other devices. A server is set up
+# with its setup link, <APP_URL>/signin?setup=<token>, from a secret:
+# `openssl rand -hex 24 | wrangler secret put SETUP_TOKEN` (16 characters
+# or more). With one, it's set up only that way, email or not; without one
+# and without email, it can't be set up. Later it signs in an owner who
+# can't otherwise: keep it as safe as VAULT_KEY.
+#
+# To send sign-in codes, invitations and missed messages by email, set
+# EMAIL_FROM, an address on your domain, and either:
+#   - Resend, free for a few thousand emails a month: add your domain at
+#     resend.com, then `wrangler secret put RESEND_API_KEY`; or
+#   - Cloudflare Email Service, on Workers Paid ($5 a month): `wrangler
+#     email sending enable yourdomain.com` (or Compute > Email Service >
+#     Email Sending > Onboard Domain), then uncomment [[send_email]] below.
+# EMAIL_SENDING = "off" turns email off again. `script/dev` never sends: its
+# emails go to the inbox at http://localhost:8787/dev/mail.
 # EMAIL_FROM = "yaklet@yourdomain.com"
 #
 # [[send_email]]
