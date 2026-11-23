@@ -48,8 +48,13 @@ export function ChatApp({ userId, workspaceId, workspaceName, guest }: { userId:
   const beforeSearch = useRef<Pane>({ kind: "none" });
   const [searchText, setSearchText] = useState("");
   const [chosenResult, setChosenResult] = useState(0);
-  /** A person or channel chosen above the messages, instead of a message. */
-  const [chosenShortcut, setChosenShortcut] = useState<number | undefined>();
+  /** A person or channel chosen above the messages, instead of a message:
+   * who or what, so the choice doesn't move to another as the list changes. */
+  const [chosenShortcut, setChosenShortcut] = useState<Shortcut | undefined>();
+  /** Whether a direct message picked in search is being made. */
+  const openingDirect = useRef(false);
+  /** The pane and search now, for what's answered after a wait. */
+  const now = useRef({ pane, searchText: "" });
   const searchTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   /** The search box over the results, on a phone, where the sidebar's is
    * hidden once the results show: typing goes on there. */
@@ -217,6 +222,14 @@ export function ChatApp({ userId, workspaceId, workspaceName, guest }: { userId:
   const channel = channelId ? state.channels.find((c) => c.id === channelId) : undefined;
   const results = state.search?.query === searchText ? state.search.results : [];
   const shortcuts = pane.kind === "search" ? findShortcuts(searchText, state) : [];
+  // Where the chosen person or channel is now, if it's still offered, and
+  // the chosen message, within those shown.
+  const found = chosenShortcut ? shortcuts.findIndex((s) => s.kind === chosenShortcut.kind && s.id === chosenShortcut.id) : -1;
+  const shortcutAt = found >= 0 ? found : undefined;
+  const resultAt = Math.min(chosenResult, Math.max(0, results.length - 1));
+  useEffect(() => {
+    now.current = { pane, searchText };
+  });
 
   /** Opens what the search offered: a direct message with someone, made if
    * it's new, or a channel (one you've left shows how to join it). */
@@ -224,10 +237,20 @@ export function ChatApp({ userId, workspaceId, workspaceName, guest }: { userId:
     if (shortcut.kind === "channel") return show({ kind: "channel", id: shortcut.id });
     const direct = directWith(state, shortcut.id);
     if (direct) return show({ kind: "channel", id: direct.id });
+    // Once, however often it's pressed; and opened only if you're still
+    // at this search when it's made.
+    if (openingDirect.current) return;
+    openingDirect.current = true;
+    const from = searchText;
     void chat
       .openDirect([shortcut.id])
-      .then((channel) => show({ kind: "channel", id: channel.id }))
-      .catch((error: Error) => chat.showNotice(error.message));
+      .then((channel) => {
+        if (now.current.pane.kind === "search" && now.current.searchText === from) show({ kind: "channel", id: channel.id });
+      })
+      .catch((error: Error) => chat.showNotice(error.message))
+      .finally(() => {
+        openingDirect.current = false;
+      });
   }
 
   const searchField = (ref?: React.RefObject<HTMLInputElement | null>) => (
@@ -257,9 +280,12 @@ export function ChatApp({ userId, workspaceId, workspaceName, guest }: { userId:
               // first message goes up to them, ↓ from the last back down.
               const total = shortcuts.length + results.length;
               if (!total) return;
-              const at = chosenShortcut ?? shortcuts.length + chosenResult;
-              const next = Math.max(0, Math.min(total - 1, at + (event.key === "ArrowDown" ? 1 : -1)));
-              if (next < shortcuts.length) setChosenShortcut(next);
+              const step = event.key === "ArrowDown" ? 1 : -1;
+              const within = (at: number) => Math.max(0, Math.min(total - 1, at + step));
+              // No messages to have chosen one of: ↓ goes to the first
+              // person or channel, ↑ to the last.
+              const next = shortcutAt !== undefined ? within(shortcutAt) : !results.length ? (step > 0 ? 0 : shortcuts.length - 1) : within(shortcuts.length + resultAt);
+              if (next < shortcuts.length) setChosenShortcut(shortcuts[next]);
               else {
                 setChosenShortcut(undefined);
                 setChosenResult(next - shortcuts.length);
@@ -267,12 +293,12 @@ export function ChatApp({ userId, workspaceId, workspaceName, guest }: { userId:
             } else if (event.key === "Enter") {
               event.preventDefault();
               // A person or channel chosen above the messages opens.
-              const shortcut = chosenShortcut !== undefined ? shortcuts[chosenShortcut] : undefined;
+              const shortcut = shortcutAt !== undefined ? shortcuts[shortcutAt] : undefined;
               if (shortcut) return openShortcut(shortcut);
               // The chosen result, or the search right away if the results
               // aren't for what's typed yet.
-              const found = results[chosenResult];
-              if (found && !state.search?.loading) goTo(found);
+              const message = results[resultAt];
+              if (message && !state.search?.loading) goTo(message);
               else if (searchText.trim()) {
                 clearTimeout(searchTimer.current);
                 chat.search(searchText);
@@ -338,14 +364,14 @@ export function ChatApp({ userId, workspaceId, workspaceName, guest }: { userId:
           <SearchResults
             chat={chat}
             state={state}
-            chosen={chosenResult}
+            chosen={resultAt}
             setChosen={setChosenResult}
             open={goTo}
             back={leaveSearch}
             box={<div className="pt-2 md:hidden">{searchField(phoneSearch)}</div>}
             shortcuts={shortcuts}
-            chosenShortcut={chosenShortcut}
-            setChosenShortcut={setChosenShortcut}
+            chosenShortcut={shortcutAt}
+            setChosenShortcut={(index) => setChosenShortcut(index === undefined ? undefined : shortcuts[index])}
             openShortcut={openShortcut}
           />
         )}

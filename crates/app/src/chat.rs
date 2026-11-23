@@ -266,8 +266,10 @@ struct Search {
     /// The result chosen with the arrow keys, opened with Return.
     chosen: usize,
     /// A person or channel chosen instead, above the messages (see
-    /// [`Shortcut`]): ↑ from the first message goes up to them.
-    shortcut: Option<usize>,
+    /// [`Shortcut`]): ↑ from the first message goes up to them. Kept as
+    /// who or what it is, so the choice doesn't move to another as the
+    /// list changes.
+    shortcut: Option<Shortcut>,
 }
 
 /// What the search box offers above the messages it finds, as Slack's
@@ -2185,8 +2187,11 @@ impl Chat {
                         None => {
                             self.search.results = messages;
                             self.search.chosen = 0;
-                            self.search.shortcut = None;
-                            self.search_scroll.scroll_to_item(0);
+                            // A person or channel chosen meanwhile stays
+                            // chosen, and in view.
+                            if self.chosen_shortcut().is_none() {
+                                self.search_scroll.scroll_to_item(0);
+                            }
                         }
                         Some(before)
                             if self.search.results.last().map(|found| found.id) == Some(before) =>
@@ -4195,6 +4200,10 @@ impl Chat {
         self.search_typed = typed;
         self.search_edits += 1;
         self.search.shortcut = None;
+        // What went wrong opening something from the last search is over.
+        if self.pane == Pane::Search {
+            self.problem = None;
+        }
         if self.search_typed.trim().is_empty() {
             // Nothing to look for: back to the channel.
             self.search = Search::default();
@@ -4503,8 +4512,8 @@ impl Chat {
         if self.search_focused_now(window, cx) {
             // A person or channel chosen above the messages opens.
             if self.pane == Pane::Search
-                && let Some(chosen) = self.search.shortcut
-                && let Some(shortcut) = self.search_shortcuts().get(chosen).cloned()
+                && self.chosen_shortcut().is_some()
+                && let Some(shortcut) = self.search.shortcut.clone()
             {
                 self.open_shortcut(shortcut, window, cx);
                 return;
@@ -4554,18 +4563,31 @@ impl Chat {
     /// People and channels first, then the messages: ↑ from the first
     /// message goes up to them, ↓ from the last of them back down.
     fn choose_result(&mut self, step: isize, cx: &mut Context<Self>) {
-        let shortcuts = self.search_shortcuts().len();
+        let list = self.search_shortcuts();
+        let shortcuts = list.len();
         let results = self.search.results.len();
         if self.pane != Pane::Search || shortcuts + results == 0 {
             return;
         }
-        let at = match self.search.shortcut {
-            Some(chosen) => chosen,
-            None => shortcuts + self.search.chosen,
+        let last = (shortcuts + results) as isize - 1;
+        let next = match self.chosen_shortcut() {
+            Some(at) => (at as isize + step).clamp(0, last) as usize,
+            // No messages to have chosen one of: ↓ goes to the first
+            // person or channel, ↑ to the last.
+            None if results == 0 => {
+                if step > 0 {
+                    0
+                } else {
+                    shortcuts - 1
+                }
+            }
+            None => {
+                let at = shortcuts + self.search.chosen.min(results - 1);
+                (at as isize + step).clamp(0, last) as usize
+            }
         };
-        let next = (at as isize + step).clamp(0, (shortcuts + results) as isize - 1) as usize;
         if next < shortcuts {
-            self.search.shortcut = Some(next);
+            self.search.shortcut = Some(list[next].clone());
         } else {
             self.search.shortcut = None;
             self.search.chosen = next - shortcuts;
@@ -4573,6 +4595,13 @@ impl Chat {
         let row = self.search_row(next, shortcuts);
         self.search_scroll.scroll_to_item(row);
         cx.notify();
+    }
+
+    /// Where the person or channel chosen is among those offered now, if
+    /// it still is.
+    fn chosen_shortcut(&self) -> Option<usize> {
+        let chosen = self.search.shortcut.as_ref()?;
+        self.search_shortcuts().iter().position(|s| s == chosen)
     }
 
     /// Where the `at`th thing a search offers is among the rows of its
@@ -11242,6 +11271,10 @@ impl Chat {
                 .into_any_element()
         };
         let shortcuts = self.search_shortcuts();
+        let shortcut_chosen = search
+            .shortcut
+            .as_ref()
+            .is_some_and(|chosen| shortcuts.contains(chosen));
         // The messages found, or what's to say about them.
         let messages_note = if search.parsed.is_empty() {
             Some("Type a word to look for, or in:#channel or from:name.".to_string())
@@ -11307,13 +11340,10 @@ impl Chat {
                         .text_color(rgb(INK_SOFT))
                         .child(text)
                 }))
-                .children(
-                    search
-                        .results
-                        .iter()
-                        .enumerate()
-                        .map(|(ix, found)| self.render_result(ix, found, cx)),
-                )
+                .children(search.results.iter().enumerate().map(|(ix, found)| {
+                    let chosen = !shortcut_chosen && ix == search.chosen;
+                    self.render_result(ix, found, chosen, cx)
+                }))
                 .when(search.more, |results| {
                     results.child(
                         div().px(px(16.)).py(px(10.)).child(
@@ -11342,6 +11372,11 @@ impl Chat {
             .flex()
             .flex_col()
             .child(header)
+            // Why someone couldn't be messaged, say.
+            .children(
+                self.problem_note()
+                    .map(|note| div().px(px(16.)).pt(px(10.)).child(note)),
+            )
             .child(body)
             .into_any_element()
     }
@@ -11353,7 +11388,7 @@ impl Chat {
         shortcut: &Shortcut,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let chosen = self.search.shortcut == Some(ix);
+        let chosen = self.search.shortcut.as_ref() == Some(shortcut);
         let open = shortcut.clone();
         let row =
             div()
@@ -11437,14 +11472,18 @@ impl Chat {
                         .flex()
                         .items_baseline()
                         .gap(px(8.))
+                        // A long name is cut short rather than run over the
+                        // hint; the topic gives way first.
                         .child(
                             div()
-                                .flex_none()
+                                .min_w_0()
+                                .truncate()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(channel.name.clone()),
                         )
                         .child(
                             div()
+                                .flex_1()
                                 .min_w_0()
                                 .truncate()
                                 .text_size(px(12.))
@@ -11460,8 +11499,13 @@ impl Chat {
 
     /// One message a search found: where and when, who, and its text and
     /// files with what was looked for lit up.
-    fn render_result(&self, ix: usize, found: &Message, cx: &mut Context<Self>) -> AnyElement {
-        let chosen = ix == self.search.chosen && self.search.shortcut.is_none();
+    fn render_result(
+        &self,
+        ix: usize,
+        found: &Message,
+        chosen: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let channel = self.channel(&found.channel_id);
         let place = match channel {
             Some(channel) if channel.kind == ChannelKind::Direct => {
@@ -17417,9 +17461,6 @@ fn local(sent_at_ms: i64) -> DateTime<Local> {
         .unwrap_or_else(Local::now)
 }
 
-/// `body`, cut down to about [`RESULT_CHARS`] from a little before the
-/// first of `found` if it's longer, with "…" where it was cut, and where
-/// `found` falls in what's left.
 /// What the search box offers above the messages for what's typed (see
 /// `Chat::search_shortcuts`): `people` (id, name) as an @mention finds
 /// them, then channels whose name, or a word of it, starts with what's
@@ -17471,6 +17512,9 @@ fn find_shortcuts(typed: &str, people: &[(&str, &str)], channels: &[&Channel]) -
     found
 }
 
+/// `body`, cut down to about [`RESULT_CHARS`] from a little before the
+/// first of `found` if it's longer, with "…" where it was cut, and where
+/// `found` falls in what's left.
 fn snippet(body: &str, found: &[Range<usize>]) -> (String, Vec<Range<usize>>) {
     if body.chars().count() <= RESULT_CHARS {
         return (body.to_string(), found.to_vec());

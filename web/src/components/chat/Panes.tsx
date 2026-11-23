@@ -672,8 +672,10 @@ function ShortcutRow({
     <button type="button" onClick={open} onPointerEnter={choose} className={look}>
       <span className="flex w-6 justify-center text-ink-soft">{channel.kind === "private" ? <Icon name="lock" size={14} /> : "#"}</span>
       <span className="flex min-w-0 flex-1 items-baseline gap-2">
-        <span className="shrink-0 font-semibold">{channel.name}</span>
-        {channel.topic && <span className="truncate text-[12px] text-ink-soft">{channel.topic}</span>}
+        {/* A long name is cut short rather than run over the hint; the
+            topic gives way first. */}
+        <span className="min-w-0 truncate font-semibold">{channel.name}</span>
+        {channel.topic && <span className="min-w-0 flex-1 truncate text-[12px] text-ink-soft">{channel.topic}</span>}
       </span>
       {hint(state.left.has(channel.id) ? "Not in it · Join" : "Channel")}
     </button>
