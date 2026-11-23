@@ -189,6 +189,11 @@ export const signInWithLink = createServerFn({ method: "POST" })
     return { ok: true, value: keepSession(session.value) };
   });
 
+/** Whose account a sign-in link is for, without using it. */
+export const peekSignInLink = createServerFn({ method: "POST" })
+  .validator((data: { link: string }) => ({ link: text(data?.link) }))
+  .handler(({ data }) => api<{ email: string }>("POST", "/auth/link/peek", data));
+
 /** Signs in with the server's setup link, as `email`. */
 export const setUpServer = createServerFn({ method: "POST" })
   .validator((data: { token: string; email: string }) => ({

@@ -11,9 +11,9 @@ use worker::wasm_bindgen::JsValue;
 use worker::*;
 use yaklet_protocol::api::{
     ApiError, CreateInvite, CreateWorkspace, DEV_PEOPLE, DevSignIn, GuestAccess, GuestInvite,
-    Invite, MAX_GUEST_CHANNELS, Me, Member, RequestCode, Role, SIGN_IN_SCHEME, ServerInfo,
-    Session, SetUp, SignInLink, TransferOwnership, UpdateMe, UpdateMember, UpdateWorkspace,
-    UseLink, User, VerifyCode, Workspace, sign_in_token,
+    Invite, LinkPeek, MAX_GUEST_CHANNELS, Me, Member, RequestCode, Role, SIGN_IN_SCHEME,
+    ServerInfo, Session, SetUp, SignInLink, TransferOwnership, UpdateMe, UpdateMember,
+    UpdateWorkspace, UseLink, User, VerifyCode, Workspace, sign_in_token,
 };
 use yaklet_protocol::{MAX_NAME_CHARS, Person, is_broadcast_name, is_invisible, visible};
 
@@ -55,6 +55,41 @@ const LINK_TTL_MS: i64 = DAY_MS;
 const INVITE_LINK_TTL_MS: i64 = 7 * DAY_MS;
 /// Sign-in links one person can make in a day.
 const LINKS_PER_PERSON_PER_DAY: i64 = 50;
+/// The shortest `SETUP_TOKEN` taken: shorter, there's no setup link.
+const MIN_SETUP_TOKEN_CHARS: usize = 16;
+const WRONG_LINK: &str = "That link is wrong, used or has run out. Ask for a new one.";
+
+/// A sign-in link to make: whose account, by whom, and what for, checked
+/// again when it's used.
+struct LinkFor {
+    email: String,
+    made_by: String,
+    what: LinkWhat,
+}
+
+enum LinkWhat {
+    /// For the maker, on another device.
+    Own,
+    /// For someone in a workspace, by an owner or admin ranked above them.
+    Member { workspace: String, user: String },
+    /// With an invitation, for someone with no account yet.
+    Invite { invite: String },
+}
+
+#[derive(Deserialize)]
+struct LinkRow {
+    token_hash: String,
+    email: String,
+    made_by: String,
+    kind: String,
+    workspace_id: Option<String>,
+    user_id: Option<String>,
+    invite_id: Option<String>,
+    expires_at_ms: i64,
+}
+
+const LINK_COLUMNS: &str =
+    "token_hash, email, made_by, kind, workspace_id, user_id, invite_id, expires_at_ms";
 
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS users (
@@ -64,11 +99,16 @@ const SCHEMA: &str = "
         created_at_ms INTEGER NOT NULL
     );
     -- One-time links that sign someone in, by their address: only a hash of
-    -- each is kept.
-    CREATE TABLE IF NOT EXISTS sign_in_links (
+    -- each is kept, with what it was made for, checked again when it's used.
+    -- kind: 'own', 'member' (workspace_id, user_id) or 'invite' (invite_id).
+    CREATE TABLE IF NOT EXISTS one_time_links (
         token_hash TEXT PRIMARY KEY,
         email TEXT NOT NULL,
         made_by TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        workspace_id TEXT,
+        user_id TEXT,
+        invite_id TEXT,
         expires_at_ms INTEGER NOT NULL
     );
     CREATE TABLE IF NOT EXISTS login_codes (
@@ -436,9 +476,7 @@ impl Directory {
                 // A development server "sends" to its inbox.
                 sends_email: self.email_on(self.dev(&req)),
                 links: !self.hosted(),
-                setup: !self.hosted()
-                    && !self.email_on(self.dev(&req))
-                    && self.env.secret("SETUP_TOKEN").is_ok()
+                setup: self.setup_token().is_some()
                     && self.count("SELECT COUNT(*) AS n FROM workspaces", vec![])? == 0,
                 can_create_workspace: self.may_create_workspace()?,
                 dev: self.dev(&req),
@@ -480,6 +518,10 @@ impl Directory {
             (Method::Post, ["auth", "link"]) => {
                 let body: UseLink = body(&mut req).await?;
                 self.use_link(body, &req)
+            }
+            (Method::Post, ["auth", "link", "peek"]) => {
+                let body: UseLink = body(&mut req).await?;
+                self.peek_link(body, &req)
             }
             (Method::Post, ["auth", "setup"]) => {
                 let body: SetUp = body(&mut req).await?;
@@ -573,23 +615,27 @@ impl Directory {
                 "Too many codes have been sent to that address today. Try again tomorrow.",
             );
         }
-        // No email: people sign in with links, the first owner with the
-        // setup link. A server with neither yet, still to be set up, writes
-        // the code to its log for whoever runs it. Said the same for every
-        // address, so it tells nobody who has an account.
+        // A server to be set up, with a setup link, is set up with it, so
+        // nobody else gets there first. Without email, people sign in with
+        // links, and a server with no setup link can't be set up. Said the
+        // same for every address, so it tells nobody who has an account.
         let emailed = self.email_on(self.dev(req));
         let setting_up = self.count("SELECT COUNT(*) AS n FROM workspaces", vec![])? == 0;
-        if !emailed && !setting_up {
+        if setting_up && self.setup_token().is_some() {
+            return fail(409, "This server is set up with its setup link, which whoever runs it has.");
+        }
+        if !emailed && setting_up {
+            return fail(
+                409,
+                "This server doesn’t send email, so it’s set up with a setup link: whoever runs \
+                 it sets a SETUP_TOKEN secret first.",
+            );
+        }
+        if !emailed {
             return fail(
                 409,
                 "This server doesn’t send email. Ask an owner or admin of your workspace for a \
                  sign-in link.",
-            );
-        }
-        if !emailed && self.env.secret("SETUP_TOKEN").is_ok() {
-            return fail(
-                409,
-                "This server doesn’t send email. Open the setup link whoever runs it has.",
             );
         }
         if !self.may_sign_in(&email)? {
@@ -607,10 +653,6 @@ impl Directory {
             ],
         )?;
 
-        if !emailed {
-            console_log!("sign-in code for {email}, as this server sends no email: {code}");
-            return no_content();
-        }
         let site = self.site_name(req);
         let message = mail::sign_in_code(&email, &code, site.as_deref());
         if let Err(error) = self.deliver(&message, req) {
@@ -713,29 +755,36 @@ impl Directory {
 
     // --- Sign-in links ---
 
-    /// Whether this server sends email: through Cloudflare's Email Service
-    /// or Resend, from `EMAIL_FROM`; into the inbox on a development server
-    /// (`dev`). `EMAIL = "off"` turns it off all the same.
+    /// Whether this server sends email: from `EMAIL_FROM`, through Resend
+    /// with a `RESEND_API_KEY` or Cloudflare's Email Service with its
+    /// `EMAIL` binding; into the inbox on a development server (`dev`).
+    /// `EMAIL_SENDING = "off"` turns it off all the same.
     fn email_on(&self, dev: bool) -> bool {
         if self
             .env
-            .var("EMAIL")
+            .var("EMAIL_SENDING")
             .is_ok_and(|value| value.to_string().trim() == "off")
         {
             return false;
         }
-        dev || self.env.var("EMAIL_FROM").is_ok()
+        dev || (self.env.var("EMAIL_FROM").is_ok()
+            && (self.env.secret("RESEND_API_KEY").is_ok() || self.env.send_email("EMAIL").is_ok()))
     }
 
-    /// A one-time link that signs in as `email`, for `made_by` to send them,
-    /// working for `ttl_ms`.
-    fn make_link(&self, req: &Request, email: &str, made_by: &str, ttl_ms: i64) -> Api<SignInLink> {
-        let now = now_ms();
-        // Those run out go now and then.
-        self.sql.exec(
-            "DELETE FROM sign_in_links WHERE expires_at_ms < ?",
-            vec![now.into()],
-        )?;
+    /// The setup link's token, if whoever runs the server set one long
+    /// enough to be one. Never on the hosted service.
+    fn setup_token(&self) -> Option<String> {
+        if self.hosted() {
+            return None;
+        }
+        let token = self.env.secret("SETUP_TOKEN").ok()?.to_string();
+        let token = token.trim();
+        (token.chars().count() >= MIN_SETUP_TOKEN_CHARS).then(|| token.to_string())
+    }
+
+    /// Counts a sign-in link made by `made_by` against their day's
+    /// allowance.
+    fn link_allowance(&self, made_by: &str) -> Api<()> {
         if !self.allow(
             &format!("links-by:{made_by}"),
             LINKS_PER_PERSON_PER_DAY,
@@ -743,15 +792,40 @@ impl Directory {
         )? {
             return fail(429, "That's a lot of sign-in links. Try again tomorrow.");
         }
+        Ok(())
+    }
+
+    /// A one-time link that signs in as `email`, working for `ttl_ms`, for
+    /// `link`'s maker to send them. What it's for is checked again when
+    /// it's used.
+    fn make_link(&self, req: &Request, link: LinkFor, ttl_ms: i64) -> Api<SignInLink> {
+        let now = now_ms();
+        // Those run out go now and then.
+        self.sql.exec(
+            "DELETE FROM one_time_links WHERE expires_at_ms < ?",
+            vec![now.into()],
+        )?;
         let token = random_hex(24)?;
         let expires_at_ms = now + ttl_ms;
+        let (kind, workspace, user, invite) = match &link.what {
+            LinkWhat::Own => ("own", None, Some(link.made_by.clone()), None),
+            LinkWhat::Member { workspace, user } => {
+                ("member", Some(workspace.clone()), Some(user.clone()), None)
+            }
+            LinkWhat::Invite { invite } => ("invite", None, None, Some(invite.clone())),
+        };
         self.sql.exec(
-            "INSERT INTO sign_in_links (token_hash, email, made_by, expires_at_ms)
-             VALUES (?, ?, ?, ?)",
+            "INSERT INTO one_time_links
+                 (token_hash, email, made_by, kind, workspace_id, user_id, invite_id, expires_at_ms)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             vec![
                 sha256_hex(&token).into(),
-                email.into(),
-                made_by.into(),
+                link.email.into(),
+                link.made_by.into(),
+                kind.into(),
+                workspace.into(),
+                user.into(),
+                invite.into(),
                 expires_at_ms.into(),
             ],
         )?;
@@ -774,9 +848,19 @@ impl Directory {
         })
     }
 
-    /// Signs in with a sign-in link, once, before it runs out.
-    fn use_link(&self, body: UseLink, req: &Request) -> Api<Response> {
-        let wrong = "That link is wrong, used or has run out. Ask for a new one.";
+    /// Links made by `user_id`, and for them, go: their role changed, they
+    /// left, or they joined.
+    fn forget_links_of(&self, user_id: &str) -> Api<()> {
+        self.sql.exec(
+            "DELETE FROM one_time_links WHERE made_by = ?1 OR user_id = ?1",
+            vec![user_id.into()],
+        )?;
+        Ok(())
+    }
+
+    /// The link a token names, still to be used, or a refusal, counted
+    /// against the client as a wrong code is.
+    fn find_link(&self, typed: &str, req: &Request) -> Api<Option<LinkRow>> {
         let client = client_of(req);
         if let Some(client) = &client
             && self.over(
@@ -787,55 +871,129 @@ impl Directory {
         {
             return fail(429, "Too many wrong links from here. Try again in an hour.");
         }
-        let missed = || -> Api<Response> {
-            if let Some(client) = &client {
-                self.allow(
-                    &format!("wrong-code-from:{client}"),
-                    WRONG_CODES_PER_CLIENT_PER_HOUR,
-                    HOUR_MS,
-                )?;
-            }
-            fail(401, wrong)
+        let found = match sign_in_token(typed) {
+            Some(token) => self
+                .sql
+                .exec(
+                    &format!("SELECT {LINK_COLUMNS} FROM one_time_links WHERE token_hash = ?"),
+                    vec![sha256_hex(&token).into()],
+                )?
+                .to_array::<LinkRow>()?
+                .pop()
+                .filter(|link| link.expires_at_ms >= now_ms()),
+            None => None,
         };
-        let Some(token) = sign_in_token(&body.link) else {
-            return missed();
-        };
-        #[derive(Deserialize)]
-        struct LinkRow {
-            email: String,
-            expires_at_ms: i64,
+        if found.is_none()
+            && let Some(client) = &client
+        {
+            self.allow(
+                &format!("wrong-code-from:{client}"),
+                WRONG_CODES_PER_CLIENT_PER_HOUR,
+                HOUR_MS,
+            )?;
         }
-        let hash = sha256_hex(&token);
-        let Some(link) = self
-            .sql
-            .exec(
-                "SELECT email, expires_at_ms FROM sign_in_links WHERE token_hash = ?",
-                vec![hash.clone().into()],
-            )?
-            .to_array::<LinkRow>()?
-            .pop()
-        else {
-            return missed();
+        Ok(found)
+    }
+
+    /// Whose account a sign-in link is for, without using it, so its page
+    /// can ask before signing in.
+    fn peek_link(&self, body: UseLink, req: &Request) -> Api<Response> {
+        match self.find_link(&body.link, req)? {
+            Some(link) => json(&LinkPeek { email: link.email }),
+            None => fail(401, WRONG_LINK),
+        }
+    }
+
+    /// Signs in with a sign-in link, once, before it runs out, if what it
+    /// was made for still holds.
+    fn use_link(&self, body: UseLink, req: &Request) -> Api<Response> {
+        let Some(link) = self.find_link(&body.link, req)? else {
+            return fail(401, WRONG_LINK);
         };
+        // Used now, whatever follows.
         self.sql.exec(
-            "DELETE FROM sign_in_links WHERE token_hash = ?",
-            vec![hash.into()],
+            "DELETE FROM one_time_links WHERE token_hash = ?",
+            vec![link.token_hash.clone().into()],
         )?;
-        if link.expires_at_ms < now_ms() {
-            return missed();
-        }
-        // An invitation taken back since, for someone with no account.
-        if !self.may_sign_in(&link.email)? {
-            return fail(403, "That invitation has been taken back.");
+        let refused = || fail(403, "That link no longer works. Ask for a new one.");
+        match link.kind.as_str() {
+            // For yourself: your account, as it was.
+            "own" => {
+                let mine = link.user_id.as_deref() == Some(link.made_by.as_str())
+                    && self
+                        .user_by_email(&link.email)?
+                        .is_some_and(|user| user.id == link.made_by);
+                if !mine {
+                    return refused();
+                }
+            }
+            // For someone in a workspace: its maker still in it, and still
+            // ranked above them.
+            "member" => {
+                let (Some(workspace), Some(user)) = (&link.workspace_id, &link.user_id) else {
+                    return refused();
+                };
+                if !self.outranks(workspace, &link.made_by, user)?
+                    || self
+                        .user_by_email(&link.email)?
+                        .is_none_or(|account| &account.id != user)
+                {
+                    return refused();
+                }
+            }
+            // With an invitation: still waiting, for someone with no
+            // account yet.
+            "invite" => {
+                let waiting = match &link.invite_id {
+                    Some(invite) => self.count(
+                        "SELECT COUNT(*) AS n FROM invites WHERE id = ? AND email = ?",
+                        vec![invite.clone().into(), link.email.clone().into()],
+                    )? > 0,
+                    None => false,
+                };
+                if !waiting {
+                    return fail(403, "That invitation has been taken back, or used.");
+                }
+                if self.user_by_email(&link.email)?.is_some() {
+                    return fail(
+                        403,
+                        "That address has an account here already: sign in as you did before.",
+                    );
+                }
+            }
+            _ => return refused(),
         }
         self.sign_in_as(link.email)
+    }
+
+    /// Whether `maker` may make sign-in links for `user` in `workspace`:
+    /// both in it, `maker` an owner or admin and no guest, ranked above
+    /// them.
+    fn outranks(&self, workspace: &str, maker: &str, user: &str) -> Api<bool> {
+        let (Some(mine), Some(theirs)) = (
+            self.member_role(workspace, maker)?,
+            self.member_role(workspace, user)?,
+        ) else {
+            return Ok(false);
+        };
+        if !mine.manages_people() || self.guest_of(workspace, maker)?.is_some() {
+            return Ok(false);
+        }
+        let primary = self.primary_owner(workspace)?;
+        let rank = |who: &str, role: Role| match role {
+            _ if primary.as_deref() == Some(who) => 3,
+            Role::Owner => 2,
+            Role::Admin => 1,
+            Role::Member => 0,
+        };
+        Ok(rank(user, theirs) < rank(maker, mine))
     }
 
     /// Signs in with the server's setup link, made from its `SETUP_TOKEN`:
     /// as anyone, to make its workspace, while it has none; after that, as
     /// one of its owners, who can't otherwise without email.
     fn set_up(&self, body: SetUp, req: &Request) -> Api<Response> {
-        let Ok(secret) = self.env.secret("SETUP_TOKEN") else {
+        let Some(secret) = self.setup_token() else {
             return fail(404, "This server has no setup link.");
         };
         let client = client_of(req);
@@ -848,7 +1006,7 @@ impl Directory {
         {
             return fail(429, "Too many wrong links from here. Try again in an hour.");
         }
-        if !crate::same(body.token.trim(), secret.to_string().trim()) {
+        if !crate::same(body.token.trim(), &secret) {
             if let Some(client) = &client {
                 self.allow(
                     &format!("wrong-code-from:{client}"),
@@ -875,6 +1033,58 @@ impl Directory {
         self.sign_in_as(email)
     }
 
+    /// A sign-in link for yourself, to sign in on another device.
+    fn own_link(&self, req: &Request) -> Api<Response> {
+        let user = self.user(req)?;
+        self.link_allowance(&user.id)?;
+        let link = LinkFor {
+            email: user.email.clone(),
+            made_by: user.id.clone(),
+            what: LinkWhat::Own,
+        };
+        json(&self.make_link(req, link, LINK_TTL_MS)?)
+    }
+
+    /// A sign-in link for someone in a workspace, by one of its owners or
+    /// admins, to send them however they like: on one team's own server,
+    /// for someone ranked below them. Whoever has it signs in as them, so
+    /// it goes only to them.
+    fn member_link(&self, req: &Request, workspace: &str, member: &str) -> Api<Response> {
+        if self.hosted() {
+            return fail(
+                403,
+                "On this server, people sign in with a code sent to their email.",
+            );
+        }
+        let caller = self.user(req)?;
+        self.role(workspace, &caller.id)?;
+        if member == caller.id {
+            return self.own_link(req);
+        }
+        if self.member_role(workspace, member)?.is_none() {
+            return fail(404, "That person isn’t in this workspace.");
+        }
+        if !self.outranks(workspace, &caller.id, member)? {
+            return fail(
+                403,
+                "Owners and admins make sign-in links only for those ranked below them here.",
+            );
+        }
+        let Some(email) = self.email_of(member)? else {
+            return fail(404, "That person isn’t in this workspace.");
+        };
+        self.link_allowance(&caller.id)?;
+        let link = LinkFor {
+            email,
+            made_by: caller.id.clone(),
+            what: LinkWhat::Member {
+                workspace: workspace.to_string(),
+                user: member.to_string(),
+            },
+        };
+        json(&self.make_link(req, link, LINK_TTL_MS)?)
+    }
+
     fn email_of(&self, user_id: &str) -> Api<Option<String>> {
         #[derive(Deserialize)]
         struct EmailRow {
@@ -886,54 +1096,6 @@ impl Directory {
             .to_array::<EmailRow>()?
             .pop()
             .map(|row| row.email))
-    }
-
-    /// A sign-in link for yourself, to sign in on another device.
-    fn own_link(&self, req: &Request) -> Api<Response> {
-        let user = self.user(req)?;
-        json(&self.make_link(req, &user.email, &user.id, LINK_TTL_MS)?)
-    }
-
-    /// A sign-in link for someone in a workspace, by one of its owners or
-    /// admins, to send them however they like: on one team's own server,
-    /// for someone ranked below them.
-    fn member_link(&self, req: &Request, workspace: &str, member: &str) -> Api<Response> {
-        if self.hosted() {
-            return fail(
-                403,
-                "On this server, people sign in with a code sent to their email.",
-            );
-        }
-        let caller = self.user(req)?;
-        let mine = self.role(workspace, &caller.id)?;
-        if !mine.manages_people() || self.guest_of(workspace, &caller.id)?.is_some() {
-            return fail(403, "Only owners and admins make sign-in links for others.");
-        }
-        if member == caller.id {
-            return json(&self.make_link(req, &caller.email, &caller.id, LINK_TTL_MS)?);
-        }
-        let Some(theirs) = self.membership(workspace, member)? else {
-            return fail(404, "That person isn’t in this workspace.");
-        };
-        // Below you: an admin's for members and guests, an owner's for
-        // admins too, the primary owner's for owners too.
-        let primary = self.primary_owner(workspace)?;
-        let rank = |user: &str, role: Role| match role {
-            _ if primary.as_deref() == Some(user) => 3,
-            Role::Owner => 2,
-            Role::Admin => 1,
-            Role::Member => 0,
-        };
-        if rank(member, theirs.role) >= rank(&caller.id, mine) {
-            return fail(
-                403,
-                "You can make sign-in links only for those ranked below you here.",
-            );
-        }
-        let Some(email) = self.email_of(member)? else {
-            return fail(404, "That person isn’t in this workspace.");
-        };
-        json(&self.make_link(req, &email, &caller.id, LINK_TTL_MS)?)
     }
 
     fn create_user(&self, email: String, name: String) -> Api<User> {
@@ -1249,6 +1411,7 @@ impl Directory {
                 "UPDATE members SET role = ?, guest = NULL WHERE workspace_id = ? AND user_id = ?",
                 vec![body.role.as_str().into(), workspace.into(), user_id.into()],
             )?;
+            self.forget_links_of(user_id)?;
             let member = self.member(workspace, user_id)?;
             let user = User {
                 id: member.user_id.clone(),
@@ -1280,6 +1443,8 @@ impl Directory {
             "UPDATE members SET role = ? WHERE workspace_id = ? AND user_id = ?",
             vec![body.role.as_str().into(), workspace.into(), user_id.into()],
         )?;
+        // Ranks changed: links made by or for them go.
+        self.forget_links_of(user_id)?;
         let member = self.member(workspace, user_id)?;
         let user = User {
             id: member.user_id.clone(),
@@ -1325,6 +1490,7 @@ impl Directory {
             "DELETE FROM members WHERE workspace_id = ? AND user_id = ?",
             vec![workspace.into(), user_id.into()],
         )?;
+        self.forget_links_of(user_id)?;
         // From here the directory refuses them; the workspace closes what
         // they have open there now, or as soon as it hears.
         let removal = Removal {
@@ -1367,6 +1533,9 @@ impl Directory {
             "UPDATE workspaces SET primary_owner = ? WHERE id = ?",
             vec![body.user_id.clone().into(), workspace.into()],
         )?;
+        // Ranks changed: links made by or for either go.
+        self.forget_links_of(&body.user_id)?;
+        self.forget_links_of(&caller.id)?;
         if theirs != Role::Owner {
             let member = self.member(workspace, &body.user_id)?;
             let user = User {
@@ -1479,6 +1648,16 @@ impl Directory {
         if !role.may_invite(self.members_can_invite(workspace)?) {
             return fail(403, "Only owners and admins can invite people here.");
         }
+        // Without email, an invitation's link is how they sign in, and
+        // whoever has it does: owners and admins make those.
+        let emailing = self.email_on(self.dev(req));
+        if !emailing && !role.manages_people() {
+            return fail(
+                403,
+                "This server doesn’t send email, so owners and admins invite people, with a link \
+                 to send them.",
+            );
+        }
         // As a guest: where to, checked, and owners and admins only.
         let guest = match body.guest {
             Some(guest) => {
@@ -1542,6 +1721,13 @@ impl Directory {
         )?;
         if already_member > 0 {
             return fail(409, "That person is already in this workspace.");
+        }
+        // Allowed for before the invitation's made, so a refusal leaves
+        // none behind.
+        let wants_link =
+            !self.hosted() && !emailing && self.user_by_email(&email)?.is_none();
+        if wants_link {
+            self.link_allowance(&inviter.id)?;
         }
 
         // Inviting the same address twice keeps the first invitation, unless
@@ -1646,7 +1832,7 @@ impl Directory {
                 DAY_MS,
             )?;
         let emailed = !quiet
-            && self.email_on(self.dev(req))
+            && emailing
             && match self.deliver(&message, req) {
                 Ok(sent) => sent,
                 Err(error) => {
@@ -1655,16 +1841,28 @@ impl Directory {
                 }
             };
         invite.emailed = Some(emailed);
-        // One team's own server gives a link to send it however they like,
-        // which signs them in.
-        if !self.hosted() {
-            invite.link = Some(self.make_link(req, &email, &inviter.id, INVITE_LINK_TTL_MS)?);
+        // Without email, a link to send however they like, which signs them
+        // in: for someone with no account here yet, who has no other way.
+        if wants_link {
+            let link = LinkFor {
+                email: email.clone(),
+                made_by: inviter.id.clone(),
+                what: LinkWhat::Invite {
+                    invite: invite.id.clone(),
+                },
+            };
+            invite.link = Some(self.make_link(req, link, INVITE_LINK_TTL_MS)?);
         }
         json(&invite)
     }
 
     fn revoke_invite(&self, req: &Request, workspace: &str, invite: &str) -> Api<Response> {
         self.manager(req, workspace)?;
+        // Its link goes with it.
+        self.sql.exec(
+            "DELETE FROM one_time_links WHERE invite_id = ?",
+            vec![invite.into()],
+        )?;
         self.sql.exec(
             "DELETE FROM invites WHERE id = ? AND workspace_id = ?",
             vec![invite.into(), workspace.into()],
@@ -1713,7 +1911,11 @@ impl Directory {
             _ => Vec::new(),
         };
         self.sql
-            .exec("DELETE FROM invites WHERE id = ?", vec![invite.id.into()])?;
+            .exec("DELETE FROM invites WHERE id = ?", vec![invite.id.clone().into()])?;
+        self.sql.exec(
+            "DELETE FROM one_time_links WHERE invite_id = ?",
+            vec![invite.id.into()],
+        )?;
         let workspace = self.workspace_for(&invite.workspace_id, &user.id)?;
         let joined = self.membership(&invite.workspace_id, &user.id)?;
         if let Some(until) = guest.as_ref().and_then(|guest| guest.until_ms)

@@ -34,14 +34,15 @@ HOSTED = "false"
 # "yaklet-sign-in:…", to paste on the sign-in page.
 # APP_URL = "https://chat.yourdomain.com"
 
-# Email is optional. Without it, people sign in with links: an invitation
-# comes with one to send however you like, and owners and admins make one
-# for anyone signed out (People › Sign-in link); anyone makes one for their
-# own other devices. The first owner signs in with the setup link,
-# <APP_URL>/signin?setup=<token>, from a secret: `wrangler secret put
-# SETUP_TOKEN` (any long random string). Later it signs in an owner who
-# can't otherwise. Without SETUP_TOKEN, the first sign-in code is written
-# to the log (`wrangler tail`).
+# Email is optional. Without it, people sign in with links: owners and
+# admins invite people with one to send however they like, and make one for
+# anyone below them who's signed out (Settings, or People in the desktop
+# app); anyone makes one for their own other devices. A server is set up
+# with its setup link, <APP_URL>/signin?setup=<token>, from a secret:
+# `openssl rand -hex 24 | wrangler secret put SETUP_TOKEN` (16 characters
+# or more). With one, it's set up only that way, email or not; without one
+# and without email, it can't be set up. Later it signs in an owner who
+# can't otherwise: keep it as safe as VAULT_KEY.
 #
 # To send sign-in codes, invitations and missed messages by email, set
 # EMAIL_FROM, an address on your domain, and either:
@@ -50,8 +51,8 @@ HOSTED = "false"
 #   - Cloudflare Email Service, on Workers Paid ($5 a month): `wrangler
 #     email sending enable yourdomain.com` (or Compute > Email Service >
 #     Email Sending > Onboard Domain), then uncomment [[send_email]] below.
-# EMAIL = "off" turns email off again. `script/dev` never sends: its emails
-# go to the inbox at http://localhost:8787/dev/mail.
+# EMAIL_SENDING = "off" turns email off again. `script/dev` never sends: its
+# emails go to the inbox at http://localhost:8787/dev/mail.
 # EMAIL_FROM = "yaklet@yourdomain.com"
 #
 # [[send_email]]

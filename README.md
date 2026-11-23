@@ -1437,10 +1437,11 @@ one beside it with email off, a setup token, and data of its own:
 ```sh
 cd crates/server
 npx wrangler dev --port 8790 --inspector-port 9341 --var DEV_TOOLS:true \
-  --var EMAIL:off --var SETUP_TOKEN:try-me --persist-to /tmp/yaklet-no-email
+  --var EMAIL_SENDING:off --var SETUP_TOKEN:try-me-with-sixteen \
+  --persist-to /tmp/yaklet-no-email
 ```
 
-Open `http://localhost:3000/signin?setup=try-me` against it (a web app with
+Open `http://localhost:3000/signin?setup=try-me-with-sixteen` against it (a web app with
 `VITE_YAKLET_API=http://localhost:8790`), or sign in with the setup token
 through the API (`POST /auth/setup`). Links point at `http://localhost:3000`,
 the development web app.
@@ -1646,26 +1647,34 @@ no vault. A development server has a key of its own.
 Email is optional. A team's own server works without it, so it costs
 nothing: people sign in with links instead of codes.
 
-- **The first owner** signs in with the setup link. Set a secret,
-  `wrangler secret put SETUP_TOKEN` (any long random string), then open
-  `<APP_URL>/signin?setup=<that string>`, give your address, and make the
-  workspace. The setup link also closes the race on a new server, where
-  whoever signed in first would own it. Later, it signs an owner back in who
-  can't otherwise; keep it as safe as `VAULT_KEY`.
-- **An invitation** comes with a link to send however you like (chat, text,
-  in person). It signs them in once, within a week, and the invitation is
-  waiting for them.
+- **The setup link** sets the server up. Give it a secret of 16 characters
+  or more, `openssl rand -hex 24 | wrangler secret put SETUP_TOKEN`, then
+  open `<APP_URL>/signin?setup=<that string>`, give your address, and make
+  the workspace. With a setup token, a new server is set up only this way,
+  email or not, so nobody else can sign in first and own it. Without one,
+  and without email, it can't be set up. Later the link signs an owner back
+  in who can't otherwise, so keep it as safe as `VAULT_KEY`.
+- **Invitations**, without email, are made by owners and admins, and each
+  comes with a link to send however you like (chat, text, in person). It
+  signs them in once, within a week, and stops working if the invitation is
+  taken back. Someone who already has an account here gets no link: they
+  sign in as before.
 - **Someone signed out**, or on a new computer: an owner or admin makes them a
   sign-in link, under Settings in the web app or People in the desktop app.
   Admins make links for members and guests, owners for admins too, and the
-  primary owner for owners too. Each works once, for a day.
+  primary owner for owners too. Each works once, for a day, and only while
+  whoever made it still ranks above them; a change of role or leaving ends
+  the links made by or for someone.
 - **Another device of yours:** Settings › Sign in on another device (web) or
   your profile (desktop) makes a link for yourself. Paste it into the
   desktop app's sign-in screen, or open it in a browser.
 
-Links are only hashed on the server, one-time, and expire. The hosted service
-never makes links for others, since its accounts span workspaces; it sends
-codes by email.
+Opening a link says whose account it signs in as, and signs in only when
+asked. Links are only hashed on the server, one-time, and expire. Whoever has
+one signs in as that person, so an owner or admin who makes one could sign in
+as them: that's the cost of no email, as with a self-hosted server whose
+admins reset passwords. The hosted service never makes links for others, as
+its accounts span workspaces; it sends codes by email.
 
 **To send email**, set `EMAIL_FROM` in `crates/server/wrangler.toml` to an
 address on your domain, `APP_URL` to where the web app lives (so emails and
@@ -1678,11 +1687,10 @@ links point there), and either:
   Email Sending › Onboard Domain, which adds SPF, DKIM and DMARC), then
   uncomment the `[[send_email]]` binding.
 
-Then `wrangler deploy`. With email on, sign-in codes, invitations and missed
-messages go by email, and links still work alongside. `EMAIL = "off"` turns it
-off again. A server with no email and no `SETUP_TOKEN` writes its first
-sign-in code to its log (`wrangler tail` in `crates/server`) and nothing else:
-email bodies are never logged, as an invitation's link signs someone in.
+Then `wrangler deploy`. Email counts as on only with `EMAIL_FROM` and one of
+those. Sign-in codes, invitations and missed messages then go by email, and
+links for yourself and for people below you still work alongside.
+`EMAIL_SENDING = "off"` turns it off again. Email bodies are never logged.
 
 ### A test deployment
 

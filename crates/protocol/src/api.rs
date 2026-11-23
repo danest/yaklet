@@ -423,6 +423,12 @@ pub struct UseLink {
     pub link: String,
 }
 
+/// Whose account a sign-in link signs in as, for its page to ask first.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkPeek {
+    pub email: String,
+}
+
 /// Signs in with the server's setup link: its first owner, or, later, an
 /// owner who can't otherwise.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

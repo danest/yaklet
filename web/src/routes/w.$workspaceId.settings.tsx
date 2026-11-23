@@ -101,6 +101,7 @@ export const Route = createFileRoute("/w/$workspaceId/settings")({
         channels: [],
         ai: null,
         links: false,
+        sendsEmail: true,
       };
     }
     const [data, info] = await Promise.all([
@@ -108,14 +109,14 @@ export const Route = createFileRoute("/w/$workspaceId/settings")({
       getServerInfo(),
     ]);
     if (!data) throw notFound();
-    return { ...data, links: info.links === true };
+    return { ...data, links: info.links === true, sendsEmail: info.sends_email };
   },
   component: WorkspacePage,
 });
 
 function WorkspacePage() {
   const { me, workspace } = Route.useRouteContext();
-  const { members, invites, channels, ai, links } = Route.useLoaderData();
+  const { members, invites, channels, ai, links, sendsEmail } = Route.useLoaderData();
   const manager = managesPeople(workspace.role);
   const canInvite = manager || workspace.members_can_invite === true;
 
@@ -166,7 +167,8 @@ function WorkspacePage() {
             invites={invites}
             canCancel={manager}
             channels={manager ? channels : []}
-            links={links}
+            links={links && !sendsEmail}
+            sendsEmail={sendsEmail}
           />
         )}
 
@@ -430,7 +432,7 @@ function MemberRow({
         <div className="mt-2 ml-11">
           <LinkToSend
             link={link}
-            what={`Send ${member.name} this link, however you like: it signs them in once`}
+            what={`Send ${member.name} this link, and only them: whoever has it signs in as them, once`}
           />
         </div>
       )}
@@ -531,11 +533,13 @@ function InvitePeople({
   canCancel,
   channels,
   links,
+  sendsEmail,
 }: {
   workspaceId: string;
   invites: Invite[];
-  /** Whether invitations come with a link to send. */
+  /** Whether invitations come with a link to send: no email here. */
   links: boolean;
+  sendsEmail: boolean;
   /** Owners and admins see who's waiting to join, and can cancel. */
   canCancel: boolean;
   /** Where a guest can be invited to; none for those who can't. */
@@ -791,8 +795,9 @@ function InvitePeople({
           Invited {sentTo}.
           {notEmailed &&
             !link &&
-            " They weren’t emailed this time; they’ll see the invitation when they sign in with that address."}
-          {!notEmailed && link && " They’ve been emailed too."}
+            (sendsEmail
+              ? " They weren’t emailed this time; they’ll see the invitation when they sign in with that address."
+              : " They have an account here already, so there’s no link: they’ll see the invitation when they sign in as before.")}
         </p>
       )}
       {sentTo && link && (

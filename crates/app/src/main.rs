@@ -413,14 +413,24 @@ impl Shell {
             cx,
             move || {
                 let session = api.use_link(&link)?;
-                let api = api.with_token(session.token.clone());
-                Ok((session, api.me()?, api.info()?))
+                let signed_in = api.with_token(session.token.clone());
+                // The link is spent: the session is kept even if what
+                // follows can't be read just now.
+                let account = signed_in.me().and_then(|me| Ok((me, signed_in.info()?)));
+                Ok((session, account))
             },
-            |this, (session, me, info), window, cx| {
+            |this, (session, account), window, cx| {
                 this.link_input.update(cx, |input, cx| {
                     input.take_text(window, cx);
                 });
-                this.signed_in(session, me, info, window, cx);
+                match account {
+                    Ok((me, info)) => this.signed_in(session, me, info, window, cx),
+                    Err(_) => {
+                        Sessions::set(this.session_key, Some(session.token.clone()), cx);
+                        this.token = Some(session.token);
+                        this.load_account(window, cx);
+                    }
+                }
             },
         );
     }

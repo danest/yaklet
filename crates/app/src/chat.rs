@@ -11667,12 +11667,22 @@ impl Chat {
                                     .child(format!("Invited {}.", and_list(&self.invited)))
                                     .when(!self.not_emailed.is_empty(), |note| {
                                         let one = self.not_emailed.len() == 1;
-                                        note.child(format!(
-                                            " {} {} emailed this time; they’ll see the \
-                                         invitation when they sign in with that address.",
-                                            and_list(&self.not_emailed),
-                                            if one { "wasn’t" } else { "weren’t" },
-                                        ))
+                                        note.child(if self.sends_email() {
+                                            format!(
+                                                " {} {} emailed this time; they’ll see the \
+                                                 invitation when they sign in with that address.",
+                                                and_list(&self.not_emailed),
+                                                if one { "wasn’t" } else { "weren’t" },
+                                            )
+                                        } else {
+                                            format!(
+                                                " {} {} an account here already, so there’s no \
+                                                 link: they’ll see the invitation when they sign \
+                                                 in as before.",
+                                                and_list(&self.not_emailed),
+                                                if one { "has" } else { "have" },
+                                            )
+                                        })
                                     }),
                             )
                         })

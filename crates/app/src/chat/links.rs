@@ -122,7 +122,7 @@ impl Chat {
                     .child(self.link_box(
                         &format!("member-{}", member.user_id),
                         &format!(
-                            "Send {} this link, however you like: it signs them in once",
+                            "Send {} this link, and only them: whoever has it signs in as them, once",
                             member.name
                         ),
                         link,

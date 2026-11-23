@@ -6,6 +6,7 @@ import { forgetChats, forgetDrafts } from "#/lib/chat";
 import { SOMETHING_WRONG } from "#/lib/messages";
 import {
   getServerInfo,
+  peekSignInLink,
   requestCode,
   setUpServer,
   signOut,
@@ -16,7 +17,7 @@ import {
 /** A sign-in link's or setup link's token: plain, so a made-up link can't
  * put other words on the page or in a request. */
 function looksLikeToken(value: unknown): value is string {
-  return typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(value);
+  return typeof value === "string" && /^[A-Za-z0-9_.~-]{1,200}$/.test(value);
 }
 
 function looksLikeEmail(value: unknown): value is string {
@@ -56,7 +57,9 @@ export const Route = createFileRoute("/signin")({
 
 function SignIn() {
   const { me } = Route.useRouteContext();
-  const { email: invited, link, setup } = Route.useSearch();
+  const { email: invited, link, setup: inAddress } = Route.useSearch();
+  // Kept once read, as the page takes it out of the address.
+  const [setup] = useState(inAddress);
   if (me && (link || setup)) {
     return <SignOutFirst current={me.user.email} />;
   }
@@ -68,31 +71,57 @@ function SignIn() {
   return <SignInForm invited={invited} />;
 }
 
-/** Signs in with a sign-in link, as soon as it's opened. */
+/** A sign-in link opened: says whose account it is, and signs in only
+ * when asked, so a link sent to trick someone into another's account, or
+ * opened by a mail scanner, does nothing. */
 function OpenLink({ token }: { token: string }) {
   const router = useRouter();
+  const [email, setEmail] = useState("");
+  const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState("");
-  const tried = useRef(false);
+  const asked = useRef(false);
   useEffect(() => {
-    // Once: a link works once.
-    if (tried.current) return;
-    tried.current = true;
+    if (asked.current) return;
+    asked.current = true;
     void (async () => {
       try {
-        const result = await signInWithLink({ data: { link: token } });
+        const result = await peekSignInLink({ data: { link: token } });
         if (!result.ok) return setProblem(result.error);
-        await router.navigate({ to: "/" });
+        setEmail(result.value.email);
       } catch {
         setProblem(SOMETHING_WRONG);
       }
     })();
-  }, [router, token]);
+  }, [token]);
+  async function signIn() {
+    setBusy(true);
+    setProblem("");
+    try {
+      const result = await signInWithLink({ data: { link: token } });
+      if (!result.ok) return setProblem(result.error);
+      await router.navigate({ to: "/" });
+    } catch {
+      setProblem(SOMETHING_WRONG);
+    } finally {
+      setBusy(false);
+    }
+  }
   return (
     <Page centered>
       <Card className="mx-auto max-w-sm">
         <h1 className="text-[22px] font-bold">
-          {problem ? "That link didn’t work" : "Signing you in…"}
+          {problem ? "That link didn’t work" : "Sign in with a link"}
         </h1>
+        {email && !problem && (
+          <>
+            <p className="mt-1 text-sm text-ink-soft" data-link-for>
+              This link signs you in as <strong className="text-ink">{email}</strong>. Use it only if that’s you.
+            </p>
+            <Button busy={busy} className="mt-4 w-full" onClick={() => void signIn()}>
+              Sign in as {email}
+            </Button>
+          </>
+        )}
         <Problem>{problem}</Problem>
         {problem && <PasteLink />}
       </Card>
@@ -105,6 +134,10 @@ function OpenLink({ token }: { token: string }) {
 function SetUp({ token }: { token: string }) {
   const router = useRouter();
   const [email, setEmail] = useState("");
+  // Out of the address bar and history once read: it signs in owners.
+  useEffect(() => {
+    void router.navigate({ to: "/signin", search: {}, replace: true });
+  }, [router]);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState("");
   async function start(event: FormEvent) {
