@@ -866,6 +866,49 @@ Next, apps will hear what happens (events, signed as Slack's are), and
 slash commands and buttons will follow; see
 `docs/research/slack-platform.md`.
 
+### Sharing channels with other organizations
+
+As with Slack Connect, a channel can be shared with another company's
+workspace, wherever it runs: on yaklet's hosted service, on its own
+Cloudflare account, or on a laptop. Each keeps its own copy, for its own
+search and history. How it works is in `docs/connect.md`.
+
+- **Sharing:** an owner or admin shares a channel (any but #general or a
+  direct message), saying what their organization's called, and gets a link that
+  starts with `yaklet-connect:`. It works once, within a week, so it goes to
+  the other company's owner or admin as a password would. Sharing it again
+  gives another link, for one more organization.
+- **Joining:** their owner or admin pastes the link. The channel appears on
+  their side, private, with them in it, to add whoever else should be.
+- **People from elsewhere** are people here too, with their organization's
+  name beside theirs, seen only by those in the channel, and in it alone:
+  no direct messages with them, nor other channels. They can be mentioned
+  there; nothing here emails them, as their own workspace tells them.
+- **What goes across:** messages, replies, edits, deletions and reactions.
+  Files stay in their own workspace, and the others see "[1 file, not
+  shared]"; each side previews links itself. Agents stay out of shared
+  channels.
+- **Live while anyone's here:** a server only ever connects out, to a hub,
+  never accepts other companies' servers, so one behind a firewall or on a
+  laptop takes part as well. While anyone's connected it keeps a socket
+  open to the hub; when nobody is, it closes it, and the hub keeps what's
+  said for 30 days until it's back. What it can't send waits too.
+- **Stopping:** either side's owner or admin stops sharing, even while the
+  hub can't be reached. Each keeps what was said, as an ordinary channel;
+  with one organization left, it ends for everyone. A shared channel is
+  archived only once it's stopped.
+- **The hub** is part of the same server: `CONNECT_HUB = "on"` makes one,
+  and `CONNECT_HUB_URL` says which hub a server's workspaces share through
+  (in `crates/server/wrangler.toml`). yaklet will run one for everyone, and
+  a company that wants nobody in between runs its own. A hub that sets a
+  `CONNECT_HUB_KEY` secret makes shares only for servers that send it.
+
+The apps' screens for it come next. Meanwhile it's the API's, for owners
+and admins: `POST /workspaces/<id>/channels/<channel>/share` with `{org}`,
+`POST /workspaces/<id>/shares/join` with `{link, org}`, `GET
+/workspaces/<id>/shares`, `POST /workspaces/<id>/shares/<share>/invites`
+and `DELETE /workspaces/<id>/shares/<share>`.
+
 ### The vault
 
 The vault keeps secrets your agents use, such as an API token for your
@@ -1362,6 +1405,24 @@ missing, as for an account from before wallets, with `legacy`. Only a developmen
 `TINYFISH_BASE`, and only to an address on the same computer.
 `GET /__requests` shows what the last calls were sent, the key included.
 
+### Sharing a channel between servers
+
+`script/dev` runs the API as its own Connect hub (`CONNECT_HUB=on`, with
+`CONNECT_HUB_URL` its own address), so a channel shared on it goes through
+it. To be the other organization, start a second server beside it, with
+its own data, and sign in there as anyone:
+
+```sh
+cd crates/server
+npx wrangler dev --port 8789 --inspector-port 9340 --var DEV_TOOLS:true \
+  --persist-to /tmp/yaklet-other
+```
+
+Ana shares a channel on the first; on the second, an owner or admin (make
+Cara one from Ana's account there) joins with the link. Stopping the first
+server is the hub going away: what the second says waits, and goes when it's
+back. Hub and workspace log what goes wrong in the terminal.
+
 ### Notifications
 
 macOS lets only an app post notifications, so `cargo run`, which starts a bare
@@ -1516,6 +1577,7 @@ The next sign-in as Ana, Bob or Cara creates them and Dev Team again.
 | Voice messages | `send_voice_message`, `post_voice_message`, `sound_card`, `toggle_sound` and `play_sound` in `chat.rs`; `write_wav`, `read_sound` (off the main thread, panics caught) and `Playing` (rodio) in `voice.rs` |
 | Choosing an agent's model, mode and effort | `read_settings` and `set_setting` in `acp.rs`; `find_settings` in `agent_host.rs`; `settings_picker` in `chat.rs`; the model's name in `update_agent` in `crates/server/src/workspace.rs` |
 | Apps and webhooks        | `crates/server/src/workspace/apps.rs` (managing apps, the API's methods, webhooks, Slack's text); `hook_call` and `bot_call` in `crates/server/src/lib.rs`; `passApp` in `web/src/worker.ts`; `Apps` in `web/src/routes/w.$workspaceId.integrations.tsx`; `render_apps` in `crates/app/src/chat/integrations.rs` |
+| Sharing channels (Connect) | `crates/server/src/hub.rs` (the hub); `crates/server/src/workspace/connect.rs` (sharing, joining, sending to and hearing from the hub); `crates/protocol/src/connect.rs` (what they say); `docs/connect.md` |
 | Turning AI off           | `crates/server/src/workspace/ai.rs` (`agents_on` is the server's check); `set_ai` and `render_ai_switches` in `crates/app/src/chat.rs` and `chat/integrations.rs`; `web/src/components/AiCard.tsx` |
 | Integrations             | `crates/app/src/chat/integrations.rs`; `web/src/routes/w.$workspaceId.integrations.tsx`; what's left to spend in `crates/server/src/workspace/balances.rs`, with each service's in `web.rs` and `models.rs` |
 | Sites                    | `crates/server/src/workspace/sites.rs`; the **Sites** pane in `chat.rs`; `SitesList` in `web/src/routes/w.$workspaceId.integrations.tsx`; `script/fake-cloudflare` |

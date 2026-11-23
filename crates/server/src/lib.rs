@@ -18,6 +18,7 @@ use yaklet_protocol::{FileInfo, ImageInfo, Person};
 
 mod directory;
 mod http;
+mod hub;
 mod images;
 mod mail;
 mod previews;
@@ -155,6 +156,9 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         // yaklet's API for apps, shaped as Slack's Web API: a method, and a
         // bot token that says which workspace.
         ["api", method] => bot_call(req, &env, method).await,
+        // A Connect hub, where this server is one (docs/connect.md): a new
+        // share, or one share's calls, each share its own object.
+        ["connect", "shares", ..] if hub_on(&env) => hub::call(req, &env, false).await,
         ["workspaces", workspace, rest @ ..]
             if !plain(workspace) || !rest.iter().all(|s| plain(s)) =>
         {
@@ -197,6 +201,7 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
                         | &"web"
                         | &"balances"
                         | &"ai"
+                        | &"shares"
                         | &"profile"
                         | &"status"
                         | &"export"
@@ -211,7 +216,7 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
 
 /// Only ids and route names in a workspace path; anything else could steer
 /// the request.
-fn plain(segment: &str) -> bool {
+pub(crate) fn plain(segment: &str) -> bool {
     !segment.is_empty()
         && segment
             .chars()
@@ -285,7 +290,7 @@ pub(crate) fn token_signature(env: &Env, label: &str, about: &str, random: &str)
 }
 
 /// HMAC-SHA256 (RFC 2104), for a key of at most 64 bytes.
-fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+pub(crate) fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     let mut block = [0u8; 64];
     block[..key.len().min(64)].copy_from_slice(&key[..key.len().min(64)]);
     let inner = Sha256::new()
@@ -300,7 +305,7 @@ fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
 }
 
 /// Whether two strings are the same, taking as long whatever they hold.
-fn same(a: &str, b: &str) -> bool {
+pub(crate) fn same(a: &str, b: &str) -> bool {
     a.len() == b.len()
         && a.bytes()
             .zip(b.bytes())
@@ -355,6 +360,12 @@ async fn models_call(
         .get_by_name(workspace)?
         .fetch_with_request(Request::new_with_init(&url, &init)?)
         .await
+}
+
+/// Whether this server is a Connect hub: its `CONNECT_HUB` is "on".
+pub(crate) fn hub_on(env: &Env) -> bool {
+    env.var("CONNECT_HUB")
+        .is_ok_and(|value| value.to_string().trim() == "on")
 }
 
 /// The most an app's call or a webhook's message can be.

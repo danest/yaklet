@@ -16,10 +16,12 @@ use std::collections::{HashMap, HashSet};
 use serde::Deserialize;
 use worker::*;
 use yaklet_protocol::api::{
-    AddToChannel, CreateChannel, EXPORT_PAGE, ExportPage, ExportStart, NewAgent, NewApp,
-    NewModelToken, NewWebhook, OpenDirect, ReadPages, Role, SetAi, SetModels, SetSecret, SetStatus,
-    SetWebTools, UpdateAgent, UpdateApp, UpdateChannel, UpdateProfile, WebSearch,
+    AddToChannel, CreateChannel, EXPORT_PAGE, ExportPage, ExportStart, JoinShared, NewAgent,
+    NewApp, NewModelToken, NewWebhook, OpenDirect, ReadPages, Role, SetAi, SetModels, SetSecret,
+    SetStatus, SetWebTools, ShareChannel, UpdateAgent, UpdateApp, UpdateChannel, UpdateProfile,
+    WebSearch,
 };
+use yaklet_protocol::connect::What;
 use yaklet_protocol::{
     Agent, BROADCASTS, Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, Label, LabelChange,
     LinkPreview, MAX_BIO_CHARS, MAX_BODY_CHARS, MAX_DIRECT_PEOPLE, MAX_FILES_PER_MESSAGE,
@@ -38,6 +40,7 @@ use yaklet_protocol::{
 mod ai;
 mod apps;
 mod balances;
+mod connect;
 mod guests;
 use guests::Guestness;
 mod models;
@@ -159,6 +162,38 @@ const SCHEMA: &str = "
         search_on INTEGER NOT NULL DEFAULT 1,
         pages_on INTEGER NOT NULL DEFAULT 1
     );
+    -- Channels shared through a hub with other servers' workspaces (see
+    -- connect.rs): this workspace's member id there and its secret,
+    -- sealed, the last of the hub's events applied, and the other members,
+    -- as JSON.
+    CREATE TABLE IF NOT EXISTS shares (
+        share_id TEXT PRIMARY KEY,
+        hub TEXT NOT NULL,
+        channel_id TEXT NOT NULL,
+        member_id TEXT NOT NULL,
+        secret_sealed TEXT NOT NULL,
+        last_seq INTEGER NOT NULL DEFAULT 0,
+        members TEXT NOT NULL DEFAULT '[]',
+        made_here INTEGER NOT NULL DEFAULT 0,
+        ended INTEGER NOT NULL DEFAULT 0,
+        created_at_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS shares_by_channel ON shares (channel_id, ended);
+    -- Which event is which message here, both ways.
+    CREATE TABLE IF NOT EXISTS share_events (
+        share_id TEXT NOT NULL,
+        event_id TEXT NOT NULL,
+        message_id INTEGER NOT NULL,
+        PRIMARY KEY (share_id, event_id)
+    );
+    CREATE INDEX IF NOT EXISTS share_events_by_message ON share_events (message_id);
+    -- Events to send to a hub, in order, until it has them.
+    CREATE TABLE IF NOT EXISTS share_outbox (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        share_id TEXT NOT NULL,
+        event TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS share_outbox_by_share ON share_outbox (share_id, id);
     -- Apps: bots that post through the API and webhooks (see apps.rs).
     -- Each is a person too, whose row says who added it (app_by).
     CREATE TABLE IF NOT EXISTS apps (
@@ -339,7 +374,10 @@ const CHANNEL_COLUMNS: &str = "
         (SELECT group_concat(m.user_id) FROM channel_members m WHERE m.channel_id = c.id)
             AS member_ids,
         (SELECT group_concat(g.user_id) FROM guest_channels g WHERE g.channel_id = c.id)
-            AS guest_ids
+            AS guest_ids,
+        (SELECT json_group_array(DISTINCT json_extract(m.value, '$.org'))
+             FROM shares s, json_each(s.members) m WHERE s.channel_id = c.id AND s.ended = 0)
+            AS shared_with
     FROM channels c";
 
 const MESSAGE_COLUMNS: &str =
@@ -389,6 +427,8 @@ struct Posting<'a> {
     parent_id: Option<i64>,
     /// For an agent's message, its work on it so far, and its owner.
     agent: Option<(Work, String)>,
+    /// When it was said, if not now: elsewhere, in a shared channel.
+    sent_at_ms: Option<i64>,
 }
 
 /// Which page of a channel's history to send.
@@ -402,7 +442,7 @@ enum Page {
 
 /// Changes to tables made by earlier versions, run after [`SCHEMA`]. Each
 /// runs once: it's skipped when what it adds is already there.
-const MIGRATIONS: [(&str, &str, &str); 28] = [
+const MIGRATIONS: [(&str, &str, &str); 31] = [
     (
         "messages",
         "client_id",
@@ -573,6 +613,25 @@ const MIGRATIONS: [(&str, &str, &str); 28] = [
         "app_by",
         "ALTER TABLE people ADD COLUMN app_by TEXT",
     ),
+    // Someone from another workspace, met in a shared channel (connect.rs):
+    // their organization, and the share.
+    (
+        "people",
+        "external_org",
+        "ALTER TABLE people ADD COLUMN external_org TEXT",
+    ),
+    (
+        "people",
+        "external_share",
+        "ALTER TABLE people ADD COLUMN external_share TEXT",
+    ),
+    // The member ids a workspace had in a share before it left and joined
+    // again, whose events are its own.
+    (
+        "shares",
+        "former_members",
+        "ALTER TABLE shares ADD COLUMN former_members TEXT NOT NULL DEFAULT '[]'",
+    ),
 ];
 
 const IMAGE_COLUMNS: &str = "id, kind, name, content_type, size, width, height, channel_id,
@@ -730,6 +789,9 @@ struct ChannelRow {
     /// For a public channel, the guests in it.
     #[serde(default)]
     guest_ids: Option<String>,
+    /// Shared with other servers' workspaces: their organizations, as JSON.
+    #[serde(default)]
+    shared_with: Option<String>,
 }
 
 impl From<ChannelRow> for Channel {
@@ -754,6 +816,10 @@ impl From<ChannelRow> for Channel {
                     .direct_key
                     .as_ref()
                     .is_none_or(|key| key.split(':').count() > 2),
+            shared_with: row
+                .shared_with
+                .and_then(|orgs| serde_json::from_str(&orgs).ok())
+                .unwrap_or_default(),
         }
     }
 }
@@ -782,6 +848,9 @@ struct PersonRow {
     guest: Option<String>,
     /// For an app's bot: who added it.
     app_by: Option<String>,
+    /// For someone in another workspace, met in a shared channel: their
+    /// organization.
+    external_org: Option<String>,
 }
 
 impl PersonRow {
@@ -825,13 +894,14 @@ impl From<PersonRow> for Person {
             app: row
                 .app_by
                 .map(|added_by| yaklet_protocol::BotOf { added_by }),
+            external: row.external_org,
         }
     }
 }
 
 const PERSON_COLUMNS: &str = "user_id, name, bio, picture, role, removed_at_ms, joined_at_ms,
     status_emoji, status_text, status_until_ms, agent_owner, agent_runtime, agent_model, guest,
-    app_by";
+    app_by, external_org";
 
 #[derive(Deserialize)]
 struct PictureRow {
@@ -954,6 +1024,9 @@ pub struct Workspace {
     /// The gateway's list of models, as last read, with when and from
     /// where (see models.rs).
     models_list: RefCell<Option<(i64, String, String)>>,
+    /// Its shared channels' hubs: sockets to them, and what's being sent
+    /// and caught up (see connect.rs).
+    hubs: connect::Hubs,
     /// Log every socket message, on a development server.
     trace: bool,
 }
@@ -1020,6 +1093,7 @@ impl DurableObject for Workspace {
             sites_fetching: Cell::default(),
             sites_generation: Cell::default(),
             models_list: RefCell::default(),
+            hubs: connect::Hubs::default(),
         };
         if workspace.ensure_general().is_err() {
             console_error!("could not create #general");
@@ -1069,6 +1143,7 @@ impl DurableObject for Workspace {
         if self.trace {
             console_log!("socket ⇡ from {}: {text}", sender.name);
         }
+        self.keep_live();
         let mut about = None;
         let result = match serde_json::from_str(&text) {
             Ok(ClientMsg::Send {
@@ -1111,6 +1186,7 @@ impl DurableObject for Workspace {
                     client_id,
                     parent_id,
                     agent,
+                    sent_at_ms: None,
                 };
                 match self.post(Some(&ws), author, posting) {
                     Ok(Some((channel, message))) => {
@@ -1302,6 +1378,12 @@ impl Workspace {
                 let hook = hook.to_string();
                 return self.hook_post(req, &hook).await;
             }
+            // This object, calling itself for its shared channels' hubs.
+            ["internal", "connect", what, rest @ ..] if rest.len() <= 1 => {
+                let what = what.to_string();
+                let share = rest.first().map(|share| share.to_string());
+                return self.connect_call(req, &what, share.as_deref()).await;
+            }
             ["internal", "person"] => {
                 let news: PersonNews = body(&mut req).await?;
                 let person = news.person;
@@ -1386,7 +1468,11 @@ impl Workspace {
         }
 
         match (req.method(), segments.as_slice()) {
-            (Method::Get, ["ws"]) => self.open_socket(&req, caller),
+            (Method::Get, ["ws"]) => {
+                let response = self.open_socket(&req, caller)?;
+                self.someone_connected();
+                Ok(response)
+            }
             (Method::Get, ["export"]) => self.export_start(&caller),
             (Method::Get, ["export", "channels", channel, after]) => {
                 let Ok(after) = after.parse() else {
@@ -1410,6 +1496,23 @@ impl Workspace {
             }
             (Method::Delete, ["channels", channel, "members", member]) => {
                 self.take_out_of_channel(&caller, channel, member)?;
+                no_content()
+            }
+            // Shared with other organizations (connect.rs).
+            (Method::Post, ["channels", channel, "share"]) => {
+                let body: ShareChannel = body(&mut req).await?;
+                json(&self.share_channel(&caller, channel, body).await?)
+            }
+            (Method::Get, ["shares"]) => json(&self.shares(&caller)?),
+            (Method::Post, ["shares", "join"]) => {
+                let body: JoinShared = body(&mut req).await?;
+                json(&self.join_share(&caller, body).await?)
+            }
+            (Method::Post, ["shares", share, "invites"]) => {
+                json(&self.new_invite(&caller, share).await?)
+            }
+            (Method::Delete, ["shares", share]) => {
+                self.leave_share(&caller, share).await?;
                 no_content()
             }
             (Method::Post, ["dms"]) => {
@@ -1765,6 +1868,12 @@ impl Workspace {
         let unarchiving = body.archived == Some(false);
         if channel.archived && !unarchiving {
             return fail(403, &format!("#{} is archived.", channel.name));
+        }
+        if body.archived == Some(true) && self.share_in(&channel.id)?.is_some() {
+            return fail(
+                409,
+                "It’s shared with another organization: stop sharing it first.",
+            );
         }
         // Everything is checked before anything is saved, so a change is
         // made whole or not at all.
@@ -2669,10 +2778,17 @@ impl Workspace {
             client_id,
             parent_id,
             agent,
+            sent_at_ms,
         } = posting;
         let channel = self.writable_channel(channel_id, user_id)?;
         if let Some(gone) = self.removed_from_direct(&channel, user_id)? {
             return fail(403, &format!("{gone} is no longer in this workspace."));
+        }
+        if agent.is_some() && self.share_in(&channel.id)?.is_some() {
+            return fail(
+                403,
+                "Agents stay out of channels shared with other organizations.",
+            );
         }
         let client_id = client_id.filter(|id| !id.is_empty() && id.len() <= 64);
         // Sent again by an app that never heard it arrive: answer with the
@@ -2750,7 +2866,7 @@ impl Workspace {
                     user_id.into(),
                     author.into(),
                     body.into(),
-                    now_ms().into(),
+                    sent_at_ms.unwrap_or_else(now_ms).into(),
                     client_id.into(),
                     parent_id.into(),
                     work_json.into(),
@@ -2855,6 +2971,10 @@ impl Workspace {
         self.send_message(&channel, &message, owner);
         if let Some(parent_id) = parent_id {
             self.tell_replies(&channel, parent_id);
+        }
+        // It's out here; a hub's failure mustn't say otherwise.
+        if let Err(Failure(_, error)) = self.relay_message(&channel, &message) {
+            console_error!("queueing a shared message: {error}");
         }
         // They've stopped typing: if they start again, it's passed on.
         self.typing_passed.borrow_mut().remove(user_id);
@@ -3508,10 +3628,12 @@ impl Workspace {
         }
         let people = self.people()?;
         let guests = self.guests()?;
-        // Nobody can mention someone removed.
+        // Nobody can mention someone removed, nor someone from another
+        // workspace but in a channel shared with it.
+        let elsewhere = self.external_elsewhere(&channel.id)?;
         let mut named: Vec<(&str, &str)> = people
             .iter()
-            .filter(|person| !person.removed)
+            .filter(|person| !person.removed && !elsewhere.contains(&person.user_id))
             .map(|person| (person.user_id.as_str(), person.name.as_str()))
             .collect();
         // An app mentions people, but never everyone: its @here, @channel
@@ -3584,10 +3706,16 @@ impl Workspace {
     ) -> Api<Vec<String>> {
         let people = self.people()?;
         let guests = self.guests()?;
-        // Agents and apps aren't told of everything said to everyone.
+        // Agents and apps aren't told of everything said to everyone, nor
+        // people from other workspaces, whose own tell them.
         let removed: HashSet<&str> = people
             .iter()
-            .filter(|person| person.removed || person.agent.is_some() || person.app.is_some())
+            .filter(|person| {
+                person.removed
+                    || person.agent.is_some()
+                    || person.app.is_some()
+                    || person.external.is_some()
+            })
             .map(|person| person.user_id.as_str())
             .collect();
         let candidates: Vec<String> = match parent_id {
@@ -3913,6 +4041,12 @@ impl Workspace {
         message.client_id = None;
         self.attach_extras(&channel.id, std::slice::from_mut(&mut message))?;
         self.send_to_channel(&channel, &ServerMsg::Edited(message.clone()).to_json());
+        let shared = connect::shared_body(&message);
+        if let Err(Failure(_, error)) = self.relay_change(&channel, message_id, user_id, |of| {
+            What::Edit { of, body: shared }
+        }) {
+            console_error!("queueing a shared edit: {error}");
+        }
         if mentions_changed {
             self.recount_unread(&channel, message_id, user_id)?;
         }
@@ -3978,6 +4112,12 @@ impl Workspace {
                 message_id: gone,
             };
             self.send_to_channel(&channel, &frame.to_json());
+        }
+        // Its replies go with it there too.
+        if let Err(Failure(_, error)) =
+            self.relay_change(&channel, message_id, user_id, |of| What::Delete { of })
+        {
+            console_error!("queueing a shared deletion: {error}");
         }
         if let Some(parent_id) = message.parent_id {
             self.tell_replies(&channel, parent_id);
@@ -4107,6 +4247,16 @@ impl Workspace {
             reactions,
         };
         self.send_to_channel(&channel, &frame.to_json());
+        let relayed = self.author(user_id).and_then(|author| {
+            let emoji = emoji.to_string();
+            self.relay_change(&channel, message_id, user_id, |of| match on {
+                true => What::React { of, author, emoji },
+                false => What::Unreact { of, author, emoji },
+            })
+        });
+        if let Err(Failure(_, error)) = relayed {
+            console_error!("queueing a shared reaction: {error}");
+        }
         Ok(())
     }
 
@@ -4934,6 +5084,7 @@ impl Workspace {
                 self.agent_offline(agent);
             }
         }
+        self.quiet_if_alone(Some(ws));
     }
 
     fn tell_presence(&self, user_id: &str, online: bool) {
@@ -4967,6 +5118,7 @@ impl Workspace {
                 }
             }
         }
+        self.quiet_if_alone(None);
     }
 
     /// Whether an open socket of `owner_id`'s other than `leaving` runs
@@ -5285,7 +5437,12 @@ impl Workspace {
     fn tell(&self, person: &Person) {
         let frame = ServerMsg::Person(person.clone()).to_json();
         let sockets = self.live(self.state.get_websockets());
-        for (socket, _) in self.sockets_seeing(sockets, &person.user_id) {
+        let mut sockets = self.sockets_seeing(sockets, &person.user_id);
+        // Someone from elsewhere, to those who see the channel they're in.
+        if person.external.is_some() {
+            sockets = self.sockets_seeing_external(sockets, &person.user_id);
+        }
+        for (socket, _) in sockets {
             let _ = socket.send_with_str(&frame);
         }
     }
@@ -5447,9 +5604,11 @@ impl Workspace {
     }
 
     /// Whether `user_id` is in the workspace, and not removed.
+    /// Whether `user_id` is in the workspace: not removed, and not from
+    /// another workspace, who's only in the channel shared with it.
     fn is_person(&self, user_id: &str) -> Api<bool> {
         Ok(self.count(
-            "SELECT COUNT(*) AS n FROM people WHERE user_id = ?
+            "SELECT COUNT(*) AS n FROM people WHERE user_id = ? AND external_share IS NULL
                  AND (removed_at_ms IS NULL OR removed_at_ms <= COALESCE(joined_at_ms, 0))",
             vec![user_id.into()],
         )? > 0)

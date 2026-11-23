@@ -9,6 +9,7 @@
 use serde::{Deserialize, Serialize};
 
 pub mod api;
+pub mod connect;
 
 /// Longest message body the server accepts, in characters.
 pub const MAX_BODY_CHARS: usize = 4000;
@@ -161,6 +162,10 @@ pub struct Channel {
     /// group, not as those two's own conversation.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub group: bool,
+    /// Shared with workspaces on other servers (see `docs/connect.md`):
+    /// their organizations' names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_with: Vec<String>,
 }
 
 impl Channel {
@@ -236,6 +241,10 @@ pub struct Person {
     /// the workspace, and posts through yaklet's API and webhooks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app: Option<BotOf>,
+    /// For someone in another workspace, in a channel shared with it: their
+    /// organization's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external: Option<String>,
 }
 
 /// An app's bot: a member that posts through yaklet's API and webhooks,

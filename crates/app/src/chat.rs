@@ -9694,6 +9694,8 @@ impl Chat {
             agent,
             guest,
             app,
+            // Shown once the app shows shared channels.
+            external: _,
         } = person;
         let old = self
             .profiles
