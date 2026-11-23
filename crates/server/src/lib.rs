@@ -147,6 +147,14 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         [""] => Response::ok("yaklet server is running"),
         // Reserved for calls between the Worker and its Durable Objects.
         ["internal", ..] => Response::error("not found", 404),
+        // An app's incoming webhook, as Slack's are: a secret address that
+        // posts to one channel.
+        ["hooks", workspace, hook, secret] if plain(workspace) && plain(hook) => {
+            hook_call(req, &env, workspace, hook, secret).await
+        }
+        // yaklet's API for apps, shaped as Slack's Web API: a method, and a
+        // bot token that says which workspace.
+        ["api", method] => bot_call(req, &env, method).await,
         ["workspaces", workspace, rest @ ..]
             if !plain(workspace) || !rest.iter().all(|s| plain(s)) =>
         {
@@ -178,7 +186,8 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
             if matches!(
                 rest.first(),
                 Some(
-                    &"ws"
+                    &"apps"
+                        | &"ws"
                         | &"channels"
                         | &"dms"
                         | &"agents"
@@ -254,16 +263,24 @@ pub(crate) const DEVELOPMENT_VAULT_KEY: &str = "yaklet development vault";
 /// So the Worker can turn away a token that isn't one of this workspace's
 /// without bothering its object. `None` without a key.
 pub(crate) fn model_token_signature(env: &Env, workspace: &str, random: &str) -> Option<String> {
+    token_signature(env, "yaklet model tokens", workspace, random)
+}
+
+/// A token's signature: the start of an HMAC-SHA256 of `about.random`, with
+/// a key made from the server's `VAULT_KEY` and `label`, so each kind of
+/// token is signed apart. `None` without a key.
+pub(crate) fn token_signature(env: &Env, label: &str, about: &str, random: &str) -> Option<String> {
     let secret = match env.secret("VAULT_KEY") {
         Ok(secret) => secret.to_string(),
         Err(_) if dev_tools(env) => DEVELOPMENT_VAULT_KEY.to_string(),
         Err(_) => return None,
     };
     let key = Sha256::new()
-        .chain_update(b"yaklet model tokens\0")
+        .chain_update(label.as_bytes())
+        .chain_update(b"\0")
         .chain_update(secret.as_bytes())
         .finalize();
-    let mac = hmac_sha256(&key, format!("{workspace}.{random}").as_bytes());
+    let mac = hmac_sha256(&key, format!("{about}.{random}").as_bytes());
     Some(http::hex(&mac[..16]))
 }
 
@@ -334,6 +351,142 @@ async fn models_call(
         init.with_body(Some(js_sys::Uint8Array::from(bytes.as_slice()).into()));
     }
     init.with_headers(headers);
+    env.durable_object("WORKSPACE")?
+        .get_by_name(workspace)?
+        .fetch_with_request(Request::new_with_init(&url, &init)?)
+        .await
+}
+
+/// The most an app's call or a webhook's message can be.
+pub(crate) const MAX_APP_CALL_BYTES: usize = 1024 * 1024;
+
+/// What an app's bot token starts with, and what an incoming webhook's
+/// secret is signed for.
+pub(crate) const BOT_TOKEN_PREFIX: &str = "ykb_";
+pub(crate) const BOT_TOKENS: &str = "yaklet bot tokens";
+pub(crate) const WEBHOOKS: &str = "yaklet incoming webhooks";
+
+/// Slack's answer when something's wrong with a call, with its status: 200
+/// for most, as Slack's own clients expect.
+fn api_refusal(status: u16, error: &str) -> Result<Response> {
+    Ok(
+        Response::from_json(&serde_json::json!({ "ok": false, "error": error }))?
+            .with_status(status),
+    )
+}
+
+/// Hands a webhook's message to its workspace's object, which checks its
+/// secret against the one it keeps: one not signed for this workspace and
+/// hook is turned away here, before its object wakes.
+async fn hook_call(
+    mut req: Request,
+    env: &Env,
+    workspace: &str,
+    hook: &str,
+    secret: &str,
+) -> Result<Response> {
+    if req.method() != Method::Post {
+        return api_refusal(405, "invalid_method");
+    }
+    let signed = secret.split_once('_').is_some_and(|(random, signature)| {
+        token_signature(env, WEBHOOKS, &format!("{workspace}.{hook}"), random)
+            .is_some_and(|expected| same(&expected, signature))
+    });
+    if !signed {
+        return Response::error("invalid_token", 403);
+    }
+    let query = req.url()?.query().map(str::to_string);
+    forward_app_call(
+        &mut req,
+        env,
+        workspace,
+        &format!("hook/{hook}"),
+        query,
+        &[("X-Hook-Secret", secret)],
+    )
+    .await
+}
+
+/// Hands an app's API call to the workspace its token is for, which checks
+/// the token against the one it keeps. A token not signed by this server
+/// is turned away here.
+async fn bot_call(mut req: Request, env: &Env, method: &str) -> Result<Response> {
+    if !method
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '.')
+        || method.len() > 64
+    {
+        return api_refusal(404, "unknown_method");
+    }
+    // Only in the header, as Slack prefers: never in a form or the query,
+    // where it would end up in logs.
+    let auth = req.headers().get("Authorization")?;
+    let Some(token) = auth
+        .as_deref()
+        .and_then(|auth| auth.strip_prefix("Bearer "))
+        .map(str::trim)
+    else {
+        return api_refusal(200, "not_authed");
+    };
+    let Some(workspace) = bot_token_workspace(env, token) else {
+        return api_refusal(200, "invalid_auth");
+    };
+    let query = req.url()?.query().map(str::to_string);
+    forward_app_call(
+        &mut req,
+        env,
+        &workspace,
+        &format!("api/{method}"),
+        query,
+        &[("Authorization", &format!("Bearer {token}"))],
+    )
+    .await
+}
+
+/// The workspace a bot token is for, if this server signed it:
+/// `ykb_<workspace>_<random>_<signature>`.
+pub(crate) fn bot_token_workspace(env: &Env, token: &str) -> Option<String> {
+    let rest = token.strip_prefix(BOT_TOKEN_PREFIX)?;
+    let (rest, signature) = rest.rsplit_once('_')?;
+    let (workspace, random) = rest.rsplit_once('_')?;
+    if !plain(workspace) || random.is_empty() {
+        return None;
+    }
+    let expected = token_signature(env, BOT_TOKENS, workspace, random)?;
+    same(&expected, signature).then(|| workspace.to_string())
+}
+
+/// Passes an app's call or webhook on to `workspace`'s object at
+/// `internal/{path}`, with its body, kind, query and `headers`.
+async fn forward_app_call(
+    req: &mut Request,
+    env: &Env,
+    workspace: &str,
+    path: &str,
+    query: Option<String>,
+    headers: &[(&str, &str)],
+) -> Result<Response> {
+    let forwarded = Headers::new();
+    for (name, value) in headers {
+        forwarded.set(name, value)?;
+    }
+    if let Some(kind) = req.headers().get("Content-Type")? {
+        forwarded.set("Content-Type", &kind)?;
+    }
+    let mut init = RequestInit::new();
+    init.with_method(req.method());
+    if req.method() == Method::Post {
+        let bytes = match http::read_body_up_to(req, MAX_APP_CALL_BYTES).await {
+            Ok(bytes) => bytes,
+            Err(_) => return api_refusal(413, "request_too_large"),
+        };
+        init.with_body(Some(js_sys::Uint8Array::from(bytes.as_slice()).into()));
+    }
+    init.with_headers(forwarded);
+    let url = match query {
+        Some(query) => format!("https://workspace/internal/{path}?{query}"),
+        None => format!("https://workspace/internal/{path}"),
+    };
     env.durable_object("WORKSPACE")?
         .get_by_name(workspace)?
         .fetch_with_request(Request::new_with_init(&url, &init)?)

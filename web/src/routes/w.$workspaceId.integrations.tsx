@@ -9,9 +9,10 @@ import type { FormEvent, ReactNode } from "react";
 import { AiCard } from "#/components/AiCard";
 import { Button, Card, Field, Page, Problem } from "#/components/ui";
 import { SOMETHING_WRONG } from "#/lib/messages";
-import { GATEWAY_NAMES } from "#/lib/types";
+import { APP_SCOPES, GATEWAY_NAMES } from "#/lib/types";
 import type {
   AiSettings,
+  App,
   Balance,
   ModelGateway,
   ModelSource,
@@ -22,7 +23,14 @@ import type {
   WebTools,
 } from "#/lib/types";
 import {
+  addWebhook,
+  createApp,
   getBalances,
+  newAppToken,
+  newWebhookAddress,
+  removeApp,
+  removeWebhook,
+  setAppScopes,
   getIntegrations,
   removeCloudflare,
   removeSecret,
@@ -39,6 +47,7 @@ import {
 
 /** Something the workspace's agents can use. */
 type IntegrationId =
+  | "apps"
   | "tinyfish"
   | "openrouter"
   | "vercel"
@@ -48,6 +57,7 @@ type IntegrationId =
   | "other-keys";
 
 const IDS: IntegrationId[] = [
+  "apps",
   "tinyfish",
   "provided-models",
   "openrouter",
@@ -72,6 +82,7 @@ const gatewayId = (gateway: ModelGateway): IntegrationId =>
       : "cloudflare-ai";
 
 const KINDS: Record<IntegrationId, string> = {
+  apps: "API",
   tinyfish: "Web search",
   openrouter: "Models",
   vercel: "Models",
@@ -82,6 +93,7 @@ const KINDS: Record<IntegrationId, string> = {
 };
 
 const ABOUT: Record<IntegrationId, string> = {
+  apps: "Your own tools and scripts post into channels: incoming webhooks that take Slack’s messages, and a bot token for an API shaped like Slack’s.",
   tinyfish:
     "Every agent here can search the web and read pages, whatever its owner has installed. Free within TinyFish’s daily allowance.",
   openrouter:
@@ -100,6 +112,7 @@ const ABOUT: Record<IntegrationId, string> = {
 
 /** Each badge's letters and color. */
 const BADGES: Record<IntegrationId, [string, string]> = {
+  apps: ["{ }", "#334155"],
   tinyfish: ["TF", "#0e7c86"],
   openrouter: ["OR", "#6d4ed8"],
   vercel: ["▲", "#111111"],
@@ -149,14 +162,17 @@ interface Data {
   web: WebTools | null;
   hosted: boolean;
   ai: AiSettings | null;
+  apps: App[] | null;
+  channels: { id: string; name: string; kind: string }[];
 }
 
 /** Whether the workspace's agents are on: off, what they use is out of
  * sight. */
 const agentsOn = (data: Data) => data.ai?.features.agents !== false;
 
-/** Whether an integration is for agents: all but Cloudflare's sites. */
-const forAgents = (id: IntegrationId) => id !== "cloudflare";
+/** Whether an integration is for agents: all but Cloudflare's sites and
+ * apps. */
+const forAgents = (id: IntegrationId) => id !== "cloudflare" && id !== "apps";
 
 export const Route = createFileRoute("/w/$workspaceId/integrations")({
   head: () => ({ meta: [{ title: "Integrations · yaklet" }] }),
@@ -182,6 +198,7 @@ export const Route = createFileRoute("/w/$workspaceId/integrations")({
 /** What's set up, from what the server said, in the order it's listed. */
 function addedOf(data: Data): IntegrationId[] {
   const added: IntegrationId[] = [];
+  if (data.apps && data.apps.length > 0) added.push("apps");
   if (data.web && data.web.source !== "off") added.push("tinyfish");
   if (data.models?.source === "own" && data.models.gateway)
     added.push(gatewayId(data.models.gateway));
@@ -195,6 +212,7 @@ function addedOf(data: Data): IntegrationId[] {
 /** What could be set up here, set up or not. */
 function availableOf(data: Data): IntegrationId[] {
   const all: IntegrationId[] = [];
+  if (data.apps) all.push("apps");
   if (data.web) all.push("tinyfish");
   if (data.models) {
     if (data.models.provided) all.push("provided-models");
@@ -213,6 +231,8 @@ const otherKeys = (vault: Secret[] | null) =>
 
 function nameOf(id: IntegrationId, hosted: boolean) {
   switch (id) {
+    case "apps":
+      return "Apps and webhooks";
     case "tinyfish":
       return "TinyFish";
     case "provided-models":
@@ -243,6 +263,12 @@ function statusOf(id: IntegrationId, data: Data): string {
   const whose = data.hosted ? "yaklet’s" : "this server’s";
   const { web, models } = data;
   switch (id) {
+    case "apps": {
+      const apps = data.apps ?? [];
+      if (apps.length === 0) return "Not set up.";
+      const hooks = apps.reduce((n, app) => n + app.webhooks.length, 0);
+      return `${apps.length} ${apps.length === 1 ? "app" : "apps"}: ${apps.map((app) => app.name).join(", ")}${hooks ? `, with ${hooks} ${hooks === 1 ? "webhook" : "webhooks"}` : ""}.`;
+    }
     case "tinyfish": {
       if (!web || web.source === "off") return "Not set up.";
       const what =
@@ -639,6 +665,7 @@ function Detail({
         <ProvidedModels models={data.models} {...props} />
       )}
       {id === "cloudflare" && <Cloudflare {...props} />}
+      {id === "apps" && data.apps && <Apps apps={data.apps} {...props} />}
       {id === "other-keys" && data.vault && (
         <Vault
           workspaceId={workspaceId}
@@ -648,7 +675,7 @@ function Detail({
           refresh={refresh}
         />
       )}
-      {manager && added && id !== "other-keys" && (
+      {manager && added && id !== "other-keys" && id !== "apps" && (
         <Remove
           id={id}
           data={data}
@@ -1359,6 +1386,461 @@ function SitesList({ sites }: { sites: Sites }) {
           ))}
         </ul>
       )}
+    </Card>
+  );
+}
+
+/** This site's address, once the page is in a browser: where apps call. */
+function useOrigin() {
+  const [origin, setOrigin] = useState("");
+  useEffect(() => setOrigin(window.location.origin), []);
+  return origin;
+}
+
+/** Something shown this once, such as a token, to copy now. */
+function ShownOnce({ label, value }: { label: string; value: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <div className="mt-2 rounded-lg bg-mint-wash p-3 text-sm" data-shown-once>
+      <p className="font-semibold">
+        {label}: copy it now, it won’t be shown again.
+      </p>
+      <div className="mt-1.5 flex flex-wrap items-center gap-2">
+        <code className="min-w-0 flex-1 break-all rounded bg-paper px-2 py-1 font-mono text-[12px]">
+          {value}
+        </code>
+        <Button
+          type="button"
+          variant="plain"
+          onClick={() =>
+            void navigator.clipboard
+              .writeText(value)
+              .then(() => setCopied(true))
+              .catch(() => setCopied(false))
+          }
+        >
+          {copied ? "Copied" : "Copy"}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Apps and webhooks: each app a bot member with a token for the API, and
+ * webhooks that post to a channel. Owners and admins add and change them;
+ * everyone else sees what's here.
+ */
+function Apps({
+  apps,
+  data,
+  manager,
+  workspaceId,
+  refresh,
+}: DetailProps & { apps: App[] }) {
+  const origin = useOrigin();
+  const { busy, problem, setProblem, save } = useSave(refresh);
+  const [name, setName] = useState("");
+  const [about, setAbout] = useState("");
+  const [scopes, setScopes] = useState<string[]>(["chat:write"]);
+  // What's shown once: an app's new token, a webhook's new address.
+  const [shown, setShown] = useState<{
+    appId: string;
+    label: string;
+    value: string;
+  } | null>(null);
+
+  async function add(event: FormEvent) {
+    event.preventDefault();
+    if (!name.trim()) return setProblem("Give the app a name.");
+    let made: { app: App; token: string } | undefined;
+    const done = await save(async () => {
+      const result = await createApp({
+        data: { workspaceId, name: name.trim(), about, scopes },
+      });
+      if (result.ok) made = result.value;
+      return result;
+    });
+    if (done && made) {
+      setShown({
+        appId: made.app.user_id,
+        label: `${made.app.name}’s token`,
+        value: made.token,
+      });
+      setName("");
+      setAbout("");
+      setScopes(["chat:write"]);
+    }
+  }
+
+  const channelName = (id: string) =>
+    data.channels.find((channel) => channel.id === id)?.name ?? "a channel";
+
+  return (
+    <>
+      <Card>
+        <h2 className="text-[15px] font-semibold">How apps post</h2>
+        <ul className="mt-2 list-disc space-y-1.5 pl-5 text-sm">
+          <li>
+            <span className="font-semibold">Incoming webhooks:</span> paste a
+            webhook’s address into any tool with a “Slack webhook URL” box, such
+            as Grafana, Sentry or your CI. It posts to its channel; add{" "}
+            <code>?wait=true</code> to get the message’s <code>ts</code> back.
+          </li>
+          <li>
+            <span className="font-semibold">The API:</span> calls shaped as
+            Slack’s, with the app’s token:{" "}
+            <code className="break-all">
+              {origin || ""}/api/chat.postMessage
+            </code>
+            . Slack’s libraries work with their base address set to{" "}
+            <code className="break-all">{origin || ""}/api/</code>.
+          </li>
+          <li>
+            Each app is a member with an App badge. It sees the public channels,
+            and private ones it’s added to, and can never mention everyone.
+          </li>
+        </ul>
+        {origin && (
+          <pre className="mt-3 overflow-x-auto rounded-lg bg-[#f1f3f7] p-3 font-mono text-[12px]">
+            {`curl ${origin}/api/chat.postMessage \\\n  -H "Authorization: Bearer $TOKEN" \\\n  -d channel=general -d text="Deployed!"`}
+          </pre>
+        )}
+      </Card>
+      {apps.map((app) => (
+        <AppCard
+          key={app.user_id}
+          app={app}
+          data={data}
+          manager={manager}
+          workspaceId={workspaceId}
+          refresh={refresh}
+          origin={origin}
+          channelName={channelName}
+          shown={shown?.appId === app.user_id ? shown : null}
+          show={setShown}
+        />
+      ))}
+      {manager && (
+        <Card>
+          <h2 className="text-[15px] font-semibold">Add an app</h2>
+          <form onSubmit={add} className="mt-2 space-y-3 text-sm">
+            <Field
+              label="Name"
+              placeholder="Deploy Bot"
+              value={name}
+              onChange={(event) => setName(event.target.value)}
+            />
+            <Field
+              label="What it’s for (optional)"
+              placeholder="Says when we deploy"
+              value={about}
+              onChange={(event) => setAbout(event.target.value)}
+            />
+            <fieldset className="space-y-1">
+              <legend className="mb-1 text-[13px] font-semibold">
+                What its token may do
+              </legend>
+              {APP_SCOPES.map(([scope, meaning]) => (
+                <label
+                  key={scope}
+                  className="flex cursor-pointer items-start gap-2.5 rounded-lg px-1 py-0.5 hover:bg-blue-tint"
+                >
+                  <input
+                    type="checkbox"
+                    className="mt-1"
+                    checked={scopes.includes(scope)}
+                    onChange={() =>
+                      setScopes(
+                        scopes.includes(scope)
+                          ? scopes.filter((one) => one !== scope)
+                          : [...scopes, scope],
+                      )
+                    }
+                  />
+                  <span>
+                    {meaning}{" "}
+                    <code className="text-[12px] text-ink-soft">{scope}</code>
+                  </span>
+                </label>
+              ))}
+              <p className="text-[13px] text-ink-soft">
+                A webhook needs none of these: it posts to its own channel.
+              </p>
+            </fieldset>
+            <Button type="submit" busy={busy}>
+              Add the app
+            </Button>
+          </form>
+          <Problem>{problem}</Problem>
+        </Card>
+      )}
+    </>
+  );
+}
+
+function AppCard({
+  app,
+  data,
+  manager,
+  workspaceId,
+  refresh,
+  origin,
+  channelName,
+  shown,
+  show,
+}: {
+  app: App;
+  data: Data;
+  manager: boolean;
+  workspaceId: string;
+  refresh: () => Promise<void>;
+  origin: string;
+  channelName: (id: string) => string;
+  shown: { label: string; value: string } | null;
+  show: (shown: { appId: string; label: string; value: string } | null) => void;
+}) {
+  const { busy, problem, save } = useSave(refresh);
+  const [channel, setChannel] = useState("");
+  const [removing, setRemoving] = useState(false);
+
+  async function token() {
+    let made = "";
+    const done = await save(async () => {
+      const result = await newAppToken({
+        data: { workspaceId, appId: app.user_id },
+      });
+      if (result.ok) made = result.value.token;
+      return result;
+    });
+    if (done)
+      show({
+        appId: app.user_id,
+        label: `${app.name}’s new token`,
+        value: made,
+      });
+  }
+
+  async function hook(event: FormEvent) {
+    event.preventDefault();
+    if (!channel) return;
+    let path = "";
+    const done = await save(async () => {
+      const result = await addWebhook({
+        data: { workspaceId, appId: app.user_id, channelId: channel },
+      });
+      if (result.ok) path = result.value.path ?? "";
+      return result;
+    });
+    if (done) {
+      show({
+        appId: app.user_id,
+        label: `The webhook for #${channelName(channel)}`,
+        value: `${origin}${path}`,
+      });
+      setChannel("");
+    }
+  }
+
+  async function newAddress(hookId: string, channelId: string) {
+    let path = "";
+    const done = await save(async () => {
+      const result = await newWebhookAddress({
+        data: { workspaceId, appId: app.user_id, hookId },
+      });
+      if (result.ok) path = result.value.path ?? "";
+      return result;
+    });
+    if (done)
+      show({
+        appId: app.user_id,
+        label: `The webhook for #${channelName(channelId)}’s new address`,
+        value: `${origin}${path}`,
+      });
+  }
+
+  return (
+    <Card>
+      <div
+        className="flex items-start justify-between gap-3"
+        data-app={app.user_id}
+      >
+        <div className="min-w-0">
+          <h2 className="text-[15px] font-semibold">
+            {app.name}{" "}
+            <span className="rounded bg-[#e8ecf2] px-1 text-[11px] font-semibold text-ink-soft">
+              App
+            </span>
+          </h2>
+          {app.about && <p className="text-sm">{app.about}</p>}
+          <p className="text-[13px] text-ink-soft" suppressHydrationWarning>
+            Added by {data.names[app.added_by] ?? "someone"},{" "}
+            {when(app.added_at_ms)}
+            {app.used_at_ms
+              ? ` · last used ${when(app.used_at_ms)}`
+              : " · not used yet"}
+          </p>
+        </div>
+      </div>
+      {shown && <ShownOnce label={shown.label} value={shown.value} />}
+      <fieldset className="mt-3 space-y-1 text-sm" disabled={!manager || busy}>
+        <legend className="mb-1 text-[13px] font-semibold">
+          What its token may do
+        </legend>
+        {APP_SCOPES.map(([scope, meaning]) => (
+          <label
+            key={scope}
+            className="flex cursor-pointer items-start gap-2.5 rounded-lg px-1 py-0.5 hover:bg-blue-tint"
+          >
+            <input
+              type="checkbox"
+              className="mt-1"
+              checked={app.scopes.includes(scope)}
+              onChange={() =>
+                void save(() =>
+                  setAppScopes({
+                    data: {
+                      workspaceId,
+                      appId: app.user_id,
+                      scopes: app.scopes.includes(scope)
+                        ? app.scopes.filter((one) => one !== scope)
+                        : [...app.scopes, scope],
+                    },
+                  }),
+                )
+              }
+            />
+            <span>{meaning}</span>
+          </label>
+        ))}
+      </fieldset>
+      {manager && (
+        <>
+          <h3 className="mt-4 text-[13px] font-semibold">Incoming webhooks</h3>
+          {app.webhooks.length === 0 && (
+            <p className="text-sm text-ink-soft">None yet.</p>
+          )}
+          <ul className="mt-1 divide-y divide-line text-sm">
+            {app.webhooks.map((webhook) => (
+              <li
+                key={webhook.id}
+                className="flex flex-wrap items-center gap-x-3 gap-y-1 py-1.5"
+              >
+                <span className="min-w-0 flex-1">
+                  #{channelName(webhook.channel_id)}
+                  <span
+                    className="block text-[12px] text-ink-soft"
+                    suppressHydrationWarning
+                  >
+                    {webhook.used_at_ms
+                      ? `Last used ${when(webhook.used_at_ms)}`
+                      : "Not used yet"}
+                  </span>
+                </span>
+                <Button
+                  type="button"
+                  variant="quiet"
+                  disabled={busy}
+                  onClick={() =>
+                    void newAddress(webhook.id, webhook.channel_id)
+                  }
+                >
+                  New address
+                </Button>
+                <Button
+                  type="button"
+                  variant="quiet"
+                  className="text-coral"
+                  disabled={busy}
+                  onClick={() =>
+                    void save(() =>
+                      removeWebhook({
+                        data: {
+                          workspaceId,
+                          appId: app.user_id,
+                          hookId: webhook.id,
+                        },
+                      }),
+                    )
+                  }
+                >
+                  Remove
+                </Button>
+              </li>
+            ))}
+          </ul>
+          <form
+            onSubmit={hook}
+            className="mt-2 flex flex-wrap items-end gap-2 text-sm"
+          >
+            <label className="min-w-40 flex-1">
+              <span className="mb-1 block text-[13px] font-semibold">
+                Add a webhook for
+              </span>
+              <select
+                className="min-h-10 w-full cursor-pointer rounded-lg border border-field bg-paper px-2"
+                value={channel}
+                onChange={(event) => setChannel(event.target.value)}
+              >
+                <option value="">A channel…</option>
+                {data.channels.map((one) => (
+                  <option key={one.id} value={one.id}>
+                    {one.kind === "private" ? "🔒 " : "#"}
+                    {one.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <Button type="submit" busy={busy} disabled={!channel}>
+              Add webhook
+            </Button>
+          </form>
+          <div className="mt-4 flex flex-wrap items-center gap-3">
+            <Button
+              type="button"
+              variant="plain"
+              busy={busy}
+              onClick={() => void token()}
+            >
+              New token
+            </Button>
+            {!removing ? (
+              <Button
+                type="button"
+                variant="quiet"
+                className="text-coral"
+                onClick={() => setRemoving(true)}
+              >
+                Remove {app.name}
+              </Button>
+            ) : (
+              <span className="flex flex-wrap items-center gap-2 rounded-lg bg-coral-wash px-3 py-1.5 text-sm">
+                Remove {app.name}? Its token and webhooks stop working.
+                <Button
+                  type="button"
+                  autoFocus
+                  busy={busy}
+                  onClick={() =>
+                    void save(() =>
+                      removeApp({ data: { workspaceId, appId: app.user_id } }),
+                    )
+                  }
+                >
+                  Remove
+                </Button>
+                <Button
+                  type="button"
+                  variant="quiet"
+                  onClick={() => setRemoving(false)}
+                >
+                  Cancel
+                </Button>
+              </span>
+            )}
+          </div>
+        </>
+      )}
+      <Problem>{problem}</Problem>
     </Card>
   );
 }

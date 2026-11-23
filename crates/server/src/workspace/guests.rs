@@ -231,6 +231,7 @@ impl Workspace {
                 | ["web", ..]
                 | ["balances", ..]
                 | ["ai", ..]
+                | ["apps", ..]
                 | ["export", ..]
         )
     }

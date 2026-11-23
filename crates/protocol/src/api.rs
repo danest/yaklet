@@ -875,6 +875,117 @@ pub struct SetWebTools {
     pub pages: Option<bool>,
 }
 
+/// What an app's bot token may do, with what it means, as Slack names them
+/// (see `docs/research/slack-platform.md`). A webhook needs none: it posts
+/// to its own channel.
+pub const APP_SCOPES: [(&str, &str); 5] = [
+    ("chat:write", "Post, change and delete its own messages"),
+    ("reactions:write", "Add and remove its reactions"),
+    (
+        "channels:read",
+        "See the channels it can see, and who's in them",
+    ),
+    (
+        "channels:history",
+        "Read messages in the channels it can see",
+    ),
+    ("users:read", "See the workspace's people"),
+];
+
+/// Whether `scope` is one an app can have.
+pub fn is_app_scope(scope: &str) -> bool {
+    APP_SCOPES.iter().any(|(known, _)| *known == scope)
+}
+
+/// An app: a bot member that posts through yaklet's API with a token, and
+/// through incoming webhooks. It belongs to the workspace. Owners and admins
+/// add and change apps; everyone sees them among the workspace's people.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct App {
+    /// Its bot's id, as a person's: `app-…`.
+    pub user_id: String,
+    pub name: String,
+    /// What it's for.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub about: String,
+    /// What its token may do (see [`APP_SCOPES`]).
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    pub added_by: String,
+    pub added_at_ms: i64,
+    /// When its token was made, if it has one. Never the token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_set_at_ms: Option<i64>,
+    /// When its token or a webhook last posted or asked something.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_at_ms: Option<i64>,
+    #[serde(default)]
+    pub webhooks: Vec<Webhook>,
+}
+
+/// An incoming webhook: a secret address that posts to one channel as its
+/// app's bot, taking Slack's incoming-webhook messages.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Webhook {
+    pub id: String,
+    pub channel_id: String,
+    pub created_by: String,
+    pub created_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_at_ms: Option<i64>,
+    /// Its address's path on the server, `/hooks/…`: only as it's made or
+    /// made again, never after.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+/// Adds an app. Owners and admins.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewApp {
+    pub name: String,
+    #[serde(default)]
+    pub about: String,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+}
+
+/// Changes an app. What's left out stays as it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateApp {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<Vec<String>>,
+}
+
+/// An app just added, with its bot token, shown this once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppMade {
+    pub app: App,
+    pub token: String,
+}
+
+/// An app's new bot token, shown once: it can't be seen again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppToken {
+    pub token: String,
+}
+
+/// Adds an incoming webhook to an app, for a channel its bot can post in.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewWebhook {
+    pub channel_id: String,
+}
+
+/// Most apps a workspace can have.
+pub const MAX_APPS: usize = 50;
+/// Most incoming webhooks an app can have.
+pub const MAX_WEBHOOKS_PER_APP: usize = 20;
+/// Longest an app's "what it's for" can be, in characters.
+pub const MAX_APP_ABOUT_CHARS: usize = 300;
+
 /// A workspace's AI features, as its people see them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AiSettings {

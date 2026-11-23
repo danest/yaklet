@@ -16,9 +16,9 @@ use std::collections::{HashMap, HashSet};
 use serde::Deserialize;
 use worker::*;
 use yaklet_protocol::api::{
-    AddToChannel, CreateChannel, EXPORT_PAGE, ExportPage, ExportStart, NewAgent, NewModelToken,
-    OpenDirect, ReadPages, Role, SetAi, SetModels, SetSecret, SetStatus, SetWebTools, UpdateAgent,
-    UpdateChannel, UpdateProfile, WebSearch,
+    AddToChannel, CreateChannel, EXPORT_PAGE, ExportPage, ExportStart, NewAgent, NewApp,
+    NewModelToken, NewWebhook, OpenDirect, ReadPages, Role, SetAi, SetModels, SetSecret, SetStatus,
+    SetWebTools, UpdateAgent, UpdateApp, UpdateChannel, UpdateProfile, WebSearch,
 };
 use yaklet_protocol::{
     Agent, BROADCASTS, Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, Label, LabelChange,
@@ -36,6 +36,7 @@ use yaklet_protocol::{
 };
 
 mod ai;
+mod apps;
 mod balances;
 mod guests;
 use guests::Guestness;
@@ -157,6 +158,27 @@ const SCHEMA: &str = "
         key_set_by TEXT,
         search_on INTEGER NOT NULL DEFAULT 1,
         pages_on INTEGER NOT NULL DEFAULT 1
+    );
+    -- Apps: bots that post through the API and webhooks (see apps.rs).
+    -- Each is a person too, whose row says who added it (app_by).
+    CREATE TABLE IF NOT EXISTS apps (
+        user_id TEXT PRIMARY KEY,
+        about TEXT NOT NULL DEFAULT '',
+        scopes TEXT NOT NULL DEFAULT '[]',
+        added_by TEXT NOT NULL,
+        added_at_ms INTEGER NOT NULL,
+        token_hash TEXT UNIQUE,
+        token_set_at_ms INTEGER,
+        used_at_ms INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS webhooks (
+        id TEXT PRIMARY KEY,
+        app_id TEXT NOT NULL,
+        channel_id TEXT NOT NULL,
+        secret_hash TEXT NOT NULL,
+        created_by TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        used_at_ms INTEGER
     );
     -- Each person's agents' searches and pages read, by the day (UTC),
     -- counted in days since the Unix epoch.
@@ -380,7 +402,7 @@ enum Page {
 
 /// Changes to tables made by earlier versions, run after [`SCHEMA`]. Each
 /// runs once: it's skipped when what it adds is already there.
-const MIGRATIONS: [(&str, &str, &str); 27] = [
+const MIGRATIONS: [(&str, &str, &str); 28] = [
     (
         "messages",
         "client_id",
@@ -544,6 +566,12 @@ const MIGRATIONS: [(&str, &str, &str); 27] = [
         "web_tools",
         "pages_on",
         "ALTER TABLE web_tools ADD COLUMN pages_on INTEGER NOT NULL DEFAULT 1",
+    ),
+    // An app's bot: who added it (see apps.rs).
+    (
+        "people",
+        "app_by",
+        "ALTER TABLE people ADD COLUMN app_by TEXT",
     ),
 ];
 
@@ -752,6 +780,8 @@ struct PersonRow {
     agent_runtime: Option<String>,
     agent_model: Option<String>,
     guest: Option<String>,
+    /// For an app's bot: who added it.
+    app_by: Option<String>,
 }
 
 impl PersonRow {
@@ -792,12 +822,16 @@ impl From<PersonRow> for Person {
             guest: row
                 .guest
                 .map(|guest| serde_json::from_str(&guest).unwrap_or_default()),
+            app: row
+                .app_by
+                .map(|added_by| yaklet_protocol::BotOf { added_by }),
         }
     }
 }
 
 const PERSON_COLUMNS: &str = "user_id, name, bio, picture, role, removed_at_ms, joined_at_ms,
-    status_emoji, status_text, status_until_ms, agent_owner, agent_runtime, agent_model, guest";
+    status_emoji, status_text, status_until_ms, agent_owner, agent_runtime, agent_model, guest,
+    app_by";
 
 #[derive(Deserialize)]
 struct PictureRow {
@@ -909,6 +943,8 @@ pub struct Workspace {
     /// Likewise, when ten seconds began in which they last changed which
     /// agents their apps run, and how many times in them.
     hosts_passed: RefCell<HashMap<String, (i64, u32)>>,
+    /// How much of each app's and webhook's allowance is left (see apps.rs).
+    app_limits: RefCell<HashMap<String, apps::Allowance>>,
     /// The company's sites, as last read from Cloudflare, and when.
     sites_kept: RefCell<Option<(i64, yaklet_protocol::api::Sites)>>,
     /// Cloudflare's being asked for them just now.
@@ -979,6 +1015,7 @@ impl DurableObject for Workspace {
             ended_sessions: RefCell::default(),
             typing_passed: RefCell::default(),
             hosts_passed: RefCell::default(),
+            app_limits: RefCell::default(),
             sites_kept: RefCell::default(),
             sites_fetching: Cell::default(),
             sites_generation: Cell::default(),
@@ -1075,7 +1112,7 @@ impl DurableObject for Workspace {
                     parent_id,
                     agent,
                 };
-                match self.post(&ws, author, posting) {
+                match self.post(Some(&ws), author, posting) {
                     Ok(Some((channel, message))) => {
                         if let Err(Failure(_, error)) = self.plan_emails(&channel, &message).await {
                             console_error!("planning emails about a message: {error}");
@@ -1255,6 +1292,16 @@ impl Workspace {
                 let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
                 return self.model_call(req, &rest).await;
             }
+            // An app's call and an incoming webhook, from the Worker, with
+            // a token or secret this checks.
+            ["internal", "api", method] => {
+                let method = method.to_string();
+                return self.app_call(req, &method).await;
+            }
+            ["internal", "hook", hook] => {
+                let hook = hook.to_string();
+                return self.hook_post(req, &hook).await;
+            }
             ["internal", "person"] => {
                 let news: PersonNews = body(&mut req).await?;
                 let person = news.person;
@@ -1368,6 +1415,31 @@ impl Workspace {
             (Method::Post, ["dms"]) => {
                 let body: OpenDirect = body(&mut req).await?;
                 self.open_direct(&caller, body)
+            }
+            (Method::Get, ["apps"]) => json(&self.apps(&caller)?),
+            (Method::Post, ["apps"]) => {
+                let new: NewApp = body(&mut req).await?;
+                json(&self.create_app(&caller, new)?)
+            }
+            (Method::Patch, ["apps", app]) => {
+                let update: UpdateApp = body(&mut req).await?;
+                json(&self.update_app(&caller, app, update)?)
+            }
+            (Method::Delete, ["apps", app]) => {
+                self.remove_app(&caller, app)?;
+                no_content()
+            }
+            (Method::Post, ["apps", app, "token"]) => json(&self.new_app_token(&caller, app)?),
+            (Method::Post, ["apps", app, "webhooks"]) => {
+                let new: NewWebhook = body(&mut req).await?;
+                json(&self.add_webhook(&caller, app, new)?)
+            }
+            (Method::Post, ["apps", app, "webhooks", hook, "secret"]) => {
+                json(&self.new_webhook_secret(&caller, app, hook)?)
+            }
+            (Method::Delete, ["apps", app, "webhooks", hook]) => {
+                self.remove_webhook(&caller, app, hook)?;
+                no_content()
             }
             (Method::Get, ["ai"]) => json(&self.ai_settings()?),
             (Method::Put, ["ai"]) => {
@@ -1632,29 +1704,35 @@ impl Workspace {
                 &format!("Only {owner} can add their agent to a channel."),
             );
         }
-        if !channel.visible_to(&body.user_id) {
-            self.add_member(&channel.id, &body.user_id)?;
+        json(&self.add_to_private(&channel, &body.user_id)?)
+    }
+
+    /// Adds `user_id` to a private channel, if they're not in it, and tells
+    /// those in it, introducing them to its guests.
+    pub(super) fn add_to_private(&self, channel: &Channel, user_id: &str) -> Api<Channel> {
+        if !channel.visible_to(user_id) {
+            self.add_member(&channel.id, user_id)?;
             // Added back to one they'd closed before being removed: it
             // shows again.
-            self.reopen(&body.user_id, &channel.id)?;
+            self.reopen(user_id, &channel.id)?;
             // Someone added to a channel starts with what was said before
             // them read, as someone joining the workspace does.
             let newest = self.count(
                 "SELECT COALESCE(MAX(id), 0) AS n FROM messages WHERE channel_id = ?",
                 vec![channel.id.clone().into()],
             )?;
-            self.save_read(&body.user_id, &channel.id, newest)?;
+            self.save_read(user_id, &channel.id, newest)?;
         }
 
         let channel = self.channel(&channel.id)?;
         self.send_to_channel(&channel, &ServerMsg::Channel(channel.clone()).to_json());
         // The guests there meet whoever was added.
         for guest in self.guests_in(&channel)? {
-            if guest != body.user_id {
-                self.introduce(&guest, std::slice::from_ref(&body.user_id))?;
+            if guest != user_id {
+                self.introduce(&guest, &[user_id.to_string()])?;
             }
         }
-        json(&channel)
+        Ok(channel)
     }
 
     /// Renames a channel, changes its topic, or archives it or brings it
@@ -2575,9 +2653,11 @@ impl Workspace {
     /// Saves and sends a message, returning it so its links can be
     /// previewed. `None` when there was nothing to send. The ids are of its
     /// images and of its other files.
+    /// Posts a message by `user_id`, from `ws`, or from an app without a
+    /// socket.
     fn post(
         &self,
-        ws: &WebSocket,
+        ws: Option<&WebSocket>,
         user_id: &str,
         posting: Posting,
     ) -> Api<Option<(Channel, Message)>> {
@@ -2615,7 +2695,9 @@ impl Workspace {
             if !posted.is_empty() {
                 self.attach_extras(&channel.id, &mut posted)?;
                 for message in posted {
-                    ws.send_with_str(ServerMsg::Message(message).to_json())?;
+                    if let Some(ws) = ws {
+                        ws.send_with_str(ServerMsg::Message(message).to_json())?;
+                    }
                 }
                 return Ok(None);
             }
@@ -3432,7 +3514,14 @@ impl Workspace {
             .filter(|person| !person.removed)
             .map(|person| (person.user_id.as_str(), person.name.as_str()))
             .collect();
-        named.extend(BROADCASTS);
+        // An app mentions people, but never everyone: its @here, @channel
+        // and @everyone are words, as written.
+        let app = people
+            .iter()
+            .any(|person| person.user_id == author_id && person.app.is_some());
+        if !app {
+            named.extend(BROADCASTS);
+        }
         let ids: Vec<&str> = find_mentions(body, &named)
             .into_iter()
             .flat_map(|(_, ids)| ids)
@@ -3495,10 +3584,10 @@ impl Workspace {
     ) -> Api<Vec<String>> {
         let people = self.people()?;
         let guests = self.guests()?;
-        // Agents aren't told of everything said to everyone.
+        // Agents and apps aren't told of everything said to everyone.
         let removed: HashSet<&str> = people
             .iter()
-            .filter(|person| person.removed || person.agent.is_some())
+            .filter(|person| person.removed || person.agent.is_some() || person.app.is_some())
             .map(|person| person.user_id.as_str())
             .collect();
         let candidates: Vec<String> = match parent_id {
@@ -4072,7 +4161,8 @@ impl Workspace {
         if recipients.is_empty() {
             return Ok(());
         }
-        // An agent has no inbox; its owner hears from their own app.
+        // An agent has no inbox, nor an app; an agent's owner hears from
+        // their own app.
         let agents: HashSet<String> = self.agent_ids()?.into_iter().collect();
         let recipients: Vec<String> = recipients
             .into_iter()
@@ -5416,15 +5506,32 @@ impl Workspace {
     /// a person's is, unless it's no name, means everyone, or is someone
     /// else's here: mentioning it mustn't mention anyone else too.
     fn agent_name(&self, typed: &str, agent_id: Option<&str>) -> Api<String> {
+        self.member_name(typed, agent_id, "agent")
+    }
+
+    /// As [`Self::agent_name`], for an agent or an app (`what`).
+    pub(super) fn member_name(
+        &self,
+        typed: &str,
+        agent_id: Option<&str>,
+        what: &str,
+    ) -> Api<String> {
         let name: String = visible(typed).trim().chars().take(MAX_NAME_CHARS).collect();
         let name = name.trim().to_string();
+        let a = if what.starts_with(['a', 'e', 'i', 'o', 'u']) {
+            "an"
+        } else {
+            "a"
+        };
         if name.is_empty() {
-            return fail(400, "An agent needs a name.");
+            let mut said = format!("{a} {what} needs a name.");
+            said[..1].make_ascii_uppercase();
+            return fail(400, &said);
         }
         if is_broadcast_name(&name) {
             return fail(
                 400,
-                &format!("@{name} means everyone, so an agent can’t be called that."),
+                &format!("@{name} means everyone, so {a} {what} can’t be called that."),
             );
         }
         // "here." and the like would take @here's place.
@@ -5434,14 +5541,14 @@ impl Workspace {
         {
             return fail(
                 400,
-                &format!("@{word} means everyone, so an agent can’t be called that."),
+                &format!("@{word} means everyone, so {a} {what} can’t be called that."),
             );
         }
         // Anyone it could be mistaken for in a mention, even someone removed
         // who could be invited back. Not an agent removed, which can't be.
         let taken = self.people()?.into_iter().find(|person| {
             Some(person.user_id.as_str()) != agent_id
-                && !(person.removed && person.agent.is_some())
+                && !(person.removed && (person.agent.is_some() || person.app.is_some()))
                 && names_clash(&name, &person.name)
         });
         if let Some(person) = taken {
@@ -5549,12 +5656,17 @@ impl Workspace {
             // After it was added, however soon.
             removed_at_ms: now_ms().max(agent.joined_at_ms.unwrap_or(0) + 1),
         })?;
-        // One that never said anything, in no conversation, is forgotten
-        // altogether, so adding and removing agents leaves nothing behind.
-        let id = agent.user_id.as_str();
+        self.forget_if_silent(&agent.user_id)
+    }
+
+    /// Forgets an agent or app altogether if it never said or reacted to
+    /// anything and is in no conversation, so adding and removing them
+    /// leaves nothing behind.
+    pub(super) fn forget_if_silent(&self, id: &str) -> Api<()> {
         let said = self.count(
-            "SELECT COUNT(*) AS n FROM messages WHERE author_id = ?",
-            vec![id.into()],
+            "SELECT (SELECT COUNT(*) FROM messages WHERE author_id = ?)
+                  + (SELECT COUNT(*) FROM reactions WHERE user_id = ?) AS n",
+            vec![id.into(), id.into()],
         )?;
         let in_any = self.count(
             "SELECT COUNT(*) AS n FROM channel_members WHERE user_id = ?",
@@ -5810,12 +5922,12 @@ impl Workspace {
         Ok(self.person_row(user_id)?.and_then(|row| row.agent_owner))
     }
 
-    /// Every agent's id, removed ones too.
+    /// Every agent's and app's id, removed ones too.
     fn agent_ids(&self) -> Api<Vec<String>> {
         Ok(self
             .sql
             .exec(
-                "SELECT user_id FROM people WHERE agent_owner IS NOT NULL",
+                "SELECT user_id FROM people WHERE agent_owner IS NOT NULL OR app_by IS NOT NULL",
                 None,
             )?
             .to_array::<UserIdRow>()?

@@ -212,7 +212,7 @@ export function NewDirect({ chat, state, show, back }: { chat: Chat; state: Chat
                 >
                   <PersonPicture person={p} workspaceId={chat.workspaceId} size={24} online={state.online.has(p.user_id)} />
                   <span className="flex-1 font-semibold">{p.name}</span>
-                  {p.agent && <span className="text-[12px] text-ink-soft">Agent</span>}
+                  {(p.agent || p.app) && <span className="text-[12px] text-ink-soft">{p.agent ? "Agent" : "App"}</span>}
                   {on && <span className="font-bold text-blue-deep">✓</span>}
                 </button>
               </li>
@@ -450,7 +450,7 @@ export function AddPeople({ chat, state, channel, back }: { chat: Chat; state: C
               >
                 <PersonPicture person={p} workspaceId={chat.workspaceId} size={28} online={state.online.has(p.user_id)} />
                 <span className="font-semibold">{p.name}</span>
-                {p.agent && <span className="text-[12px] text-ink-soft">Agent</span>}
+                {(p.agent || p.app) && <span className="text-[12px] text-ink-soft">{p.agent ? "Agent" : "App"}</span>}
                 {p.guest && <span className="text-[12px] text-ink-soft">Guest</span>}
               </button>
             </li>
@@ -684,7 +684,7 @@ function ShortcutRow({
         <span className="flex min-w-0 flex-1 items-center gap-1.5">
           <span className="truncate font-semibold">{person?.name ?? "Someone"}</span>
           <StatusMark status={statusOf(state, shortcut.id)} />
-          {person?.agent && <span className="rounded bg-[#e8ecf2] px-1 text-[11px] font-semibold text-ink-soft">Agent</span>}
+          {(person?.agent || person?.app) && <span className="rounded bg-[#e8ecf2] px-1 text-[11px] font-semibold text-ink-soft">{person.agent ? "Agent" : "App"}</span>}
         </span>
         {hint(directWith(state, shortcut.id) ? "Direct message" : "Message")}
       </button>

@@ -232,6 +232,19 @@ pub struct Person {
     /// For a guest: they see only the channels they're added to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guest: Option<api::GuestAccess>,
+    /// For an app's bot, rather than a person: who added it. It belongs to
+    /// the workspace, and posts through yaklet's API and webhooks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<BotOf>,
+}
+
+/// An app's bot: a member that posts through yaklet's API and webhooks,
+/// with a token rather than a sign-in (see `api::App`). It belongs to the
+/// workspace, so it keeps working when whoever added it leaves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotOf {
+    /// Who added it.
+    pub added_by: String,
 }
 
 /// An AI agent someone runs on their own computer, such as Claude Code or

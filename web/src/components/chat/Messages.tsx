@@ -321,7 +321,7 @@ export const MessageItem = memo(function MessageItem({
               {author?.name ?? message.author}
             </button>
             <StatusMark status={status} />
-            {author?.agent && <span className="rounded bg-[#e8ecf2] px-1 text-[11px] font-semibold text-ink-soft">Agent</span>}
+            {(author?.agent || author?.app) && <span className="rounded bg-[#e8ecf2] px-1 text-[11px] font-semibold text-ink-soft">{author.agent ? "Agent" : "App"}</span>}
             <time className="shrink-0 text-[12px] text-ink-soft" dateTime={new Date(message.sent_at_ms).toISOString()}>
               {timeOf(message.sent_at_ms)}
             </time>
