@@ -703,6 +703,12 @@ its folder's settings choose, and takes one already going back to how it
 started. Everyone sees the name of the model it last answered with on the
 agent, as "Claude Code · Opus".
 
+With no model chosen, an OpenCode agent starts where OpenCode's own app
+would: on the model its config names, or else the one you used last in
+OpenCode that's still offered, at the effort you used with it. With
+neither, one of OpenCode's own free models. (`opencode acp` would take
+whichever model it lists first, which can be any provider's.)
+
 The app learns them from the agent itself: each session says what it
 offers (ACP's session config options that are a `select`, or the older
 `models`), and the app sets them with `session/set_config_option` (or

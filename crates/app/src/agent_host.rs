@@ -460,6 +460,7 @@ impl AgentHost {
             return;
         };
         let (folder, closes) = (runner.setup.folder.clone(), runner.closes_sessions);
+        let (runtime, chosen) = (runner.setup.runtime.clone(), runner.setup.chosen.clone());
         let id = agent_id.to_string();
         cx.spawn(async move |this, cx| {
             let found = within(cx, SETTING_WAIT, agent.new_session(&folder, Vec::new())).await;
@@ -473,7 +474,13 @@ impl AgentHost {
                 match found {
                     Ok((_, Some(settings))) => {
                         if let Some(runner) = host.runners.get_mut(&id) {
-                            runner.defaults = settings.current();
+                            runner.defaults = own_defaults(
+                                &runtime,
+                                &folder,
+                                Some(&settings),
+                                &chosen,
+                                &settings.current(),
+                            );
                         }
                         host.learned(&id, settings, cx);
                     }
@@ -908,6 +915,7 @@ impl AgentHost {
         let current = conversation.current.clone();
         let started = conversation.started.clone();
         let folder = runner.setup.folder.clone();
+        let runtime = runner.setup.runtime.clone();
         let chosen = runner.setup.chosen.clone();
         // Its own session's, not whichever reported last.
         let known = conversation.settings.clone();
@@ -923,7 +931,9 @@ impl AgentHost {
                             .as_ref()
                             .map(acp::Settings::current)
                             .unwrap_or_default();
-                        (session, true, settings, now.clone(), now)
+                        let started =
+                            own_defaults(&runtime, &folder, settings.as_ref(), &chosen, &now);
+                        (session, true, settings, now, started)
                     }
                     Err(failure) => {
                         this.update(cx, |host, cx| {
@@ -1632,6 +1642,25 @@ fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_millis() as i64)
+}
+
+/// What a new session of `runtime` starts on, as it says (`now`), but as
+/// the agent's own app would start: OpenCode's ACP mode doesn't choose the
+/// model its terminal app does (see `opencode.rs`).
+fn own_defaults(
+    runtime: &str,
+    folder: &std::path::Path,
+    settings: Option<&acp::Settings>,
+    chosen: &Values,
+    now: &Values,
+) -> Values {
+    let mut started = now.clone();
+    if runtime == "opencode"
+        && let Some(settings) = settings
+    {
+        started.extend(crate::opencode::defaults(folder, settings, chosen));
+    }
+    started
 }
 
 #[cfg(test)]

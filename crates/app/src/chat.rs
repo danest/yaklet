@@ -19118,6 +19118,7 @@ mod tests {
             archived,
             created_by: String::new(),
             group: false,
+            shared_with: Vec::new(),
         };
         let plans = channel("c1", "plans", ChannelKind::Public, false);
         let team_plans = channel("c2", "team-plans", ChannelKind::Private, false);
