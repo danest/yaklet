@@ -134,7 +134,9 @@ message sent from either shows in both at once. So far it has:
   `in:@person`, `from:name` and `"exact words"`, as in the app: ↑ and ↓
   choose a result, Return opens it lit up in its channel (a reply, in its
   thread), loading the messages around it if it's far back, with **Jump to
-  recent messages** to come back. Esc leaves the search.
+  recent messages** to come back. Esc leaves the search. People and
+  channels whose names fit come first, as in the app: choose someone to
+  message them, new or not, or a channel to open.
 - A channel's details (the ⓘ in its header): its topic, its name and
   archiving (for whoever made it, and owners and admins), who's in a
   private channel, adding and taking people out, adding guests to a public
@@ -919,6 +921,16 @@ finds report.pdf.
 
 They work without words too: `from:bob in:#sales` is everything Bob said in
 #sales.
+
+**People and channels** come first, as in Slack: above the messages, up to
+five people whose name (first or last) starts with what's typed, and up to
+five channels whose name, or a word of it, does (archived ones aside, and
+channels you've left included). Choose a person to message them, in the
+direct message you have or a new one, even if you've never talked; a channel
+to open it, or to join one you've left. Return still searches the messages:
+↑ from the first message goes up to the people and channels, and Return opens
+the one chosen. Narrowing a search with `in:`, `from:` or `"exact words"`
+leaves them out.
 
 The server keeps a full-text index of every message (SQLite's FTS5, in each
 workspace's Durable Object) and only ever looks in channels the person
