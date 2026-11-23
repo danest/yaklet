@@ -24,6 +24,10 @@ pub const MAX_STATUS_CHARS: usize = 100;
 pub const MAX_PINS: usize = 100;
 /// Most messages one person can have saved in a workspace.
 pub const MAX_SAVED: usize = 500;
+/// Most labels one person can have in a workspace's sidebar.
+pub const MAX_LABELS: usize = 50;
+/// Longest a label's name can be, in characters.
+pub const MAX_LABEL_CHARS: usize = 40;
 /// Most people in one direct message, you included.
 pub const MAX_DIRECT_PEOPLE: usize = 9;
 /// Longest notifications can be paused for at once.
@@ -321,6 +325,72 @@ pub fn tidy_bio(typed: &str) -> Option<String> {
     let lines: Vec<&str> = kept.split('\n').map(str::trim_end).collect();
     let bio = lines.join("\n").trim().to_string();
     (bio.chars().count() <= MAX_BIO_CHARS).then_some(bio)
+}
+
+/// A label in someone's sidebar, theirs alone: a name, and the channels
+/// and direct messages they've put under it, in order, as Slack's sidebar
+/// sections. A conversation is under one label at most; those under none
+/// stay in Channels and Direct messages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Label {
+    /// Made up by the app that made it: up to 40 letters, digits, `-` or `_`.
+    pub id: String,
+    /// Up to [`MAX_LABEL_CHARS`], on one line.
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub channel_ids: Vec<String>,
+    /// Folded in the sidebar, showing only its name.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub collapsed: bool,
+}
+
+/// Tidies someone's labels as the server keeps them: names on one line
+/// without control or invisible characters, a conversation under one label
+/// at most (its first), and ids that are ids. An error says what's wrong:
+/// too many, a name empty or too long, an id that isn't one, or an id used
+/// twice.
+pub fn tidy_labels(labels: Vec<Label>) -> Result<Vec<Label>, String> {
+    if labels.len() > MAX_LABELS {
+        return Err(format!("You can have up to {MAX_LABELS} labels."));
+    }
+    let mut ids = std::collections::HashSet::new();
+    let mut placed = std::collections::HashSet::new();
+    let mut tidied = Vec::with_capacity(labels.len());
+    for label in labels {
+        let id_ok = !label.id.is_empty()
+            && label.id.len() <= 40
+            && label
+                .id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if !id_ok || !ids.insert(label.id.clone()) {
+            return Err("A label's id is missing, too long or used twice.".to_string());
+        }
+        let name = visible(&label.name)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if name.is_empty() {
+            return Err("A label needs a name.".to_string());
+        }
+        if name.chars().count() > MAX_LABEL_CHARS {
+            return Err(format!(
+                "A label's name can be up to {MAX_LABEL_CHARS} characters."
+            ));
+        }
+        let channel_ids = label
+            .channel_ids
+            .into_iter()
+            .filter(|id| placed.insert(id.clone()))
+            .collect();
+        tidied.push(Label {
+            id: label.id,
+            name,
+            channel_ids,
+            collapsed: label.collapsed,
+        });
+    }
+    Ok(tidied)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -829,6 +899,16 @@ pub enum ClientMsg {
     /// doesn't notify you, even of mentions. Answered with
     /// [`ServerMsg::Muted`], to all your devices.
     Mute { channel_id: String, muted: bool },
+    /// Closes a channel or direct message for you, or opens it again: out
+    /// of your sidebar, without leaving it, until something for you comes
+    /// in it (a direct message, or a mention) or you open it. Answered with
+    /// [`ServerMsg::Closed`], to all your devices.
+    Close { channel_id: String, closed: bool },
+    /// Your sidebar's labels, all of them, in order, in place of those you
+    /// had: tidied by [`tidy_labels`], and only the conversations you can
+    /// see kept under them. Answered with [`ServerMsg::Labels`], to all your
+    /// devices, or an [`ServerMsg::Error`] saying what's wrong.
+    Labels { labels: Vec<Label> },
     /// Pauses your notifications in this workspace until then, in
     /// milliseconds since the Unix epoch, at most [`MAX_PAUSE_MS`] away, or
     /// with `None` resumes them. Answered with [`ServerMsg::Paused`], to all
@@ -884,6 +964,13 @@ pub enum ServerMsg {
         /// you can still see.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         saved: Vec<i64>,
+        /// The channels and direct messages you've closed.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        closed: Vec<String>,
+        /// Your sidebar's labels, with the conversations you can see under
+        /// them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        labels: Vec<Label>,
     },
     /// Someone pinned a message, or with `pinned_by: None` unpinned it.
     Pinned {
@@ -911,6 +998,10 @@ pub enum ServerMsg {
     /// comes with its images and files, but not its reactions, previews or
     /// replies, which the list doesn't show.
     SavedMessages { messages: Vec<Message> },
+    /// You closed a channel or opened it again, maybe on another device.
+    Closed { channel_id: String, closed: bool },
+    /// Your sidebar's labels now, maybe changed on another device.
+    Labels { labels: Vec<Label> },
     /// You muted or unmuted a channel, maybe on another device.
     Muted { channel_id: String, muted: bool },
     /// You paused your notifications until then, or resumed them with
@@ -1842,6 +1933,8 @@ mod tests {
             muted: vec![],
             paused_until: None,
             saved: vec![],
+            closed: Vec::new(),
+            labels: Vec::new(),
         };
         assert_eq!(
             hello.to_json(),
@@ -2312,6 +2405,32 @@ mod tests {
         assert_eq!(file_name("a/.."), "file");
         assert_eq!(file_name("..."), "...");
         assert_eq!(image_name(""), "image");
+    }
+
+    #[test]
+    fn labels_are_kept_tidy() {
+        let label = |id: &str, name: &str, channels: &[&str]| Label {
+            id: id.into(),
+            name: name.into(),
+            channel_ids: channels.iter().map(|id| id.to_string()).collect(),
+            collapsed: false,
+        };
+        let tidied = tidy_labels(vec![
+            label("a", "  Projects\u{202e}  now ", &["c1", "c2"]),
+            label("b", "Clients", &["c2", "c3"]),
+        ])
+        .unwrap();
+        assert_eq!(tidied[0].name, "Projects now");
+        // A conversation stays under its first label only.
+        assert_eq!(tidied[1].channel_ids, vec!["c3".to_string()]);
+        assert!(tidy_labels(vec![label("a", "  ", &[])]).is_err());
+        assert!(tidy_labels(vec![label("a", &"x".repeat(41), &[])]).is_err());
+        assert!(tidy_labels(vec![label("a", "One", &[]), label("a", "Two", &[])]).is_err());
+        assert!(tidy_labels(vec![label("../x", "One", &[])]).is_err());
+        let many: Vec<Label> = (0..=MAX_LABELS)
+            .map(|n| label(&format!("l{n}"), "L", &[]))
+            .collect();
+        assert!(tidy_labels(many).is_err());
     }
 
     #[test]

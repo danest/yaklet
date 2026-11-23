@@ -59,6 +59,19 @@ export interface Channel {
   group?: boolean;
 }
 
+/** A heading in someone's sidebar, with the channels and direct messages
+ * they've put under it. */
+export interface Label {
+  id: string;
+  name: string;
+  // Left out when empty or false.
+  channel_ids?: string[];
+  collapsed?: boolean;
+}
+
+export const MAX_LABELS = 50;
+export const MAX_LABEL_CHARS = 40;
+
 export interface ImageInfo {
   id: string;
   name: string;
@@ -190,6 +203,8 @@ export type ClientMsg =
   | { type: "save"; channel_id: string; message_id: number; saved: boolean }
   | { type: "load_saved" }
   | { type: "mute"; channel_id: string; muted: boolean }
+  | { type: "close"; channel_id: string; closed: boolean }
+  | { type: "labels"; labels: Label[] }
   | { type: "pause"; until_ms?: number };
 
 export type ServerMsg =
@@ -204,6 +219,8 @@ export type ServerMsg =
       members_can_invite?: boolean;
       left?: string[];
       muted?: string[];
+      closed?: string[];
+      labels?: Label[];
       paused_until?: number;
       saved?: number[];
     }
@@ -212,6 +229,8 @@ export type ServerMsg =
   | { type: "saved"; channel_id: string; message_id: number; saved: boolean }
   | { type: "saved_messages"; messages: Message[] }
   | { type: "muted"; channel_id: string; muted: boolean }
+  | { type: "closed"; channel_id: string; closed: boolean }
+  | { type: "labels"; labels: Label[] }
   | { type: "paused"; until_ms?: number }
   | { type: "joined"; channel_id: string; joined: boolean }
   | { type: "settings"; members_can_invite: boolean; primary_owner_id?: string }

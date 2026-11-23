@@ -1,13 +1,13 @@
-// The sidebar: search, saved messages, channels and direct messages, and
-// you at the bottom, with pausing notifications.
+// The sidebar: search, saved messages, your labels, channels and direct
+// messages, and you at the bottom, with pausing notifications.
 import { Link } from "@tanstack/react-router";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { Chat, ChatState } from "#/lib/chat";
-import { channelTitle, isGroup, statusOf } from "#/lib/chat";
+import { channelTitle, inSidebar, isGroup, rowCount, statusOf } from "#/lib/chat";
 import { askPermission, permission } from "#/lib/notify";
 import type { Permission } from "#/lib/notify";
-import { managesPeople } from "#/lib/protocol";
-import type { Channel } from "#/lib/protocol";
+import { MAX_LABELS, managesPeople } from "#/lib/protocol";
+import type { Channel, Label } from "#/lib/protocol";
 import type { Pane } from "./ChatApp";
 import { Dot, Icon, LockMark, PersonPicture, StatusMark, nextMorning, pauseNote, useRedrawAt } from "./shared";
 
@@ -33,12 +33,15 @@ export function Sidebar({
 }) {
   const open = pane.kind === "channel" ? pane.id : undefined;
   const role = state.me ? state.people[state.me]?.role : undefined;
-  const rooms = state.channels
-    .filter((c) => c.kind !== "direct" && !c.archived && !state.left.has(c.id))
-    .sort((a, b) => a.name.localeCompare(b.name));
-  const directs = state.channels
-    .filter((c) => c.kind === "direct")
-    .sort((a, b) => channelTitle(state, a).localeCompare(channelTitle(state, b)));
+  const [menu, setMenu] = useState<Menu>();
+  // Under a label, a conversation is there rather than in its own section.
+  const labelled = new Set(state.labels.flatMap((l) => l.channel_ids ?? []));
+  const shown = (c: Channel) => inSidebar(state, c, open) && !labelled.has(c.id);
+  const byTitle = (a: Channel, b: Channel) => channelTitle(state, a).localeCompare(channelTitle(state, b));
+  const rooms = state.channels.filter((c) => c.kind !== "direct" && shown(c)).sort((a, b) => a.name.localeCompare(b.name));
+  const directs = state.channels.filter((c) => c.kind === "direct" && shown(c)).sort(byTitle);
+  const openMenu = (target: MenuFor) => (at: { x: number; y: number }, opener: HTMLElement | null) => setMenu({ target, ...at, opener });
+  const row = (c: Channel) => <Row key={c.id} state={state} channel={c} chosen={open === c.id} onClick={() => show({ kind: "channel", id: c.id })} onMenu={openMenu({ kind: "channel", id: c.id })} />;
   const agents = Object.values(state.people)
     .filter((p) => p.agent?.owner_id === state.me && !p.removed)
     .sort((a, b) => a.name.localeCompare(b.name));
@@ -58,19 +61,30 @@ export function Sidebar({
             Saved for later
           </PlainRow>
         </div>
+        {state.labels.map((label) => {
+          // Folded, only those open or with something new show.
+          const rows = (label.channel_ids ?? [])
+            .map((id) => state.channels.find((c) => c.id === id))
+            .filter((c): c is Channel => !!c && inSidebar(state, c, open))
+            .filter((c) => !label.collapsed || c.id === open || (!!state.unread[c.id] && !state.muted.has(c.id)))
+            .sort(byTitle);
+          return (
+            <div key={label.id} role="group" aria-label={label.name}>
+              <LabelHeading label={label} onToggle={() => chat.toggleLabel(label.id)} onMenu={openMenu({ kind: "label", id: label.id })} />
+              {rows.map(row)}
+            </div>
+          );
+        })}
         <Heading label="Channels" add={guest ? undefined : () => show({ kind: "new-channel" })} addLabel="Make a channel" />
-        {rooms.map((c) => (
-          <Row key={c.id} state={state} channel={c} chosen={open === c.id} onClick={() => show({ kind: "channel", id: c.id })} />
-        ))}
-        {!guest && (
+        {rooms.map(row)}
+        {/* Where closed conversations are found again, a guest's too. */}
+        {(!guest || state.closed.size > 0) && (
           <PlainRow chosen={pane.kind === "browse"} onClick={() => show({ kind: "browse" })} icon="⋯">
             Browse channels
           </PlainRow>
         )}
         <Heading label="Direct messages" add={() => show({ kind: "new-direct" })} addLabel="Message someone" />
-        {directs.map((c) => (
-          <Row key={c.id} state={state} channel={c} chosen={open === c.id} onClick={() => show({ kind: "channel", id: c.id })} />
-        ))}
+        {directs.map(row)}
         {/* Your agents, to message. They're added, and run, in the desktop app. */}
         {!guest && agents.length > 0 && (
           <>
@@ -105,7 +119,247 @@ export function Sidebar({
         )}
       </nav>
       <You chat={chat} state={state} workspaceId={workspaceId} chosen={pane.kind === "profile"} onClick={() => show({ kind: "profile" })} />
+      {menu && (
+        <SidebarMenu
+          chat={chat}
+          state={state}
+          menu={menu}
+          close={() => {
+            menu.opener?.focus();
+            setMenu(undefined);
+          }}
+          closeChannel={(id) => {
+            chat.closeChannel(id, true);
+            setMenu(undefined);
+            // Closing the open one goes to #general.
+            const general = state.channels.find((c) => c.kind === "public" && c.name === "general");
+            if (open === id && general && general.id !== id) show({ kind: "channel", id: general.id });
+          }}
+        />
+      )}
     </>
+  );
+}
+
+type MenuFor = { kind: "channel"; id: string } | { kind: "label"; id: string };
+
+/** A row's or label's menu, opened from its ⋯ or a right-click, where:
+ * the top left corner, in the window. */
+type Menu = {
+  target: MenuFor;
+  x: number;
+  y: number;
+  opener: HTMLElement | null;
+};
+
+type OnMenu = (at: { x: number; y: number }, opener: HTMLElement | null) => void;
+
+/** The ⋯ on a row or label: on a computer, there as it's pointed at or
+ * focused; on a phone, always. */
+function MoreButton({ label, chosen, onMenu }: { label: string; chosen?: boolean; onMenu: OnMenu }) {
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      title={label}
+      aria-haspopup="menu"
+      onClick={(event) => {
+        const box = event.currentTarget.getBoundingClientRect();
+        onMenu({ x: box.left, y: box.bottom + 4 }, event.currentTarget);
+      }}
+      className={`absolute top-1 right-1 flex size-6 cursor-pointer items-center justify-center rounded-md text-ink-soft opacity-0 group-hover:opacity-100 hover:bg-[#dbe3ee] focus-visible:opacity-100 [@media(hover:none)]:static [@media(hover:none)]:opacity-100 ${chosen ? "bg-blue-wash" : "bg-[#e9eef6] [@media(hover:none)]:bg-transparent"}`}
+    >
+      <Icon name="more" size={14} />
+    </button>
+  );
+}
+
+/** A label's heading: folds its conversations away, or shows them. */
+function LabelHeading({ label, onToggle, onMenu }: { label: Label; onToggle: () => void; onMenu: OnMenu }) {
+  return (
+    <div
+      className="group relative mx-2 mt-2 flex items-center"
+      onContextMenu={(event) => {
+        event.preventDefault();
+        onMenu({ x: event.clientX, y: event.clientY }, event.currentTarget.querySelector("button"));
+      }}
+    >
+      <button
+        type="button"
+        aria-expanded={!label.collapsed}
+        onClick={onToggle}
+        className="flex min-h-8 min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-md px-2 text-left text-[12px] font-semibold text-ink-soft group-hover:bg-[#e9eef6]"
+      >
+        <Icon name={label.collapsed ? "chevron-right" : "chevron-down"} size={12} />
+        <span className="truncate">{label.name}</span>
+      </button>
+      <MoreButton label={`More for the label ${label.name}`} onMenu={onMenu} />
+    </div>
+  );
+}
+
+/** What can be done with a conversation in the sidebar (put it under a
+ * label, mute it, close it) or with a label (rename it, delete it). */
+function SidebarMenu({ chat, state, menu, close, closeChannel }: { chat: Chat; state: ChatState; menu: Menu; close: () => void; closeChannel: (id: string) => void }) {
+  const box = useRef<HTMLDivElement>(null);
+  // While a label is named: what's typed.
+  const [naming, setNaming] = useState<string>();
+  const [problem, setProblem] = useState("");
+  const [place, setPlace] = useState({ left: menu.x, top: menu.y });
+  const { target } = menu;
+  // Kept inside the window.
+  useLayoutEffect(() => {
+    const size = box.current?.getBoundingClientRect();
+    if (!size) return;
+    setPlace({
+      left: Math.max(8, Math.min(menu.x, window.innerWidth - size.width - 8)),
+      top: Math.max(8, Math.min(menu.y, window.innerHeight - size.height - 8)),
+    });
+  }, [menu.x, menu.y, naming === undefined]);
+  // The first choice takes the focus, for the keyboard.
+  useEffect(() => {
+    if (naming === undefined) box.current?.querySelector<HTMLElement>("[role=menuitem]")?.focus();
+  }, [naming === undefined]);
+  useEffect(() => {
+    const press = (event: PointerEvent) => {
+      if (!box.current?.contains(event.target as Node)) close();
+    };
+    const key = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        event.preventDefault();
+        close();
+      }
+    };
+    document.addEventListener("pointerdown", press);
+    document.addEventListener("keydown", key, true);
+    return () => {
+      document.removeEventListener("pointerdown", press);
+      document.removeEventListener("keydown", key, true);
+    };
+  }, [close]);
+  // ↑ and ↓ go between the choices.
+  const arrows = (event: React.KeyboardEvent) => {
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    const items = [...(box.current?.querySelectorAll<HTMLElement>("[role=menuitem]") ?? [])];
+    if (!items.length) return;
+    event.preventDefault();
+    const at = items.indexOf(document.activeElement as HTMLElement);
+    const next = event.key === "ArrowDown" ? (at + 1) % items.length : (at - 1 + items.length) % items.length;
+    items[next].focus();
+  };
+  const item = (label: React.ReactNode, onClick: () => void, extra = "") => (
+    <button
+      type="button"
+      role="menuitem"
+      onClick={onClick}
+      className={`flex w-full cursor-pointer items-center gap-2 px-3 py-1.5 text-left text-[14px] hover:bg-blue-tint focus-visible:bg-blue-tint ${extra}`}
+    >
+      {label}
+    </button>
+  );
+  const label = target.kind === "label" ? state.labels.find((l) => l.id === target.id) : undefined;
+  const current = target.kind === "channel" ? state.labels.find((l) => l.channel_ids?.includes(target.id)) : undefined;
+  let body: React.ReactNode;
+  if (naming !== undefined) {
+    body = (
+      <form
+        className="px-3 py-2"
+        onSubmit={(event) => {
+          event.preventDefault();
+          const wrong = target.kind === "channel" ? chat.newLabel(naming, target.id) : chat.renameLabel(target.id, naming);
+          if (wrong) setProblem(wrong);
+          else close();
+        }}
+      >
+        <label className="mb-1 block text-[12px] font-semibold text-ink-soft" htmlFor="label-name">
+          {target.kind === "channel" ? "New label" : "Rename label"}
+        </label>
+        <input
+          id="label-name"
+          autoFocus
+          value={naming}
+          onChange={(event) => {
+            setNaming(event.target.value);
+            setProblem("");
+          }}
+          placeholder="Projects"
+          className="min-h-9 w-full rounded-md border border-field bg-paper px-2 text-base md:text-[14px]"
+        />
+        {problem && <p className="mt-1 text-[13px] text-coral">{problem}</p>}
+        <div className="mt-2 flex gap-3 text-[14px]">
+          <button type="submit" className="cursor-pointer font-semibold text-blue">
+            Save
+          </button>
+          <button type="button" className="cursor-pointer text-ink-soft" onClick={close}>
+            Cancel
+          </button>
+        </div>
+      </form>
+    );
+  } else if (target.kind === "label") {
+    body = (
+      <>
+        {item("Rename label…", () => setNaming(label?.name ?? ""))}
+        {item(
+          "Delete label",
+          () => {
+            chat.deleteLabel(target.id);
+            close();
+          },
+          "text-coral",
+        )}
+      </>
+    );
+  } else {
+    const muted = state.muted.has(target.id);
+    body = (
+      <>
+        {state.labels.length > 0 && <p className="px-3 pt-1 pb-0.5 text-[12px] font-semibold text-ink-soft">Move to label</p>}
+        {state.labels.map((l) => (
+          <div key={l.id}>
+            {item(
+              <>
+                <span className="min-w-0 flex-1 truncate">{l.name}</span>
+                {current?.id === l.id && <span aria-label="(here now)">✓</span>}
+              </>,
+              () => {
+                chat.moveToLabel(target.id, l.id);
+                close();
+              },
+            )}
+          </div>
+        ))}
+        {state.labels.length < MAX_LABELS && item("New label…", () => setNaming(""))}
+        {current &&
+          item("Remove from label", () => {
+            chat.moveToLabel(target.id, undefined);
+            close();
+          })}
+        <div className="my-1 h-px bg-line" />
+        {item(muted ? "Unmute" : "Mute", () => {
+          chat.mute(target.id, !muted);
+          close();
+        })}
+        {item("Close", () => closeChannel(target.id))}
+      </>
+    );
+  }
+  return (
+    <div
+      ref={box}
+      role={naming === undefined ? "menu" : "dialog"}
+      aria-label={
+        target.kind === "label"
+          ? `Label ${label?.name ?? ""}`
+          : `Conversation ${channelTitle(state, state.channels.find((c) => c.id === target.id) ?? ({ id: target.id, kind: "public", name: "", member_ids: [] } as Channel))}`
+      }
+      onKeyDown={arrows}
+      style={{ left: place.left, top: place.top }}
+      className="fixed z-40 w-56 rounded-lg border border-line bg-paper py-1 shadow-lg"
+    >
+      {body}
+    </div>
   );
 }
 
@@ -140,44 +394,51 @@ function Heading({ label, add, addLabel }: { label: string; add?: () => void; ad
   );
 }
 
-function Row({ state, channel, chosen, onClick }: { state: ChatState; channel: Channel; chosen: boolean; onClick: () => void }) {
+function Row({ state, channel, chosen, onClick, onMenu }: { state: ChatState; channel: Channel; chosen: boolean; onClick: () => void; onMenu: OnMenu }) {
   const unread = state.unread[channel.id];
   const muted = state.muted.has(channel.id);
   const bold = !!unread && !muted;
-  // Direct messages count every message, channels only mentions; muted,
-  // only mentions.
-  const count = !unread ? 0 : muted || channel.kind !== "direct" ? unread.mentions : unread.messages;
+  const count = rowCount(state, channel);
   const group = isGroup(channel);
   const other = channel.kind === "direct" && !group ? (channel.member_ids.find((id) => id !== state.me) ?? state.me) : undefined;
+  const title = channelTitle(state, channel);
   return (
-    <button
-      type="button"
-      onClick={onClick}
-      className={`mx-2 flex min-h-8 w-[calc(100%-1rem)] cursor-pointer items-center gap-2 rounded-md px-2 text-left text-[14px] ${chosen ? "bg-blue-wash font-semibold text-blue-deep" : bold ? "font-semibold text-ink hover:bg-[#e9eef6]" : "text-ink-soft hover:bg-[#e9eef6]"} ${muted && !chosen ? "opacity-70" : ""}`}
+    <div
+      data-channel={channel.id}
+      className="group relative mx-2 flex items-center"
+      onContextMenu={(event) => {
+        event.preventDefault();
+        onMenu({ x: event.clientX, y: event.clientY }, event.currentTarget.querySelector("button"));
+      }}
     >
-      <span className="flex w-4 shrink-0 justify-center text-ink-soft">
-        {channel.kind === "direct" ? (
-          other ? (
-            <Dot online={state.online.has(other)} />
+      <button
+        type="button"
+        onClick={onClick}
+        className={`flex min-h-8 min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md px-2 text-left text-[14px] ${chosen ? "bg-blue-wash font-semibold text-blue-deep" : bold ? "font-semibold text-ink group-hover:bg-[#e9eef6]" : "text-ink-soft group-hover:bg-[#e9eef6]"} ${muted && !chosen ? "opacity-70" : ""}`}
+      >
+        <span className="flex w-4 shrink-0 justify-center text-ink-soft">
+          {channel.kind === "direct" ? (
+            other ? (
+              <Dot online={state.online.has(other)} />
+            ) : (
+              <span title={`${channel.member_ids.length} people`} className="flex size-4 items-center justify-center rounded bg-[#dfe5ee] text-[10px] font-bold text-ink-soft">
+                {channel.member_ids.length}
+              </span>
+            )
+          ) : channel.kind === "private" ? (
+            <LockMark />
           ) : (
-            <span title={`${channel.member_ids.length} people`} className="flex size-4 items-center justify-center rounded bg-[#dfe5ee] text-[10px] font-bold text-ink-soft">
-              {channel.member_ids.length}
-            </span>
-          )
-        ) : channel.kind === "private" ? (
-          <LockMark />
-        ) : (
-          "#"
-        )}
-      </span>
-      <span className="min-w-0 flex-1 truncate">{channelTitle(state, channel)}</span>
-      {other && other !== state.me && <StatusMark status={statusOf(state, other)} />}
-      {muted && <Icon name="bell-off" size={12} />}
-      {!chosen && count > 0 && (
-        <span className="rounded-full bg-coral px-1.5 text-[11px] font-bold text-white tabular-nums">{count > 99 ? "99+" : count}</span>
-      )}
-      {!chosen && bold && count === 0 && <span aria-label="unread" className="size-[7px] shrink-0 rounded-full bg-blue" />}
-    </button>
+            "#"
+          )}
+        </span>
+        <span className="min-w-0 flex-1 truncate">{title}</span>
+        {other && other !== state.me && <StatusMark status={statusOf(state, other)} />}
+        {muted && <Icon name="bell-off" size={12} />}
+        {!chosen && count > 0 && <span className="rounded-full bg-coral px-1.5 text-[11px] font-bold text-white tabular-nums">{count > 99 ? "99+" : count}</span>}
+        {!chosen && bold && count === 0 && <span aria-label="unread" className="size-[7px] shrink-0 rounded-full bg-blue" />}
+      </button>
+      <MoreButton label={`More for ${title}`} chosen={chosen} onMenu={onMenu} />
+    </div>
   );
 }
 

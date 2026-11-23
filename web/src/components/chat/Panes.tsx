@@ -22,6 +22,7 @@ import type { Pane } from "./ChatApp";
 import {
   Icon,
   LinkButton,
+  LockMark,
   PaneFrame,
   PersonPicture,
   PrimaryButton,
@@ -36,9 +37,31 @@ export function Browse({ chat, state, show, back }: { chat: Chat; state: ChatSta
   const publics = state.channels
     .filter((c) => c.kind === "public")
     .sort((a, b) => Number(!!a.archived) - Number(!!b.archived) || a.name.localeCompare(b.name));
+  // Closed private channels and conversations, to find again; closed
+  // public ones are among the rest.
+  const closed = state.channels
+    .filter((c) => c.kind !== "public" && !c.archived && state.closed.has(c.id))
+    .sort((a, b) => channelTitle(state, a).localeCompare(channelTitle(state, b)));
   return (
     <PaneFrame title="Browse channels" back={back}>
       {problem && <p className="mb-2 text-[14px] text-coral">{problem}</p>}
+      {closed.length > 0 && (
+        <>
+          <h3 className="mb-1 text-[13px] font-semibold text-ink-soft">Closed</h3>
+          <ul className="mb-4 divide-y divide-line">
+            {closed.map((c) => (
+              <li key={c.id}>
+                <button type="button" className="flex w-full cursor-pointer items-center gap-3 py-2 text-left" onClick={() => show({ kind: "channel", id: c.id })}>
+                  <span className="flex w-4 shrink-0 justify-center text-ink-soft">{c.kind === "private" ? <LockMark /> : null}</span>
+                  <span className="min-w-0 flex-1 truncate font-semibold">{channelTitle(state, c)}</span>
+                  <span className="text-[13px] text-ink-soft">Open</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+          {publics.length > 0 && <h3 className="mb-1 text-[13px] font-semibold text-ink-soft">Public channels</h3>}
+        </>
+      )}
       <ul className="divide-y divide-line">
         {publics.map((c) => {
           const joined = !state.left.has(c.id);
@@ -47,6 +70,7 @@ export function Browse({ chat, state, show, back }: { chat: Chat; state: ChatSta
               <button type="button" className="min-w-0 flex-1 cursor-pointer text-left" onClick={() => show({ kind: "channel", id: c.id })}>
                 <span className="font-semibold">#{c.name}</span>
                 {c.archived && <span className="ml-2 text-[12px] text-ink-soft">archived</span>}
+                {!c.archived && joined && state.closed.has(c.id) && <span className="ml-2 text-[12px] text-ink-soft">closed</span>}
                 {c.topic && <span className="block truncate text-[13px] text-ink-soft">{c.topic}</span>}
               </button>
               {!c.archived && !joined && (

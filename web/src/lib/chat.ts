@@ -8,6 +8,8 @@ import { MAX_FILES_PER_MESSAGE, MAX_IMAGES_PER_MESSAGE, prepare, upload } from "
 import type { Prepared } from "#/lib/uploads";
 import { VOICE_FILE } from "#/lib/voice";
 import {
+  MAX_LABEL_CHARS,
+  MAX_LABELS,
   MAX_UNREAD_COUNTED,
   PING,
   PONG,
@@ -21,6 +23,7 @@ import type {
   ClientMsg,
   FileInfo,
   ImageInfo,
+  Label,
   Message,
   Person,
   SearchQuery,
@@ -100,6 +103,11 @@ export interface ChatState {
   /** Public channels you've left. */
   left: Set<string>;
   muted: Set<string>;
+  /** Conversations you've closed: out of the sidebar until opened again,
+   * or something comes in them for you. */
+  closed: Set<string>;
+  /** How you sort your sidebar, the same on all your devices. */
+  labels: Label[];
   pausedUntil?: number;
   saved: Set<number>;
   membersCanInvite: boolean;
@@ -147,6 +155,8 @@ const EMPTY: ChatState = {
   unread: {},
   left: new Set(),
   muted: new Set(),
+  closed: new Set(),
+  labels: [],
   saved: new Set(),
   membersCanInvite: false,
   searches: false,
@@ -458,6 +468,8 @@ export class Chat {
           unread,
           left: new Set(msg.left ?? []),
           muted: new Set(msg.muted ?? []),
+          closed: new Set(msg.closed ?? []),
+          labels: msg.labels ?? [],
           pausedUntil: msg.paused_until,
           saved: new Set(msg.saved ?? []),
           membersCanInvite: msg.members_can_invite ?? false,
@@ -647,6 +659,16 @@ export class Chat {
         this.set({ muted });
         return;
       }
+      case "closed": {
+        const closed = new Set(s.closed);
+        if (msg.closed) closed.add(msg.channel_id);
+        else closed.delete(msg.channel_id);
+        this.set({ closed });
+        return;
+      }
+      case "labels":
+        this.set({ labels: msg.labels });
+        return;
       case "paused":
         this.set({ pausedUntil: msg.until_ms });
         return;
@@ -1337,6 +1359,54 @@ export class Chat {
     this.act({ type: "mute", channel_id: channelId, muted });
   }
 
+  /** Closes a conversation, out of the sidebar, or opens it again. */
+  closeChannel(channelId: string, closed: boolean) {
+    const set = new Set(this.state.closed);
+    if (closed) set.add(channelId);
+    else set.delete(channelId);
+    this.set({ closed: set });
+    this.act({ type: "close", channel_id: channelId, closed });
+  }
+
+  /** Sorts the sidebar into `labels`, here and on your other devices. */
+  setLabels(labels: Label[]) {
+    this.set({ labels });
+    this.act({ type: "labels", labels });
+  }
+
+  /** Puts a conversation under a label, or under none. */
+  moveToLabel(channelId: string, labelId: string | undefined) {
+    this.setLabels(labelled(this.state.labels, channelId, labelId));
+  }
+
+  /** A new label, with `channelId` under it. Says what's wrong with the
+   * name, if anything. */
+  newLabel(name: string, channelId: string): string | undefined {
+    const tidy = labelName(name);
+    if (typeof tidy !== "string" || this.state.labels.length >= MAX_LABELS) {
+      return typeof tidy === "string" ? `You can have up to ${MAX_LABELS} labels.` : tidy.problem;
+    }
+    const id = `l${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+    this.setLabels(labelled([...this.state.labels, { id, name: tidy }], channelId, id));
+    return undefined;
+  }
+
+  renameLabel(labelId: string, name: string): string | undefined {
+    const tidy = labelName(name);
+    if (typeof tidy !== "string") return tidy.problem;
+    this.setLabels(this.state.labels.map((l) => (l.id === labelId ? { ...l, name: tidy } : l)));
+    return undefined;
+  }
+
+  deleteLabel(labelId: string) {
+    this.setLabels(this.state.labels.filter((l) => l.id !== labelId));
+  }
+
+  /** Folds a label's conversations away, or shows them again. */
+  toggleLabel(labelId: string) {
+    this.setLabels(this.state.labels.map((l) => (l.id === labelId ? { ...l, collapsed: !l.collapsed || undefined } : l)));
+  }
+
   /** Pauses notifications until then, or resumes them. */
   pause(until?: number) {
     this.set({ pausedUntil: until });
@@ -1388,6 +1458,8 @@ export class Chat {
     }
     this.opened = channelId;
     if (!channelId) return;
+    // Opened, it's back in the sidebar.
+    if (this.state.closed.has(channelId)) this.closeChannel(channelId, false);
     if (this.state.newer[channelId] && this.state.jump?.channel_id !== channelId && this.state.lit === undefined) {
       this.jumpToPresent(channelId);
       return;
@@ -1691,6 +1763,40 @@ export function isGroup(channel: Channel): boolean {
 export function statusOf(state: ChatState, userId: string, now = Date.now()): Status | undefined {
   const status = state.people[userId]?.status;
   return status && (status.until_ms === undefined || status.until_ms > now) ? status : undefined;
+}
+
+/** `labels` with `channelId` under `labelId`, or under none, and under no
+ * other. */
+export function labelled(labels: Label[], channelId: string, labelId: string | undefined): Label[] {
+  return labels.map((label) => {
+    const others = (label.channel_ids ?? []).filter((id) => id !== channelId);
+    return { ...label, channel_ids: label.id === labelId ? [...others, channelId] : others };
+  });
+}
+
+/** A label's name as the server keeps it: spaces collapsed, at most
+ * MAX_LABEL_CHARS characters, not empty. */
+export function labelName(typed: string): string | { problem: string } {
+  const name = typed.split(/\s+/).filter(Boolean).join(" ");
+  if (!name) return { problem: "A label needs a name." };
+  if ([...name].length > MAX_LABEL_CHARS) return { problem: `A label's name can be up to ${MAX_LABEL_CHARS} characters.` };
+  return name;
+}
+
+/** The number on a conversation's row: in a direct message every message
+ * unread, in a channel, or muted, only mentions of you. */
+export function rowCount(state: ChatState, channel: Channel): number {
+  const unread = state.unread[channel.id];
+  if (!unread) return 0;
+  return state.muted.has(channel.id) || channel.kind !== "direct" ? unread.mentions : unread.messages;
+}
+
+/** Whether a conversation has a row in the sidebar: not one you've left,
+ * nor an archived one, as Browse channels has those, nor one you've
+ * closed, unless it's open or has something for you. */
+export function inSidebar(state: ChatState, channel: Channel, openId: string | undefined): boolean {
+  if (channel.archived || state.left.has(channel.id)) return false;
+  return !state.closed.has(channel.id) || channel.id === openId || rowCount(state, channel) > 0;
 }
 
 /** How many things want your attention, for the tab's title: every direct

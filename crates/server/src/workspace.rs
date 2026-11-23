@@ -20,14 +20,14 @@ use yaklet_protocol::api::{
     OpenDirect, Role, SetModels, SetSecret, SetStatus, UpdateAgent, UpdateChannel, UpdateProfile,
 };
 use yaklet_protocol::{
-    Agent, BROADCASTS, Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, LinkPreview,
+    Agent, BROADCASTS, Channel, ChannelKind, ClientMsg, FileInfo, ImageInfo, Label, LinkPreview,
     MAX_BIO_CHARS, MAX_BODY_CHARS, MAX_DIRECT_PEOPLE, MAX_FILES_PER_MESSAGE,
     MAX_IMAGES_PER_MESSAGE, MAX_PAUSE_MS, MAX_PICTURE_BYTES, MAX_PICTURE_SIDE, MAX_PINS,
     MAX_REACTIONS, MAX_REPLIERS, MAX_SAVED, MAX_STATUS_MS, MAX_THREAD_REPLIES, MAX_TOPIC_CHARS,
     MAX_UNREAD_COUNTED, Message, PICTURE_TYPES, Person, Reaction, Replies, SEARCH_PAGE,
     SearchQuery, ServerMsg, Status, Unread, channel_name, file_name, file_type, find_links,
     find_mentions, image_name, is_broadcast, is_reaction, link_url, parse_search, tidy_bio,
-    tidy_status, tidy_topic,
+    tidy_labels, tidy_status, tidy_topic,
 };
 use yaklet_protocol::{
     MAX_AGENT_BODY_CHARS, MAX_AGENTS_EACH, MAX_NAME_CHARS, PING, PONG, Work, is_broadcast_name,
@@ -180,6 +180,20 @@ const SCHEMA: &str = "
         user_id TEXT NOT NULL,
         channel_id TEXT NOT NULL REFERENCES channels (id),
         PRIMARY KEY (user_id, channel_id)
+    );
+    -- Conversations someone has closed: out of their sidebar until they
+    -- open one again, or it has something for them. Unlike leaving, they
+    -- stay in it, and it still counts as unread and notifies.
+    CREATE TABLE IF NOT EXISTS closed_channels (
+        user_id TEXT NOT NULL,
+        channel_id TEXT NOT NULL REFERENCES channels (id),
+        PRIMARY KEY (user_id, channel_id)
+    );
+    -- How someone sorts their sidebar: a JSON list of labels, each with the
+    -- channels under it.
+    CREATE TABLE IF NOT EXISTS sidebar_labels (
+        user_id TEXT PRIMARY KEY,
+        labels TEXT NOT NULL
     );
     -- Public channels someone has left: out of their sidebar, unread and
     -- notifications, until they join again. Everyone else is in every
@@ -1070,6 +1084,10 @@ impl DurableObject for Workspace {
             Ok(ClientMsg::Mute { channel_id, muted }) => {
                 self.mute(&sender.user_id, &channel_id, muted)
             }
+            Ok(ClientMsg::Close { channel_id, closed }) => {
+                self.close(&sender.user_id, &channel_id, closed)
+            }
+            Ok(ClientMsg::Labels { labels }) => self.set_labels(&sender.user_id, labels),
             Ok(ClientMsg::Pause { until_ms }) => self.pause(&sender.user_id, until_ms).await,
             Ok(ClientMsg::Host { agent_ids }) => self.host(&ws, &sender, agent_ids),
             Ok(ClientMsg::Progress {
@@ -1451,11 +1469,14 @@ impl Workspace {
             let seen: HashSet<&str> = people.iter().map(|p| p.user_id.as_str()).collect();
             online.retain(|id| seen.contains(id.as_str()));
         }
+        let labels = self.labels_of(&caller.user_id, &channels)?;
         let hello = ServerMsg::Hello {
             unread: self.unread(&caller.user_id, &followed)?,
             channels,
             left,
             muted: self.muted_channels(&caller.user_id)?,
+            closed: self.closed_channels(&caller.user_id)?,
+            labels,
             paused_until: self.paused_until(&caller.user_id)?,
             saved,
             people,
@@ -1519,6 +1540,8 @@ impl Workspace {
                 vec![caller.user_id.clone().into(), channel.id.clone().into()],
             )?;
             self.tell_joined(&caller.user_id, &channel.id, true);
+            // Joined again, it's back in your sidebar too.
+            self.reopen(&caller.user_id, &channel.id)?;
             return json(&channel);
         }
         if caller.guest {
@@ -1547,6 +1570,9 @@ impl Workspace {
         }
         if !channel.visible_to(&body.user_id) {
             self.add_member(&channel.id, &body.user_id)?;
+            // Added back to one they'd closed before being removed: it
+            // shows again.
+            self.reopen(&body.user_id, &channel.id)?;
             // Someone added to a channel starts with what was said before
             // them read, as someone joining the workspace does.
             let newest = self.count(
@@ -2103,6 +2129,100 @@ impl Workspace {
             )?
             .to_array()?;
         Ok(rows.into_iter().map(|row| row.id).collect())
+    }
+
+    /// Closes a channel or direct message for `user_id`, taking it out of
+    /// their sidebar, or opens it again, and tells all their devices.
+    fn close(&self, user_id: &str, channel_id: &str, closed: bool) -> Api<()> {
+        let channel = self.visible_channel(channel_id, user_id)?;
+        let change = if closed {
+            "INSERT OR IGNORE INTO closed_channels (user_id, channel_id) VALUES (?, ?)"
+        } else {
+            "DELETE FROM closed_channels WHERE user_id = ? AND channel_id = ?"
+        };
+        self.sql
+            .exec(change, vec![user_id.into(), channel.id.clone().into()])?;
+        let frame = ServerMsg::Closed {
+            channel_id: channel.id,
+            closed,
+        }
+        .to_json();
+        self.send_to_person(user_id, &frame);
+        Ok(())
+    }
+
+    /// Opens a channel `user_id` had closed, if they had, telling their
+    /// devices.
+    fn reopen(&self, user_id: &str, channel_id: &str) -> Api<()> {
+        let was_closed = self.count(
+            "SELECT COUNT(*) AS n FROM closed_channels WHERE user_id = ? AND channel_id = ?",
+            vec![user_id.into(), channel_id.into()],
+        )? > 0;
+        if was_closed {
+            self.sql.exec(
+                "DELETE FROM closed_channels WHERE user_id = ? AND channel_id = ?",
+                vec![user_id.into(), channel_id.into()],
+            )?;
+            let frame = ServerMsg::Closed {
+                channel_id: channel_id.to_string(),
+                closed: false,
+            }
+            .to_json();
+            self.send_to_person(user_id, &frame);
+        }
+        Ok(())
+    }
+
+    fn closed_channels(&self, user_id: &str) -> Api<Vec<String>> {
+        let rows: Vec<IdRow> = self
+            .sql
+            .exec(
+                "SELECT channel_id AS id FROM closed_channels WHERE user_id = ?",
+                vec![user_id.into()],
+            )?
+            .to_array()?;
+        Ok(rows.into_iter().map(|row| row.id).collect())
+    }
+
+    /// Sorts `user_id`'s sidebar into `labels`, tidied, with only channels
+    /// they can see, and tells all their devices.
+    fn set_labels(&self, user_id: &str, labels: Vec<Label>) -> Api<()> {
+        let labels = match tidy_labels(labels) {
+            Ok(labels) => labels,
+            Err(problem) => return fail(400, &problem),
+        };
+        let channels = self.visible_channels(user_id)?;
+        let labels = only_seen(labels, &channels);
+        let stored =
+            serde_json::to_string(&labels).map_err(|error| Failure(500, error.to_string()))?;
+        self.sql.exec(
+            "INSERT INTO sidebar_labels (user_id, labels) VALUES (?, ?)
+             ON CONFLICT (user_id) DO UPDATE SET labels = excluded.labels",
+            vec![user_id.into(), stored.into()],
+        )?;
+        let frame = ServerMsg::Labels { labels }.to_json();
+        self.send_to_person(user_id, &frame);
+        Ok(())
+    }
+
+    /// `user_id`'s labels, with only those of `channels` they can see.
+    fn labels_of(&self, user_id: &str, channels: &[Channel]) -> Api<Vec<Label>> {
+        #[derive(Deserialize)]
+        struct LabelsRow {
+            labels: String,
+        }
+        let row = self
+            .sql
+            .exec(
+                "SELECT labels FROM sidebar_labels WHERE user_id = ?",
+                vec![user_id.into()],
+            )?
+            .to_array::<LabelsRow>()?
+            .pop();
+        let labels: Vec<Label> = row
+            .and_then(|row| serde_json::from_str(&row.labels).ok())
+            .unwrap_or_default();
+        Ok(only_seen(labels, channels))
     }
 
     /// Pauses `user_id`'s notifications until `until_ms`, at most
@@ -5364,6 +5484,8 @@ impl Workspace {
                 "reads",
                 "mentions",
                 "muted_channels",
+                "closed_channels",
+                "sidebar_labels",
                 "left_channels",
                 "people",
             ] {
@@ -5655,6 +5777,16 @@ fn direct_people<'a>(
     everyone.push(caller);
     everyone.sort();
     Ok((people, everyone.join(":")))
+}
+
+/// `labels` with only the channels in `channels` under them, so none
+/// names a channel its owner can no longer see.
+fn only_seen(mut labels: Vec<Label>, channels: &[Channel]) -> Vec<Label> {
+    let seen: HashSet<&str> = channels.iter().map(|c| c.id.as_str()).collect();
+    for label in &mut labels {
+        label.channel_ids.retain(|id| seen.contains(id.as_str()));
+    }
+    labels
 }
 
 /// `name` with what changes how it looks but not how it's read taken out,
