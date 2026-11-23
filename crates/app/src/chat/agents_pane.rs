@@ -16,12 +16,18 @@ const SEARCHED_PAST: usize = 8;
 pub(super) struct OpenDropdown {
     agent_id: String,
     setting_id: String,
+    /// Its button's anchor: when that isn't drawn, the dropdown closes.
+    pub(super) key: String,
     /// The choice the arrow keys are on, among those shown.
     highlighted: usize,
     /// Where its button is, to open below it.
     opener: Rc<Cell<Bounds<Pixels>>>,
     /// Whether it has a box to find one by name.
     searched: bool,
+    /// Its list's scroll, its own, so each opens at the top.
+    scroll: ScrollHandle,
+    /// What had the keys before it opened, to have them again after.
+    return_focus: Option<FocusHandle>,
 }
 
 /// One of a dropdown's choices: a value, or `None` for the agent's default.
@@ -433,8 +439,6 @@ impl Chat {
         let opener = Rc::new(Cell::new(bounds));
         self.anchors.borrow_mut().followed = Some((anchor.to_string(), opener.clone()));
         let searched = setting.values.len() > SEARCHED_PAST;
-        // On what's chosen now, so the arrows start there.
-        let chosen = self.chosen_setting(agent_id, setting_id);
         self.model_filter_input.update(cx, |input, cx| {
             input.take_text(window, cx);
             input.set_suggesting(true, cx);
@@ -442,10 +446,17 @@ impl Chat {
         self.dropdown = Some(OpenDropdown {
             agent_id: agent_id.to_string(),
             setting_id: setting_id.to_string(),
+            key: anchor.to_string(),
             highlighted: 0,
             opener,
             searched,
+            scroll: ScrollHandle::new(),
+            return_focus: window.focused(cx),
         });
+        // On what's chosen, which is listed first after its default.
+        let chosen = self
+            .chosen_setting(agent_id, setting_id)
+            .filter(|value| setting.offers(value));
         let highlighted = self
             .dropdown_choices(cx)
             .iter()
@@ -454,25 +465,29 @@ impl Chat {
         if let Some(open) = self.dropdown.as_mut() {
             open.highlighted = highlighted;
         }
-        self.dropdown_scroll.scroll_to_item(highlighted);
+        // The keys go to it: its box, or the list itself.
         if searched {
             window.focus(&self.model_filter_input.focus_handle(cx), cx);
+        } else {
+            window.focus(&self.dropdown_focus, cx);
         }
         cx.notify();
     }
 
     pub(super) fn close_dropdown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dropdown.take().is_none() {
+        let Some(open) = self.dropdown.take() else {
             return;
-        }
+        };
         self.anchors.borrow_mut().followed = None;
-        let focused = self.model_filter_input.focus_handle(cx).is_focused(window);
+        let had_keys = self.model_filter_input.focus_handle(cx).is_focused(window)
+            || self.dropdown_focus.is_focused(window);
         self.model_filter_input.update(cx, |input, cx| {
             input.take_text(window, cx);
             input.set_suggesting(false, cx);
         });
-        if focused {
-            window.focus(&self.composer.focus_handle(cx), cx);
+        // Back to what had them, as a form's box.
+        if had_keys && let Some(focus) = open.return_focus {
+            window.focus(&focus, cx);
         }
         cx.notify();
     }
@@ -488,7 +503,7 @@ impl Chat {
     pub(super) fn dropdown_typed(&mut self, cx: &mut Context<Self>) {
         if let Some(open) = self.dropdown.as_mut() {
             open.highlighted = 0;
-            self.dropdown_scroll.scroll_to_item(0);
+            open.scroll.scroll_to_item(0);
         }
         cx.notify();
     }
@@ -503,14 +518,28 @@ impl Chat {
             return;
         }
         open.highlighted = (open.highlighted as isize + by).rem_euclid(count as isize) as usize;
-        self.dropdown_scroll.scroll_to_item(open.highlighted);
+        open.scroll.scroll_to_item(open.highlighted);
         cx.notify();
     }
 
-    /// Chooses the dropdown's highlighted choice, or `index`.
-    pub(super) fn dropdown_pick(
+    /// Chooses the dropdown's highlighted choice.
+    pub(super) fn dropdown_pick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = self.dropdown.as_ref() else {
+            return;
+        };
+        let highlighted = open.highlighted;
+        let mut choices = self.dropdown_choices(cx);
+        if highlighted < choices.len() {
+            let value = choices.swap_remove(highlighted).value;
+            self.dropdown_choose(value, window, cx);
+        }
+    }
+
+    /// Chooses `value` for the open dropdown's setting (`None` for its
+    /// default), and closes it.
+    fn dropdown_choose(
         &mut self,
-        index: Option<usize>,
+        value: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -518,14 +547,21 @@ impl Chat {
             return;
         };
         let (agent_id, setting_id) = (open.agent_id.clone(), open.setting_id.clone());
-        let index = index.unwrap_or(open.highlighted);
-        let mut choices = self.dropdown_choices(cx);
-        if index >= choices.len() {
-            return;
-        }
-        let value = choices.swap_remove(index).value;
         self.close_dropdown(window, cx);
         self.choose(&agent_id, &setting_id, value, cx);
+    }
+
+    /// The arrow keys, Return and Escape on a dropdown without a box,
+    /// whose list has them.
+    fn dropdown_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event.keystroke.key.as_str() {
+            "up" => self.dropdown_move(-1, cx),
+            "down" => self.dropdown_move(1, cx),
+            "enter" | "space" => self.dropdown_pick(window, cx),
+            "escape" => self.close_dropdown(window, cx),
+            _ => return,
+        }
+        cx.stop_propagation();
     }
 
     /// The setting `setting_id` an agent of yours offers.
@@ -572,20 +608,32 @@ impl Chat {
                 group: String::new(),
             });
         }
-        choices.extend(
-            setting
-                .values
-                .iter()
-                .filter(|value| {
-                    matches(
-                        format!(
-                            "{} {} {} {}",
-                            value.name, value.value, value.group, value.description
-                        )
-                        .to_lowercase(),
+        // With nothing typed, what's chosen comes first, however far down
+        // the list it is, so it's always there to keep.
+        let chosen = self
+            .chosen_setting(&open.agent_id, &open.setting_id)
+            .filter(|value| words.is_empty() && setting.offers(value));
+        let first = setting
+            .values
+            .iter()
+            .filter(|value| chosen.as_ref() == Some(&value.value));
+        let rest = setting
+            .values
+            .iter()
+            .filter(|value| chosen.as_ref() != Some(&value.value))
+            .filter(|value| {
+                matches(
+                    format!(
+                        "{} {} {} {}",
+                        value.name, value.value, value.group, value.description
                     )
-                })
-                .take(MOST_SHOWN)
+                    .to_lowercase(),
+                )
+            })
+            .take(MOST_SHOWN);
+        choices.extend(
+            first
+                .chain(rest)
                 .map(|value| {
                     // "provider/model", as OpenCode names them, listed under
                     // the provider.
@@ -677,9 +725,12 @@ impl Chat {
                         .cursor_pointer()
                         .when(n == open.highlighted, |row| row.bg(rgb(BLUE_TINT)))
                         .hover(|row| row.bg(rgb(BLUE_TINT)))
-                        .on_click(cx.listener(move |chat, _, window, cx| {
-                            chat.dropdown_pick(Some(n), window, cx)
-                        }))
+                        .on_click({
+                            let value = choice.value.clone();
+                            cx.listener(move |chat, _, window, cx| {
+                                chat.dropdown_choose(value.clone(), window, cx)
+                            })
+                        })
                         .child(div().w(px(14.)).flex_none().when(picked, |mark| {
                             mark.child(icon("check", 14.).text_color(rgb(BLUE)))
                         }))
@@ -731,6 +782,10 @@ impl Chat {
             .bg(rgb(PAPER))
             .shadow_lg()
             .occlude()
+            .track_focus(&self.dropdown_focus)
+            .when(!open.searched, |panel| {
+                panel.on_key_down(cx.listener(Self::dropdown_key))
+            })
             .on_mouse_down_out(
                 cx.listener(move |chat, event: &MouseDownEvent, window, cx| {
                     if !opener.get().contains(&event.position) {
@@ -746,7 +801,7 @@ impl Chat {
                     .id("dropdown-choices")
                     .max_h(list_height)
                     .overflow_y_scroll()
-                    .track_scroll(&self.dropdown_scroll)
+                    .track_scroll(&open.scroll)
                     .children(rows)
                     .when(choices.is_empty(), |list| {
                         list.child(

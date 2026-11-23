@@ -930,7 +930,7 @@ pub struct Chat {
     /// The dropdown open for one of an agent's settings, and its list's
     /// scroll.
     dropdown: Option<agents_pane::OpenDropdown>,
-    dropdown_scroll: ScrollHandle,
+    dropdown_focus: FocusHandle,
     /// Whether the server can search: one from before search can't, and
     /// the box isn't shown.
     server_searches: bool,
@@ -1644,7 +1644,7 @@ impl Chat {
             search: Search::default(),
             search_scroll: ScrollHandle::new(),
             dropdown: None,
-            dropdown_scroll: ScrollHandle::new(),
+            dropdown_focus: cx.focus_handle(),
             server_searches: false,
             jump: None,
             lit: None,
@@ -4990,7 +4990,7 @@ impl Chat {
         cx: &mut Context<Self>,
     ) {
         if self.dropdown_has_keys(window, cx) {
-            return self.dropdown_pick(None, window, cx);
+            return self.dropdown_pick(window, cx);
         }
         if self.search_focused_now(window, cx) {
             // A person or channel chosen above the messages opens.
@@ -8824,7 +8824,7 @@ impl Chat {
         let was = std::mem::replace(&mut self.ai, ai);
         if was.agents != ai.agents {
             self.host_agents(cx);
-            if !ai.agents && matches!(self.pane, Pane::NewAgent | Pane::EditAgent) {
+            if !ai.agents && matches!(self.pane, Pane::NewAgent | Pane::EditAgent | Pane::Agents) {
                 self.pane = Pane::Messages;
             }
             if !ai.agents && self.integration_open.is_some_and(Self::for_agents) {
@@ -17617,11 +17617,23 @@ impl Render for Chat {
         self.thread_painted.borrow_mut().clear();
         self.frame += 1;
         self.let_go_of_images(window);
+        // An agent setting's dropdown whose button wasn't drawn last frame
+        // closes: its page left, or its agent's gone.
+        let lost = self.dropdown.as_ref().is_some_and(|open| {
+            self.anchors
+                .borrow()
+                .drawn
+                .get(&open.key)
+                .is_none_or(|(drawn_in, _)| *drawn_in + 1 < self.frame)
+        });
+        if lost {
+            self.close_dropdown(window, cx);
+        }
         {
-            // Forget buttons not drawn last frame, but the open picker's:
-            // scrolled away, it stays where it was last seen.
+            // Forget buttons not drawn last frame, but the open picker's or
+            // dropdown's: scrolled away, it stays where it was last seen.
             let mut anchors = self.anchors.borrow_mut();
-            if self.picker.is_none() {
+            if self.picker.is_none() && self.dropdown.is_none() {
                 anchors.followed = None;
             }
             let frame = self.frame;
