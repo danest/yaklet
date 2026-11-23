@@ -144,6 +144,9 @@ message sent from either shows in both at once. So far it has:
   it.
 - Muting a channel or conversation (the bell in its header), and pausing
   notifications (the moon by your name).
+- Closing conversations and sorting the sidebar under labels, as in the
+  app: a row's ⋯ (always there on a phone), or a right-click, opens its
+  menu, and **Browse channels** lists what's closed.
 - Profiles: click someone's picture or name for their card (status, role,
   bio, and **Message**). Click your own name at the bottom of the sidebar to
   change your picture (its middle square, as in the app), name, bio and
@@ -503,7 +506,32 @@ The ⓘ at the right of a channel's header opens its details:
 
 **Browse channels**, under the channels in the sidebar, lists every public
 channel, with its topic, to open or join, and the archived channels you
-can see, to read.
+can see, to read. It also lists what you've closed (below).
+
+### Closing conversations, and labels
+
+Right-click a channel or direct message in the sidebar (on the web, its ⋯,
+or a right-click) for its menu:
+- **Close** takes it out of your sidebar without leaving it: you stay in
+  it, it still counts as unread, and it still notifies you. It comes back
+  by itself when something comes in it for you (in a direct message, any
+  message; in a channel, a mention of you), and for good once you open it
+  again: from **Browse channels**, which lists what you've closed, from
+  search, or from a notification. Closing the open one goes to #general.
+  Unlike leaving, anything works this way: private channels and direct
+  messages too.
+- **Move to label** puts it under a label of yours, a heading above
+  Channels in your sidebar; **New label…** makes one with it under it, and
+  **Remove from label** puts it back under Channels or Direct messages. A
+  conversation is under one label at most.
+- **Mute** or **Unmute**, as with the bell in its header.
+
+Click a label to fold its conversations away; folded, only the open one
+and those with something new still show. Right-click it (on the web, its
+⋯) to rename or delete it; deleting a label puts its conversations back
+where they were. Labels, what's under them, whether they're folded and
+what's closed are yours alone, and the same on all your devices: up to 50
+labels, each name up to 40 characters.
 
 ### People, roles and removing someone
 
@@ -1239,7 +1267,9 @@ see.
   `• socket refused: not in the workspace`. Leaving or joining a public
   channel comes back as `↓ left channel …` or `↓ joined channel …`, and a
   channel archived as `↓ channel #sales · archived`. Muting goes out as
-  `↑ mute` and comes back as `↓ muted channel …`, and pausing as
+  `↑ mute` and comes back as `↓ muted channel …`, closing as `↑ close` and
+  `↓ closed channel …` (opening it again, `↑ reopen`), labels as
+  `↑ labels · 2` and `↓ labels · 2`, and pausing as
   `↑ pause notifications` and `↓ notifications paused`. Pinning is
   `↑ pin message 1203` and `↓ Bob pinned message 1203`, and opening the
   pins `↑ load pins` and `↓ pins · 3 messages`.
