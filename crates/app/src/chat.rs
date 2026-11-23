@@ -13200,7 +13200,6 @@ impl Chat {
             .relative()
             .h(px(56.))
             .flex_none()
-            .overflow_hidden()
             .rounded(px(8.))
             .bg(rgb(GROUND))
             // A file is a small card with its name; an image, a square.
@@ -17355,9 +17354,13 @@ fn fitted(width: u32, height: u32, max_width: f32, max_height: f32) -> (f32, f32
 }
 
 /// A picture made exactly `width` × `height`. Its size alone isn't enough:
-/// gpui gives a picture its own shape, and the layout lets that stretch it
-/// taller than it's told, so a picture taller than its box ran out of it,
-/// over the next message. Given the box's shape as well, it stays in.
+/// gpui gives a picture its own shape, and in a box that isn't a flex row
+/// or column taffy then stretches it taller than it's told (in taffy
+/// 0.15's `compute/leaf.rs`, the height becomes at least the width over
+/// the shape, after any minimum and maximum), so a picture taller than its
+/// box ran out of it, over the next message. Given the box's shape as
+/// well, it stays in, as gpui's own test
+/// `explicit_aspect_ratio_is_not_overridden_by_intrinsic_ratio` has it.
 fn sized(picture: Img, width: f32, height: f32) -> Img {
     picture
         .w(px(width))
