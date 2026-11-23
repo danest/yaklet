@@ -148,7 +148,9 @@ pub fn primary_button(id: &'static str, label: impl Into<SharedString>) -> State
         .cursor_pointer()
         .hover(|style| style.bg(rgb(BLUE_DEEP)))
         .active(|style| style.bg(rgb(BLUE_PRESSED)))
-        .child(label.into())
+        // Cut short, rather than out of the button, where it's given less
+        // room than it needs.
+        .child(div().min_w_0().truncate().child(label.into()))
 }
 
 /// A text-only button. The caller adds `on_click`.
