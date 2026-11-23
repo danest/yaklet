@@ -371,7 +371,18 @@ function IntegrationsPage() {
         ) : (
           <BackToChat workspaceId={workspace.id} />
         )}
-        {open ? (
+        {open && !agentsOn(data) && forAgents(open) ? (
+          <Card>
+            <h1 className="text-[22px] font-bold">
+              {nameOf(open, data.hosted)}
+            </h1>
+            <p className="mt-1 text-sm text-ink-soft">
+              Agents are off in this workspace, so what they use is out of
+              sight. An owner or admin can turn them back on under AI, on
+              Integrations or in Settings.
+            </p>
+          </Card>
+        ) : open ? (
           <Detail
             key={open}
             id={open}

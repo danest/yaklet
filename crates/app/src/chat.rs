@@ -6675,6 +6675,9 @@ impl Chat {
         let refuse = |problem: &str| {
             let _ = reply.send(Err(problem.to_string()));
         };
+        if !self.ai.agents {
+            return refuse("Agents are off in this workspace.");
+        }
         let Some(session) = self.tool_sessions.get(&call.token) else {
             return refuse("That conversation is over.");
         };
@@ -7418,6 +7421,9 @@ impl Chat {
 
     /// Opens an agent of yours for renaming and a new picture.
     fn edit_agent(&mut self, agent_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.ai.agents {
+            return;
+        }
         self.close_profile(window, cx);
         let name = self.name(&agent_id);
         self.want_large(&agent_id, window, cx);
@@ -8710,8 +8716,12 @@ impl Chat {
                 self.integration_open = None;
             }
         }
-        if !ai.voice && self.listening.is_some() {
-            self.cancel_listening(cx);
+        if !ai.voice {
+            if self.listening.is_some() {
+                self.cancel_listening(cx);
+            }
+            self.voice_asking = None;
+            self.voice_note = None;
         }
         for input in [&self.composer, &self.reply_input] {
             input.update(cx, |input, cx| input.set_talks(ai.voice, cx));
@@ -10326,9 +10336,10 @@ impl Chat {
             .iter()
             .filter(|channel| channel.kind == ChannelKind::Direct)
             .filter(|channel| self.in_sidebar(channel) && !labelled.contains(channel.id.as_str()))
-            // Those with your agents are under Agents.
+            // Those with your agents are under Agents, while it shows.
             .filter(|channel| {
-                Self::is_group(channel)
+                !self.ai.agents
+                    || Self::is_group(channel)
                     || !self
                         .other_person(channel)
                         .is_some_and(|other| agents.contains(&other))
@@ -16623,6 +16634,12 @@ impl Chat {
                 .id("profile-removed")
                 .text_color(rgb(INK_SOFT))
                 .child(format!("No longer in {}.", self.workspace_name))
+        } else if agent.is_some() && !self.ai.agents {
+            div()
+                .id("profile-agents-off")
+                .text_size(px(13.))
+                .text_color(rgb(INK_SOFT))
+                .child("Agents are off in this workspace.")
         } else if let Some(agent) = &agent
             && !mine
         {

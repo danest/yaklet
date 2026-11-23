@@ -53,22 +53,28 @@ impl Workspace {
         }
         let features = self.ai();
         if features != was {
-            let mut frames = vec![ServerMsg::Ai { features }.to_json()];
-            // Agents' web tools go with them.
-            if features.agents != was.agents {
-                frames.push(
-                    ServerMsg::WebTools {
-                        tools: self.web_tool_set(),
-                    }
-                    .to_json(),
-                );
+            // To everyone, guests too: their apps listen.
+            let frame = ServerMsg::Ai { features }.to_json();
+            let everyone = self.live(self.state.get_websockets());
+            self.trace_sending(&everyone, &frame);
+            for (socket, _) in &everyone {
+                let _ = socket.send_with_str(&frame);
             }
-            let sockets = self.member_sockets();
-            for frame in &frames {
-                self.trace_sending(&sockets, frame);
-                for (socket, _) in &sockets {
-                    let _ = socket.send_with_str(frame);
+            if features.agents != was.agents {
+                // Agents' web tools go with them, to members, who run agents.
+                let frame = ServerMsg::WebTools {
+                    tools: self.web_tool_set(),
                 }
+                .to_json();
+                let members = self.member_sockets();
+                self.trace_sending(&members, &frame);
+                for (socket, _) in &members {
+                    let _ = socket.send_with_str(&frame);
+                }
+            }
+            // Running agents stop here, whether or not their apps hear.
+            if was.agents && !features.agents {
+                self.stop_all_hosting("Agents were turned off in this workspace.");
             }
         }
         self.ai_settings()

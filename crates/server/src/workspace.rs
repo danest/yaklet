@@ -1380,6 +1380,7 @@ impl Workspace {
                 json(&self.create_agent(&caller, body)?)
             }
             (Method::Patch, ["agents", agent]) => {
+                self.agents_on()?;
                 let body: UpdateAgent = body(&mut req).await?;
                 json(&self.update_agent(&caller, agent, body)?)
             }
@@ -1440,6 +1441,7 @@ impl Workspace {
             (Method::Delete, ["pictures"]) => json(&self.set_picture(&caller.user_id, None).await?),
             // An agent's, by its owner.
             (Method::Post, ["pictures", "agents", agent]) => {
+                self.agents_on()?;
                 let picture: ImageInfo = body(&mut req).await?;
                 self.own_agent(&caller, agent)?;
                 json(&self.set_picture(agent, Some(picture)).await?)
@@ -5720,14 +5722,39 @@ impl Workspace {
     /// Nothing runs `agent_id` now: everyone hears it's offline, and what
     /// it was writing stops where it got to, as nothing will finish it.
     fn agent_offline(&self, agent_id: &str) {
+        self.agent_stopped(agent_id, "yaklet closed on the computer running it.");
+    }
+
+    /// As [`Self::agent_offline`], saying why what it was writing stopped.
+    pub(super) fn agent_stopped(&self, agent_id: &str, why: &str) {
         self.tell_presence(agent_id, false);
-        if let Err(Failure(_, error)) = self.stop_work(agent_id) {
+        if let Err(Failure(_, error)) = self.stop_work(agent_id, why) {
             console_error!("stopping an agent's work: {error}");
         }
     }
 
-    /// Marks what `agent_id` was writing stopped, and tells each channel.
-    fn stop_work(&self, agent_id: &str) -> Api<()> {
+    /// Stops every socket running any agent, and takes the agents offline,
+    /// saying why: whether or not their apps hear of it.
+    pub(super) fn stop_all_hosting(&self, why: &str) {
+        let mut agents: Vec<String> = Vec::new();
+        for socket in self.state.get_websockets() {
+            if let Ok(Some(mut identity)) = socket.deserialize_attachment::<Identity>()
+                && !identity.hosting.is_empty()
+            {
+                agents.append(&mut identity.hosting);
+                let _ = socket.serialize_attachment(&identity);
+            }
+        }
+        agents.sort();
+        agents.dedup();
+        for agent in agents {
+            self.agent_stopped(&agent, why);
+        }
+    }
+
+    /// Marks what `agent_id` was writing stopped, saying `why`, and tells
+    /// each channel.
+    fn stop_work(&self, agent_id: &str, why: &str) -> Api<()> {
         #[derive(Deserialize)]
         struct WorkingRow {
             id: i64,
@@ -5748,7 +5775,7 @@ impl Workspace {
             };
             work.state = yaklet_protocol::WorkState::Stopped;
             work.asking = None;
-            work.note = Some("yaklet closed on the computer running it.".to_string());
+            work.note = Some(why.to_string());
             let json =
                 serde_json::to_string(&work).map_err(|error| Failure(500, error.to_string()))?;
             self.sql.exec(

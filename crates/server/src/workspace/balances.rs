@@ -24,6 +24,10 @@ impl Workspace {
         if !caller.role.unwrap_or_default().manages_people() || caller.guest {
             return fail(403, "Only owners and admins see what’s left to spend.");
         }
+        // With agents off, nothing's asked of the services they'd use.
+        if !self.ai().agents {
+            return Ok(Vec::new());
+        }
         let (tinyfish, models) =
             futures_util::join!(self.tinyfish_balance(), self.gateway_balance());
         // One that can't be asked doesn't keep the other from showing.
