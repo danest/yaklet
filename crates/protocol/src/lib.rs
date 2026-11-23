@@ -805,6 +805,28 @@ pub fn visible(text: &str) -> String {
         .collect()
 }
 
+/// `text` on one line, without hidden characters or runs of spaces, at most
+/// `most` characters long: a name from somewhere else, tidied.
+pub fn one_line(text: &str, most: usize) -> String {
+    visible(text)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(most)
+        .collect()
+}
+
+/// Whether `id` is an id from somewhere else that's safe to keep and put
+/// in a path: letters, digits, `-` and `_`, up to 64 of them.
+pub fn plain_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
 /// Whether `text` can be a reaction: one short emoji, not words, and no
 /// invisible characters.
 ///

@@ -330,60 +330,18 @@ impl Chat {
             None => {}
         }
         if let Some(link) = &state.link {
-            let copied = link.clone();
             section = section.child(
-                div()
-                    .id("share-link")
-                    .px(px(12.))
-                    .py(px(10.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .rounded(px(8.))
-                    .bg(rgb(BLUE_WASH))
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(
-                                "Send this to their owner or admin. It works once, for a week, \
-                                 so treat it like a password.",
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .px(px(8.))
-                                    .py(px(4.))
-                                    .rounded(px(4.))
-                                    .bg(rgb(PAPER))
-                                    .text_size(px(12.))
-                                    .font_family("Menlo")
-                                    .child(link.clone()),
-                            )
-                            .child(
-                                link_button(
-                                    "copy-share-link",
-                                    if state.copied { "Copied" } else { "Copy" },
-                                )
-                                .flex_none()
-                                .on_click(cx.listener(
-                                    move |chat, _, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            copied.clone(),
-                                        ));
-                                        chat.sharing.copied = true;
-                                        cx.notify();
-                                    },
-                                )),
-                            ),
-                    ),
+                super::links::copy_box(
+                    "copy-share-link",
+                    "Send this to their owner or admin. It works once, for a week, so treat it \
+                     like a password."
+                        .into(),
+                    link,
+                    state.copied,
+                    |chat| chat.sharing.copied = true,
+                    cx,
+                )
+                .id("share-link"),
             );
         }
         match &state.share {

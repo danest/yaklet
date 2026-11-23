@@ -320,11 +320,10 @@ function SignInForm({ invited }: { invited?: string }) {
     }
   }
 
-  // No email: people sign in with links an owner or admin sends. Only a
-  // server still to be set up, with no setup link, takes an address, and
-  // writes the code to its log.
-  const noEmail = !info.sends_email && !info.dev_inbox;
-  if (noEmail && !codeSent && !(info.can_create_workspace && !info.setup)) {
+  // No email: people sign in with links an owner or admin sends, and the
+  // server's set up with its setup link.
+  if (!info.sends_email) {
+    const unset = info.can_create_workspace && !info.hosted;
     return (
       <Page centered>
         <Card className="mx-auto max-w-sm">
@@ -335,13 +334,20 @@ function SignInForm({ invited }: { invited?: string }) {
               <code className="text-ink">?setup=</code> and the SETUP_TOKEN you
               gave the server after it.
             </p>
+          ) : unset ? (
+            <p className="mt-1 text-sm text-ink-soft" data-setup-note>
+              This server doesn’t send email, so it’s set up with a setup link.
+              Whoever runs it sets a SETUP_TOKEN secret, then opens this page’s
+              address with <code className="text-ink">?setup=</code> and the
+              token after it.
+            </p>
           ) : (
             <p className="mt-1 text-sm text-ink-soft">
               This server doesn’t send email. Ask an owner or admin of your
               workspace for a sign-in link, and open it, or paste it here.
             </p>
           )}
-          {!info.setup && <PasteLink autoFocus />}
+          {!info.setup && !unset && <PasteLink autoFocus />}
         </Card>
       </Page>
     );
@@ -373,14 +379,13 @@ function SignInForm({ invited }: { invited?: string }) {
             </Button>
           </form>
           <Problem>{problem}</Problem>
-          {info.links && !noEmail && (
-            <details className="mt-4 text-sm" data-have-link>
-              <summary className="cursor-pointer text-blue">
-                Have a sign-in link?
-              </summary>
-              <PasteLink />
-            </details>
-          )}
+          {/* Anyone signed in elsewhere can make one for here. */}
+          <details className="mt-4 text-sm" data-have-link>
+            <summary className="cursor-pointer text-blue">
+              Have a sign-in link?
+            </summary>
+            <PasteLink />
+          </details>
         </Card>
       </Page>
     );
@@ -394,7 +399,7 @@ function SignInForm({ invited }: { invited?: string }) {
           If <strong className="text-ink">{email}</strong> can sign in here, a
           6-digit code is on its way. It works for 10 minutes.
         </p>
-        {info.dev_inbox ? (
+        {info.dev_inbox && (
           <p className="mt-3 rounded-lg bg-blue-wash px-3 py-2 text-sm">
             This is a development server, so the email went to{" "}
             <a
@@ -407,13 +412,6 @@ function SignInForm({ invited }: { invited?: string }) {
             </a>{" "}
             instead.
           </p>
-        ) : (
-          !info.sends_email && (
-            <p className="mt-3 rounded-lg bg-blue-wash px-3 py-2 text-sm">
-              This server doesn’t send email, so while it’s being set up, the
-              code is in its log instead (wrangler tail).
-            </p>
-          )
         )}
         <form onSubmit={checkCode} className="mt-4 space-y-3">
           <Field

@@ -194,6 +194,16 @@ const SCHEMA: &str = "
         event TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS share_outbox_by_share ON share_outbox (share_id, id);
+    -- Shares this workspace left while their hub couldn't be told, each as
+    -- the member it was, to tell it later.
+    CREATE TABLE IF NOT EXISTS shares_left (
+        share_id TEXT NOT NULL,
+        member_id TEXT NOT NULL,
+        hub TEXT NOT NULL,
+        secret_sealed TEXT NOT NULL,
+        left_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (share_id, member_id)
+    );
     -- Apps: bots that post through the API and webhooks (see apps.rs).
     -- Each is a person too, whose row says who added it (app_by).
     CREATE TABLE IF NOT EXISTS apps (
@@ -1127,6 +1137,10 @@ impl DurableObject for Workspace {
         }
         if let Err(Failure(_, error)) = self.wake_for_emails().await {
             console_error!("setting the alarm for emails: {error}");
+        }
+        // Last, as what's above may set the alarm for later.
+        if let Err(Failure(_, error)) = self.connect_alarm().await {
+            console_error!("trying the Connect hubs again: {error}");
         }
         Response::empty()
     }
@@ -4050,7 +4064,7 @@ impl Workspace {
         self.send_to_channel(&channel, &ServerMsg::Edited(message.clone()).to_json());
         let shared = connect::shared_body(&message);
         if let Err(Failure(_, error)) = self.relay_change(&channel, message_id, user_id, |of| {
-            What::Edit { of, body: shared }
+            Ok(What::Edit { of, body: shared })
         }) {
             console_error!("queueing a shared edit: {error}");
         }
@@ -4122,7 +4136,7 @@ impl Workspace {
         }
         // Its replies go with it there too.
         if let Err(Failure(_, error)) =
-            self.relay_change(&channel, message_id, user_id, |of| What::Delete { of })
+            self.relay_change(&channel, message_id, user_id, |of| Ok(What::Delete { of }))
         {
             console_error!("queueing a shared deletion: {error}");
         }
@@ -4254,9 +4268,10 @@ impl Workspace {
             reactions,
         };
         self.send_to_channel(&channel, &frame.to_json());
-        let relayed = self.author(user_id).and_then(|author| {
-            let emoji = emoji.to_string();
-            self.relay_change(&channel, message_id, user_id, |of| match on {
+        // Who, asked only for a shared channel's.
+        let relayed = self.relay_change(&channel, message_id, user_id, |of| {
+            let (author, emoji) = (self.author(user_id)?, emoji.to_string());
+            Ok(match on {
                 true => What::React { of, author, emoji },
                 false => What::Unreact { of, author, emoji },
             })
@@ -4360,13 +4375,20 @@ impl Workspace {
             .to_array::<MaybeCount>()?
             .pop()
             .and_then(|row| row.n);
-        let Some(next) = next else {
-            return Ok(());
-        };
+        match next {
+            Some(next) => self.wake_by(next).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Makes sure the alarm goes off by `at`, leaving it alone if it's set
+    /// for sooner.
+    pub(super) async fn wake_by(&self, at: i64) -> Api<()> {
+        self.remember_name()?;
         let storage = self.state.storage();
-        let sooner = storage.get_alarm().await?.is_some_and(|at| at <= next);
+        let sooner = storage.get_alarm().await?.is_some_and(|set| set <= at);
         if !sooner {
-            storage.set_alarm((next - now_ms()).max(1000)).await?;
+            storage.set_alarm((at - now_ms()).max(1000)).await?;
         }
         Ok(())
     }
@@ -5711,10 +5733,13 @@ impl Workspace {
             );
         }
         // Anyone it could be mistaken for in a mention, even someone removed
-        // who could be invited back. Not an agent removed, which can't be.
+        // who could be invited back. Not an agent removed, which can't be,
+        // nor someone from another organization, whose name is theirs to
+        // choose: they're only ever in a shared channel.
         let taken = self.people()?.into_iter().find(|person| {
             Some(person.user_id.as_str()) != agent_id
                 && !(person.removed && (person.agent.is_some() || person.app.is_some()))
+                && person.external.is_none()
                 && names_clash(&name, &person.name)
         });
         if let Some(person) = taken {

@@ -8,7 +8,7 @@ import { useState } from "react";
 import type { FormEvent } from "react";
 import { AiCard } from "#/components/AiCard";
 import { Avatar } from "#/components/Avatar";
-import { Button, Card, Field, Page, Problem } from "#/components/ui";
+import { Button, Card, CopyBox, Field, Page, Problem } from "#/components/ui";
 import { SOMETHING_WRONG } from "#/lib/messages";
 import type {
   Channel,
@@ -797,7 +797,7 @@ function InvitePeople({
             !link &&
             (sendsEmail
               ? " They weren’t emailed this time; they’ll see the invitation when they sign in with that address."
-              : " They have an account here already, so there’s no link: they’ll see the invitation when they sign in as before.")}
+              : " They’re in a workspace here already, so there’s no link: they’ll see the invitation when they sign in as before.")}
         </p>
       )}
       {sentTo && link && (
@@ -847,35 +847,17 @@ function rank(role: Role, primary: boolean): number {
 
 /** A sign-in link to send, with when it runs out, to copy. */
 function LinkToSend({ link, what }: { link: SignInLink; what: string }) {
-  const [copied, setCopied] = useState(false);
   const until = new Date(link.expires_at_ms).toLocaleString(undefined, {
     weekday: "short",
     hour: "numeric",
     minute: "2-digit",
   });
   return (
-    <div className="rounded-lg bg-mint-wash p-3 text-sm" data-sign-in-link>
-      <p className="font-semibold">
-        {what}, until {until}. Treat it like a password.
-      </p>
-      <div className="mt-1.5 flex flex-wrap items-center gap-2">
-        <code className="min-w-0 flex-1 rounded bg-paper px-2 py-1 font-mono text-[12px] break-all">
-          {link.link}
-        </code>
-        <Button
-          type="button"
-          variant="plain"
-          onClick={() =>
-            void navigator.clipboard
-              .writeText(link.link)
-              .then(() => setCopied(true))
-              .catch(() => setCopied(false))
-          }
-        >
-          {copied ? "Copied" : "Copy"}
-        </Button>
-      </div>
-    </div>
+    <CopyBox
+      heading={`${what}, until ${until}. Treat it like a password.`}
+      text={link.link}
+      data-sign-in-link
+    />
   );
 }
 
