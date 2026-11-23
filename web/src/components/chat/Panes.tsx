@@ -209,8 +209,13 @@ function Sharing({ chat, channel, workspaceName }: { chat: Chat; channel: Channe
     let live = true;
     chat
       .shares()
-      .then((all) => live && setShare(all.find((s) => s.channel_id === channel.id) ?? null))
-      .catch(() => live && setShare(null));
+      .then((all) => {
+        if (!live) return;
+        const found = all.find((s) => s.channel_id === channel.id) ?? null;
+        setShare(found);
+        if (!found) setStopping(false);
+      })
+      .catch((error: Error) => live && setProblem(`Couldn't tell whether it's shared: ${error.message}`));
     return () => {
       live = false;
     };
@@ -272,7 +277,12 @@ function Sharing({ chat, channel, workspaceName }: { chat: Chat; channel: Channe
           onSubmit={(event) => {
             event.preventDefault();
             if (!org.trim()) return;
-            void run(async () => gotLink(await chat.shareChannel(channel.id, org.trim())));
+            void run(async () => {
+              const made = await chat.shareChannel(channel.id, org.trim());
+              // Shared now, before the list says so.
+              setShare({ share_id: made.share_id, channel_id: channel.id, hub: "", orgs: [], made_here: true });
+              gotLink(made);
+            });
           }}
         >
           <label className="block">
@@ -627,7 +637,7 @@ export function AddPeople({ chat, state, channel, back }: { chat: Chat; state: C
   // Every member is in a public channel already: only guests are added to one.
   const isPublic = channel.kind === "public";
   const addable = Object.values(state.people)
-    .filter((p) => p.user_id !== me && !p.removed && !members.includes(p.user_id))
+    .filter((p) => p.user_id !== me && !p.removed && !p.external && !members.includes(p.user_id))
     // Agents only by their owners, while agents are on.
     .filter((p) => !p.agent || (state.agentsOn && p.agent.owner_id === me))
     .filter((p) => !isPublic || !!p.guest)

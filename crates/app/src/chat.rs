@@ -2396,7 +2396,15 @@ impl Chat {
             }
             NetEvent::Server(ServerMsg::Channel(channel)) => {
                 let open = self.selected.as_ref() == Some(&channel.id);
+                // Someone joined or left its share: its details ask again.
+                let shared_changed = open
+                    && self
+                        .selected_channel()
+                        .is_some_and(|known| known.shared_with != channel.shared_with);
                 self.upsert(channel);
+                if shared_changed {
+                    self.sharing_changed(cx);
+                }
                 self.let_go_of_channels(window, cx);
                 // Renamed while open: its box says so.
                 if open && let Some(channel) = self.selected_channel() {
@@ -3058,6 +3066,7 @@ impl Chat {
             }
         }
         if self.selected.as_ref() != Some(&channel_id) {
+            self.sharing_moved(&channel_id, cx);
             self.close_thread_quietly(window, cx);
             self.close_picker_quietly(cx);
             self.editing = None;
@@ -4897,7 +4906,10 @@ impl Chat {
             .filter(|(id, _)| Some(id.as_str()) != self.me.as_deref())
             .filter(|(id, _)| channel.visible_to(id) && !self.is_removed(id))
             // Someone from elsewhere only where their organization is.
-            .filter(|(id, _)| self.org_of(id).is_none() || !channel.shared_with.is_empty())
+            .filter(|(id, _)| {
+                self.org_of(id)
+                    .is_none_or(|org| channel.shared_with.contains(&org))
+            })
             .map(|(id, name)| (id.as_str(), name.as_str()))
             .collect();
         // Everyone at once, in a channel, after the people.
@@ -10392,6 +10404,9 @@ impl Chat {
             .iter()
             .filter(|(id, _)| Some(id.as_str()) != self.me.as_deref())
             .filter(|(id, _)| !self.is_removed(id))
+            // Not from another organization: they're only in the channel
+            // shared with it.
+            .filter(|(id, _)| self.org_of(id).is_none())
             .map(|(id, name)| (id.clone(), name.clone()))
             .collect();
         others.sort_by_key(|(_, name)| name.to_lowercase());
@@ -13392,12 +13407,13 @@ impl Chat {
                 .child(self.avatar_online(&user_id, 24., PAPER))
                 .child(
                     div()
-                        .flex_1()
                         .min_w_0()
                         .truncate()
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(name),
                 )
+                .children(self.org_of(&user_id).map(|org| org_badge(org, 11.)))
+                .child(div().flex_1())
                 .map(|row| {
                     if you {
                         row.child(
@@ -16757,7 +16773,8 @@ impl Chat {
                 .text_color(rgb(INK_SOFT))
                 .text_center()
                 .child(format!(
-                    "In {org}’s own workspace. Talk with {name} in the channel you share."
+                    "In {org}’s own workspace, met in a channel shared with it. There’s no \
+                     direct message with {name}."
                 ))
         } else if agent.is_some() && !self.ai.agents {
             div()

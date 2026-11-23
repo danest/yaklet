@@ -711,7 +711,10 @@ function PeopleList({
     <li key={id}>
       <button type="button" onClick={() => open(id)} className="flex w-full cursor-pointer items-center gap-2.5 rounded-md px-2 py-1.5 text-left hover:bg-blue-tint">
         <PersonPicture person={state.people[id]} workspaceId={workspaceId} size={24} online={state.online.has(id)} />
-        <span className="min-w-0 flex-1 truncate font-semibold">{state.people[id]?.name ?? "Someone"}</span>
+        <span className="min-w-0 flex-1 truncate font-semibold">
+          {state.people[id]?.name ?? "Someone"}
+          {state.people[id]?.external && <span className="ml-1.5 text-[12px] font-normal text-ink-soft">{state.people[id]?.external}</span>}
+        </span>
         <StatusMark status={statusOf(state, id)} />
         {id === state.me && <span className="text-[12px] text-ink-soft">you</span>}
       </button>

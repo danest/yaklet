@@ -9,9 +9,12 @@ use yaklet_protocol::connect::INVITE_SCHEME;
 
 use super::*;
 
-/// The open channel's sharing, in its details.
+/// The open channel's sharing, in its details, and joining one.
 #[derive(Default)]
 pub(super) struct Sharing {
+    /// The channel it's about: what's below is that channel's, and what
+    /// was asked for about another is let go of.
+    channel_id: Option<String>,
     /// Its share, once asked for: `Some(None)` when it isn't shared.
     share: Option<Option<Shared>>,
     /// Asking for the organization's name, to share it.
@@ -21,22 +24,55 @@ pub(super) struct Sharing {
     /// A link just made, to send, and whether it's been copied.
     link: Option<String>,
     copied: bool,
+    /// Waiting on the server, and what went wrong, shown with the rest.
+    busy: bool,
+    problem: Option<String>,
+    /// Joining one, in "Create a channel": waiting, and what went wrong.
+    joining: bool,
+    join_problem: Option<String>,
 }
 
 impl Chat {
     /// The channel's details opened: its sharing is asked for afresh, and
     /// the organization's name starts as the workspace's.
     pub(super) fn open_sharing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.sharing = Sharing::default();
+        self.sharing = Sharing {
+            channel_id: self.selected.clone(),
+            ..Sharing::default()
+        };
         let name = self.workspace_name.clone();
         self.share_org_input
             .update(cx, |input, cx| input.set_text(name, window, cx));
         self.load_share(cx);
     }
 
+    /// Another channel opened: what was shown about the last goes, and its
+    /// own is asked for, if its details are open.
+    pub(super) fn sharing_moved(&mut self, channel_id: &str, cx: &mut Context<Self>) {
+        if self.sharing.channel_id.as_deref() == Some(channel_id) {
+            return;
+        }
+        self.sharing = Sharing {
+            channel_id: Some(channel_id.to_string()),
+            ..Sharing::default()
+        };
+        if self.pane == Pane::ChannelDetails {
+            self.load_share(cx);
+        }
+    }
+
+    /// The open channel's organizations changed, as someone joined or left:
+    /// its details ask again.
+    pub(super) fn sharing_changed(&mut self, cx: &mut Context<Self>) {
+        if self.pane == Pane::ChannelDetails {
+            self.load_share(cx);
+        }
+    }
+
     /// "Create a channel" opened: joining's organization starts as the
     /// workspace's name.
     pub(super) fn open_join_shared(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sharing.join_problem = None;
         if self.join_org_input.read(cx).text().trim().is_empty() {
             let name = self.workspace_name.clone();
             self.join_org_input
@@ -49,7 +85,7 @@ impl Chat {
     }
 
     fn load_share(&mut self, cx: &mut Context<Self>) {
-        let Some(channel_id) = self.selected.clone() else {
+        let Some(channel_id) = self.sharing.channel_id.clone() else {
             return;
         };
         if !self.may_share() {
@@ -62,14 +98,22 @@ impl Chat {
                 .spawn(async move { api.shares(&workspace) })
                 .await;
             this.update(cx, |chat, cx| {
-                if chat.selected.as_deref() != Some(channel_id.as_str()) {
+                if chat.sharing.channel_id.as_deref() != Some(channel_id.as_str()) {
                     return;
                 }
-                chat.sharing.share = Some(
-                    fetched
-                        .ok()
-                        .and_then(|all| all.into_iter().find(|s| s.channel_id == channel_id)),
-                );
+                match fetched {
+                    Ok(all) => {
+                        let share = all.into_iter().find(|s| s.channel_id == channel_id);
+                        if share.is_none() {
+                            chat.sharing.stopping = false;
+                        }
+                        chat.sharing.share = Some(share);
+                    }
+                    Err(problem) => {
+                        chat.sharing.problem =
+                            Some(format!("Couldn’t tell whether it’s shared: {problem}"));
+                    }
+                }
                 cx.notify();
             })
             .ok();
@@ -77,21 +121,73 @@ impl Chat {
         .detach();
     }
 
-    pub(super) fn share_channel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Asks the server something about the open channel's sharing, and,
+    /// if it's still the one open, does `done` with the answer. What goes
+    /// wrong is shown with its sharing, which is asked for again.
+    fn sharing_call<T: Send + 'static>(
+        &mut self,
+        cx: &mut Context<Self>,
+        work: impl FnOnce(Api, String) -> api::Result<T> + Send + 'static,
+        done: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+    ) {
+        let Some(channel_id) = self.sharing.channel_id.clone() else {
+            return;
+        };
+        if self.sharing.busy {
+            return;
+        }
+        self.sharing.busy = true;
+        self.sharing.problem = None;
+        cx.notify();
+        let (api, workspace) = (self.api.clone(), self.workspace_id.clone());
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { work(api, workspace) })
+                .await;
+            this.update(cx, |chat, cx| {
+                // About another channel now: this answer isn't its.
+                if chat.sharing.channel_id.as_deref() != Some(channel_id.as_str()) {
+                    return;
+                }
+                chat.sharing.busy = false;
+                match result {
+                    Ok(value) => done(chat, value, cx),
+                    Err(problem) => {
+                        chat.sharing.problem = Some(problem);
+                        chat.load_share(cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(super) fn share_channel(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         let org = self.share_org_input.read(cx).text().trim().to_string();
-        let Some(channel_id) = self.selected.clone() else {
+        let Some(channel_id) = self.sharing.channel_id.clone() else {
             return;
         };
         if org.is_empty() {
-            self.problem = Some("Say what your organization’s called, as they’ll see it.".into());
+            self.sharing.problem =
+                Some("Say what your organization’s called, as they’ll see it.".into());
             cx.notify();
             return;
         }
-        self.run(
-            window,
+        let made_for = channel_id.clone();
+        self.sharing_call(
             cx,
             move |api, workspace| api.share_channel(&workspace, &channel_id, &org),
-            |chat, invite, _, cx| {
+            move |chat, invite, cx| {
+                // Shared now, before the list says so.
+                chat.sharing.share = Some(Some(Shared {
+                    share_id: invite.share_id,
+                    channel_id: made_for,
+                    made_here: true,
+                    ..Shared::default()
+                }));
                 chat.sharing.link = Some(invite.link);
                 chat.sharing.copied = false;
                 chat.sharing.asking = false;
@@ -100,24 +196,22 @@ impl Chat {
         );
     }
 
-    fn new_share_link(&mut self, share_id: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.run(
-            window,
+    fn new_share_link(&mut self, share_id: String, cx: &mut Context<Self>) {
+        self.sharing_call(
             cx,
             move |api, workspace| api.new_share_invite(&workspace, &share_id),
-            |chat, invite, _, _| {
+            |chat, invite, _| {
                 chat.sharing.link = Some(invite.link);
                 chat.sharing.copied = false;
             },
         );
     }
 
-    fn stop_sharing(&mut self, share_id: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.run(
-            window,
+    fn stop_sharing(&mut self, share_id: String, cx: &mut Context<Self>) {
+        self.sharing_call(
             cx,
             move |api, workspace| api.stop_sharing(&workspace, &share_id),
-            |chat, (), _, _| {
+            |chat, (), _| {
                 chat.sharing.stopping = false;
                 chat.sharing.link = None;
                 chat.sharing.share = Some(None);
@@ -128,31 +222,49 @@ impl Chat {
     pub(super) fn join_shared(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let link = self.join_link_input.read(cx).text().trim().to_string();
         let org = self.join_org_input.read(cx).text().trim().to_string();
+        self.sharing.join_problem = None;
         if !link.starts_with(INVITE_SCHEME) {
-            self.problem = Some(format!(
+            self.sharing.join_problem = Some(format!(
                 "That isn’t a link to a shared channel: one starts with {INVITE_SCHEME}"
             ));
             cx.notify();
             return;
         }
         if org.is_empty() {
-            self.problem = Some("Say what your organization’s called, as they’ll see it.".into());
+            self.sharing.join_problem =
+                Some("Say what your organization’s called, as they’ll see it.".into());
             cx.notify();
             return;
         }
-        self.run(
-            window,
-            cx,
-            move |api, workspace| api.join_shared(&workspace, &link, &org),
-            |chat, channel, window, cx| {
-                chat.join_link_input.update(cx, |input, cx| {
-                    input.take_text(window, cx);
-                });
-                let id = channel.id.clone();
-                chat.upsert(channel);
-                chat.select(id, window, cx);
-            },
-        );
+        if self.sharing.joining {
+            return;
+        }
+        self.sharing.joining = true;
+        cx.notify();
+        let (api, workspace) = (self.api.clone(), self.workspace_id.clone());
+        cx.spawn_in(window, async move |this, cx| {
+            let joined = cx
+                .background_executor()
+                .spawn(async move { api.join_shared(&workspace, &link, &org) })
+                .await;
+            this.update_in(cx, |chat, window, cx| {
+                chat.sharing.joining = false;
+                match joined {
+                    Ok(channel) => {
+                        chat.join_link_input.update(cx, |input, cx| {
+                            input.take_text(window, cx);
+                        });
+                        let id = channel.id.clone();
+                        chat.upsert(channel);
+                        chat.select(id, window, cx);
+                    }
+                    Err(problem) => chat.sharing.join_problem = Some(problem),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Someone's organization, if they're from another.
@@ -174,6 +286,10 @@ impl Chat {
             return None;
         }
         let state = &self.sharing;
+        // Asked for about another channel: its own is on its way.
+        if state.channel_id.as_deref() != Some(channel.id.as_str()) {
+            return None;
+        }
         let name = channel.name.clone();
         let mut section = div()
             .id("sharing")
@@ -276,7 +392,7 @@ impl Chat {
                     link_button("share-channel", "Share with another organization…").on_click(
                         cx.listener(|chat, _, window, cx| {
                             chat.sharing.asking = true;
-                            chat.problem = None;
+                            chat.sharing.problem = None;
                             window.focus(&chat.share_org_input.focus_handle(cx), cx);
                             cx.notify();
                         }),
@@ -296,7 +412,7 @@ impl Chat {
                                 .child(
                                     primary_button(
                                         "make-share-link",
-                                        if self.busy {
+                                        if state.busy {
                                             "One sec…"
                                         } else {
                                             "Make a link"
@@ -331,9 +447,7 @@ impl Chat {
                                 },
                             )
                             .on_click(cx.listener(
-                                move |chat, _, window, cx| {
-                                    chat.new_share_link(more.clone(), window, cx)
-                                },
+                                move |chat, _, _, cx| chat.new_share_link(more.clone(), cx),
                             )),
                         )
                         .child(
@@ -344,7 +458,7 @@ impl Chat {
                                 .hover(|style| style.underline())
                                 .on_click(cx.listener(|chat, _, _, cx| {
                                     chat.sharing.stopping = true;
-                                    chat.problem = None;
+                                    chat.sharing.problem = None;
                                     cx.notify();
                                 }))
                                 .child("Stop sharing"),
@@ -383,10 +497,10 @@ impl Chat {
                                         .text_color(rgb(PAPER))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .cursor_pointer()
-                                        .on_click(cx.listener(move |chat, _, window, cx| {
-                                            chat.stop_sharing(stop.clone(), window, cx)
+                                        .on_click(cx.listener(move |chat, _, _, cx| {
+                                            chat.stop_sharing(stop.clone(), cx)
                                         }))
-                                        .child(if self.busy {
+                                        .child(if state.busy {
                                             "One sec…"
                                         } else {
                                             "Stop sharing"
@@ -402,6 +516,17 @@ impl Chat {
                 );
             }
             None => {}
+        }
+        if let Some(problem) = &state.problem {
+            section = section.child(
+                div()
+                    .px(px(12.))
+                    .py(px(8.))
+                    .rounded(px(8.))
+                    .bg(rgb(CORAL_WASH))
+                    .text_color(rgb(CORAL))
+                    .child(problem.clone()),
+            );
         }
         Some(
             div()
@@ -456,11 +581,24 @@ impl Chat {
                     div().child(
                         primary_button(
                             "join-shared-channel",
-                            if self.busy { "Joining…" } else { "Join it" },
+                            if self.sharing.joining {
+                                "Joining…"
+                            } else {
+                                "Join it"
+                            },
                         )
                         .on_click(cx.listener(|chat, _, window, cx| chat.join_shared(window, cx))),
                     ),
                 )
+                .children(self.sharing.join_problem.clone().map(|problem| {
+                    div()
+                        .px(px(12.))
+                        .py(px(8.))
+                        .rounded(px(8.))
+                        .bg(rgb(CORAL_WASH))
+                        .text_color(rgb(CORAL))
+                        .child(problem)
+                }))
                 .into_any_element(),
         )
     }

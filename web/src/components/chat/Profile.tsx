@@ -106,7 +106,7 @@ export function ProfileCard({
           </div>
           {person?.external ? (
             <p className="text-[14px] text-ink-soft" data-external>
-              In {person.external}'s own workspace, in a channel shared with {workspaceName}.
+              In {person.external}'s own workspace, met in a channel shared with {workspaceName}.
             </p>
           ) : (
             <p className="flex items-center gap-1.5 text-[14px] text-ink-soft">
@@ -131,7 +131,7 @@ export function ProfileCard({
           {person?.removed ? (
             <p className="text-ink-soft">No longer in {workspaceName}.</p>
           ) : person?.external ? (
-            <p className="text-ink-soft">Talk with {name} in the channel you share.</p>
+            <p className="text-ink-soft">There's no direct message with {name}: they're in another organization.</p>
           ) : agent && !mine ? (
             <p className="text-ink-soft">
               Only {state.people[agent.owner_id]?.name ?? "its owner"} can message {name} for now.
