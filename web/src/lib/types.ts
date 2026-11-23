@@ -103,6 +103,29 @@ export const GATEWAY_NAMES: Record<ModelGateway, string> = {
 /** Where a workspace's agents get AI models. */
 export type ModelSource = "off" | "provided" | "own";
 
+/** Where a workspace's agents search the web: TinyFish, with the key whoever
+ * runs the server provides, or the workspace's own. */
+export type WebSource = "off" | "provided" | "own";
+
+/** A workspace's web search for agents; only owners and admins get
+ * `used_today`. */
+export interface WebTools {
+  source: WebSource;
+  /** Whether agents can search now: off if the server stopped providing the
+   * key the workspace chose. */
+  on: boolean;
+  /** Whether this server provides a TinyFish key of its own. */
+  provided: boolean;
+  /** With the server's key, the most a day this workspace may use of it. */
+  provided_daily_searches?: number;
+  provided_daily_pages?: number;
+  searches_today: number;
+  pages_today: number;
+  key_set_at_ms?: number;
+  key_set_by?: string;
+  used_today?: { user_id: string; searches: number; pages: number }[];
+}
+
 /** A workspace's models; only owners and admins get `usage`. */
 export interface Models {
   source: ModelSource;

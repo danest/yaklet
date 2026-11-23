@@ -21,6 +21,8 @@ import type {
   Role,
   Secret,
   Sites,
+  WebSource,
+  WebTools,
 } from "#/lib/types";
 import {
   createInvite,
@@ -31,6 +33,7 @@ import {
   revokeInvite,
   setModels,
   setSecret,
+  setWebTools,
   updateMember,
   updateWorkspace,
 } from "#/server/yaklet";
@@ -104,6 +107,7 @@ export const Route = createFileRoute("/w/$workspaceId/settings")({
         vault: null,
         sites: null,
         models: null,
+        web: null,
         hosted: false,
         channels: [],
       };
@@ -119,7 +123,7 @@ export const Route = createFileRoute("/w/$workspaceId/settings")({
 
 function WorkspacePage() {
   const { me, workspace } = Route.useRouteContext();
-  const { members, invites, vault, sites, models, hosted, channels } =
+  const { members, invites, vault, sites, models, web, hosted, channels } =
     Route.useLoaderData();
   const manager = managesPeople(workspace.role);
   const canInvite = manager || workspace.members_can_invite === true;
@@ -185,6 +189,18 @@ function WorkspacePage() {
           <ModelsCard
             workspaceId={workspace.id}
             models={models}
+            manager={manager}
+            hosted={hosted}
+            names={Object.fromEntries(
+              members.map((member) => [member.user_id, member.name]),
+            )}
+          />
+        )}
+
+        {web && (
+          <WebSearchCard
+            workspaceId={workspace.id}
+            web={web}
             manager={manager}
             hosted={hosted}
             names={Object.fromEntries(
@@ -698,6 +714,182 @@ function ModelsCard({
                     {dollars(one.cost)}
                   </span>
                 )}
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+    </Card>
+  );
+}
+
+/** Web search for agents: whether every agent here can search the web and
+ * read pages through TinyFish, and with whose key. */
+function WebSearchCard({
+  workspaceId,
+  web,
+  manager,
+  hosted,
+  names,
+}: {
+  workspaceId: string;
+  web: WebTools;
+  manager: boolean;
+  /** On the hosted service, what the server provides is yaklet's. */
+  hosted: boolean;
+  names: Record<string, string>;
+}) {
+  const router = useRouter();
+  // The server's key, no longer provided: nothing to choose there.
+  const [source, setSource] = useState<WebSource>(web.source === "provided" && !web.provided ? "off" : web.source);
+  const [key, setKey] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState("");
+  const [saved, setSaved] = useState(false);
+  const whose = hosted ? "yaklet’s" : "this server’s";
+  const keyKept = web.source === "own" && web.key_set_at_ms;
+  const where =
+    web.source === "off"
+      ? "Off: agents here search the web only with what they bring."
+      : web.source === "provided" && !web.on
+        ? `Off: this server no longer provides a TinyFish key. Use the workspace’s own instead.`
+        : web.source === "provided"
+          ? `On, with ${whose} TinyFish key.`
+          : "On, with the workspace’s own TinyFish key.";
+  // The server's key is shared with every workspace on the server.
+  const shared =
+    web.source === "provided" && web.provided_daily_searches !== undefined && web.provided_daily_pages !== undefined
+      ? `${whose[0].toUpperCase()}${whose.slice(1)} key is shared with every workspace on the server: this one may use ${web.provided_daily_searches} searches and read ${web.provided_daily_pages} pages a day with it. Today: ${web.searches_today} and ${web.pages_today}.`
+      : "TinyFish’s search and page reading are free within its limits, which everyone here using one key shares.";
+
+  async function save(event: FormEvent) {
+    event.preventDefault();
+    setBusy(true);
+    setProblem("");
+    setSaved(false);
+    try {
+      const result = await setWebTools({
+        data: {
+          workspaceId,
+          source,
+          key: source === "own" && key.trim() ? key.trim() : undefined,
+        },
+      });
+      if (!result.ok) return setProblem(result.error);
+      setKey("");
+      setSaved(true);
+      await router.invalidate();
+    } catch {
+      setProblem(SOMETHING_WRONG);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Card>
+      <h2 className="text-[15px] font-semibold">Web search for agents</h2>
+      <p className="mt-0.5 text-sm text-ink-soft">
+        {where} With it on, every agent here can search the web and read pages
+        through TinyFish, whatever its owner has installed; the key stays on the
+        server. {shared}
+      </p>
+      {manager && (
+        <form onSubmit={save} className="mt-3 space-y-3 text-sm">
+          <fieldset className="space-y-1.5">
+            <label className="flex cursor-pointer items-center gap-2">
+              <input
+                type="radio"
+                name="web-source"
+                checked={source === "off"}
+                onChange={() => setSource("off")}
+              />
+              Off
+            </label>
+            {web.provided && (
+              <label className="flex cursor-pointer items-center gap-2">
+                <input
+                  type="radio"
+                  name="web-source"
+                  checked={source === "provided"}
+                  onChange={() => setSource("provided")}
+                />
+                Use {whose} TinyFish key
+              </label>
+            )}
+            <label className="flex cursor-pointer items-center gap-2">
+              <input
+                type="radio"
+                name="web-source"
+                checked={source === "own"}
+                onChange={() => setSource("own")}
+              />
+              Use the workspace’s own TinyFish key
+            </label>
+          </fieldset>
+          {source === "own" && (
+            <div className="space-y-2 rounded-lg bg-blue-tint p-3">
+              <Field
+                label="TinyFish API key"
+                type="password"
+                autoComplete="off"
+                placeholder={
+                  keyKept
+                    ? `Set ${new Date(web.key_set_at_ms ?? 0).toLocaleDateString()}${
+                        web.key_set_by && names[web.key_set_by]
+                          ? ` by ${names[web.key_set_by]}`
+                          : ""
+                      }; paste a new one to change it`
+                    : "Paste the TinyFish key"
+                }
+                value={key}
+                onChange={(event) => setKey(event.target.value)}
+              />
+              <p className="text-ink-soft">
+                Make one at{" "}
+                <a
+                  href="https://agent.tinyfish.ai/api-keys"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="text-blue"
+                >
+                  agent.tinyfish.ai/api-keys
+                </a>
+                .
+              </p>
+            </div>
+          )}
+          {web.source === "own" && source !== "own" && (
+            <p className="text-ink-soft">
+              Saving this removes the workspace’s key from the server.
+            </p>
+          )}
+          <div className="flex items-center gap-3">
+            <Button type="submit" busy={busy}>
+              Save
+            </Button>
+            {saved && <span className="text-mint">Saved.</span>}
+          </div>
+          <Problem>{problem}</Problem>
+        </form>
+      )}
+      {manager && web.used_today && web.used_today.length > 0 && (
+        <>
+          <h3 className="mt-4 text-[13px] font-semibold text-ink-soft">
+            Today, each person’s agents
+          </h3>
+          <ul className="mt-1 divide-y divide-line text-sm">
+            {web.used_today.map((one) => (
+              <li key={one.user_id} className="flex items-center gap-3 py-1">
+                <span className="min-w-0 flex-1 truncate">
+                  {names[one.user_id] ?? "Someone who left"}
+                </span>
+                <span className="text-ink-soft">
+                  {one.searches} {one.searches === 1 ? "search" : "searches"}
+                </span>
+                <span className="w-20 text-right">
+                  {one.pages} {one.pages === 1 ? "page" : "pages"}
+                </span>
               </li>
             ))}
           </ul>

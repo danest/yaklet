@@ -390,6 +390,9 @@ impl Logger {
                 "{} channel {channel_id}",
                 if muted { "muted" } else { "unmuted" }
             ),
+            Ok(ServerMsg::WebTools { on }) => {
+                format!("web search {}", if on { "on" } else { "off" })
+            }
             Ok(ServerMsg::Closed { channel_id, closed }) => format!(
                 "{} channel {channel_id}",
                 if closed { "closed" } else { "reopened" }
@@ -473,13 +476,13 @@ fn pretty(mut body: Value) -> String {
     serde_json::to_string_pretty(&body).unwrap_or_default()
 }
 
-/// Hides session tokens, sign-in codes and the vault's values, so the log
-/// is safe to share.
+/// Hides session tokens, sign-in codes, the vault's values and keys (a
+/// model gateway's, TinyFish's), so the log is safe to share.
 fn redact(value: &mut Value) {
     match value {
         Value::Object(fields) => {
             for (key, field) in fields.iter_mut() {
-                if key == "token" || key == "code" || key == "value" {
+                if key == "token" || key == "code" || key == "value" || key == "key" {
                     *field = Value::String("•••".to_string());
                 } else {
                     redact(field);

@@ -6831,6 +6831,7 @@ dependencies = [
  "tokio-tungstenite",
  "unicode-segmentation",
  "ureq",
+ "url",
  "whisper-rs",
  "yaklet-protocol",
 ]

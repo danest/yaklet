@@ -1,0 +1,104 @@
+#!/usr/bin/env node
+// A pretend TinyFish (Search and Fetch), for trying web search for agents on
+// a development server without an account or a key, on
+// http://127.0.0.1:8799. See "Web search without a TinyFish account" in the
+// README.
+//
+//   GET  /search?query=…&page=…   three results about what was searched for
+//   POST /fetch {"urls": [...]}   each page as Markdown that says its address
+//
+// To try what goes wrong:
+//   - a key of "bad-key": 401, as for a key TinyFish doesn't know
+//   - a search with "busy" in it: 429, the per-minute limit
+//   - a search with "spent" in it: 429, the day's free allowance
+//   - a page whose address has "missing" in it: not found; "slow": timed out
+//   - a page whose address has "long" in it: 30,000 characters of text
+//
+// GET /__requests says what the last calls were sent, headers and all, so
+// tests can check the key went with them; POST /__clear forgets them.
+const http = require("node:http");
+
+const PORT = Number(process.env.PORT ?? 8799);
+const seen = [];
+
+function send(res, status, body) {
+  res.writeHead(status, { "Content-Type": "application/json" });
+  res.end(JSON.stringify(body));
+}
+
+function refusedKey(req, res) {
+  const key = req.headers["x-api-key"];
+  if (!key) {
+    send(res, 401, { error: { code: "MISSING_API_KEY", message: "X-API-Key header is required" } });
+    return true;
+  }
+  if (key === "bad-key") {
+    send(res, 401, { error: { code: "INVALID_API_KEY", message: "The provided API key is invalid" } });
+    return true;
+  }
+  return false;
+}
+
+function search(url, res) {
+  const query = url.searchParams.get("query") ?? "";
+  const page = Number(url.searchParams.get("page") ?? 0);
+  if (!query) return send(res, 400, { error: { code: "INVALID_REQUEST", message: "query is required" } });
+  if (query.includes("busy")) return send(res, 429, { error: { code: "RATE_LIMIT_EXCEEDED", message: "Per-minute limit exceeded" } });
+  if (query.includes("spent")) {
+    return send(res, 429, {
+      error: { code: "RATE_LIMIT_EXCEEDED", message: "Daily free allowance used", details: { reason: "free_allowance_exhausted" } },
+    });
+  }
+  const slug = encodeURIComponent(query.toLowerCase().replace(/\s+/g, "-"));
+  const results = [1, 2, 3].map((n) => ({
+    position: page * 3 + n,
+    site_name: `site${n}.example`,
+    title: `${query} — result ${page * 3 + n}`,
+    snippet: `What site ${n} says about ${query}.`,
+    url: `https://site${n}.example/${slug}`,
+    ...(n === 1 ? { date: "2026-11-01" } : {}),
+  }));
+  send(res, 200, { query, results, total_results: results.length, page });
+}
+
+function fetchPages(body, res) {
+  const urls = Array.isArray(body.urls) ? body.urls : [];
+  if (!urls.length || urls.length > 10) return send(res, 400, { error: { code: "INVALID_REQUEST", message: "urls must have 1 to 10 entries" } });
+  const results = [];
+  const errors = [];
+  for (const url of urls) {
+    if (url.includes("missing")) errors.push({ url, error: "page_not_found", status: 404 });
+    else if (url.includes("slow")) errors.push({ url, error: "timeout" });
+    else {
+      const text = url.includes("long") ? `# Long page\n\n${"words ".repeat(5000)}` : `# A page at ${url}\n\nPretend text from ${url}, read as Markdown.`;
+      results.push({ url, final_url: url, title: `Page at ${url}`, description: null, language: "en", text, format: "markdown", latency_ms: 5 });
+    }
+  }
+  send(res, 200, { results, errors });
+}
+
+http
+  .createServer((req, res) => {
+    const url = new URL(req.url, `http://127.0.0.1:${PORT}`);
+    if (url.pathname === "/__requests") return send(res, 200, seen.slice(-50));
+    if (url.pathname === "/__clear" && req.method === "POST") {
+      seen.length = 0;
+      return send(res, 200, {});
+    }
+    let raw = "";
+    req.on("data", (chunk) => (raw += chunk));
+    req.on("end", () => {
+      let body = {};
+      try {
+        body = raw ? JSON.parse(raw) : {};
+      } catch {
+        return send(res, 400, { error: { code: "INVALID_REQUEST", message: "Body isn't JSON" } });
+      }
+      seen.push({ method: req.method, path: url.pathname, query: Object.fromEntries(url.searchParams), headers: req.headers, body });
+      if (refusedKey(req, res)) return;
+      if (url.pathname.endsWith("/search") && req.method === "GET") return search(url, res);
+      if (url.pathname.endsWith("/fetch") && req.method === "POST") return fetchPages(body, res);
+      send(res, 404, { error: { code: "NOT_FOUND", message: "No such endpoint" } });
+    });
+  })
+  .listen(PORT, "127.0.0.1", () => console.log(`pretend TinyFish on http://127.0.0.1:${PORT}`));

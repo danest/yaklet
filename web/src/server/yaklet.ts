@@ -28,6 +28,8 @@ import type {
   Sites,
   ServerInfo,
   User,
+  WebSource,
+  WebTools,
   Workspace,
 } from "#/lib/types";
 
@@ -207,13 +209,14 @@ export const getWorkspace = createServerFn({ method: "GET" })
       vault: Secret[] | null;
       sites: Sites | null;
       models: Models | null;
+      web: WebTools | null;
       hosted: boolean;
       channels: Channel[];
     } | null> => {
       const id = encodeURIComponent(data.workspaceId);
       // All at once: the sites can take a few seconds when Cloudflare's
       // asked afresh.
-      const [members, invites, vault, sites, models, info, channels] =
+      const [members, invites, vault, sites, models, web, info, channels] =
         await Promise.all([
           read<Member[]>(`/workspaces/${id}/members`),
           // Only owners and admins may list invites; everyone else is refused.
@@ -224,6 +227,8 @@ export const getWorkspace = createServerFn({ method: "GET" })
           read<Sites>(`/workspaces/${id}/sites`).catch(() => null),
           // Where its agents get models: none from a server before models.
           read<Models>(`/workspaces/${id}/models`).catch(() => null),
+          // Web search for agents: none from a server before it.
+          read<WebTools>(`/workspaces/${id}/web`).catch(() => null),
           read<ServerInfo>("/info").catch(() => null),
           // Where a guest can be invited to.
           read<Channel[]>(`/workspaces/${id}/channels`).catch(() => null),
@@ -235,6 +240,7 @@ export const getWorkspace = createServerFn({ method: "GET" })
         vault: vault?.ok ? vault.value : null,
         sites: vault?.ok && sites?.ok ? sites.value : null,
         models: models?.ok ? models.value : null,
+        web: web?.ok ? web.value : null,
         hosted: info?.ok ? info.value.hosted : false,
         // Only what a guest can be invited into, and only what the form shows.
         channels: channels?.ok
@@ -292,6 +298,26 @@ export const setModels = createServerFn({ method: "POST" })
         gateway_id: data.gatewayId,
         monthly_tokens: data.monthlyTokens,
       },
+    ),
+  );
+
+/** Turns web search on or off for the workspace's agents, or changes whose
+ * TinyFish key it uses. Owners and admins only. */
+export const setWebTools = createServerFn({ method: "POST" })
+  .validator(
+    (data: { workspaceId: string; source: WebSource; key?: string }) => ({
+      workspaceId: text(data?.workspaceId),
+      source: (["off", "provided", "own"] as const).includes(data?.source)
+        ? data.source
+        : "off",
+      key: data?.key ? text(data.key) : undefined,
+    }),
+  )
+  .handler(({ data }) =>
+    api<WebTools>(
+      "PUT",
+      `/workspaces/${encodeURIComponent(data.workspaceId)}/web`,
+      { source: data.source, key: data.key },
     ),
   );
 

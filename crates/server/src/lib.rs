@@ -185,6 +185,7 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
                         | &"vault"
                         | &"sites"
                         | &"models"
+                        | &"web"
                         | &"profile"
                         | &"status"
                         | &"export"
