@@ -820,6 +820,50 @@ and **Other keys** for anything else.
 - **Members** see what's set up and how it's doing, not what's left, and
   can't change anything. Guests have no agents, so there's nothing for them.
 
+### Apps, bots and webhooks
+
+Your own tools and scripts can post into yaklet, as they do into Slack. On
+the **Integrations** page, under **Apps and webhooks**, owners and admins
+add an app: a name, what it's for, and what its token may do. Each app is
+a member with an **App** badge, which belongs to the workspace, so it
+keeps working when whoever added it leaves. Like anyone, it sees the
+public channels, and private ones it's added to.
+
+- **Incoming webhooks**, as Slack's: a secret address that posts to one
+  channel, so any tool with a "Slack webhook URL" box (Grafana, Sentry, CI,
+  uptime monitors) works as it is. It takes Slack's messages: JSON or a
+  form's `payload`, with `text`, `blocks` and `attachments` (turned into
+  text) and `thread_ts`. It answers `ok`, or Slack's error as text; with
+  `?wait=true`, JSON with the new message's `ts`, so a tool can thread its
+  follow-ups. A webhook for a private channel adds its app to it.
+- **An API shaped as Slack's Web API**, with the app's bot token
+  (`Authorization: Bearer ykb_…`): `auth.test`, `chat.postMessage`,
+  `chat.update`, `chat.delete`, `reactions.add` and `.remove`,
+  `conversations.list`, `.info`, `.members`, `.history` and `.replies`,
+  and `users.list` and `.info`, at `/api/<method>` on the API's address or
+  the web app's. Answers are Slack's: `{ok, error}`, cursors, `ts` ids, and
+  429 with `Retry-After`. Slack's libraries work with their base address
+  set to `…/api/`. Scopes are Slack's: `chat:write`, `reactions:write`,
+  `channels:read`, `channels:history` and `users:read`.
+- **Text** is yaklet's, which is Slack's mrkdwn, so `*bold*` and the rest
+  work; Slack's `<@U…>`, `<#C…>`, `<url|label>` and `&lt;` are turned into
+  yaklet's. An app can mention people, but never everyone: `@here`,
+  `@channel` and `@everyone` from an app reach nobody, and nobody gets an
+  email because an app mentioned them.
+- **Secrets:** a token or webhook address is shown once, when it's made
+  (with **Copy**), and only its hash is kept. **New token** and **New
+  address** replace one that leaked; removing an app stops its token and
+  webhooks, and an app that never said anything leaves nothing behind.
+  The Worker checks a token's or address's signature before the workspace
+  wakes up.
+- **Limits:** each app posts to a channel in a burst of 5, then one a
+  second, and makes other calls in a burst of 50, then 50 a minute; each
+  webhook posts in a burst of 5, then one a second.
+
+Next, apps will hear what happens (events, signed as Slack's are), and
+slash commands and buttons will follow; see
+`docs/research/slack-platform.md`.
+
 ### The vault
 
 The vault keeps secrets your agents use, such as an API token for your
@@ -1469,6 +1513,7 @@ The next sign-in as Ana, Bob or Cara creates them and Dev Team again.
 | Talking instead of typing | `crates/app/src/voice.rs` (the microphone, Whisper and the model); holding Space in `text_input.rs`; the mic button and strip in `chat.rs` |
 | Voice messages | `send_voice_message`, `post_voice_message`, `sound_card`, `toggle_sound` and `play_sound` in `chat.rs`; `write_wav`, `read_sound` (off the main thread, panics caught) and `Playing` (rodio) in `voice.rs` |
 | Choosing an agent's model, mode and effort | `read_settings` and `set_setting` in `acp.rs`; `find_settings` in `agent_host.rs`; `settings_picker` in `chat.rs`; the model's name in `update_agent` in `crates/server/src/workspace.rs` |
+| Apps and webhooks        | `crates/server/src/workspace/apps.rs` (managing apps, the API's methods, webhooks, Slack's text); `hook_call` and `bot_call` in `crates/server/src/lib.rs`; `passApp` in `web/src/worker.ts`; `Apps` in `web/src/routes/w.$workspaceId.integrations.tsx`; `render_apps` in `crates/app/src/chat/integrations.rs` |
 | Turning AI off           | `crates/server/src/workspace/ai.rs` (`agents_on` is the server's check); `set_ai` and `render_ai_switches` in `crates/app/src/chat.rs` and `chat/integrations.rs`; `web/src/components/AiCard.tsx` |
 | Integrations             | `crates/app/src/chat/integrations.rs`; `web/src/routes/w.$workspaceId.integrations.tsx`; what's left to spend in `crates/server/src/workspace/balances.rs`, with each service's in `web.rs` and `models.rs` |
 | Sites                    | `crates/server/src/workspace/sites.rs`; the **Sites** pane in `chat.rs`; `SitesList` in `web/src/routes/w.$workspaceId.integrations.tsx`; `script/fake-cloudflare` |

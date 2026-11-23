@@ -58,6 +58,9 @@ const MAX_BODY = 110 * 1024 * 1024;
 export default {
   async fetch(request: Request, ...rest: unknown[]): Promise<Response> {
     const url = new URL(request.url);
+    // Apps' calls and webhooks, with their own token or secret: passed on as
+    // they are, never with the cookie.
+    if (APP_CALL.test(url.pathname) || HOOK.test(url.pathname)) return passApp(request, url);
     if (url.pathname.startsWith("/api/")) return pass(request, url);
     return (start.fetch as (request: Request, ...rest: unknown[]) => Promise<Response>)(
       request,
@@ -110,6 +113,39 @@ async function pass(request: Request, url: URL): Promise<Response> {
   const target = `${path}${query.size ? `?${query}` : ""}`;
   // Deployed, over the service binding, which never leaves Cloudflare; in
   // development, the API's own address.
+  if (import.meta.env.DEV) {
+    const base = import.meta.env.VITE_YAKLET_API ?? "http://localhost:8787";
+    return fetch(`${base}${target}`, init);
+  }
+  return (env as { API: Fetcher }).API.fetch(`https://api${target}`, init);
+}
+
+/** An app's call to yaklet's API, shaped as Slack's: `/api/chat.postMessage`. */
+const APP_CALL = /^\/api\/[A-Za-z]+\.[A-Za-z.]+$/;
+/** An incoming webhook's address. */
+const HOOK = /^\/hooks\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+\/[A-Za-z0-9_]+$/;
+/** The most an app's call or a webhook's message can be, as the API takes. */
+const MAX_APP_BODY = 1024 * 1024;
+
+/**
+ * Passes an app's call or a webhook's message on to the API, as it came:
+ * its own Authorization, body and query, and no cookie, so the address an
+ * app is given can be this site's as well as the API's.
+ */
+async function passApp(request: Request, url: URL): Promise<Response> {
+  if (!["GET", "POST"].includes(request.method)) return problem(405, "Not that way.");
+  const length = Number(request.headers.get("Content-Length") ?? 0);
+  if (length > MAX_APP_BODY) return problem(413, "That's too big.");
+  const headers = new Headers();
+  for (const name of ["Authorization", "Content-Type"]) {
+    const value = request.headers.get(name);
+    if (value) headers.set(name, value);
+  }
+  const ip = request.headers.get("CF-Connecting-IP");
+  if (ip) headers.set("CF-Connecting-IP", ip);
+  const init: RequestInit = { method: request.method, headers };
+  if (request.method === "POST") init.body = await request.arrayBuffer();
+  const target = `${url.pathname}${url.search}`;
   if (import.meta.env.DEV) {
     const base = import.meta.env.VITE_YAKLET_API ?? "http://localhost:8787";
     return fetch(`${base}${target}`, init);

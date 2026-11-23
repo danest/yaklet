@@ -14,7 +14,10 @@
 //! Keys are taken from the clipboard, as the vault's are, so they're never
 //! on screen, and are off the clipboard once saved.
 
-use yaklet_protocol::api::{Balance, ModelGateway, ModelSource, Models, SetAi, SetModels};
+use yaklet_protocol::api::{
+    APP_SCOPES, App, Balance, ModelGateway, ModelSource, Models, NewApp, NewWebhook, SetAi,
+    SetModels, UpdateApp,
+};
 
 use super::*;
 
@@ -30,6 +33,8 @@ type Step = (&'static str, Option<(&'static str, &'static str)>);
 /// page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Integration {
+    /// Apps: bots that post through the API and incoming webhooks.
+    Apps,
     /// Web search and reading pages, through TinyFish.
     TinyFish,
     /// Models through a gateway, with the workspace's own key.
@@ -45,6 +50,7 @@ pub(super) enum Integration {
 impl Integration {
     fn id(self) -> &'static str {
         match self {
+            Integration::Apps => "apps",
             Integration::TinyFish => "tinyfish",
             Integration::Gateway(ModelGateway::OpenRouter) => "openrouter",
             Integration::Gateway(ModelGateway::Vercel) => "vercel",
@@ -57,6 +63,7 @@ impl Integration {
 
     fn name(self, hosted: bool) -> String {
         match self {
+            Integration::Apps => "Apps and webhooks".to_string(),
             Integration::TinyFish => "TinyFish".to_string(),
             Integration::Gateway(gateway) => gateway.name().to_string(),
             Integration::ProvidedModels if hosted => "yaklet’s models".to_string(),
@@ -69,6 +76,7 @@ impl Integration {
     /// What it gives agents, in a word or two.
     fn kind(self) -> &'static str {
         match self {
+            Integration::Apps => "API",
             Integration::TinyFish => "Web search",
             Integration::Gateway(_) | Integration::ProvidedModels => "Models",
             Integration::Cloudflare => "Sites",
@@ -79,6 +87,10 @@ impl Integration {
     /// What it's for, in a line.
     fn about(self) -> &'static str {
         match self {
+            Integration::Apps => {
+                "Your own tools and scripts post into channels: incoming webhooks that take \
+                 Slack’s messages, and a bot token for an API shaped like Slack’s."
+            }
             Integration::TinyFish => {
                 "Every agent here can search the web and read pages, whatever its owner has \
                  installed. Free within TinyFish’s daily allowance."
@@ -111,6 +123,7 @@ impl Integration {
     /// Its badge's letters and colors.
     fn badge(self) -> (&'static str, u32) {
         match self {
+            Integration::Apps => ("{ }", 0x334155),
             Integration::TinyFish => ("TF", 0x0e7c86),
             Integration::Gateway(ModelGateway::OpenRouter) => ("OR", 0x6d4ed8),
             Integration::Gateway(ModelGateway::Vercel) => ("▲", 0x111111),
@@ -155,6 +168,7 @@ impl Chat {
     /// spend.
     pub(super) fn load_integrations(&mut self, cx: &mut Context<Self>) {
         self.load_ai_settings(cx);
+        self.load_apps(cx);
         self.load_web_settings(cx);
         self.load_models(cx);
         self.load_vault(cx);
@@ -177,6 +191,85 @@ impl Chat {
             .ok();
         })
         .detach();
+    }
+
+    /// Fetches the workspace's apps.
+    fn load_apps(&mut self, cx: &mut Context<Self>) {
+        let (api, workspace) = (self.api.clone(), self.workspace_id.clone());
+        cx.spawn(async move |this, cx| {
+            let fetched = cx
+                .background_executor()
+                .spawn(async move { api.apps(&workspace) })
+                .await;
+            this.update(cx, |chat, cx| {
+                // A guest's, or a server from before apps: none to show.
+                chat.apps = fetched.ok();
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Adds an app with what's typed and chosen, and shows its token once.
+    fn create_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.app_name_input.read(cx).text().trim().to_string();
+        if name.is_empty() {
+            return self.say("Give the app a name.", cx);
+        }
+        let new = NewApp {
+            name,
+            about: self.app_about_input.read(cx).text().trim().to_string(),
+            scopes: self.app_scopes_draft.clone(),
+        };
+        self.run(
+            window,
+            cx,
+            move |api, workspace| {
+                let made = api.create_app(&workspace, &new)?;
+                Ok((made, api.apps(&workspace)?))
+            },
+            |chat, (made, apps), window, cx| {
+                chat.apps = Some(apps);
+                chat.app_shown = Some((
+                    made.app.user_id.clone(),
+                    format!("{}’s token", made.app.name),
+                    made.token,
+                ));
+                for input in [&chat.app_name_input, &chat.app_about_input] {
+                    input.update(cx, |input, cx| input.set_text("", window, cx));
+                }
+                chat.app_scopes_draft = vec!["chat:write".to_string()];
+            },
+        );
+    }
+
+    /// Changes something about an app, or its webhooks, then fetches them
+    /// again; `shown`, if the change gives back something to show once.
+    fn change_app(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(api::Api, &str) -> api::Result<Option<(String, String, String)>>
+        + Send
+        + 'static,
+    ) {
+        self.run(
+            window,
+            cx,
+            move |api, workspace| {
+                let shown = change(api.clone(), &workspace)?;
+                Ok((shown, api.apps(&workspace)?))
+            },
+            |chat, (shown, apps), _, _| {
+                chat.apps = Some(apps);
+                chat.app_removing = None;
+                chat.webhook_picking = None;
+                if shown.is_some() {
+                    chat.app_shown = shown;
+                }
+            },
+        );
     }
 
     /// Fetches the workspace's AI settings.
@@ -292,7 +385,7 @@ impl Chat {
     /// Whether `integration` is for agents, so out of sight while they're
     /// off.
     pub(super) fn for_agents(integration: Integration) -> bool {
-        !matches!(integration, Integration::Cloudflare)
+        !matches!(integration, Integration::Cloudflare | Integration::Apps)
     }
 
     /// What's set up, in the order the page lists it.
@@ -306,6 +399,9 @@ impl Chat {
 
     fn integrations_set_up(&self) -> Vec<Integration> {
         let mut added = Vec::new();
+        if self.apps.as_ref().is_some_and(|apps| !apps.is_empty()) {
+            added.push(Integration::Apps);
+        }
         if self
             .web_settings
             .as_ref()
@@ -333,6 +429,9 @@ impl Chat {
     fn integrations_available(&self) -> Vec<Integration> {
         let added = self.integrations_added();
         let mut all = Vec::new();
+        if self.apps.is_some() {
+            all.push(Integration::Apps);
+        }
         if self.web_settings.is_some() {
             all.push(Integration::TinyFish);
         }
@@ -395,6 +494,27 @@ impl Chat {
             "this server’s"
         };
         match integration {
+            Integration::Apps => {
+                let apps = self.apps.as_deref().unwrap_or_default();
+                if apps.is_empty() {
+                    return "Not set up.".to_string();
+                }
+                let hooks: usize = apps.iter().map(|app| app.webhooks.len()).sum();
+                format!(
+                    "{} {}: {}{}.",
+                    apps.len(),
+                    if apps.len() == 1 { "app" } else { "apps" },
+                    apps.iter()
+                        .map(|app| app.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    match hooks {
+                        0 => String::new(),
+                        1 => ", with 1 webhook".to_string(),
+                        n => format!(", with {n} webhooks"),
+                    }
+                )
+            }
             Integration::TinyFish => {
                 let Some(web) = &self.web_settings else {
                     return String::new();
@@ -1323,13 +1443,14 @@ impl Chat {
             }
         }
         pane = match integration {
+            Integration::Apps => self.render_apps(pane, manager, cx),
             Integration::TinyFish => self.render_tinyfish(pane, manager, added, cx),
             Integration::Gateway(gateway) => self.render_gateway(pane, gateway, manager, added, cx),
             Integration::ProvidedModels => self.render_provided_models(pane, manager, added, cx),
             Integration::Cloudflare => self.render_cloudflare(pane, manager, added, cx),
             Integration::OtherKeys => pane,
         };
-        if manager && added {
+        if manager && added && integration != Integration::Apps {
             pane = pane.child(self.remove_integration(integration, cx));
         }
         pane
@@ -1681,6 +1802,459 @@ impl Chat {
             )
     }
 
+    /// Apps and webhooks: how apps post, each app with what its token may
+    /// do and its webhooks, and adding one, for owners and admins.
+    fn render_apps(&self, mut pane: Div, manager: bool, cx: &mut Context<Self>) -> Div {
+        let base = self.api.base().trim_end_matches('/').to_string();
+        pane = pane.child(section_title("How apps post")).child(
+            div()
+                .max_w(px(560.))
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    "Incoming webhooks: paste a webhook’s address into any tool with a “Slack \
+                     webhook URL” box, such as Grafana, Sentry or your CI. It posts to its channel.",
+                )
+                .child(format!(
+                    "The API: calls shaped as Slack’s, with the app’s token, such as \
+                     {base}/api/chat.postMessage. Slack’s libraries work with their base address \
+                     set to {base}/api/."
+                ))
+                .child(
+                    div().text_size(px(12.)).text_color(rgb(INK_SOFT)).child(
+                        "Each app is a member with an App badge. It sees the public channels, \
+                         and private ones it’s added to, and can never mention everyone.",
+                    ),
+                ),
+        );
+        let apps = self.apps.clone().unwrap_or_default();
+        for app in apps {
+            pane = pane.child(self.render_app(app, manager, &base, cx));
+        }
+        if manager {
+            pane = pane.child(self.render_new_app(cx));
+        }
+        pane
+    }
+
+    /// One app: who added it, what its token may do, its webhooks, and for
+    /// owners and admins, changing them.
+    fn render_app(&self, app: App, manager: bool, base: &str, cx: &mut Context<Self>) -> Div {
+        let when = |ms: i64| local(ms).format("%b %-d, %-I:%M %p").to_string();
+        let id = app.user_id.clone();
+        let mut card = div()
+            .w_full()
+            .max_w(px(560.))
+            .mt(px(14.))
+            .px(px(14.))
+            .py(px(12.))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(rgb(LINE))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(app.name.clone()),
+                    )
+                    .child(member_badge("App", 11.)),
+            )
+            .when(!app.about.is_empty(), |card| card.child(app.about.clone()))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(INK_SOFT))
+                    .child(format!(
+                        "Added by {}, {}{}",
+                        self.name(&app.added_by),
+                        when(app.added_at_ms),
+                        app.used_at_ms
+                            .map(|used| format!(" · last used {}", when(used)))
+                            .unwrap_or_else(|| " · not used yet".to_string())
+                    )),
+            );
+        // What's shown this once, to copy.
+        if let Some((_, what, value)) = self
+            .app_shown
+            .as_ref()
+            .filter(|(shown, _, _)| *shown == app.user_id)
+        {
+            let copied = value.clone();
+            card = card.child(
+                div()
+                    .mt(px(6.))
+                    .px(px(12.))
+                    .py(px(10.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .rounded(px(8.))
+                    .bg(rgb(0xdff3e8))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!("{what}: copy it now, it won’t be shown again.")),
+                    )
+                    .child(
+                        div()
+                            .font_family("Menlo")
+                            .text_size(px(12.))
+                            .child(value.clone()),
+                    )
+                    .child(div().flex().child(
+                        link_button(ElementId::Name(format!("copy-{id}").into()), "Copy").on_click(
+                            cx.listener(move |_, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()))
+                            }),
+                        ),
+                    )),
+            );
+        }
+        card = card.child(section_title("What its token may do"));
+        for (scope, meaning) in APP_SCOPES {
+            let on = app.scopes.iter().any(|have| have == scope);
+            let (app_id, scopes) = (id.clone(), app.scopes.clone());
+            card = card.child(
+                check_row(
+                    ElementId::Name(format!("scope-{id}-{scope}").into()),
+                    on,
+                    meaning,
+                    scope,
+                    manager,
+                )
+                .when(manager, |row| {
+                    row.on_click(cx.listener(move |chat, _, window, cx| {
+                        let scopes: Vec<String> = if on {
+                            scopes
+                                .iter()
+                                .filter(|have| *have != scope)
+                                .cloned()
+                                .collect()
+                        } else {
+                            scopes.iter().cloned().chain([scope.to_string()]).collect()
+                        };
+                        let app_id = app_id.clone();
+                        chat.change_app(window, cx, move |api, workspace| {
+                            let update = UpdateApp {
+                                scopes: Some(scopes),
+                                ..UpdateApp::default()
+                            };
+                            api.update_app(workspace, &app_id, &update)?;
+                            Ok(None)
+                        })
+                    }))
+                }),
+            );
+        }
+        if !manager {
+            return card;
+        }
+        card = card.child(section_title("Incoming webhooks"));
+        if app.webhooks.is_empty() {
+            card = card.child(div().text_color(rgb(INK_SOFT)).child("None yet."));
+        }
+        for webhook in &app.webhooks {
+            let channel = self
+                .channel(&webhook.channel_id)
+                .map(|channel| channel.name.clone())
+                .unwrap_or_else(|| "a channel".to_string());
+            let (renew, remove) = (
+                (
+                    id.clone(),
+                    webhook.id.clone(),
+                    channel.clone(),
+                    base.to_string(),
+                ),
+                (id.clone(), webhook.id.clone()),
+            );
+            card = card.child(
+                div()
+                    .py(px(4.))
+                    .flex()
+                    .items_center()
+                    .gap(px(14.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(format!("#{channel}"))
+                            .child(
+                                div().text_size(px(12.)).text_color(rgb(INK_SOFT)).child(
+                                    webhook
+                                        .used_at_ms
+                                        .map(|used| format!("Last used {}", when(used)))
+                                        .unwrap_or_else(|| "Not used yet".to_string()),
+                                ),
+                            ),
+                    )
+                    .child(
+                        link_button(
+                            ElementId::Name(format!("hook-new-{}", webhook.id).into()),
+                            "New address",
+                        )
+                        .on_click(cx.listener(
+                            move |chat, _, window, cx| {
+                                let (app_id, hook, channel, base) = renew.clone();
+                                chat.change_app(window, cx, move |api, workspace| {
+                                    let made = api.new_webhook_secret(workspace, &app_id, &hook)?;
+                                    Ok(Some((
+                                        app_id,
+                                        format!("The webhook for #{channel}’s new address"),
+                                        format!("{base}{}", made.path.unwrap_or_default()),
+                                    )))
+                                })
+                            },
+                        )),
+                    )
+                    .child(
+                        link_button(
+                            ElementId::Name(format!("hook-remove-{}", webhook.id).into()),
+                            "Remove",
+                        )
+                        .text_color(rgb(CORAL))
+                        .on_click(cx.listener(
+                            move |chat, _, window, cx| {
+                                let (app_id, hook) = remove.clone();
+                                chat.change_app(window, cx, move |api, workspace| {
+                                    api.remove_webhook(workspace, &app_id, &hook)?;
+                                    Ok(None)
+                                })
+                            },
+                        )),
+                    ),
+            );
+        }
+        // Adding one: the channels it could post to.
+        if self.webhook_picking.as_deref() == Some(id.as_str()) {
+            let mut channels: Vec<&Channel> = self
+                .channels
+                .iter()
+                .filter(|channel| channel.kind != ChannelKind::Direct && !channel.archived)
+                .collect();
+            channels.sort_by(|a, b| a.name.cmp(&b.name));
+            card = card.child(
+                div()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Which channel it posts to:"),
+            );
+            for channel in channels {
+                let (app_id, channel_id, name, base) = (
+                    id.clone(),
+                    channel.id.clone(),
+                    channel.name.clone(),
+                    base.to_string(),
+                );
+                card = card.child(
+                    div()
+                        .id(ElementId::Name(
+                            format!("hook-for-{id}-{}", channel.id).into(),
+                        ))
+                        .px(px(10.))
+                        .py(px(4.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(BLUE_TINT)))
+                        .child(format!(
+                            "{}{}",
+                            if channel.kind == ChannelKind::Private {
+                                "🔒 "
+                            } else {
+                                "#"
+                            },
+                            channel.name
+                        ))
+                        .on_click(cx.listener(move |chat, _, window, cx| {
+                            let (app_id, channel_id, name, base) = (
+                                app_id.clone(),
+                                channel_id.clone(),
+                                name.clone(),
+                                base.clone(),
+                            );
+                            chat.change_app(window, cx, move |api, workspace| {
+                                let made = api.add_webhook(
+                                    workspace,
+                                    &app_id,
+                                    &NewWebhook { channel_id },
+                                )?;
+                                Ok(Some((
+                                    app_id,
+                                    format!("The webhook for #{name}"),
+                                    format!("{base}{}", made.path.unwrap_or_default()),
+                                )))
+                            })
+                        })),
+                );
+            }
+        }
+        let (picking, token_for, removing_id, confirm_id) =
+            (id.clone(), id.clone(), id.clone(), id.clone());
+        let asking = self.app_removing.as_deref() == Some(id.as_str());
+        card = card.child(
+            div()
+                .pt(px(10.))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(16.))
+                .child(
+                    link_button(
+                        ElementId::Name(format!("hook-add-{id}").into()),
+                        if self.webhook_picking.as_deref() == Some(id.as_str()) {
+                            "Cancel"
+                        } else {
+                            "Add a webhook"
+                        },
+                    )
+                    .on_click(cx.listener(move |chat, _, _, cx| {
+                        chat.webhook_picking =
+                            if chat.webhook_picking.as_deref() == Some(picking.as_str()) {
+                                None
+                            } else {
+                                Some(picking.clone())
+                            };
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    link_button(ElementId::Name(format!("token-{id}").into()), "New token")
+                        .on_click(cx.listener(move |chat, _, window, cx| {
+                            let app_id = token_for.clone();
+                            let name = chat
+                                .apps
+                                .iter()
+                                .flatten()
+                                .find(|app| app.user_id == app_id)
+                                .map(|app| app.name.clone())
+                                .unwrap_or_default();
+                            chat.change_app(window, cx, move |api, workspace| {
+                                let made = api.new_app_token(workspace, &app_id)?;
+                                Ok(Some((app_id, format!("{name}’s new token"), made.token)))
+                            })
+                        })),
+                )
+                .child(if asking {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .px(px(10.))
+                        .py(px(4.))
+                        .rounded(px(8.))
+                        .bg(rgb(CORAL_WASH))
+                        .child(format!(
+                            "Remove {}? Its token and webhooks stop working.",
+                            app.name
+                        ))
+                        .child(
+                            link_button(
+                                ElementId::Name(format!("remove-yes-{id}").into()),
+                                "Remove",
+                            )
+                            .text_color(rgb(CORAL))
+                            .on_click(cx.listener(
+                                move |chat, _, window, cx| {
+                                    let app_id = confirm_id.clone();
+                                    chat.change_app(window, cx, move |api, workspace| {
+                                        api.remove_app(workspace, &app_id)?;
+                                        Ok(None)
+                                    })
+                                },
+                            )),
+                        )
+                        .child(
+                            link_button(
+                                ElementId::Name(format!("remove-no-{id}").into()),
+                                "Cancel",
+                            )
+                            .on_click(cx.listener(|chat, _, _, cx| {
+                                chat.app_removing = None;
+                                cx.notify();
+                            })),
+                        )
+                        .into_any_element()
+                } else {
+                    link_button(
+                        ElementId::Name(format!("remove-{id}").into()),
+                        format!("Remove {}", app.name),
+                    )
+                    .text_color(rgb(CORAL))
+                    .on_click(cx.listener(move |chat, _, _, cx| {
+                        chat.app_removing = Some(removing_id.clone());
+                        cx.notify();
+                    }))
+                    .into_any_element()
+                }),
+        );
+        card
+    }
+
+    /// Adding an app: its name, what it's for, and what its token may do.
+    fn render_new_app(&self, cx: &mut Context<Self>) -> Div {
+        let mut form = div()
+            .w_full()
+            .max_w(px(440.))
+            .pt(px(10.))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(section_title("Add an app"))
+            .child(label("Name"))
+            .child(field(&self.app_name_input))
+            .child(label("What it’s for (optional)"))
+            .child(field(&self.app_about_input))
+            .child(label("What its token may do"));
+        for (scope, meaning) in APP_SCOPES {
+            let on = self.app_scopes_draft.iter().any(|have| have == scope);
+            form = form.child(
+                check_row(
+                    ElementId::Name(format!("new-scope-{scope}").into()),
+                    on,
+                    meaning,
+                    scope,
+                    true,
+                )
+                .on_click(cx.listener(move |chat, _, _, cx| {
+                    if on {
+                        chat.app_scopes_draft.retain(|have| have != scope);
+                    } else {
+                        chat.app_scopes_draft.push(scope.to_string());
+                    }
+                    cx.notify();
+                })),
+            );
+        }
+        form.child(
+            div()
+                .text_size(px(12.))
+                .text_color(rgb(INK_SOFT))
+                .child("A webhook needs none of these: it posts to its own channel."),
+        )
+        .child(
+            div().pt(px(4.)).flex().child(
+                primary_button(
+                    "add-app",
+                    if self.busy {
+                        "One sec…"
+                    } else {
+                        "Add the app"
+                    },
+                )
+                .on_click(cx.listener(|chat, _, window, cx| chat.create_app(window, cx))),
+            ),
+        )
+    }
+
     fn render_cloudflare(
         &self,
         mut pane: Div,
@@ -1803,7 +2377,7 @@ impl Chat {
                 "The token and account are removed from the vault: agents \
                 started after this can’t deploy."
             }
-            Integration::OtherKeys => "",
+            Integration::OtherKeys | Integration::Apps => "",
         };
         let mut section = div().pt(px(18.)).max_w(px(560.)).flex().flex_col();
         if !self.integration_removing {
@@ -1846,7 +2420,7 @@ impl Chat {
                                     chat.set_models(ModelSource::Off, None, false, window, cx)
                                 }
                                 Integration::Cloudflare => chat.remove_cloudflare(window, cx),
-                                Integration::OtherKeys => {}
+                                Integration::OtherKeys | Integration::Apps => {}
                             }
                         })),
                 )
@@ -1882,7 +2456,7 @@ fn integration_badge(integration: Integration, size: f32) -> impl IntoElement {
 
 /// A checkbox with its title and what it means.
 fn check_row(
-    id: &'static str,
+    id: impl Into<ElementId>,
     on: bool,
     title: &'static str,
     text: &'static str,

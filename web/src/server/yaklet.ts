@@ -15,6 +15,7 @@ import { env } from "cloudflare:workers";
 import { SOMETHING_WRONG, UNREACHABLE } from "#/lib/messages";
 import type {
   AiSettings,
+  App,
   Balance,
   Channel,
   GuestInvite,
@@ -32,6 +33,7 @@ import type {
   User,
   WebSource,
   WebTools,
+  Webhook,
   Workspace,
 } from "#/lib/types";
 
@@ -254,24 +256,38 @@ export const getIntegrations = createServerFn({ method: "GET" })
       web: WebTools | null;
       hosted: boolean;
       ai: AiSettings | null;
+      apps: App[] | null;
+      channels: { id: string; name: string; kind: string }[];
     } | null> => {
       const id = encodeURIComponent(data.workspaceId);
       // All at once: the sites can take a few seconds when Cloudflare's
       // asked afresh.
-      const [members, vault, sites, models, web, info, ai] = await Promise.all([
-        read<Member[]>(`/workspaces/${id}/members`),
-        // A server without a vault key has none.
-        read<Secret[]>(`/workspaces/${id}/vault`).catch(() => null),
-        // Read with the vault's token: none without a vault.
-        read<Sites>(`/workspaces/${id}/sites`).catch(() => null),
-        read<Models>(`/workspaces/${id}/models`).catch(() => null),
-        read<WebTools>(`/workspaces/${id}/web`).catch(() => null),
-        read<ServerInfo>("/info").catch(() => null),
-        read<AiSettings>(`/workspaces/${id}/ai`).catch(() => null),
-      ]);
+      const [members, vault, sites, models, web, info, ai, apps, channels] =
+        await Promise.all([
+          read<Member[]>(`/workspaces/${id}/members`),
+          // A server without a vault key has none.
+          read<Secret[]>(`/workspaces/${id}/vault`).catch(() => null),
+          // Read with the vault's token: none without a vault.
+          read<Sites>(`/workspaces/${id}/sites`).catch(() => null),
+          read<Models>(`/workspaces/${id}/models`).catch(() => null),
+          read<WebTools>(`/workspaces/${id}/web`).catch(() => null),
+          read<ServerInfo>("/info").catch(() => null),
+          read<AiSettings>(`/workspaces/${id}/ai`).catch(() => null),
+          read<App[]>(`/workspaces/${id}/apps`).catch(() => null),
+          read<Channel[]>(`/workspaces/${id}/channels`).catch(() => null),
+        ]);
       if (!members.ok) return null;
       return {
         ai: ai?.ok ? ai.value : null,
+        apps: apps?.ok ? apps.value : null,
+        // Where a webhook can post: channels, not direct messages.
+        channels: channels?.ok
+          ? channels.value
+              .filter(
+                (channel) => channel.kind !== "direct" && !channel.archived,
+              )
+              .map(({ id, name, kind }) => ({ id, name, kind }))
+          : [],
         names: Object.fromEntries(
           members.value.map((member) => [member.user_id, member.name]),
         ),
@@ -282,6 +298,121 @@ export const getIntegrations = createServerFn({ method: "GET" })
         hosted: info?.ok ? info.value.hosted : false,
       };
     },
+  );
+
+const appPath = (workspaceId: string, rest = "") =>
+  `/workspaces/${encodeURIComponent(workspaceId)}/apps${rest}`;
+const plainId = (value: unknown) =>
+  typeof value === "string" && /^[A-Za-z0-9_-]+$/.test(value) ? value : "";
+
+/** Adds an app; its token comes back this once. Owners and admins only. */
+export const createApp = createServerFn({ method: "POST" })
+  .validator(
+    (data: {
+      workspaceId: string;
+      name: string;
+      about: string;
+      scopes: string[];
+    }) => ({
+      workspaceId: text(data?.workspaceId),
+      name: text(data?.name),
+      about: text(data?.about),
+      scopes: Array.isArray(data?.scopes) ? data.scopes.map(text) : [],
+    }),
+  )
+  .handler(({ data }) =>
+    api<{ app: App; token: string }>("POST", appPath(data.workspaceId), {
+      name: data.name,
+      about: data.about,
+      scopes: data.scopes,
+    }),
+  );
+
+/** Changes what an app's token may do. Owners and admins only. */
+export const setAppScopes = createServerFn({ method: "POST" })
+  .validator(
+    (data: { workspaceId: string; appId: string; scopes: string[] }) => ({
+      workspaceId: text(data?.workspaceId),
+      appId: plainId(data?.appId),
+      scopes: Array.isArray(data?.scopes) ? data.scopes.map(text) : [],
+    }),
+  )
+  .handler(({ data }) =>
+    api<App>("PATCH", appPath(data.workspaceId, `/${data.appId}`), {
+      scopes: data.scopes,
+    }),
+  );
+
+/** Removes an app: its token and webhooks stop working. */
+export const removeApp = createServerFn({ method: "POST" })
+  .validator((data: { workspaceId: string; appId: string }) => ({
+    workspaceId: text(data?.workspaceId),
+    appId: plainId(data?.appId),
+  }))
+  .handler(({ data }) =>
+    api<void>("DELETE", appPath(data.workspaceId, `/${data.appId}`)),
+  );
+
+/** A new token for an app, this once; the old one stops working. */
+export const newAppToken = createServerFn({ method: "POST" })
+  .validator((data: { workspaceId: string; appId: string }) => ({
+    workspaceId: text(data?.workspaceId),
+    appId: plainId(data?.appId),
+  }))
+  .handler(({ data }) =>
+    api<{ token: string }>(
+      "POST",
+      appPath(data.workspaceId, `/${data.appId}/token`),
+    ),
+  );
+
+/** Adds an incoming webhook for a channel; its address comes back once. */
+export const addWebhook = createServerFn({ method: "POST" })
+  .validator(
+    (data: { workspaceId: string; appId: string; channelId: string }) => ({
+      workspaceId: text(data?.workspaceId),
+      appId: plainId(data?.appId),
+      channelId: text(data?.channelId),
+    }),
+  )
+  .handler(({ data }) =>
+    api<Webhook>("POST", appPath(data.workspaceId, `/${data.appId}/webhooks`), {
+      channel_id: data.channelId,
+    }),
+  );
+
+/** A new address for a webhook, this once; the old one stops working. */
+export const newWebhookAddress = createServerFn({ method: "POST" })
+  .validator(
+    (data: { workspaceId: string; appId: string; hookId: string }) => ({
+      workspaceId: text(data?.workspaceId),
+      appId: plainId(data?.appId),
+      hookId: plainId(data?.hookId),
+    }),
+  )
+  .handler(({ data }) =>
+    api<Webhook>(
+      "POST",
+      appPath(
+        data.workspaceId,
+        `/${data.appId}/webhooks/${data.hookId}/secret`,
+      ),
+    ),
+  );
+
+export const removeWebhook = createServerFn({ method: "POST" })
+  .validator(
+    (data: { workspaceId: string; appId: string; hookId: string }) => ({
+      workspaceId: text(data?.workspaceId),
+      appId: plainId(data?.appId),
+      hookId: plainId(data?.hookId),
+    }),
+  )
+  .handler(({ data }) =>
+    api<void>(
+      "DELETE",
+      appPath(data.workspaceId, `/${data.appId}/webhooks/${data.hookId}`),
+    ),
   );
 
 /** Turns the workspace's AI features on or off: what's left out stays as

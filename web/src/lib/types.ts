@@ -129,6 +129,38 @@ export interface WebTools {
   used_today?: { user_id: string; searches: number; pages: number }[];
 }
 
+/** An app: a bot that posts through yaklet's API and incoming webhooks. */
+export interface App {
+  user_id: string;
+  name: string;
+  about?: string;
+  scopes: string[];
+  added_by: string;
+  added_at_ms: number;
+  token_set_at_ms?: number;
+  used_at_ms?: number;
+  webhooks: Webhook[];
+}
+
+/** An incoming webhook, posting to one channel; its path only as it's made. */
+export interface Webhook {
+  id: string;
+  channel_id: string;
+  created_by: string;
+  created_at_ms: number;
+  used_at_ms?: number;
+  path?: string;
+}
+
+/** What an app's token may do, with what it means (APP_SCOPES). */
+export const APP_SCOPES: [string, string][] = [
+  ["chat:write", "Post, change and delete its own messages"],
+  ["reactions:write", "Add and remove its reactions"],
+  ["channels:read", "See the channels it can see, and who's in them"],
+  ["channels:history", "Read messages in the channels it can see"],
+  ["users:read", "See the workspace's people"],
+];
+
 /** A workspace's AI features: what's on, and whether the server has AI off
  * for every workspace on it. */
 export interface AiSettings {

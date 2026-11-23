@@ -345,6 +345,8 @@ struct Profile {
     agent: Option<Agent>,
     /// For a guest: what they may reach.
     guest: Option<GuestAccess>,
+    /// For an app's bot: who added it.
+    app: Option<yaklet_protocol::BotOf>,
 }
 
 /// Who an invitation is for.
@@ -1035,6 +1037,17 @@ pub struct Chat {
     /// The Cloudflare integration's account, if its token reaches more
     /// than one.
     cloudflare_account_input: Entity<TextInput>,
+    /// The workspace's apps, once fetched.
+    apps: Option<Vec<yaklet_protocol::api::App>>,
+    /// A new app's name and what it's for, and what its token may do.
+    app_name_input: Entity<TextInput>,
+    app_about_input: Entity<TextInput>,
+    app_scopes_draft: Vec<String>,
+    /// What's shown once, to copy: an app's id, what it is, and its value.
+    app_shown: Option<(String, String, String)>,
+    /// The app being asked about removing, or adding a webhook to.
+    app_removing: Option<String>,
+    webhook_picking: Option<String>,
     /// A new secret's name and note, and the agents it's for, or `None` for
     /// the agents of owners and admins.
     vault_name_input: Entity<TextInput>,
@@ -1400,6 +1413,9 @@ impl Chat {
         let models_limit_input = cx.new(|cx| TextInput::new("No limit", input_colors(), cx));
         let cloudflare_account_input =
             cx.new(|cx| TextInput::new("Not needed for one account", input_colors(), cx));
+        let app_name_input = cx.new(|cx| TextInput::new("Deploy Bot", input_colors(), cx));
+        let app_about_input =
+            cx.new(|cx| TextInput::new("Says when we deploy", input_colors(), cx));
         let vault_note_input =
             cx.new(|cx| TextInput::new("Opens pull requests on our GitHub", input_colors(), cx));
         let model_filter_input = cx.new(|cx| TextInput::new("Find a model", input_colors(), cx));
@@ -1543,6 +1559,13 @@ impl Chat {
             gateway_id_input,
             models_limit_input,
             cloudflare_account_input,
+            apps: None,
+            app_name_input,
+            app_about_input,
+            app_scopes_draft: vec!["chat:write".to_string()],
+            app_shown: None,
+            app_removing: None,
+            webhook_picking: None,
             web_settings: None,
             archiving: false,
             muted: HashSet::new(),
@@ -6353,6 +6376,18 @@ impl Chat {
         self.agent_of(user_id).is_some()
     }
 
+    /// "Agent" or "App", for someone who's one, as a badge says.
+    fn badge_of(&self, user_id: &str) -> Option<&'static str> {
+        let profile = self.profiles.get(user_id)?;
+        if profile.agent.is_some() {
+            Some("Agent")
+        } else if profile.app.is_some() {
+            Some("App")
+        } else {
+            None
+        }
+    }
+
     /// Whether `user_id` is an agent of yours.
     fn is_my_agent(&self, user_id: &str) -> bool {
         self.agent_of(user_id)
@@ -9652,6 +9687,7 @@ impl Chat {
             status,
             agent,
             guest,
+            app,
         } = person;
         let old = self
             .profiles
@@ -9735,6 +9771,7 @@ impl Chat {
                 status,
                 agent,
                 guest,
+                app,
             },
         );
         if retired && self.hosting.contains(&user_id) {
@@ -12282,7 +12319,7 @@ impl Chat {
                             user_id,
                             ElementId::Name(format!("shortcut-status-{user_id}").into()),
                         ))
-                        .when(self.is_agent(user_id), |line| line.child(agent_badge(11.))),
+                        .children(self.badge_of(user_id).map(|what| member_badge(what, 11.))),
                 )
                 .child(hint(if self.direct_with(user_id).is_some() {
                     "Direct message"
@@ -14701,9 +14738,10 @@ impl Chat {
                                         }))
                                         .child(author),
                                 )
-                                .when(self.is_agent(&message.author_id), |line| {
-                                    line.child(agent_badge(10.5))
-                                })
+                                .children(
+                                    self.badge_of(&message.author_id)
+                                        .map(|what| member_badge(what, 10.5)),
+                                )
                                 .children(self.status_badge(
                                     &message.author_id,
                                     ElementId::NamedInteger("author-status".into(), id as u64),
@@ -16690,135 +16728,137 @@ impl Chat {
                     chat.open_direct(vec![other.clone()], window, cx);
                 }))
         };
-        let card =
-            div()
-                .id("profile-card")
-                .w(px(340.))
-                .px(px(24.))
-                .pt(px(28.))
-                .pb(px(20.))
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(12.))
-                .rounded(px(14.))
-                .bg(rgb(PAPER))
-                .shadow_lg()
-                // A press on the card isn't one outside it.
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(self.avatar(&user_id, 120.))
-                .child(
-                    // As wide as the card, and no wider: a long name, model
-                    // or status wraps inside it.
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap(px(2.))
-                        .child(
-                            // A badge too wide to sit beside the name goes
-                            // under it.
-                            div()
-                                .max_w_full()
-                                .flex()
-                                .flex_wrap()
-                                .justify_center()
-                                .items_center()
-                                .gap(px(8.))
-                                .child(
-                                    heading_text(20.)
-                                        .min_w_0()
-                                        .text_center()
-                                        .child(name.clone()),
-                                )
-                                .when(agent.is_some(), |line| line.child(agent_badge(12.)))
-                                .when(!role.is_member() && !removed && agent.is_none(), |line| {
-                                    line.child(role_badge(role))
-                                })
-                                .when_some(guest.filter(|_| !removed), |line, access| {
-                                    line.child(guest_badge(&access))
-                                }),
-                        )
-                        .child(
-                            // Wrapped, the dot stays by the first line, as a
-                            // bullet.
-                            div()
-                                .max_w_full()
-                                .flex()
-                                .items_start()
-                                .gap(px(6.))
-                                .text_size(px(12.))
-                                .text_color(rgb(INK_SOFT))
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .mt(px(4.5))
-                                        .size(px(8.))
-                                        .rounded_full()
-                                        .map(|dot| {
-                                            if online {
-                                                dot.bg(rgb(ONLINE))
-                                            } else {
-                                                dot.border_1().border_color(rgb(FIELD))
-                                            }
-                                        }),
-                                )
-                                .child(div().min_w_0().child(match (&agent, online, you) {
-                                    (Some(agent), true, _) if agents::runs_here(&user_id, cx) => {
-                                        format!("{} · running on this computer", agent_kind(agent))
-                                    }
-                                    (Some(agent), true, _) => format!(
-                                        "{} · running on {}’s computer",
-                                        agent_kind(agent),
-                                        self.name(&agent.owner_id)
-                                    ),
-                                    (Some(agent), false, _) => {
-                                        format!("{} · not running", agent_kind(agent))
-                                    }
-                                    (None, true, true) => "Online · you".to_string(),
-                                    (None, true, false) => "Online now".to_string(),
-                                    (None, false, true) => "Offline · you".to_string(),
-                                    (None, false, false) => "Offline".to_string(),
-                                })),
-                        )
-                        .children(self.status_of(&user_id).map(|status| {
-                            div()
-                                .max_w_full()
-                                .pt(px(4.))
-                                .text_center()
-                                .child(status_line(status))
-                        })),
-                )
-                .child(match &agent {
-                    Some(agent) => div()
-                        .w_full()
-                        .text_center()
-                        .text_size(px(13.))
-                        .text_color(rgb(INK_SOFT))
-                        .child(if mine {
-                            "An AI assistant of yours. It works while yaklet is open on the \
-                             computer that runs it."
-                                .to_string()
-                        } else {
-                            format!(
-                                "An AI assistant of {}’s. It works while yaklet is open on \
-                                 their computer.",
-                                self.name(&agent.owner_id)
+        let card = div()
+            .id("profile-card")
+            .w(px(340.))
+            .px(px(24.))
+            .pt(px(28.))
+            .pb(px(20.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(12.))
+            .rounded(px(14.))
+            .bg(rgb(PAPER))
+            .shadow_lg()
+            // A press on the card isn't one outside it.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(self.avatar(&user_id, 120.))
+            .child(
+                // As wide as the card, and no wider: a long name, model
+                // or status wraps inside it.
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(2.))
+                    .child(
+                        // A badge too wide to sit beside the name goes
+                        // under it.
+                        div()
+                            .max_w_full()
+                            .flex()
+                            .flex_wrap()
+                            .justify_center()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                heading_text(20.)
+                                    .min_w_0()
+                                    .text_center()
+                                    .child(name.clone()),
                             )
-                        }),
-                    None if bio.is_empty() => div()
+                            .children(self.badge_of(&user_id).map(|what| member_badge(what, 12.)))
+                            .when(
+                                !role.is_member() && !removed && self.badge_of(&user_id).is_none(),
+                                |line| line.child(role_badge(role)),
+                            )
+                            .when_some(guest.filter(|_| !removed), |line, access| {
+                                line.child(guest_badge(&access))
+                            }),
+                    )
+                    .child(
+                        // Wrapped, the dot stays by the first line, as a
+                        // bullet.
+                        div()
+                            .max_w_full()
+                            .flex()
+                            .items_start()
+                            .gap(px(6.))
+                            .text_size(px(12.))
+                            .text_color(rgb(INK_SOFT))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .mt(px(4.5))
+                                    .size(px(8.))
+                                    .rounded_full()
+                                    .map(|dot| {
+                                        if online {
+                                            dot.bg(rgb(ONLINE))
+                                        } else {
+                                            dot.border_1().border_color(rgb(FIELD))
+                                        }
+                                    }),
+                            )
+                            .child(div().min_w_0().child(match (&agent, online, you) {
+                                (Some(agent), true, _) if agents::runs_here(&user_id, cx) => {
+                                    format!("{} · running on this computer", agent_kind(agent))
+                                }
+                                (Some(agent), true, _) => format!(
+                                    "{} · running on {}’s computer",
+                                    agent_kind(agent),
+                                    self.name(&agent.owner_id)
+                                ),
+                                (Some(agent), false, _) => {
+                                    format!("{} · not running", agent_kind(agent))
+                                }
+                                (None, true, true) => "Online · you".to_string(),
+                                (None, true, false) => "Online now".to_string(),
+                                (None, false, true) => "Offline · you".to_string(),
+                                (None, false, false) => "Offline".to_string(),
+                            })),
+                    )
+                    .children(self.status_of(&user_id).map(|status| {
+                        div()
+                            .max_w_full()
+                            .pt(px(4.))
+                            .text_center()
+                            .child(status_line(status))
+                    })),
+            )
+            .child(match &agent {
+                Some(agent) => div()
+                    .w_full()
+                    .text_center()
+                    .text_size(px(13.))
+                    .text_color(rgb(INK_SOFT))
+                    .child(if mine {
+                        "An AI assistant of yours. It works while yaklet is open on the \
+                             computer that runs it."
+                            .to_string()
+                    } else {
+                        format!(
+                            "An AI assistant of {}’s. It works while yaklet is open on \
+                                 their computer.",
+                            self.name(&agent.owner_id)
+                        )
+                    }),
+                None if bio.is_empty() => {
+                    div()
                         .text_size(px(13.))
                         .text_color(rgb(INK_SOFT))
                         .child(if you {
                             "You haven’t written anything about yourself yet."
                         } else {
                             "Nothing written here yet."
-                        }),
-                    None => div().w_full().text_center().child(bio),
-                })
-                .child(div().max_w_full().pt(px(4.)).child(button))
-                .children(self.remove_agent_control(&user_id, &name, removed, cx));
+                        })
+                }
+                None => div().w_full().text_center().child(bio),
+            })
+            .child(div().max_w_full().pt(px(4.)).child(button))
+            .children(self.remove_agent_control(&user_id, &name, removed, cx));
         Some(
             div()
                 .id("profile-backdrop")
@@ -18320,8 +18360,8 @@ fn runtime_label(id: &str) -> &'static str {
         .map_or("An agent", |(_, name)| name)
 }
 
-/// "Agent", in a pill beside an agent's name.
-fn agent_badge(size: f32) -> impl IntoElement {
+/// "Agent" or "App", in a pill beside an agent's or app's name.
+fn member_badge(what: &'static str, size: f32) -> impl IntoElement {
     div()
         .flex_none()
         .px(px(size * 0.45))
@@ -18330,7 +18370,7 @@ fn agent_badge(size: f32) -> impl IntoElement {
         .text_size(px(size))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(INK_SOFT))
-        .child("Agent")
+        .child(what)
 }
 
 fn role_name(role: Role) -> &'static str {

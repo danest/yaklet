@@ -172,6 +172,8 @@ export interface Person {
   status?: Status;
   agent?: Agent;
   guest?: GuestAccess;
+  /** For an app's bot: who added it. */
+  app?: { added_by: string };
 }
 
 export interface Unread {

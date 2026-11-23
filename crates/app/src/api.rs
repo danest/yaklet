@@ -10,12 +10,13 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use yaklet_protocol::api::{
-    AddToChannel, AgentSecrets, AiSettings, ApiError, Balance, CreateChannel, CreateInvite,
-    CreateWorkspace, DevSignIn, ExportPage, ExportStart, GuestInvite, Invite, Me, Member, Models,
-    NewAgent, OpenDirect, PagesRead, ReadPages, RequestCode, Role, Secret, ServerInfo, Session,
-    SetAi, SetModels, SetSecret, SetStatus, SetWebTools, TransferOwnership, UpdateAgent,
-    UpdateChannel, UpdateMe, UpdateMember, UpdateProfile, UpdateWorkspace, User, VerifyCode,
-    WebFound, WebSearch, WebTools, Workspace,
+    AddToChannel, AgentSecrets, AiSettings, ApiError, App, AppMade, AppToken, Balance,
+    CreateChannel, CreateInvite, CreateWorkspace, DevSignIn, ExportPage, ExportStart, GuestInvite,
+    Invite, Me, Member, Models, NewAgent, NewApp, NewWebhook, OpenDirect, PagesRead, ReadPages,
+    RequestCode, Role, Secret, ServerInfo, Session, SetAi, SetModels, SetSecret, SetStatus,
+    SetWebTools, TransferOwnership, UpdateAgent, UpdateApp, UpdateChannel, UpdateMe, UpdateMember,
+    UpdateProfile, UpdateWorkspace, User, VerifyCode, WebFound, WebSearch, WebTools, Webhook,
+    Workspace,
 };
 use yaklet_protocol::{Channel, FileInfo, ImageInfo, MAX_FILE_BYTES, MAX_IMAGE_BYTES, Person};
 
@@ -453,6 +454,48 @@ impl Api {
     /// admins.
     pub fn set_web_tools(&self, workspace: &str, set: &SetWebTools) -> Result<WebTools> {
         json(self.send("PUT", &format!("/workspaces/{workspace}/web"), Some(set))?)
+    }
+
+    /// The workspace's apps: bots that post through the API and webhooks.
+    pub fn apps(&self, workspace: &str) -> Result<Vec<App>> {
+        json(self.send("GET", &format!("/workspaces/{workspace}/apps"), None::<&()>)?)
+    }
+
+    /// Adds an app; its token comes back this once. Owners and admins.
+    pub fn create_app(&self, workspace: &str, new: &NewApp) -> Result<AppMade> {
+        json(self.send("POST", &format!("/workspaces/{workspace}/apps"), Some(new))?)
+    }
+
+    pub fn update_app(&self, workspace: &str, app: &str, update: &UpdateApp) -> Result<App> {
+        let path = format!("/workspaces/{workspace}/apps/{app}");
+        json(self.send("PATCH", &path, Some(update))?)
+    }
+
+    pub fn remove_app(&self, workspace: &str, app: &str) -> Result<()> {
+        let path = format!("/workspaces/{workspace}/apps/{app}");
+        self.send("DELETE", &path, None::<&()>).map(drop)
+    }
+
+    /// A new token for an app, this once; the old one stops working.
+    pub fn new_app_token(&self, workspace: &str, app: &str) -> Result<AppToken> {
+        let path = format!("/workspaces/{workspace}/apps/{app}/token");
+        json(self.send("POST", &path, None::<&()>)?)
+    }
+
+    /// Adds an incoming webhook; its address's path comes back this once.
+    pub fn add_webhook(&self, workspace: &str, app: &str, new: &NewWebhook) -> Result<Webhook> {
+        let path = format!("/workspaces/{workspace}/apps/{app}/webhooks");
+        json(self.send("POST", &path, Some(new))?)
+    }
+
+    pub fn new_webhook_secret(&self, workspace: &str, app: &str, hook: &str) -> Result<Webhook> {
+        let path = format!("/workspaces/{workspace}/apps/{app}/webhooks/{hook}/secret");
+        json(self.send("POST", &path, None::<&()>)?)
+    }
+
+    pub fn remove_webhook(&self, workspace: &str, app: &str, hook: &str) -> Result<()> {
+        let path = format!("/workspaces/{workspace}/apps/{app}/webhooks/{hook}");
+        self.send("DELETE", &path, None::<&()>).map(drop)
     }
 
     /// The workspace's AI features, and whether the server has AI off.
