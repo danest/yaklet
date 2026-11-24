@@ -33,8 +33,8 @@ use yaklet_protocol::{
     tidy_bio, tidy_labels, tidy_status, tidy_topic,
 };
 use yaklet_protocol::{
-    MAX_AGENT_BODY_CHARS, MAX_AGENTS_EACH, MAX_NAME_CHARS, PING, PONG, Work, is_broadcast_name,
-    is_runtime_id, tidy_work, visible,
+    MAX_AGENT_BODY_CHARS, MAX_AGENTS_EACH, MAX_NAME_CHARS, PING, PONG, Work, folded,
+    is_broadcast_name, is_runtime_id, name_mixes_up, spaced, tidy_work, visible,
 };
 
 mod ai;
@@ -5649,7 +5649,7 @@ impl Workspace {
 
     /// Adds an agent of `caller`'s, and tells everyone connected.
     fn create_agent(&self, caller: &Identity, new: NewAgent) -> Api<Person> {
-        let name = self.agent_name(&new.name, None)?;
+        let name = self.agent_name(&new.name, None, &caller.user_id)?;
         if !is_runtime_id(&new.runtime) {
             return fail(400, "That isn’t a kind of agent.");
         }
@@ -5695,18 +5695,24 @@ impl Workspace {
     /// `typed` tidied into a name for an agent, `agent_id` or a new one, as
     /// a person's is, unless it's no name, means everyone, or is someone
     /// else's here: mentioning it mustn't mention anyone else too.
-    fn agent_name(&self, typed: &str, agent_id: Option<&str>) -> Api<String> {
-        self.member_name(typed, agent_id, "agent")
+    fn agent_name(&self, typed: &str, agent_id: Option<&str>, owner: &str) -> Api<String> {
+        self.member_name(typed, agent_id, owner, "agent")
     }
 
-    /// As [`Self::agent_name`], for an agent or an app (`what`).
+    /// As [`Self::agent_name`], for an agent or an app (`what`), whose
+    /// owner may name it as their own ("Ana's Claude").
     pub(super) fn member_name(
         &self,
         typed: &str,
         agent_id: Option<&str>,
+        owner: &str,
         what: &str,
     ) -> Api<String> {
-        let name: String = visible(typed).trim().chars().take(MAX_NAME_CHARS).collect();
+        // Kept as it's typed: its spaces plain, without invisible marks.
+        let name: String = spaced(&visible(typed))
+            .chars()
+            .take(MAX_NAME_CHARS)
+            .collect();
         let name = name.trim().to_string();
         let a = if what.starts_with(['a', 'e', 'i', 'o', 'u']) {
             "an"
@@ -5739,10 +5745,11 @@ impl Workspace {
         // nor someone from another organization, whose name is theirs to
         // choose: they're only ever in a shared channel.
         let taken = self.people()?.into_iter().find(|person| {
+            let bot = person.agent.is_some() || person.app.is_some();
             Some(person.user_id.as_str()) != agent_id
-                && !(person.removed && (person.agent.is_some() || person.app.is_some()))
+                && !(person.removed && bot)
                 && person.external.is_none()
-                && names_clash(&name, &person.name)
+                && name_mixes_up(&name, &person.name, person.user_id == owner, bot)
         });
         if let Some(person) = taken {
             return fail(
@@ -5775,7 +5782,7 @@ impl Workspace {
         self.own_agent(caller, agent_id)?;
         // Both checked before either's changed.
         let name = match &update.name {
-            Some(typed) => Some(self.agent_name(typed, Some(agent_id))?),
+            Some(typed) => Some(self.agent_name(typed, Some(agent_id), &caller.user_id)?),
             None => None,
         };
         let model = match &update.model {
@@ -6207,43 +6214,6 @@ fn only_seen(mut labels: Vec<Label>, channels: &[Channel]) -> Vec<Label> {
     labels
 }
 
-/// `name` with what changes how it looks but not how it's read taken out,
-/// as mentions are matched: lowercase, without the marks that only choose
-/// a character's style or join it to the next, and with every kind of
-/// space as one.
-fn folded(name: &str) -> String {
-    let kept: String = name
-        .chars()
-        .filter(|c| {
-            !matches!(*c as u32,
-                0x034F | 0x180E | 0x200B..=0x200F | 0x2060..=0x2064 | 0xFE00..=0xFE0F | 0xFEFF)
-        })
-        .map(|c| if c.is_whitespace() { ' ' } else { c })
-        .collect();
-    kept.to_lowercase()
-        .split(' ')
-        .filter(|word| !word.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// Whether a mention of one name could reach the other: they're the same,
-/// or one starts the other and then a word ends, as "Ana" and "Ana can".
-fn names_clash(a: &str, b: &str) -> bool {
-    let (a, b) = (folded(a), folded(b));
-    if a.is_empty() || b.is_empty() {
-        return false;
-    }
-    let starts = |long: &str, short: &str| {
-        long.strip_prefix(short).is_some_and(|rest| {
-            rest.chars()
-                .next()
-                .is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
-        })
-    };
-    starts(&a, &b) || starts(&b, &a)
-}
-
 /// Whether `name` is `word`, one of the [`BROADCASTS`], with nothing but
 /// punctuation after it, as "here." is: a mention of it would be taken for
 /// the broadcast's.
@@ -6356,15 +6326,7 @@ mod tests {
     }
 
     #[test]
-    fn names_that_would_mix_up_mentions_clash() {
-        assert!(names_clash("Ana", "ana"));
-        assert!(names_clash("Ana can", "Ana"));
-        assert!(names_clash("Claude\u{FE0F}", "Claude"));
-        assert!(names_clash("Claude\u{034F}", "claude"));
-        assert!(names_clash("Ana\u{00A0}Lopez", "Ana Lopez"));
-        assert!(names_clash("Bob!", "Bob"));
-        assert!(!names_clash("Anabel", "Ana"));
-        assert!(!names_clash("Claude", "Codex"));
+    fn broadcasts_have_no_lookalikes() {
         assert!(broadcast_lookalike("here.", "here"));
         assert!(broadcast_lookalike("Channel,", "channel"));
         assert!(broadcast_lookalike("everyone", "everyone"));

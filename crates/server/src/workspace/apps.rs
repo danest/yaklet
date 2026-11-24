@@ -136,7 +136,7 @@ impl Workspace {
                 &format!("A workspace can have up to {MAX_APPS} apps. Remove one to add another."),
             );
         }
-        let name = self.member_name(&new.name, None, "app")?;
+        let name = self.member_name(&new.name, None, &caller.user_id, "app")?;
         let about = tidy_about(&new.about)?;
         let scopes = tidy_scopes(&new.scopes)?;
         let id = format!("app-{}", random_hex(8)?);
@@ -181,7 +181,7 @@ impl Workspace {
         self.app_row(app_id)?;
         // All checked before any's changed.
         let name = match &update.name {
-            Some(typed) => Some(self.member_name(typed, Some(app_id), "app")?),
+            Some(typed) => Some(self.member_name(typed, Some(app_id), &caller.user_id, "app")?),
             None => None,
         };
         let about = update.about.as_deref().map(tidy_about).transpose()?;

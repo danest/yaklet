@@ -6612,15 +6612,23 @@ impl Chat {
         if channel.archived || !channel.shared_with.is_empty() {
             return;
         }
+        // Who it mentions, as the server finds them: by everyone's names,
+        // so "@Claude 2" reaches Claude 2 and not Claude too.
+        let everyone: Vec<(&str, &str)> = self
+            .people
+            .iter()
+            .map(|(id, name)| (id.as_str(), name.as_str()))
+            .collect();
+        let mentioned: HashSet<String> = find_mentions(&message.body, &everyone)
+            .into_iter()
+            .flat_map(|(_, ids)| ids.into_iter().map(str::to_string))
+            .collect();
         for agent_id in self.hosting.clone() {
             if !channel.visible_to(&agent_id) {
                 continue;
             }
-            let name = self.name(&agent_id);
             let direct = channel.kind == ChannelKind::Direct && !Self::is_group(&channel);
-            let named = find_mentions(&message.body, &[(agent_id.as_str(), name.as_str())])
-                .iter()
-                .any(|(_, ids)| !ids.is_empty());
+            let named = mentioned.contains(&agent_id);
             let thread = message.parent_id.unwrap_or(message.id);
             let following = message.parent_id.is_some_and(|parent| {
                 self.agent_host
@@ -7405,7 +7413,7 @@ impl Chat {
                 .and_then(|runtime| {
                     self.agent_names(runtime)
                         .into_iter()
-                        .find(|name| !self.name_taken(name))
+                        .find(|name| !self.name_clashes(name))
                 })
                 .unwrap_or_default();
             self.agent_name_input
@@ -7432,12 +7440,22 @@ impl Chat {
         names
     }
 
-    /// Whether someone still here is called `name`, in any case.
-    fn name_taken(&self, name: &str) -> bool {
-        let name = name.to_lowercase();
-        self.people
-            .iter()
-            .any(|(id, known)| !self.is_removed(id) && known.to_lowercase() == name)
+    /// Whether an agent couldn't be called `name`, as the server says: a
+    /// mention of it could reach someone else, even someone removed who
+    /// could be invited back, but not a removed agent or app, nor someone
+    /// from another organization.
+    fn name_clashes(&self, name: &str) -> bool {
+        name.chars().count() > MAX_NAME_CHARS
+            || self.people.iter().any(|(id, known)| {
+                let profile = self.profiles.get(id);
+                let bot =
+                    profile.is_some_and(|profile| profile.agent.is_some() || profile.app.is_some());
+                let external = profile.is_some_and(|profile| profile.external.is_some());
+                let mine = self.me.as_deref() == Some(id.as_str());
+                !(self.is_removed(id) && bot)
+                    && !external
+                    && yaklet_protocol::name_mixes_up(name, known, mine, bot)
+            })
     }
 
     /// Adds the agent the form describes, to run on this computer, and
