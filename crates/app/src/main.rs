@@ -1052,7 +1052,8 @@ fn open_window(server: &str, token: Option<String>, cx: &mut App) {
         WindowOptions {
             focus: true,
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(420.), px(360.))),
+            // The sidebar and messages at a width they can be read at.
+            window_min_size: Some(size(px(600.), px(400.))),
             // Our blue bar is the title bar: macOS draws only the window
             // buttons, on top of it.
             titlebar: Some(gpui::TitlebarOptions {

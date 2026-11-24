@@ -1,7 +1,7 @@
 // Pieces the chat's parts share: pictures, marks, times, and the frame
 // panes are drawn in.
-import { useEffect, useState } from "react";
-import type { KeyboardEvent, ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import type { KeyboardEvent, MouseEvent, ReactNode } from "react";
 import { avatarColors } from "#/components/Avatar";
 import { MAX_STATUS_MS } from "#/lib/protocol";
 import type { GuestAccess, Role } from "#/lib/types";
@@ -19,6 +19,59 @@ export function isTouch(): boolean {
  * it arrives, flagging it only with keyCode 229. */
 export function composing(event: KeyboardEvent<HTMLElement>): boolean {
   return event.nativeEvent.isComposing || event.keyCode === 229;
+}
+
+/** For text cut short with "…": its whole, as the tooltip, but only while
+ * it's cut, so text that fits shows none. Given as `onMouseEnter`. */
+export function titleIfCut(event: MouseEvent<HTMLElement>) {
+  const el = event.currentTarget;
+  const cut = el.scrollWidth > el.clientWidth + 1;
+  if (cut) el.title = el.textContent ?? "";
+  else el.removeAttribute("title");
+}
+
+/** A file's name, cut short in its middle when it doesn't fit, so what
+ * tells files apart (the version, the date, the extension) stays:
+ * "IMG_20250914_183022_HD…_edited.HEIC". Whole while it fits, so no word
+ * is split for nothing (an Arabic name's letters join across it), and laid
+ * out in the name's own direction. */
+export function MiddleCut({ text, className = "" }: { text: string; className?: string }) {
+  const box = useRef<HTMLSpanElement>(null);
+  const [cut, setCut] = useState(false);
+  useLayoutEffect(() => {
+    const el = box.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    // Cut when all of it is wider than the box, as measured in its font.
+    const measure = () => setCut(wholeWidth(el, text) > el.clientWidth + 1);
+    measure();
+    const watch = new ResizeObserver(measure);
+    watch.observe(el);
+    return () => watch.disconnect();
+  }, [text]);
+  const letters = [...new Intl.Segmenter().segment(text)].map((part) => part.segment);
+  const keep = cut && letters.length > 16 ? 12 : 0;
+  return (
+    <span ref={box} dir="auto" className={`flex min-w-0 overflow-hidden ${className}`} title={text}>
+      {keep > 0 ? (
+        <>
+          <span className="truncate whitespace-pre">{letters.slice(0, letters.length - keep).join("")}</span>
+          <span className="shrink-0 whitespace-pre">{letters.slice(-keep).join("")}</span>
+        </>
+      ) : (
+        <span className="truncate whitespace-pre">{text}</span>
+      )}
+    </span>
+  );
+}
+
+/** How wide `text` is in `el`'s font. */
+function wholeWidth(el: HTMLElement, text: string): number {
+  const canvas = (wholeWidth as { canvas?: HTMLCanvasElement }).canvas ?? ((wholeWidth as { canvas?: HTMLCanvasElement }).canvas = document.createElement("canvas"));
+  const context = canvas.getContext("2d");
+  if (!context) return Infinity;
+  const style = getComputedStyle(el);
+  context.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+  return context.measureText(text).width;
 }
 
 /** Draws again at `when`, for something that changes then, as a status

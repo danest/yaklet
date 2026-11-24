@@ -22,7 +22,7 @@ import { humanSize } from "#/lib/uploads";
 import { MOST_SECONDS, Recorder } from "#/lib/voice";
 import { EmojiPicker } from "./EmojiPicker";
 import { FileBadge } from "./Media";
-import { Icon, PersonPicture, capitalized, composing, isTouch } from "./shared";
+import { Icon, MiddleCut, PersonPicture, capitalized, composing, isTouch } from "./shared";
 
 type Suggestion = { kind: "emoji"; emoji: Emoji } | { kind: "person"; id: string; name: string };
 
@@ -395,36 +395,45 @@ export function Composer({
             box.current?.focus();
           }}
         />
-        <textarea
-          ref={box}
-          rows={1}
-          enterKeyHint={isTouch() ? "enter" : "send"}
-          value={text}
-          placeholder={placeholder}
-          aria-label={placeholder}
-          onChange={(event) => {
-            setText(event.target.value);
-            if (event.target.value) chat.typing(channel.id, parentId);
-            consider(event.target.value, event.target.selectionStart);
-          }}
-          onSelect={(event) => {
-            const el = event.currentTarget;
-            if (el.selectionStart === el.selectionEnd && suggesting && el.selectionStart !== suggesting.end) consider(el.value, el.selectionStart);
-          }}
-          onFocus={() => void loadEmoji()}
-          onBlur={() => setSuggesting(undefined)}
-          onPaste={(event) => {
-            const files = [...event.clipboardData.files];
-            if (!files.length) return;
-            event.preventDefault();
-            chat.attach(channel.id, files, parentId);
-          }}
-          onKeyDown={keyDown}
-          className="max-h-60 min-h-6 flex-1 resize-none border-0 bg-transparent text-base md:text-[15px]"
-          // The box round it shows it's focused; the site's focus outline
-          // (styles.css, outside Tailwind's layers) would draw a second.
-          style={{ outline: "none" }}
-        />
+        {/* The hint is drawn over the box rather than being its
+            placeholder, which browsers don't end in "…": a long channel's
+            name, or a group's eight, stays one line, cut short. */}
+        <div className="relative flex min-w-0 flex-1">
+          {!text && (
+            <span aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 truncate text-base text-field md:text-[15px]">
+              {placeholder}
+            </span>
+          )}
+          <textarea
+            ref={box}
+            rows={1}
+            enterKeyHint={isTouch() ? "enter" : "send"}
+            value={text}
+            aria-label={placeholder}
+            onChange={(event) => {
+              setText(event.target.value);
+              if (event.target.value) chat.typing(channel.id, parentId);
+              consider(event.target.value, event.target.selectionStart);
+            }}
+            onSelect={(event) => {
+              const el = event.currentTarget;
+              if (el.selectionStart === el.selectionEnd && suggesting && el.selectionStart !== suggesting.end) consider(el.value, el.selectionStart);
+            }}
+            onFocus={() => void loadEmoji()}
+            onBlur={() => setSuggesting(undefined)}
+            onPaste={(event) => {
+              const files = [...event.clipboardData.files];
+              if (!files.length) return;
+              event.preventDefault();
+              chat.attach(channel.id, files, parentId);
+            }}
+            onKeyDown={keyDown}
+            className="max-h-60 min-h-6 flex-1 resize-none border-0 bg-transparent text-base md:text-[15px]"
+            // The box round it shows it's focused; the site's focus outline
+            // (styles.css, outside Tailwind's layers) would draw a second.
+            style={{ outline: "none" }}
+          />
+        </div>
         <button
           ref={emojiButton}
           type="button"
@@ -520,7 +529,7 @@ export function AttachmentTile({ attachment, remove }: { attachment: Attachment;
         <FileBadge name={attachment.name} />
       )}
       <span className="min-w-0 flex-1">
-        <span className="block truncate text-[13px] font-semibold">{attachment.name}</span>
+        <MiddleCut text={attachment.name} className="text-[13px] font-semibold" />
         <span className={`block truncate text-[11px] ${attachment.failed ? "text-coral" : "text-ink-soft"}`} title={attachment.failed}>
           {attachment.failed ?? (uploaded ? humanSize(attachment.size) : `Uploading… ${Math.round(attachment.progress * 100)}%`)}
         </span>

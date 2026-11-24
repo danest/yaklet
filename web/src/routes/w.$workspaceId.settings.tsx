@@ -329,75 +329,79 @@ function MemberRow({
 
   return (
     <li>
-      <div className="flex items-center gap-2.5">
+      {/* Who it is, in full (it's who you'd remove), with what can be done
+          beside it, or on a phone, under it. */}
+      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
         <Avatar id={member.user_id} />
         <div className="min-w-0 flex-1">
-          <div className="truncate font-semibold">
+          <div className="font-semibold break-words">
             {member.name}
             {you && <span className="font-normal text-ink-soft"> (you)</span>}
           </div>
-          <div className="truncate text-[13px] text-ink-soft">
+          <div className="text-[13px] text-ink-soft [overflow-wrap:anywhere]">
             {member.email}
           </div>
         </div>
-        {member.guest ? (
-          <>
-            <span className="shrink-0 rounded-full bg-sidebar px-2 py-0.5 text-xs font-semibold text-ink-soft first-letter:uppercase">
-              {guestKind(member.guest)}
-            </span>
-            {managesPeople(mine) && (
-              <button
-                type="button"
-                className="min-h-6 shrink-0 cursor-pointer text-sm text-blue underline-offset-4 hover:underline"
-                onClick={() => change("member")}
-              >
-                Make member
-              </button>
-            )}
-          </>
-        ) : member.primary ? (
-          <span className="shrink-0 rounded-full bg-blue-wash px-2 py-0.5 text-xs font-semibold text-blue-deep">
-            Primary owner
-          </span>
-        ) : changeable ? (
-          <select
-            aria-label={`${member.name}’s role`}
-            className="min-h-8 shrink-0 cursor-pointer rounded-lg border border-field bg-paper px-2 text-sm"
-            value={member.role}
-            onChange={(event) => change(event.target.value as Role)}
-          >
-            <option value="member">Member</option>
-            <option value="admin">Admin</option>
-            {primary && <option value="owner">Owner</option>}
-          </select>
-        ) : (
-          member.role !== "member" && (
+        <div className="flex shrink-0 items-center gap-2.5 empty:hidden max-sm:basis-full max-sm:pl-11">
+          {member.guest ? (
+            <>
+              <span className="shrink-0 rounded-full bg-sidebar px-2 py-0.5 text-xs font-semibold text-ink-soft first-letter:uppercase">
+                {guestKind(member.guest)}
+              </span>
+              {managesPeople(mine) && (
+                <button
+                  type="button"
+                  className="min-h-6 shrink-0 cursor-pointer text-sm text-blue underline-offset-4 hover:underline"
+                  onClick={() => change("member")}
+                >
+                  Make member
+                </button>
+              )}
+            </>
+          ) : member.primary ? (
             <span className="shrink-0 rounded-full bg-blue-wash px-2 py-0.5 text-xs font-semibold text-blue-deep">
-              {ROLE_NAMES[member.role]}
+              Primary owner
             </span>
-          )
-        )}
-        {linkable && !link && (
-          <button
-            type="button"
-            className="min-h-6 shrink-0 cursor-pointer text-sm text-blue underline-offset-4 hover:underline"
-            onClick={makeLink}
-          >
-            Sign-in link
-          </button>
-        )}
-        {removable && !confirming && (
-          <button
-            type="button"
-            className="min-h-6 shrink-0 cursor-pointer text-sm font-semibold text-coral underline-offset-4 hover:underline"
-            onClick={() => {
-              setConfirming(true);
-              setHandingOver(false);
-            }}
-          >
-            Remove
-          </button>
-        )}
+          ) : changeable ? (
+            <select
+              aria-label={`${member.name}’s role`}
+              className="min-h-8 shrink-0 cursor-pointer rounded-lg border border-field bg-paper px-2 text-sm"
+              value={member.role}
+              onChange={(event) => change(event.target.value as Role)}
+            >
+              <option value="member">Member</option>
+              <option value="admin">Admin</option>
+              {primary && <option value="owner">Owner</option>}
+            </select>
+          ) : (
+            member.role !== "member" && (
+              <span className="shrink-0 rounded-full bg-blue-wash px-2 py-0.5 text-xs font-semibold text-blue-deep">
+                {ROLE_NAMES[member.role]}
+              </span>
+            )
+          )}
+          {linkable && !link && (
+            <button
+              type="button"
+              className="min-h-6 shrink-0 cursor-pointer text-sm text-blue underline-offset-4 hover:underline"
+              onClick={makeLink}
+            >
+              Sign-in link
+            </button>
+          )}
+          {removable && !confirming && (
+            <button
+              type="button"
+              className="min-h-6 shrink-0 cursor-pointer text-sm font-semibold text-coral underline-offset-4 hover:underline"
+              onClick={() => {
+                setConfirming(true);
+                setHandingOver(false);
+              }}
+            >
+              Remove
+            </button>
+          )}
+        </div>
       </div>
       {primary && !you && !member.guest && !handingOver && (
         <button

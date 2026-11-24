@@ -1,9 +1,9 @@
 // Messages: the open channel's, and each message's row, in the channel or
 // its thread, with what can be done to it.
-import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createContext, memo, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { ReactNode, RefObject } from "react";
 import type { Chat, ChatState, Pending } from "#/lib/chat";
-import { channelTitle } from "#/lib/chat";
+import { channelTitle, isolated } from "#/lib/chat";
 import { formatBody, onlyEmoji } from "#/lib/format";
 import type { Channel, Message, Person, Replies } from "#/lib/protocol";
 import { AttachmentTile, EditBox } from "./Composer";
@@ -113,6 +113,9 @@ export function MessageList({ context, state, editing, messages, pending }: { co
     if (el) fromBottom.current = el.scrollHeight - el.scrollTop;
   });
   useStayAtEnd(box, content, atBottom, holdAtEnd, measure);
+  const [stopFollowing] = useState(() => () => {
+    atBottom.current = false;
+  });
 
   // A message gone to, as from a search, is scrolled to.
   useLayoutEffect(() => {
@@ -164,6 +167,7 @@ export function MessageList({ context, state, editing, messages, pending }: { co
     <div className="relative flex min-h-0 flex-1 flex-col">
       <div ref={box} onScroll={scrolled} className="min-h-0 flex-1 overflow-y-auto py-2 [overflow-anchor:none]">
         <div ref={content} data-list>
+        <StopFollowing.Provider value={stopFollowing}>
         {!messages && <p className="px-4 py-6 text-center text-[14px] text-ink-soft">Loading…</p>}
         {messages && !state.older[channel.id] && (
           <p className="px-4 pt-4 pb-2 text-[14px] text-ink-soft">
@@ -176,6 +180,7 @@ export function MessageList({ context, state, editing, messages, pending }: { co
         {items}
         {state.loadingNewer[channel.id] && <p className="py-2 text-center text-[13px] text-ink-soft">Loading later messages…</p>}
         {!short && pending.map((p) => <PendingRow key={p.client_id} chat={chat} connected={state.connection === "open"} pending={p} />)}
+        </StopFollowing.Provider>
         </div>
       </div>
       {short && (
@@ -359,10 +364,21 @@ export const MessageItem = memo(function MessageItem({
             cancel={() => setEditing(undefined)}
           />
         ) : (
-          <div className={big ? "text-[32px] leading-tight" : ""}>
-            {message.body && formatBody(message.body, { people, me, onMention: showProfile })}
-            {message.edited_at_ms && <span className="text-[12px] text-ink-soft"> (edited)</span>}
-          </div>
+          // An agent's answer isn't folded: it's what was asked for, and
+          // it's written as it's read.
+          <Folded foldable={!big && !message.work && foldable(message.body ?? "")} className={big ? "text-[32px] leading-tight" : ""}>
+            {formatBody(message.body ?? "", {
+              people,
+              me,
+              onMention: showProfile,
+              after: message.edited_at_ms ? (
+                <span key="edited" className="text-[12px] text-ink-soft">
+                  {" "}
+                  (edited)
+                </span>
+              ) : undefined,
+            })}
+          </Folded>
         )}
         {message.work && (
           <WorkView
@@ -447,9 +463,64 @@ export const MessageItem = memo(function MessageItem({
   );
 });
 
+/** How tall a folded message shows, and how many lines it can run to
+ * before it's folded: about fifteen and thirty. */
+const FOLD_TO = 320;
+const FOLD_LINES = 30;
+
+/** Whether a message's text runs past about thirty lines, at the width the
+ * messages have in this window: decided from the text, before it's drawn,
+ * so a long message is never drawn whole and then folded, which would move
+ * what's on screen (as when older messages load above). */
+function foldable(body: string): boolean {
+  if (body.length < 600 || typeof window === "undefined") return false;
+  const column = window.innerWidth >= 768 ? window.innerWidth - 240 : window.innerWidth;
+  const perLine = Math.max(30, (column - 72) / 7.5);
+  let lines = 0;
+  for (const line of body.split("\n")) lines += Math.max(1, Math.ceil(line.length / perLine));
+  return lines > FOLD_LINES;
+}
+
+/** Lets a list stop following its end: opening a long message near the
+ * bottom should show its next lines, not jump to its last. */
+export const StopFollowing = createContext<(() => void) | undefined>(undefined);
+
+/** A message's text, folded to its first lines with "Show more" when it's
+ * long, so a pasted log or export doesn't push the conversation off the
+ * screen. */
+function Folded({ foldable, className, children }: { foldable: boolean; className: string; children: ReactNode }) {
+  const [open, setOpen] = useState(false);
+  const stopFollowing = useContext(StopFollowing);
+  const folded = foldable && !open;
+  return (
+    <>
+      <div
+        className={`${className} ${folded ? "overflow-hidden" : ""}`}
+        style={folded ? { maxHeight: FOLD_TO, maskImage: "linear-gradient(to bottom, black 75%, transparent)" } : undefined}
+      >
+        {children}
+      </div>
+      {foldable && (
+        <button
+          type="button"
+          aria-expanded={open}
+          className="mt-0.5 cursor-pointer text-[13px] font-semibold text-blue hover:underline"
+          onClick={() => {
+            // It grows downward from where it is.
+            if (!open) stopFollowing?.();
+            setOpen(!open);
+          }}
+        >
+          {open ? "Show less" : "Show more"}
+        </button>
+      )}
+    </>
+  );
+}
+
 /** Who reacted with an emoji, for pointing at it. */
 function reactedWith(me: string | undefined, people: Record<string, Person>, userIds: string[], emoji: string): string {
-  const names = userIds.map((id) => (id === me ? "You" : (people[id]?.name ?? "Someone")));
+  const names = userIds.map((id) => (id === me ? "You" : isolated(people[id]?.name ?? "Someone")));
   const list = names.length <= 2 ? names.join(" and ") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
   return `${list} reacted with ${emoji}`;
 }

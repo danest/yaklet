@@ -18,7 +18,7 @@ import type { Shortcut } from "./Panes";
 import { ProfileCard, ProfilePane } from "./Profile";
 import { Sidebar } from "./Sidebar";
 import { ThreadPanel } from "./Thread";
-import { Empty, Gone, Icon, LockMark, PersonPicture, Pill, StatusMark, composing, isTouch } from "./shared";
+import { Empty, Gone, Icon, LockMark, PersonPicture, Pill, StatusMark, composing, isTouch, titleIfCut } from "./shared";
 
 export type Pane =
   | { kind: "channel"; id: string; view?: "details" | "pins" | "add-people" }
@@ -594,7 +594,9 @@ function ChannelMessages({
           className={`flex min-w-0 shrink items-center gap-1.5 rounded-md px-1.5 py-1 enabled:cursor-pointer enabled:hover:bg-blue-tint ${peopleOpen ? "bg-blue-wash" : ""}`}
         >
           <span className="flex shrink-0 items-center text-ink-soft">{channel.kind === "public" ? "#" : channel.kind === "private" ? <LockMark /> : null}</span>
-          <h2 className="truncate text-[16px] font-bold">{title}</h2>
+          <h2 className="truncate text-[16px] font-bold" onMouseEnter={titleIfCut}>
+            {title}
+          </h2>
           {other && other !== state.me && <StatusMark status={statusOf(state, other)} />}
           {listed && (
             <>
@@ -611,7 +613,9 @@ function ChannelMessages({
             <Pill tone="blue">Shared with {channel.shared_with.join(", ")}</Pill>
           </span>
         )}
-        <span className="hidden min-w-0 flex-1 truncate text-[13px] text-ink-soft sm:block">{channel.topic}</span>
+        <span dir="auto" className="hidden min-w-0 flex-1 truncate text-[13px] text-ink-soft sm:block" onMouseEnter={titleIfCut}>
+          {channel.topic}
+        </span>
         <span className="flex-1 sm:hidden" />
         {channel.kind === "private" && !channel.archived && !guest && (
           <button type="button" className="hidden shrink-0 cursor-pointer px-1 text-[13px] font-semibold text-blue hover:underline sm:block" onClick={() => show({ kind: "channel", id: channel.id, view: "add-people" })}>

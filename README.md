@@ -1548,6 +1548,24 @@ scrolling, loading older messages and selecting cope with a big history.
 `script/seed-long-thread 3000 big` puts 3000 in `#big` instead; running it
 again adds more. Needs Node.
 
+### The worst case
+
+`script/seed-worst-case` (with `script/dev` running) gives Ana two new
+workspaces. **Northwind Industries Holdings AG** is the worst data real
+people send:
+
+- names that are long, hyphenated, accented, one letter, emoji or Arabic;
+- an unbreakable email and link, the longest topic and status;
+- ten files with long names, a panorama and a tall image;
+- twenty reactions, a group message of nine, ten pages on one channel;
+- 120 unread, and the longest message the server takes.
+
+**J** has nothing in it, for the empty states. Switch between them and Dev
+Team to compare the worst case with the demo data, at the narrowest window
+and on a phone. `DESIGN.md` says what this found and the rules it led to.
+Running it again does nothing once they're there; against another server,
+`script/seed-worst-case http://localhost:8788`. Needs Node.
+
 ### Reading the emails
 
 A development server never sends email. Everything it would send, such as
@@ -1687,6 +1705,7 @@ The next sign-in as Ana, Bob or Cara creates them and Dev Team again.
 | The development inbox    | `/dev/mail` routes and `deliver` in `crates/server/src/directory.rs`; the page and the emails in `crates/server/src/mail.rs` |
 | The **Mail** link        | `dev_inbox` in `GET /info`, read in `crates/app/src/main.rs` and `web/src/routes/signin.tsx` |
 | The long conversation    | `script/seed-long-thread`                                   |
+| The worst-case workspace | `script/seed-worst-case`                                    |
 | Running as an app, for notifications | `script/app`, which builds with `crates/app/bundle-macos.sh debug` |
 | Notifications and the Dock count | `crates/app/src/notify.rs`                          |
 

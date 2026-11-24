@@ -4,7 +4,7 @@
 import { useEffect, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import type { Chat, ChatState } from "#/lib/chat";
-import { channelTitle, statusOf } from "#/lib/chat";
+import { channelTitle, isolated, statusOf } from "#/lib/chat";
 import { mentionSuggestions } from "#/lib/emoji";
 import { formatBody } from "#/lib/format";
 import {
@@ -30,6 +30,8 @@ import {
   PrimaryButton,
   SectionTitle,
   StatusMark,
+  composing,
+  titleIfCut,
   whenSaid,
 } from "./shared";
 
@@ -74,7 +76,11 @@ export function Browse({ chat, state, show, back }: { chat: Chat; state: ChatSta
                 <span className="font-semibold">#{c.name}</span>
                 {c.archived && <span className="ml-2 text-[12px] text-ink-soft">archived</span>}
                 {!c.archived && joined && state.closed.has(c.id) && <span className="ml-2 text-[12px] text-ink-soft">closed</span>}
-                {c.topic && <span className="block truncate text-[13px] text-ink-soft">{c.topic}</span>}
+                {c.topic && (
+                  <span dir="auto" className="block truncate text-[13px] text-ink-soft" onMouseEnter={titleIfCut}>
+                    {c.topic}
+                  </span>
+                )}
               </button>
               {!c.archived && !joined && (
                 <button
@@ -492,7 +498,21 @@ export function ChannelDetails({
         <form onSubmit={save} className="space-y-1.5">
           <label className="block">
             <span className="mb-1 block text-[13px] font-semibold">Topic</span>
-            <input value={topic} autoFocus onChange={(event) => setTopic(event.target.value)} className="min-h-10 w-full rounded-lg border border-field bg-paper px-3 text-base" />
+            {/* All of a long topic in sight as it's changed, wrapping; Return
+                still saves, as a topic is one line. */}
+            <textarea
+              value={topic}
+              autoFocus
+              rows={2}
+              dir="auto"
+              onChange={(event) => setTopic(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key !== "Enter" || event.shiftKey || composing(event)) return;
+                event.preventDefault();
+                event.currentTarget.form?.requestSubmit();
+              }}
+              className="block max-h-40 min-h-10 w-full resize-none rounded-lg border border-field bg-paper px-3 py-2 text-base [field-sizing:content]"
+            />
           </label>
           <p className={`text-[12px] ${topicCount > MAX_TOPIC_CHARS ? "text-coral" : "text-ink-soft"}`}>
             Shown beside its name, to everyone. {topicCount} of {MAX_TOPIC_CHARS} characters.
@@ -635,9 +655,9 @@ export function AddPeople({ chat, state, channel, back }: { chat: Chat; state: C
   const title = isPublic ? `Add guests to #${channel.name}` : `Add people to #${channel.name}`;
   const intro = isPublic
     ? names.length
-      ? `Every member is in this channel, and these guests: ${names.join(", ")}.`
+      ? `Every member is in this channel, and these guests: ${names.map(isolated).join(", ")}.`
       : "Every member is in this channel. No guests yet."
-    : `In this channel: ${names.join(", ")}.`;
+    : `In this channel: ${names.map(isolated).join(", ")}.`;
   return (
     <PaneFrame title={title} back={back}>
       <p className="text-ink-soft">{intro}</p>
@@ -903,7 +923,11 @@ function ShortcutRow({
         {/* A long name is cut short rather than run over the hint; the
             topic gives way first. */}
         <span className="min-w-0 truncate font-semibold">{channel.name}</span>
-        {channel.topic && <span className="min-w-0 flex-1 truncate text-[12px] text-ink-soft">{channel.topic}</span>}
+        {channel.topic && (
+          <span dir="auto" className="min-w-0 flex-1 truncate text-[12px] text-ink-soft" onMouseEnter={titleIfCut}>
+            {channel.topic}
+          </span>
+        )}
       </span>
       {hint(state.left.has(channel.id) ? "Not in it · Join" : "Channel")}
     </button>

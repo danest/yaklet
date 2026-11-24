@@ -59,6 +59,9 @@ pub struct Painted {
 
 struct PaintedText {
     layout: TextLayout,
+    /// The part of it in sight: a folded message's text runs on, unseen,
+    /// under its fold, and nothing there can be clicked.
+    visible: Bounds<Pixels>,
     /// Each link's place in the text and the address it opens.
     links: Rc<Vec<(Range<usize>, String)>>,
 }
@@ -94,7 +97,7 @@ impl Painted {
     /// The address of the link right under `position`, if there is one.
     pub fn link_at(&self, position: Point<Pixels>) -> Option<String> {
         self.texts.values().find_map(|text| {
-            if !text.layout.bounds().contains(&position) {
+            if !text.visible.contains(&position) {
                 return None;
             }
             link_under(&text.layout, &text.links, position).map(|(_, url)| url.clone())
@@ -113,7 +116,7 @@ impl Painted {
         let bounds = text.layout.bounds();
         if position.y < bounds.top() {
             At::Top
-        } else if position.y > bounds.bottom() {
+        } else if position.y > bounds.bottom().min(text.visible.bottom()) {
             At::End
         } else {
             At::Text(
@@ -450,6 +453,7 @@ impl Element for SelectableText {
             self.message_id,
             PaintedText {
                 layout,
+                visible: window.content_mask().bounds.intersect(&bounds),
                 links: self.links.clone(),
             },
         );
