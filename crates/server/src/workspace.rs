@@ -44,7 +44,7 @@ mod connect;
 mod guests;
 use guests::Guestness;
 mod models;
-mod pages;
+pub(crate) mod pages;
 mod sites;
 mod vault;
 mod web;
@@ -1083,6 +1083,8 @@ pub struct Workspace {
     hubs: connect::Hubs,
     /// Log every socket message, on a development server.
     trace: bool,
+    /// A page's being changed: one at a time (see pages.rs).
+    page_writing: Cell<bool>,
 }
 
 impl DurableObject for Workspace {
@@ -1138,6 +1140,7 @@ impl DurableObject for Workspace {
             sql,
             trace: dev_tools(&env),
             env,
+            page_writing: Cell::new(false),
             previewing: Cell::new(0),
             ended_sessions: RefCell::default(),
             typing_passed: RefCell::default(),
@@ -1432,12 +1435,6 @@ impl Workspace {
                 let method = method.to_string();
                 return self.app_call(req, &method).await;
             }
-            // A page's file, from the Worker, which has checked the signed
-            // address it was asked for by.
-            ["internal", "pages", "serve"] => {
-                let serve: pages::ServePage = body(&mut req).await?;
-                return self.serve_page(serve).await;
-            }
             ["internal", "hook", hook] => {
                 let hook = hook.to_string();
                 return self.hook_post(req, &hook).await;
@@ -1563,20 +1560,24 @@ impl Workspace {
                 json(&self.list_pages(&caller, channel)?)
             }
             (Method::Post, ["channels", channel, "pages"]) => {
+                let _turn = self.page_writing().await?;
                 let new = page_body(&mut req).await?;
                 json(&self.create_page(&caller, channel, new).await?)
             }
             (Method::Get, ["pages", page]) => json(&self.page_for(&caller, page)?),
             (Method::Patch, ["pages", page]) => {
+                let _turn = self.page_writing().await?;
                 let update = page_body(&mut req).await?;
                 json(&self.update_page(&caller, page, update).await?)
             }
             (Method::Delete, ["pages", page]) => {
+                let _turn = self.page_writing().await?;
                 self.remove_page(&caller, page).await?;
                 no_content()
             }
             (Method::Get, ["pages", page, "versions"]) => json(&self.page_versions(&caller, page)?),
             (Method::Post, ["pages", page, "restore"]) => {
+                let _turn = self.page_writing().await?;
                 let restore = body(&mut req).await?;
                 json(&self.restore_page(&caller, page, restore).await?)
             }

@@ -35,15 +35,22 @@ This is step one of four:
 - **Making and changing:** whoever can write in it (not a guest, and not in an
   archived channel), or an agent of theirs that can be in it. Agents stay out
   of channels shared with other organizations, and so out of their pages.
-- **Removing:** whoever made it (or whose agent did), and owners and admins.
+- **Removing:** whoever made it (or whose agent did), and owners and admins,
+  but not in an archived channel, which nobody changes.
+- **One change at a time** in a workspace: a change waits for the one before
+  it (up to a minute and a half), so two never interleave while their files
+  are stored, and the workspace holds one page's files at most. Who's making
+  a change is checked again once its files are stored, which can take a
+  while; a change that fails lets go of what it stored.
 
 ## How it's kept
 
 Each version lists its files (path, size, kind, and hash) in the workspace's
-object. The files' bytes are in R2, under the workspace and the page, named by
-their SHA-256: a file that doesn't change between versions is kept once. When a
-version is let go of, files only it had go too; when a page is removed, all of
-them do.
+object, and in R2 beside them as its manifest (`v{version}.json`), written
+before the version is. The files' bytes are in R2, under the workspace and the
+page, named by their SHA-256: a file that doesn't change between versions is
+kept once, and not stored again. When a version is let go of, its manifest and
+files only it had go too; when a page is removed, all of them do.
 
 ## How it's seen: sandboxed
 
@@ -54,8 +61,17 @@ A page's code is someone else's code, so it never runs as the site:
   signed with a key made from the server's `VAULT_KEY`. Its files are relative
   to it, so `css/site.css` is `/p/{token}/css/site.css`. Anyone with the
   address sees that version until it runs out; nothing else.
+- **Served by the Worker** from R2, by the version's manifest, never waking
+  the workspace's object, however often a page asks for its files: with an
+  `ETag` (its hash), byte ranges (for video), a folder's `index.html` for the
+  folder, and the root sent on to itself with its slash.
 - **On the web**, the web app's Worker passes `/p/…` on to the API without the
-  session cookie, reading only. **In the desktop app**, the API serves it.
+  session cookie, reading only, and sets the sandbox headers below itself on
+  whatever comes back. **In the desktop app**, the API serves it.
+- **On a site of its own**, with `PAGES_URL` set (say a second domain on the
+  API's Worker, `https://pages.example`): `open` gives addresses there, so a
+  page opened on its own is on no site of yaklet's at all. Recommended for a
+  server people use.
 - **Sandboxed**, by the response's `Content-Security-Policy: sandbox …` with
   scripts, forms, dialogs, downloads and windows that open outside it, but
   never `allow-same-origin`, and by the web app's frame's `sandbox` too. So a
@@ -65,7 +81,11 @@ A page's code is someone else's code, so it never runs as the site:
 - **Saying nothing of where it is:** `Referrer-Policy: no-referrer`, so the
   address isn't sent to what it loads or links to. Also `nosniff`, and no
   camera, microphone or location.
-- **Framed only by its own site** (`frame-ancestors 'self'`).
+- **Framed only by its own site**, and the web app's (`APP_URL`), for pages
+  on a site of their own (`frame-ancestors`).
+- **Open to its own requests:** `Access-Control-Allow-Origin: *`, never with
+  credentials, so a page on no origin can load its own modules, fonts, JSON
+  and WebAssembly. The address is all the access there is anyway.
 
 ## The API
 
@@ -80,7 +100,7 @@ A page's code is someone else's code, so it never runs as the site:
 | `POST /workspaces/{id}/pages/{page}/restore` | `{version, agent_id?}`: a new version, as that one was |
 | `DELETE /workspaces/{id}/pages/{page}` | Removes it |
 | `GET /workspaces/{id}/pages/{page}/open` | `{url, version, expires_at_ms}`: where to see it now |
-| `GET /p/{token}/{path}` | A page's file, sandboxed |
+| `GET /p/{token}/{path}` | A page's file, sandboxed (and `HEAD`, `Range`, `If-None-Match`) |
 
 A request making or changing a page can be up to about 7 MB, its files in
 base64. A channel's tabs come with it, as `pages` (each's id, title, version,
@@ -89,14 +109,22 @@ change at once.
 
 ## Agents' tools
 
-An agent's tools (`list_pages`, `make_page`, `update_page`, `read_page`) make a
-page on its conversation's channel and change or read one on a channel its
-conversation can read:
+An agent's tools (`list_pages`, `make_page`, `update_page`, `read_page`) make
+and change pages on its conversation's own channel, and list and read them on
+any channel its conversation can read:
 
+- **Only its own channel's pages changed:** so what it reads elsewhere (a
+  message, another page, the web) can't have it put code on pages across the
+  workspace.
+- **Not in shared channels:** agents stay out of channels shared with other
+  organizations, and so out of their pages.
 - **From its folder:** `folder` is a folder in the agent's own folder, read
-  without following links: hidden files, `node_modules` and the attachments
-  folder (with what other conversations got) are left out, and files of other
-  kinds are left out and said. Or `files`, each a path and its text.
-- **Never a secret:** a page with any of the vault's secrets in it is refused,
-  as everyone in the channel sees it.
+  away from the window. Hidden files, `node_modules` and the attachments
+  folder (with what other conversations got) are left out, and so are links.
+  Each file is read only where it really is (its open file says), never
+  waiting on a pipe. Files of other kinds are left out and said, the first
+  50. A folder with more than 5,000 things in it is refused. Or `files`, each
+  a path and its text.
+- **Never a secret:** a page with any of the vault's secrets in its files,
+  title or note is refused, as everyone in the channel sees them.
 - **As itself:** the page says the agent made it, through its owner's app.

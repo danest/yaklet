@@ -2,11 +2,15 @@
 //! list a channel's pages, make one on its conversation's channel, change
 //! one, and read one's files, as its owner's app, which the server checks.
 //!
-//! - **Where:** a page is made on the conversation's own channel; one is
-//!   changed or read only on a channel the conversation can read.
-//! - **What:** files from a folder in the agent's own folder, or given as
-//!   text; never one with any of the vault's secrets in it, as everyone in
-//!   the channel sees a page.
+//! - **Where:** a page is made and changed only on the conversation's own
+//!   channel, so what an agent reads elsewhere can't have it put code on
+//!   pages everywhere; one is listed or read on a channel the conversation
+//!   can read, but not one shared with another organization, which agents
+//!   stay out of.
+//! - **What:** files from a folder in the agent's own folder (read away
+//!   from the window, as a big one is slow), or given as text; never with
+//!   any of the vault's secrets in them, nor in its title or note, as
+//!   everyone in the channel sees a page.
 
 use base64::Engine;
 use yaklet_protocol::pages::{NewPage, PageFile, PageInfo, UpdatePage};
@@ -33,24 +37,28 @@ impl Chat {
         let (agent_id, folder) = (session.agent_id.clone(), session.folder.clone());
         let args = call.args.clone();
         let (api, workspace) = (self.api.clone(), self.workspace_id.clone());
+        // Agents stay out of channels shared with other organizations.
+        let readable: Vec<&Channel> = readable
+            .iter()
+            .copied()
+            .filter(|channel| channel.shared_with.is_empty())
+            .collect();
         // The page `page_id` names, if it's on a channel this conversation
         // can read.
         let readable_page = |page_id: &str| {
-            readable.iter().find_map(|channel| {
-                channel
-                    .pages
-                    .iter()
-                    .find(|page| page.id == page_id)
-                    .map(|_| channel.id.clone())
-            })
+            readable
+                .iter()
+                .any(|channel| channel.pages.iter().any(|page| page.id == page_id))
         };
+        // Or on its own channel, which it may change.
+        let own_page = |page_id: &str| conversation.pages.iter().any(|page| page.id == page_id);
         match call.tool.as_str() {
             "list_pages" => {
                 let channel = match args["channel"]
                     .as_str()
                     .filter(|asked| !asked.trim().is_empty())
                 {
-                    Some(asked) => match agent_tools::find_channel(readable, asked) {
+                    Some(asked) => match agent_tools::find_channel(&readable, asked) {
                         Some(channel) => channel.id.clone(),
                         None => {
                             return refuse(
@@ -70,7 +78,7 @@ impl Chat {
             "read_page" => {
                 let page = args["page_id"].as_str().unwrap_or_default().to_string();
                 let path = args["path"].as_str().unwrap_or_default().to_string();
-                if readable_page(&page).is_none() {
+                if !readable_page(&page) {
                     return refuse(
                         "No page you can see from here has that id. list_pages lists them."
                             .to_string(),
@@ -97,11 +105,16 @@ impl Chat {
             "make_page" | "update_page" => {
                 let making = call.tool == "make_page";
                 let page = args["page_id"].as_str().unwrap_or_default().to_string();
-                if !making && readable_page(&page).is_none() {
-                    return refuse(
-                        "No page you can see from here has that id. list_pages lists them."
-                            .to_string(),
-                    );
+                if !making && !own_page(&page) {
+                    return refuse(if readable_page(&page) {
+                        "That page is on another channel: you change only this conversation's \
+                         channel's pages. Ask there."
+                            .to_string()
+                    } else {
+                        "No page on this conversation's channel has that id. list_pages lists \
+                         them."
+                            .to_string()
+                    });
                 }
                 if making && conversation.archived {
                     return refuse("This conversation's channel is archived.".to_string());
@@ -140,30 +153,10 @@ impl Chat {
                             .to_string(),
                     );
                 }
-                // Nothing of the vault's goes on a page.
-                let host = self.agent_host.clone();
+                // Nothing of the vault's goes on a page: checked with what's
+                // hidden now, away from the window, with the folder read.
+                let hidden = self.agent_host.read(cx).hidden();
                 let channel = conversation.id.clone();
-                let hidden_check = move |files: &[(String, Vec<u8>)], cx: &gpui::App| {
-                    files.iter().find_map(|(path, bytes)| {
-                        let text = String::from_utf8_lossy(bytes);
-                        (host.read(cx).redact(&text) != text).then(|| path.clone())
-                    })
-                };
-                // Read from the folder here, quickly, to check before
-                // sending.
-                let (files, left_out) = match &from_folder {
-                    Some(asked) => match agent_tools::page_folder(&folder, asked) {
-                        Ok(read) => read,
-                        Err(problem) => return refuse(problem),
-                    },
-                    None => (inline, Vec::new()),
-                };
-                if let Some(path) = hidden_check(&files, cx) {
-                    return refuse(format!(
-                        "{path} has one of the vault's secrets in it, and everyone in the \
-                         channel sees a page. Leave it out."
-                    ));
-                }
                 let encode = |files: Vec<(String, Vec<u8>)>| -> Vec<PageFile> {
                     files
                         .into_iter()
@@ -175,6 +168,27 @@ impl Chat {
                 };
                 let replace_all = from_folder.is_some();
                 self.page_work(reply, cx, move || {
+                    let (files, left_out) = match &from_folder {
+                        Some(asked) => agent_tools::page_folder(&folder, asked)?,
+                        None => (inline, Vec::new()),
+                    };
+                    let secret = |text: &str| hidden.found_in(text);
+                    if let Some((path, _)) = files
+                        .iter()
+                        .find(|(_, bytes)| secret(&String::from_utf8_lossy(bytes)))
+                    {
+                        return Err(format!(
+                            "{path} has one of the vault's secrets in it, and everyone in the \
+                             channel sees a page. Leave it out."
+                        ));
+                    }
+                    if title.as_deref().is_some_and(secret) || note.as_deref().is_some_and(secret) {
+                        return Err(
+                            "The title or note has one of the vault's secrets in it, and \
+                             everyone in the channel sees them. Leave it out."
+                                .to_string(),
+                        );
+                    }
                     let page: PageInfo = if making {
                         api.create_page(
                             &workspace,

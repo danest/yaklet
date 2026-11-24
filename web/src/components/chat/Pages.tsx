@@ -39,6 +39,9 @@ export function PageTabs({ channel, open, choose }: { channel: Channel; open?: s
  * changes, with its address renewed before it runs out. */
 export function PageView({ chat, state, channel, page, close }: { chat: Chat; state: ChatState; channel: Channel; page: PageTab; close: () => void }) {
   const [opened, setOpened] = useState<PageOpen | undefined>();
+  // The address the frame loaded the version it shows by: kept when the
+  // address is renewed, so the page isn't loaded again, losing its state.
+  const [frameUrl, setFrameUrl] = useState<string | undefined>();
   const [problem, setProblem] = useState("");
   const [versions, setVersions] = useState<PageVersion[] | undefined>();
   const [busy, setBusy] = useState(false);
@@ -46,9 +49,10 @@ export function PageView({ chat, state, channel, page, close }: { chat: Chat; st
   const version = page.version;
 
   // An address for the version it's at now, and a new one before it runs
-  // out.
+  // out, for opening it in a new tab; the frame keeps the first.
   useEffect(() => {
     let gone = false;
+    let first = true;
     let renew: ReturnType<typeof setTimeout> | undefined;
     const open = () => {
       chat
@@ -56,6 +60,8 @@ export function PageView({ chat, state, channel, page, close }: { chat: Chat; st
         .then((answer) => {
           if (gone) return;
           setOpened(answer);
+          if (first) setFrameUrl(answer.url);
+          first = false;
           setProblem("");
           renew = setTimeout(open, Math.max(60_000, answer.expires_at_ms - Date.now() - 5 * 60_000));
         })
@@ -136,8 +142,8 @@ export function PageView({ chat, state, channel, page, close }: { chat: Chat; st
         </ul>
       )}
       {problem && <p className="shrink-0 bg-coral-wash px-3 py-2 text-[14px] text-coral">{problem}</p>}
-      {opened ? (
-        <PageFrame key={opened.url} title={page.title} url={opened.url} />
+      {frameUrl ? (
+        <PageFrame key={frameUrl} title={page.title} url={frameUrl} />
       ) : (
         !problem && <p className="p-4 text-[14px] text-ink-soft">Opening {page.title}…</p>
       )}

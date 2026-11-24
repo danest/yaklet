@@ -11,8 +11,14 @@
 //!   go back to.
 //! - **Seen:** through an address the Worker signs (`lib.rs`), which works
 //!   for an hour without signing in, so a frame or a window can load the
-//!   page and its files. The Worker serves them sandboxed: a page's code
-//!   runs on no site's origin, and can't reach anyone's session.
+//!   page and its files. The Worker serves them sandboxed, from R2, by each
+//!   version's manifest (its list of files, kept beside them), without
+//!   waking this object: a page's code runs on no site's origin, and can't
+//!   reach anyone's session.
+//! - **One change at a time** in a workspace ([`PageWriting`]): a change
+//!   waits for R2, and two never interleave there, so one can't let go of
+//!   a file another is about to name, and this object holds one page's
+//!   files in memory at most.
 
 use base64::Engine;
 use serde::Serialize;
@@ -42,12 +48,37 @@ const PAGE_COLUMNS: &str =
     "id, channel_id, title, version, created_by, created_at_ms, updated_by, updated_at_ms";
 
 /// One of a version's files, as it's kept: where its bytes are, by hash.
+/// A version's list of them is its manifest, kept in R2 too.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Kept {
-    path: String,
-    hash: String,
-    size: u64,
-    content_type: String,
+pub(crate) struct Kept {
+    pub(crate) path: String,
+    pub(crate) hash: String,
+    pub(crate) size: u64,
+    pub(crate) content_type: String,
+}
+
+/// Where a page's file is kept in R2, by its hash, under its workspace.
+pub(crate) fn page_file_key(workspace: &str, page_id: &str, hash: &str) -> String {
+    format!("{workspace}/pages/{page_id}/{hash}")
+}
+
+/// Where a version's manifest is kept in R2: beside its files, never named
+/// as one (a hash has no dot).
+pub(crate) fn page_manifest_key(workspace: &str, page_id: &str, version: u32) -> String {
+    format!("{workspace}/pages/{page_id}/v{version}.json")
+}
+
+/// How long a page's change waits for another's in the workspace to finish.
+const PAGE_WRITE_WAIT_MS: i64 = 90_000;
+
+/// A page's change under way: while it's held, no other starts in this
+/// workspace. Let go of when dropped, however the change ends.
+pub(super) struct PageWriting<'a>(&'a Cell<bool>);
+
+impl Drop for PageWriting<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
 }
 
 #[derive(Deserialize)]
@@ -79,16 +110,23 @@ pub(super) struct ReadPageFile {
     version: Option<u32>,
 }
 
-/// What the Worker asks for, to serve a page's file through a signed
-/// address.
-#[derive(Deserialize)]
-pub(super) struct ServePage {
-    page: String,
-    version: u32,
-    path: String,
-}
-
 impl Workspace {
+    /// Waits for any other page's change in this workspace to finish, then
+    /// holds the turn until what it gives back is dropped.
+    pub(super) async fn page_writing(&self) -> Api<PageWriting<'_>> {
+        let started = now_ms();
+        while self.page_writing.replace(true) {
+            if now_ms() - started > PAGE_WRITE_WAIT_MS {
+                return fail(
+                    503,
+                    "Another page is being saved in this workspace. Try again in a moment.",
+                );
+            }
+            Delay::from(std::time::Duration::from_millis(150)).await;
+        }
+        Ok(PageWriting(&self.page_writing))
+    }
+
     // --- Reading ---
 
     /// A channel's pages, with their files, for whoever sees it.
@@ -186,85 +224,40 @@ impl Workspace {
         Ok(row.version as u32)
     }
 
-    /// A page's file, for the Worker, which has checked the address's
-    /// signature: its bytes and kind. A path that's empty or a folder is
-    /// its `index.html`.
-    pub(super) async fn serve_page(&self, serve: ServePage) -> Api<Response> {
-        let Some(row) = self.page_row(&serve.page)? else {
-            return fail(404, "That page is gone.");
-        };
-        let path = if serve.path.is_empty() || serve.path.ends_with('/') {
-            format!("{}{PAGE_INDEX}", serve.path)
-        } else {
-            serve.path
-        };
-        if page_path_problem(&path).is_some() {
-            return fail(404, "That page has no file there.");
-        }
-        let files = match self.version_files(&row.id, serve.version) {
-            Ok(files) => files,
-            Err(_) => return fail(404, "That version of the page is gone."),
-        };
-        let Some(file) = files.into_iter().find(|file| file.path == path) else {
-            return fail(404, "That page has no file there.");
-        };
-        let object = self
-            .env
-            .bucket("FILES")?
-            .get(self.page_key(&row.id, &file.hash)?)
-            .execute()
-            .await?;
-        let Some(body) = object.as_ref().and_then(Object::body) else {
-            return fail(404, "That file is missing.");
-        };
-        let headers = Headers::new();
-        headers.set("Content-Type", &file.content_type)?;
-        Ok(Response::from_body(body.response_body()?)?.with_headers(headers))
-    }
-
     // --- Making and changing ---
 
     /// Makes a page on a channel, as `caller` or an agent of theirs, and
-    /// tells everyone in it.
+    /// tells everyone in it. With the workspace's turn to change a page.
     pub(super) async fn create_page(
         &self,
         caller: &Identity,
         channel_id: &str,
         new: NewPage,
     ) -> Api<PageInfo> {
-        let channel = self.writable_channel(channel_id, &caller.user_id)?;
-        let author = self.page_author(caller, new.agent_id.as_deref(), &channel)?;
+        let agent_id = new.agent_id.clone();
+        let may = || -> Api<(Channel, String)> {
+            let channel = self.writable_channel(channel_id, &caller.user_id)?;
+            let author = self.page_author(caller, agent_id.as_deref(), &channel)?;
+            self.room_for_page(&channel.id)?;
+            Ok((channel, author))
+        };
+        may()?;
         let title = tidy_title(&new.title)?;
         let note = tidy_note(new.note.as_deref())?;
-        let count = self.count(
-            "SELECT COUNT(*) AS n FROM pages WHERE channel_id = ?",
-            vec![channel.id.clone().into()],
-        )?;
-        if count >= MAX_PAGES_PER_CHANNEL as i64 {
-            return fail(
-                409,
-                &format!(
-                    "A channel can have up to {MAX_PAGES_PER_CHANNEL} pages. Remove one to add \
-                     another."
-                ),
-            );
-        }
         let sent = take_files(new.files)?;
         let page_id = random_hex(8)?;
         let files = settle(Vec::new(), &sent, &[])?;
-        self.store_files(&page_id, &sent).await?;
+        let stored = self.store_version(&page_id, 1, sent, &files).await?;
+        // Storing waited: whoever's making it still may, and there's still
+        // room.
+        let (channel, author) = match may() {
+            Ok(may) => may,
+            Err(failure) => {
+                self.let_go_of_stored(&page_id, 1, stored).await;
+                return Err(failure);
+            }
+        };
         let now = now_ms();
-        // After storing, which waited: still room, and the channel still
-        // there to have it.
-        let count = self.count(
-            "SELECT COUNT(*) AS n FROM pages WHERE channel_id = ?",
-            vec![channel.id.clone().into()],
-        )?;
-        if count >= MAX_PAGES_PER_CHANNEL as i64 {
-            self.forget_page_files(&page_id, files.iter().map(|file| file.hash.clone()))
-                .await;
-            return fail(409, "That channel has as many pages as it can have.");
-        }
         self.sql.exec(
             &format!("INSERT INTO pages ({PAGE_COLUMNS}) VALUES (?, ?, ?, 1, ?, ?, ?, ?)"),
             vec![
@@ -285,74 +278,85 @@ impl Workspace {
         self.page_info(row)
     }
 
+    /// That a channel has room for another page.
+    fn room_for_page(&self, channel_id: &str) -> Api<()> {
+        let count = self.count(
+            "SELECT COUNT(*) AS n FROM pages WHERE channel_id = ?",
+            vec![channel_id.into()],
+        )?;
+        if count >= MAX_PAGES_PER_CHANNEL as i64 {
+            return fail(
+                409,
+                &format!(
+                    "A channel can have up to {MAX_PAGES_PER_CHANNEL} pages. Remove one to add \
+                     another."
+                ),
+            );
+        }
+        Ok(())
+    }
+
     /// Changes a page, making a new version, and tells everyone in its
-    /// channel.
+    /// channel. With the workspace's turn to change a page, so the version
+    /// it changes is still the newest when it's done.
     pub(super) async fn update_page(
         &self,
         caller: &Identity,
         page_id: &str,
         update: UpdatePage,
     ) -> Api<PageInfo> {
-        let (row, channel) = self.written_page(caller, page_id)?;
-        let author = self.page_author(caller, update.agent_id.as_deref(), &channel)?;
+        let agent_id = update.agent_id.clone();
+        let may = || -> Api<(PageRow, Channel, String)> {
+            let (row, channel) = self.written_page(caller, page_id)?;
+            let author = self.page_author(caller, agent_id.as_deref(), &channel)?;
+            Ok((row, channel, author))
+        };
+        let (row, _, _) = may()?;
         let title = update.title.as_deref().map(tidy_title).transpose()?;
         let note = tidy_note(update.note.as_deref())?;
         for path in &update.remove {
             if let Some(problem) = page_path_problem(path) {
-                return fail(400, &format!("{problem} ({path})"));
+                return fail(400, &format!("{problem} ({})", shown_path(path)));
             }
         }
         let sent = take_files(update.files)?;
-        // Checked against the version now, before storing anything.
         let before = self.version_files(&row.id, row.version as u32)?;
-        let base = if update.replace_all {
-            Vec::new()
-        } else {
-            before
-        };
-        settle(base, &sent, &update.remove)?;
-        self.store_files(&row.id, &sent).await?;
-        // Storing waited: on the version it's at now, which someone else
-        // may have changed meanwhile, their changes kept.
-        let Some(now_row) = self.page_row(&row.id)? else {
-            return fail(404, "That page is gone.");
-        };
-        let before = self.version_files(&now_row.id, now_row.version as u32)?;
         let base = if update.replace_all {
             Vec::new()
         } else {
             before.clone()
         };
         let files = settle(base, &sent, &update.remove)?;
-        let unchanged =
-            files == before && title.as_ref().is_none_or(|title| *title == now_row.title);
-        if unchanged {
-            return self.page_info(now_row);
+        if files == before && title.as_ref().is_none_or(|title| *title == row.title) {
+            return self.page_info(row);
         }
-        let version = now_row.version + 1;
-        let now = now_ms();
+        let version = row.version as u32 + 1;
+        let stored = self.store_version(&row.id, version, sent, &files).await?;
+        // Storing waited: whoever's changing it still may, and it's still
+        // there.
+        let (row, _, author) = match may() {
+            Ok(may) => may,
+            Err(failure) => {
+                self.let_go_of_stored(&row.id, version, stored).await;
+                return Err(failure);
+            }
+        };
         self.sql.exec(
             "UPDATE pages SET title = ?, version = ?, updated_by = ?, updated_at_ms = ?
              WHERE id = ?",
             vec![
-                title.unwrap_or(now_row.title).into(),
-                version.into(),
+                title.unwrap_or(row.title).into(),
+                (version as i64).into(),
                 author.clone().into(),
-                now.into(),
-                now_row.id.clone().into(),
+                now_ms().into(),
+                row.id.clone().into(),
             ],
         )?;
-        self.insert_version(
-            &now_row.id,
-            version as u32,
-            &files,
-            &author,
-            note.as_deref(),
-        )?;
-        self.let_go_of_old_versions(&now_row.id).await?;
-        self.pages_changed(&now_row.channel_id)?;
+        self.insert_version(&row.id, version, &files, &author, note.as_deref())?;
+        self.let_go_of_old_versions(&row.id).await?;
+        self.pages_changed(&row.channel_id)?;
         let row = self
-            .page_row(&now_row.id)?
+            .page_row(&row.id)?
             .map_or_else(|| fail(404, "That page is gone."), Ok)?;
         self.page_info(row)
     }
@@ -364,8 +368,12 @@ impl Workspace {
         page_id: &str,
         restore: RestorePage,
     ) -> Api<PageInfo> {
-        let (row, channel) = self.written_page(caller, page_id)?;
-        let author = self.page_author(caller, restore.agent_id.as_deref(), &channel)?;
+        let may = || -> Api<(PageRow, String)> {
+            let (row, channel) = self.written_page(caller, page_id)?;
+            let author = self.page_author(caller, restore.agent_id.as_deref(), &channel)?;
+            Ok((row, author))
+        };
+        let (row, _) = may()?;
         let files = match self.version_files(&row.id, restore.version) {
             Ok(files) => files,
             Err(_) => return fail(404, "That version of the page isn’t kept."),
@@ -374,6 +382,16 @@ impl Workspace {
             return self.page_info(row);
         }
         let version = row.version + 1;
+        self.keep_manifest(&row.id, version as u32, &files).await?;
+        // Keeping it waited: whoever's changing it still may.
+        let (row, author) = match may() {
+            Ok(may) => may,
+            Err(failure) => {
+                self.let_go_of_stored(&row.id, version as u32, Vec::new())
+                    .await;
+                return Err(failure);
+            }
+        };
         self.sql.exec(
             "UPDATE pages SET version = ?, updated_by = ?, updated_at_ms = ? WHERE id = ?",
             vec![
@@ -396,7 +414,16 @@ impl Workspace {
     /// Removes a page: whoever made it, or whose agent did, or an owner
     /// or admin who sees its channel.
     pub(super) async fn remove_page(&self, caller: &Identity, page_id: &str) -> Api<()> {
-        let (row, _) = self.seen_page(caller, page_id)?;
+        let (row, channel) = self.seen_page(caller, page_id)?;
+        if channel.archived {
+            return fail(
+                403,
+                &format!(
+                    "#{} is archived: unarchive it to change its pages.",
+                    channel.name
+                ),
+            );
+        }
         let made_it = row.created_by == caller.user_id
             || self.owner_of(&row.created_by)?.as_deref() == Some(caller.user_id.as_str());
         let manages = !caller.guest && caller.role.unwrap_or_default().manages_people();
@@ -430,7 +457,11 @@ impl Workspace {
             })
             .map(|file| file.hash)
             .collect();
-        self.forget_page_files(&row.id, hashes.into_iter()).await;
+        let manifests: Vec<u32> = versions
+            .iter()
+            .map(|version| version.version as u32)
+            .collect();
+        self.forget_page_files(&row.id, hashes, &manifests).await;
         Ok(())
     }
 
@@ -600,16 +631,23 @@ impl Workspace {
             "DELETE FROM page_versions WHERE page_id = ? AND version < ?",
             vec![page_id.into(), oldest_kept.into()],
         )?;
-        self.forget_page_files(page_id, gone.into_iter()).await;
+        let manifests: Vec<u32> = old.iter().map(|version| version.version as u32).collect();
+        self.forget_page_files(page_id, gone, &manifests).await;
         Ok(())
     }
 
     /// Where a page's file is kept in R2.
     fn page_key(&self, page_id: &str, hash: &str) -> Api<String> {
-        let Some(name) = self.workspace_name()? else {
-            return fail(500, "The workspace’s name isn’t known yet.");
-        };
-        Ok(format!("{name}/pages/{page_id}/{hash}"))
+        Ok(page_file_key(&self.page_prefix()?, page_id, hash))
+    }
+
+    /// The workspace's name, which its pages are kept under in R2, as the
+    /// Worker finds them by an address's workspace.
+    fn page_prefix(&self) -> Api<String> {
+        match self.workspace_name()? {
+            Some(name) => Ok(name),
+            None => fail(500, "The workspace’s name isn’t known yet."),
+        }
     }
 
     async fn page_bytes(&self, page_id: &str, hash: &str) -> Api<Vec<u8>> {
@@ -625,28 +663,107 @@ impl Workspace {
         Ok(body.bytes().await?)
     }
 
-    /// Keeps the files sent in R2, each by its hash.
-    async fn store_files(&self, page_id: &str, sent: &[Sent]) -> Api<()> {
+    /// Every file a page's kept versions name, by hash.
+    fn page_hashes(&self, page_id: &str) -> Api<HashSet<String>> {
+        let versions: Vec<VersionRow> = self
+            .sql
+            .exec(
+                "SELECT version, files, made_by, made_at_ms, note FROM page_versions
+                 WHERE page_id = ?",
+                vec![page_id.into()],
+            )?
+            .to_array()?;
+        Ok(versions
+            .iter()
+            .flat_map(|version| {
+                serde_json::from_str::<Vec<Kept>>(&version.files).unwrap_or_default()
+            })
+            .map(|file| file.hash)
+            .collect())
+    }
+
+    /// Keeps a new version's files in R2, each by its hash (but those its
+    /// page has already), then its manifest. What it stored, by hash.
+    async fn store_version(
+        &self,
+        page_id: &str,
+        version: u32,
+        sent: Vec<Sent>,
+        files: &[Kept],
+    ) -> Api<Vec<String>> {
         let bucket = self.env.bucket("FILES")?;
+        let had = self.page_hashes(page_id)?;
+        let mut stored = Vec::new();
         for file in sent {
-            bucket
-                .put(self.page_key(page_id, &file.hash)?, file.bytes.clone())
+            if had.contains(&file.hash) || stored.contains(&file.hash) {
+                continue;
+            }
+            let put = bucket
+                .put(self.page_key(page_id, &file.hash)?, file.bytes)
                 .http_metadata(HttpMetadata {
                     content_type: Some(file.content_type.to_string()),
                     ..Default::default()
                 })
                 .execute()
-                .await?;
+                .await;
+            stored.push(file.hash);
+            if let Err(error) = put {
+                self.let_go_of_stored(page_id, version, stored).await;
+                return Err(error.into());
+            }
         }
+        if let Err(failure) = self.keep_manifest(page_id, version, files).await {
+            self.let_go_of_stored(page_id, version, stored).await;
+            return Err(failure);
+        }
+        Ok(stored)
+    }
+
+    /// Keeps a version's manifest in R2, for the Worker to serve it by.
+    async fn keep_manifest(&self, page_id: &str, version: u32, files: &[Kept]) -> Api<()> {
+        let manifest =
+            serde_json::to_vec(files).map_err(|error| Failure(500, error.to_string()))?;
+        self.env
+            .bucket("FILES")?
+            .put(
+                page_manifest_key(&self.page_prefix()?, page_id, version),
+                manifest,
+            )
+            .execute()
+            .await?;
         Ok(())
     }
 
-    /// Lets go of files' bytes, as well as it can: a failure leaves them,
-    /// unseen, as nothing names them.
-    async fn forget_page_files(&self, page_id: &str, hashes: impl Iterator<Item = String>) {
-        let keys: Result<Vec<String>, Failure> =
-            hashes.map(|hash| self.page_key(page_id, &hash)).collect();
-        let (Ok(keys), Ok(bucket)) = (keys, self.env.bucket("FILES")) else {
+    /// A version that wasn't made after all: lets go of its manifest, and
+    /// of the files it stored that no kept version names.
+    async fn let_go_of_stored(&self, page_id: &str, version: u32, stored: Vec<String>) {
+        // Not knowing which are named, it leaves them all.
+        let Ok(named) = self.page_hashes(page_id) else {
+            return;
+        };
+        let gone: HashSet<String> = stored
+            .into_iter()
+            .filter(|hash| !named.contains(hash))
+            .collect();
+        self.forget_page_files(page_id, gone, &[version]).await;
+    }
+
+    /// Lets go of files' bytes, and versions' manifests, as well as it can:
+    /// a failure leaves them, unseen, as nothing names them.
+    async fn forget_page_files(&self, page_id: &str, hashes: HashSet<String>, manifests: &[u32]) {
+        let Ok(prefix) = self.page_prefix() else {
+            return;
+        };
+        let keys: Vec<String> = hashes
+            .iter()
+            .map(|hash| page_file_key(&prefix, page_id, hash))
+            .chain(
+                manifests
+                    .iter()
+                    .map(|version| page_manifest_key(&prefix, page_id, *version)),
+            )
+            .collect();
+        let Ok(bucket) = self.env.bucket("FILES") else {
             return;
         };
         for chunk in keys.chunks(1000) {
@@ -747,10 +864,16 @@ fn settle(base: Vec<Kept>, sent: &[Sent], remove: &[String]) -> Api<Vec<Kept>> {
     Ok(files)
 }
 
+/// A title as it's kept: checked, without what isn't seen (invisible and
+/// direction-changing characters), as a topic is.
 fn tidy_title(title: &str) -> Api<String> {
-    match page_title_problem(title) {
+    if let Some(problem) = page_title_problem(title) {
+        return fail(400, problem);
+    }
+    let title = visible(title).trim().to_string();
+    match page_title_problem(&title) {
         Some(problem) => fail(400, problem),
-        None => Ok(title.trim().to_string()),
+        None => Ok(title),
     }
 }
 
@@ -805,6 +928,17 @@ mod tests {
             take_files(vec![file("a.js", &big)]),
             Err(Failure(413, _))
         ));
+    }
+
+    #[test]
+    fn titles_are_one_line_of_what_s_seen() {
+        assert_eq!(
+            tidy_title("  Pipe\u{200b}line\u{202e} ").ok().as_deref(),
+            Some("Pipeline")
+        );
+        assert!(tidy_title("a\nb").is_err());
+        assert!(tidy_title("\u{200b}\u{202e}").is_err());
+        assert!(tidy_title("").is_err());
     }
 
     #[test]

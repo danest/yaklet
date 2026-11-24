@@ -12,7 +12,8 @@
 // it's using, and a .goose-model file in its folder sets the model a
 // session starts with. "make a page" makes a page on the conversation's
 // channel with yaklet's tools, a counter, and "change the page" changes
-// the last it made; with env:NAME, with that variable's value on it. It
+// the last it made (or with page:ID, that one); with env:NAME, with that
+// variable's value on it, and with note-env:NAME, as its note. It
 // exits when yaklet does. See "Agents without a
 // model" in the README.
 const readline = require("node:readline");
@@ -105,11 +106,16 @@ lines.on("line", async (line) => {
 <script>let n = 0; add.onclick = () => { n += 1; document.getElementById("n").value = n; };</script>${
         // With env:NAME, that variable's value on the page too, to see the
         // vault's secrets kept off pages.
-        text.match(/env:([A-Z0-9_]+)/) ? `<p>${process.env[text.match(/env:([A-Z0-9_]+)/)[1]] ?? ""}</p>` : ""}`;
+        text.match(/(?:^|\s)env:([A-Z0-9_]+)/) ? `<p>${process.env[text.match(/(?:^|\s)env:([A-Z0-9_]+)/)[1]] ?? ""}</p>` : ""}`;
       try {
+        // With note-env:NAME, that value as the version's note; with
+        // page:ID, that page changed rather than the last it made.
+        const noteFrom = text.match(/note-env:([A-Z0-9_]+)/);
+        const note = noteFrom ? process.env[noteFrom[1]] ?? "" : making ? "A counter" : "Changed";
+        const pageId = text.match(/page:([A-Za-z0-9_-]+)/)?.[1] ?? lastPage;
         const said = await callTool(s, making ? "make_page" : "update_page", making
-          ? { title: "Counter", files: [{ path: "index.html", content: page }], note: "A counter" }
-          : { page_id: lastPage, files: [{ path: "index.html", content: page }], note: "Changed" });
+          ? { title: "Counter", files: [{ path: "index.html", content: page }], note }
+          : { page_id: pageId, files: [{ path: "index.html", content: page }], note });
         const made = JSON.parse(said);
         lastPage = made.page_id ?? lastPage;
         update(s, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: ` ${making ? "Made" : "Changed"} the page "${made.title}", version ${made.version}: it's a tab on this channel.` } });

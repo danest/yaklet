@@ -9,12 +9,18 @@
 //! asks the directory who is calling and whether they belong there. It also
 //! moves shared images and other files in and out of R2 (see [`images`]).
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use worker::wasm_bindgen::JsValue;
 use worker::*;
 use yaklet_protocol::api::Role;
 use yaklet_protocol::{FileInfo, ImageInfo, Person};
+
+use workspace::pages::Kept;
 
 mod directory;
 mod http;
@@ -404,21 +410,181 @@ async fn open_page(
         ));
     };
     Response::from_json(&yaklet_protocol::pages::PageOpen {
-        url: format!("/p/{token}/"),
+        url: format!("{}/p/{token}/", pages_origin(env).unwrap_or_default()),
         version: opened.version,
         expires_at_ms,
     })
 }
 
-/// A page's file, by an address [`open_page`] signed: sandboxed, so its
+/// Where pages are served from, if not from wherever they're asked for:
+/// `PAGES_URL`, a site of their own (a second domain on this Worker), so
+/// a page opened on its own is on no site of yaklet's, even should its
+/// sandbox be lost on the way. Its origin, as `https://pages.example`.
+fn pages_origin(env: &Env) -> Option<String> {
+    let set = env.var("PAGES_URL").ok()?.to_string();
+    let url = Url::parse(set.trim()).ok()?;
+    matches!(url.scheme(), "http" | "https").then(|| url.origin().ascii_serialization())
+}
+
+/// Who may show a page in a frame: its own site, and the web app's
+/// (`APP_URL`), should pages be served from a site of their own.
+fn page_frame_ancestors(app_url: Option<&str>) -> String {
+    let app = app_url
+        .and_then(|app| Url::parse(app.trim()).ok())
+        .filter(|app| matches!(app.scheme(), "http" | "https"))
+        .map(|app| app.origin().ascii_serialization());
+    match app {
+        Some(app) => format!("'self' {app}"),
+        None => "'self'".to_string(),
+    }
+}
+
+/// The part of a file of `size` bytes a `Range` header asks for: one range
+/// of bytes, as a video's player asks. Anything else (several ranges,
+/// another unit, nonsense) is answered with the whole file, as HTTP allows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ByteRange {
+    All,
+    Part { start: u64, length: u64 },
+    Unsatisfiable,
+}
+
+fn byte_range(header: Option<&str>, size: u64) -> ByteRange {
+    let Some(spec) = header.and_then(|header| header.trim().strip_prefix("bytes=")) else {
+        return ByteRange::All;
+    };
+    if spec.contains(',') {
+        return ByteRange::All;
+    }
+    let Some((first, last)) = spec.trim().split_once('-') else {
+        return ByteRange::All;
+    };
+    let (first, last) = (first.trim(), last.trim());
+    let number = |digits: &str| -> Option<u64> {
+        (!digits.is_empty() && digits.len() <= 19 && digits.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| digits.parse().ok())
+            .flatten()
+    };
+    match (first.is_empty(), last.is_empty()) {
+        (true, true) => ByteRange::All,
+        // The last so many bytes.
+        (true, false) => match number(last) {
+            None => ByteRange::All,
+            Some(0) => ByteRange::Unsatisfiable,
+            Some(_) if size == 0 => ByteRange::Unsatisfiable,
+            Some(suffix) => {
+                let length = suffix.min(size);
+                ByteRange::Part {
+                    start: size - length,
+                    length,
+                }
+            }
+        },
+        (false, _) => {
+            let Some(start) = number(first) else {
+                return ByteRange::All;
+            };
+            let end = if last.is_empty() {
+                None
+            } else {
+                match number(last) {
+                    Some(end) if end >= start => Some(end),
+                    _ => return ByteRange::All,
+                }
+            };
+            if start >= size {
+                return ByteRange::Unsatisfiable;
+            }
+            let end = end.map_or(size - 1, |end| end.min(size - 1));
+            ByteRange::Part {
+                start,
+                length: end - start + 1,
+            }
+        }
+    }
+}
+
+/// The file a page's address names: its path, or for its root or a folder
+/// (one ending in `/`), the `index.html` there. `None` if it isn't a plain
+/// path a page can have.
+fn page_file_path(rest: &[&str], folder: bool) -> Option<String> {
+    let path = rest.join("/");
+    let path = if path.is_empty() {
+        yaklet_protocol::pages::PAGE_INDEX.to_string()
+    } else if folder {
+        format!("{path}/{}", yaklet_protocol::pages::PAGE_INDEX)
+    } else {
+        path
+    };
+    yaklet_protocol::pages::page_path_problem(&path)
+        .is_none()
+        .then_some(path)
+}
+
+/// A version's files, as its manifest lists them, and when it was read.
+type ReadManifest = (i64, Rc<Vec<Kept>>);
+
+thread_local! {
+    /// Versions' manifests, as read from R2, and when: a version never
+    /// changes, but it can be let go of, or its page removed, which should
+    /// show soon, so each is kept a little while.
+    static MANIFESTS: RefCell<HashMap<String, ReadManifest>> = RefCell::default();
+}
+
+/// The most manifests an isolate keeps at once.
+const MANIFESTS_KEPT: usize = 256;
+
+/// How long an isolate keeps a manifest it read.
+const MANIFEST_KEPT_MS: i64 = 30_000;
+
+/// A version's files, from its manifest.
+async fn page_manifest(env: &Env, key: &str) -> Result<Option<Rc<Vec<Kept>>>> {
+    let now = http::now_ms();
+    let fresh = MANIFESTS.with(|kept| {
+        kept.borrow()
+            .get(key)
+            .filter(|(read_at, _)| now - read_at < MANIFEST_KEPT_MS)
+            .map(|(_, files)| files.clone())
+    });
+    if let Some(files) = fresh {
+        return Ok(Some(files));
+    }
+    let Some(object) = env.bucket("FILES")?.get(key).execute().await? else {
+        return Ok(None);
+    };
+    let Some(body) = object.body() else {
+        return Ok(None);
+    };
+    let Ok(files) = serde_json::from_slice::<Vec<Kept>>(&body.bytes().await?) else {
+        return Ok(None);
+    };
+    let files = Rc::new(files);
+    MANIFESTS.with(|kept| {
+        let mut kept = kept.borrow_mut();
+        if kept.len() >= MANIFESTS_KEPT {
+            kept.clear();
+        }
+        kept.insert(key.to_string(), (now, files.clone()));
+    });
+    Ok(Some(files))
+}
+
+/// A page's file, by an address [`open_page`] signed, straight from R2 by
+/// its version's manifest, without waking its workspace. Sandboxed, so its
 /// code runs on no site's origin, reaching nobody's session, cookies or
-/// storage, even opened on its own; and never saying where it came from.
+/// storage, even opened on its own; never saying where it came from; and
+/// open to the page's own requests from that no-origin (its modules,
+/// fonts, JSON), as the address is all the access there is.
 async fn serve_page(req: &Request, env: &Env, token: &str, rest: &[&str]) -> Result<Response> {
+    let app_url = env.var("APP_URL").ok().map(|app| app.to_string());
     let headers = Headers::new();
     headers.set(
         "Content-Security-Policy",
-        "sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox \
-         allow-modals allow-downloads; frame-ancestors 'self'",
+        &format!(
+            "sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox \
+             allow-modals allow-downloads; frame-ancestors {}",
+            page_frame_ancestors(app_url.as_deref())
+        ),
     )?;
     headers.set("X-Content-Type-Options", "nosniff")?;
     headers.set("Referrer-Policy", "no-referrer")?;
@@ -426,39 +592,84 @@ async fn serve_page(req: &Request, env: &Env, token: &str, rest: &[&str]) -> Res
         "Permissions-Policy",
         "camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), hid=()",
     )?;
-    headers.set("Cache-Control", "private, max-age=300")?;
+    headers.set("Access-Control-Allow-Origin", "*")?;
     let refuse = |status: u16, said: &str| -> Result<Response> {
         headers.set("Content-Type", "text/plain; charset=utf-8")?;
+        headers.set("Cache-Control", "no-store")?;
         Ok(Response::error(said, status)?.with_headers(headers.clone()))
     };
+    let head = req.method() == Method::Head;
     if !matches!(req.method(), Method::Get | Method::Head) {
         return refuse(405, "Not that way.");
     }
     let Some((workspace, page, version)) = read_page_token(env, token, http::now_ms()) else {
         return refuse(404, "That page's address has run out, or isn't one.");
     };
-    let path = rest.join("/");
-    let mut init = RequestInit::new();
-    init.with_method(Method::Post);
-    let body = serde_json::json!({ "page": page, "version": version, "path": path });
-    init.with_body(Some(JsValue::from_str(&body.to_string())));
-    let answer = env
-        .durable_object("WORKSPACE")?
-        .get_by_name(workspace)?
-        .fetch_with_request(Request::new_with_init(
-            "https://workspace/internal/pages/serve",
-            &init,
-        )?)
-        .await?;
-    if answer.status_code() != 200 {
-        return refuse(404, "That page has no file there.");
+    // Its root, without the slash its files' relative paths need.
+    if rest.is_empty() && !req.path().ends_with('/') {
+        headers.set("Location", &format!("/p/{token}/"))?;
+        headers.set("Cache-Control", "no-store")?;
+        return Ok(Response::empty()?.with_status(301).with_headers(headers));
     }
-    let kind = answer
+    let Some(path) = page_file_path(rest, req.path().ends_with('/')) else {
+        return refuse(404, "That page has no file there.");
+    };
+    let manifest = workspace::pages::page_manifest_key(workspace, page, version);
+    let Some(files) = page_manifest(env, &manifest).await? else {
+        return refuse(404, "That version of the page is gone.");
+    };
+    let Some(file) = files.iter().find(|file| file.path == path) else {
+        return refuse(404, "That page has no file there.");
+    };
+    let etag = format!("\"{}\"", file.hash);
+    headers.set("Content-Type", &file.content_type)?;
+    headers.set("ETag", &etag)?;
+    headers.set("Accept-Ranges", "bytes")?;
+    headers.set("Cache-Control", "private, max-age=3600")?;
+    if req
         .headers()
-        .get("Content-Type")?
-        .unwrap_or_else(|| "application/octet-stream".to_string());
-    headers.set("Content-Type", &kind)?;
-    Ok(answer.with_headers(headers))
+        .get("If-None-Match")?
+        .is_some_and(|asked| asked.split(',').any(|tag| tag.trim() == etag))
+    {
+        return Ok(Response::empty()?.with_status(304).with_headers(headers));
+    }
+    let range = byte_range(req.headers().get("Range")?.as_deref(), file.size);
+    if range == ByteRange::Unsatisfiable {
+        headers.set("Content-Range", &format!("bytes */{}", file.size))?;
+        return refuse(416, "That's past the end of the file.");
+    }
+    let key = workspace::pages::page_file_key(workspace, page, &file.hash);
+    let bucket = env.bucket("FILES")?;
+    let mut get = bucket.get(key);
+    let mut status = 200;
+    let mut length = file.size;
+    if let ByteRange::Part {
+        start,
+        length: part,
+    } = range
+    {
+        get = get.range(worker::Range::OffsetWithLength {
+            offset: start,
+            length: part,
+        });
+        status = 206;
+        length = part;
+        headers.set(
+            "Content-Range",
+            &format!("bytes {start}-{}/{}", start + part - 1, file.size),
+        )?;
+    }
+    headers.set("Content-Length", &length.to_string())?;
+    if head {
+        return Ok(Response::empty()?.with_status(status).with_headers(headers));
+    }
+    let object = get.execute().await?;
+    let Some(body) = object.as_ref().and_then(Object::body) else {
+        return refuse(404, "That file is missing.");
+    };
+    Ok(Response::from_body(body.response_body()?)?
+        .with_status(status)
+        .with_headers(headers))
 }
 
 /// HMAC-SHA256 (RFC 2104), for a key of at most 64 bytes.
@@ -777,7 +988,112 @@ mod tests {
         }
     }
 
+    #[test]
+    fn ranges_are_read_as_players_ask() {
+        use ByteRange::*;
+        assert_eq!(byte_range(None, 10), All);
+        assert_eq!(
+            byte_range(Some("bytes=0-"), 10),
+            Part {
+                start: 0,
+                length: 10
+            }
+        );
+        assert_eq!(
+            byte_range(Some("bytes=2-4"), 10),
+            Part {
+                start: 2,
+                length: 3
+            }
+        );
+        assert_eq!(
+            byte_range(Some("bytes=8-100"), 10),
+            Part {
+                start: 8,
+                length: 2
+            }
+        );
+        assert_eq!(
+            byte_range(Some("bytes=-3"), 10),
+            Part {
+                start: 7,
+                length: 3
+            }
+        );
+        assert_eq!(
+            byte_range(Some("bytes=-30"), 10),
+            Part {
+                start: 0,
+                length: 10
+            }
+        );
+        assert_eq!(byte_range(Some("bytes=10-"), 10), Unsatisfiable);
+        assert_eq!(byte_range(Some("bytes=-0"), 10), Unsatisfiable);
+        assert_eq!(byte_range(Some("bytes=0-"), 0), Unsatisfiable);
+        assert_eq!(byte_range(Some("bytes=5-2"), 10), All);
+        assert_eq!(byte_range(Some("bytes=0-1,4-5"), 10), All);
+        assert_eq!(byte_range(Some("items=0-1"), 10), All);
+        assert_eq!(byte_range(Some("bytes=a-b"), 10), All);
+        assert_eq!(byte_range(Some("bytes=99999999999999999999-"), 10), All);
+    }
+
+    #[test]
+    fn a_page_s_files_are_found_by_plain_paths() {
+        assert_eq!(page_file_path(&[""], false).as_deref(), Some("index.html"));
+        assert_eq!(page_file_path(&[], false).as_deref(), Some("index.html"));
+        assert_eq!(
+            page_file_path(&["docs"], true).as_deref(),
+            Some("docs/index.html")
+        );
+        assert_eq!(
+            page_file_path(&["css", "a.css"], false).as_deref(),
+            Some("css/a.css")
+        );
+        assert_eq!(page_file_path(&["..", "x"], false), None);
+        assert_eq!(page_file_path(&[".env"], false), None);
+        assert_eq!(page_file_path(&["a%2e"], false), None);
+    }
+
+    #[test]
+    fn pages_are_framed_by_the_web_app_only() {
+        assert_eq!(page_frame_ancestors(None), "'self'");
+        assert_eq!(
+            page_frame_ancestors(Some("https://chat.example.com/app/")),
+            "'self' https://chat.example.com"
+        );
+        assert_eq!(page_frame_ancestors(Some("javascript:alert(1)")), "'self'");
+        assert_eq!(page_frame_ancestors(Some("'none'; script-src *")), "'self'");
+    }
+
     proptest::proptest! {
+        // Whatever range is asked for, the part given is inside the file.
+        #[test]
+        fn fuzzed_ranges_stay_in_the_file(header in "\\PC{0,40}", size in 0u64..5_000_000, a in 0u64..6_000_000, b in 0u64..6_000_000) {
+            for header in [header.clone(), format!("bytes={a}-{b}"), format!("bytes={a}-"), format!("bytes=-{b}")] {
+                if let ByteRange::Part { start, length } = byte_range(Some(&header), size) {
+                    proptest::prop_assert!(length >= 1);
+                    proptest::prop_assert!(start + length <= size);
+                }
+            }
+        }
+
+        // Whatever an address's path is, the file found is a plain path.
+        #[test]
+        fn fuzzed_page_paths_are_plain(parts in proptest::collection::vec("\\PC{0,12}", 0..6), folder: bool) {
+            let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+            if let Some(path) = page_file_path(&parts, folder) {
+                proptest::prop_assert!(yaklet_protocol::pages::page_path_problem(&path).is_none());
+            }
+        }
+
+        // Whatever APP_URL is, only an origin joins 'self'.
+        #[test]
+        fn fuzzed_frame_ancestors_are_an_origin(app in "\\PC{0,40}") {
+            let ancestors = page_frame_ancestors(Some(&app));
+            proptest::prop_assert!(!ancestors.contains(';') && !ancestors.contains(','));
+            proptest::prop_assert!(ancestors.split(' ').count() <= 2);
+        }
+
         // Whatever an address says, reading its parts never panics, and
         // what's read is plain enough to route by.
         #[test]

@@ -584,6 +584,12 @@ impl AgentHost {
         redact(text, &self.hidden)
     }
 
+    /// The vault's values hidden now, to check text with away from the
+    /// window.
+    pub fn hidden(&self) -> Hidden {
+        Hidden(self.hidden.clone())
+    }
+
     /// Hides these values from now on.
     fn hide(&mut self, secrets: &[(String, String)]) {
         for (name, value) in secrets {
@@ -1630,6 +1636,18 @@ fn written(value: &str) -> Vec<String> {
 
 /// `text` with each value in `hidden` (longest first) as its secret's
 /// name in brackets: an agent can't post what's in the vault.
+/// The vault's values, by name, as they were hidden when taken.
+#[derive(Clone, Default)]
+pub struct Hidden(Vec<(String, String)>);
+
+impl Hidden {
+    /// Whether `text` has any of them in it, written any way they're
+    /// hidden.
+    pub fn found_in(&self, text: &str) -> bool {
+        redact(text, &self.0) != text
+    }
+}
+
 fn redact(text: &str, hidden: &[(String, String)]) -> String {
     let mut text = text.to_string();
     for (name, value) in hidden {

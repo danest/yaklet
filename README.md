@@ -892,9 +892,17 @@ go back to, and removes it (whoever made it, or an owner or admin).
 
 A page runs sandboxed: on no site's origin, it can't read the site's cookies
 or storage, reach the chat around it, or call the API as whoever's looking.
-It's served by an address that works for an hour. Up to 10 a channel, 100
-files and 5 MB each; the newest 20 versions are kept. See
-[docs/pages.md](docs/pages.md).
+It's served by an address that works for an hour, straight from R2, without
+waking the workspace. Up to 10 a channel, 100 files and 5 MB each; the newest
+20 versions are kept. An agent changes only its own conversation's channel's
+pages. See [docs/pages.md](docs/pages.md).
+
+**On a server people use**, give pages a site of their own: add a second
+domain to the API's Worker (say `pages.example.com`, in the Cloudflare
+dashboard under the Worker's Domains & Routes) and set
+`PAGES_URL=https://pages.example.com` in `crates/server/wrangler.toml`. A page
+opened on its own is then on no site of yours at all, and `APP_URL` says which
+site may show it in a frame.
 
 ### Sharing channels with other organizations
 

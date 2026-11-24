@@ -175,13 +175,41 @@ async function passApp(request: Request, url: URL): Promise<Response> {
 const PAGE = /^\/p\/[A-Za-z0-9._-]+(\/[A-Za-z0-9._\/-]*)?$/;
 
 /**
+ * How every page's file goes out from here, whatever the API said: sandboxed,
+ * so its code runs on no site's origin and can't reach this one's session,
+ * even should the API's own headers be lost on the way (docs/pages.md).
+ */
+const PAGE_HEADERS: Record<string, string> = {
+  "Content-Security-Policy":
+    "sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals allow-downloads; frame-ancestors 'self'",
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "no-referrer",
+  "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), hid=()",
+};
+
+/**
  * Passes a page's file on from the API, by its signed address: never with
- * the cookie, reading only, with the API's headers, which sandbox it so its
- * code runs on no site's origin and can't reach this one's session.
+ * the cookie, reading only, and sandboxed here whatever comes back.
  */
 async function passPage(request: Request, url: URL): Promise<Response> {
+  const answer = await fetchPage(request, url).catch(() => problem(502, "The page couldn't be reached."));
+  const sandboxed = new Response(answer.body, answer);
+  for (const [name, value] of Object.entries(PAGE_HEADERS)) sandboxed.headers.set(name, value);
+  sandboxed.headers.delete("Set-Cookie");
+  return sandboxed;
+}
+
+async function fetchPage(request: Request, url: URL): Promise<Response> {
   if (!["GET", "HEAD"].includes(request.method)) return problem(405, "Not that way.");
-  const init: RequestInit = { method: request.method };
+  const headers = new Headers();
+  // A video's player asks for parts, and a browser asks whether it has
+  // the file already.
+  for (const name of ["Range", "If-None-Match"]) {
+    const value = request.headers.get(name);
+    if (value) headers.set(name, value);
+  }
+  // A page's root without its slash is sent to it: the browser follows.
+  const init: RequestInit = { method: request.method, headers, redirect: "manual" };
   const target = url.pathname;
   if (import.meta.env.DEV) {
     const base = import.meta.env.VITE_YAKLET_API ?? "http://localhost:8787";
