@@ -7405,7 +7405,7 @@ impl Chat {
                 .and_then(|runtime| {
                     self.agent_names(runtime)
                         .into_iter()
-                        .find(|name| !self.name_taken(name))
+                        .find(|name| !self.name_clashes(name))
                 })
                 .unwrap_or_default();
             self.agent_name_input
@@ -7432,12 +7432,18 @@ impl Chat {
         names
     }
 
-    /// Whether someone still here is called `name`, in any case.
-    fn name_taken(&self, name: &str) -> bool {
-        let name = name.to_lowercase();
-        self.people
-            .iter()
-            .any(|(id, known)| !self.is_removed(id) && known.to_lowercase() == name)
+    /// Whether an agent couldn't be called `name`, as the server says: a
+    /// mention of it could reach someone else, even someone removed who
+    /// could be invited back, but not a removed agent or app, nor someone
+    /// from another organization.
+    fn name_clashes(&self, name: &str) -> bool {
+        self.people.iter().any(|(id, known)| {
+            let profile = self.profiles.get(id);
+            let gone_bot = self.is_removed(id)
+                && profile.is_some_and(|profile| profile.agent.is_some() || profile.app.is_some());
+            let external = profile.is_some_and(|profile| profile.external.is_some());
+            !gone_bot && !external && yaklet_protocol::names_clash(name, known)
+        })
     }
 
     /// Adds the agent the form describes, to run on this computer, and

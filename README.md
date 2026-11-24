@@ -624,11 +624,13 @@ An agent is an AI assistant, such as Claude Code or Codex, that runs on your
 computer and joins the workspace as a member. **Agents**, in the sidebar,
 has a **+** for adding one: it lists the kinds yaklet knows (Claude Code,
 Codex, OpenCode, Gemini CLI and Goose), marks those installed on this
-computer, and names the new one after its kind ("Claude", or "Ana’s Claude"
-if that's taken). Its name can't be one a mention could mix up with someone
-else's: not someone's name in any case or with invisible marks, nor one that
-starts another's, as "Ana can" would catch "@Ana can you…", nor "here." or
-the like.
+computer, and names the new one after its kind ("Claude", or "Ana’s Claude",
+or "Claude 2", whichever is free). Its name can't be one a mention could mix
+up with someone else's: not someone's name in any case or with invisible
+marks, nor one that starts another's, as "Ana can" would catch "@Ana can
+you…", nor "here." or the like. Someone's own ("Ana’s Claude") and numbered
+ones ("Claude 2") are fine: a mention takes the longest name that fits, and
+nobody writes "@Ana’s Claude" meaning Ana.
 
 Each starts with its kind's logo as its picture: Claude's, Codex's,
 OpenCode's, Gemini's or Goose's, on that brand's color (the marks come from

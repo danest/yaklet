@@ -33,8 +33,8 @@ use yaklet_protocol::{
     tidy_bio, tidy_labels, tidy_status, tidy_topic,
 };
 use yaklet_protocol::{
-    MAX_AGENT_BODY_CHARS, MAX_AGENTS_EACH, MAX_NAME_CHARS, PING, PONG, Work, is_broadcast_name,
-    is_runtime_id, tidy_work, visible,
+    MAX_AGENT_BODY_CHARS, MAX_AGENTS_EACH, MAX_NAME_CHARS, PING, PONG, Work, folded,
+    is_broadcast_name, is_runtime_id, names_clash, tidy_work, visible,
 };
 
 mod ai;
@@ -6207,43 +6207,6 @@ fn only_seen(mut labels: Vec<Label>, channels: &[Channel]) -> Vec<Label> {
     labels
 }
 
-/// `name` with what changes how it looks but not how it's read taken out,
-/// as mentions are matched: lowercase, without the marks that only choose
-/// a character's style or join it to the next, and with every kind of
-/// space as one.
-fn folded(name: &str) -> String {
-    let kept: String = name
-        .chars()
-        .filter(|c| {
-            !matches!(*c as u32,
-                0x034F | 0x180E | 0x200B..=0x200F | 0x2060..=0x2064 | 0xFE00..=0xFE0F | 0xFEFF)
-        })
-        .map(|c| if c.is_whitespace() { ' ' } else { c })
-        .collect();
-    kept.to_lowercase()
-        .split(' ')
-        .filter(|word| !word.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// Whether a mention of one name could reach the other: they're the same,
-/// or one starts the other and then a word ends, as "Ana" and "Ana can".
-fn names_clash(a: &str, b: &str) -> bool {
-    let (a, b) = (folded(a), folded(b));
-    if a.is_empty() || b.is_empty() {
-        return false;
-    }
-    let starts = |long: &str, short: &str| {
-        long.strip_prefix(short).is_some_and(|rest| {
-            rest.chars()
-                .next()
-                .is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
-        })
-    };
-    starts(&a, &b) || starts(&b, &a)
-}
-
 /// Whether `name` is `word`, one of the [`BROADCASTS`], with nothing but
 /// punctuation after it, as "here." is: a mention of it would be taken for
 /// the broadcast's.
@@ -6356,15 +6319,7 @@ mod tests {
     }
 
     #[test]
-    fn names_that_would_mix_up_mentions_clash() {
-        assert!(names_clash("Ana", "ana"));
-        assert!(names_clash("Ana can", "Ana"));
-        assert!(names_clash("Claude\u{FE0F}", "Claude"));
-        assert!(names_clash("Claude\u{034F}", "claude"));
-        assert!(names_clash("Ana\u{00A0}Lopez", "Ana Lopez"));
-        assert!(names_clash("Bob!", "Bob"));
-        assert!(!names_clash("Anabel", "Ana"));
-        assert!(!names_clash("Claude", "Codex"));
+    fn broadcasts_have_no_lookalikes() {
         assert!(broadcast_lookalike("here.", "here"));
         assert!(broadcast_lookalike("Channel,", "channel"));
         assert!(broadcast_lookalike("everyone", "everyone"));

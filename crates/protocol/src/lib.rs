@@ -805,6 +805,56 @@ pub fn visible(text: &str) -> String {
         .collect()
 }
 
+/// `name` with what changes how it looks but not how it's read taken out,
+/// as mentions are matched: lowercase, without the marks that only choose
+/// a character's style or join it to the next, and with every kind of
+/// space as one.
+pub fn folded(name: &str) -> String {
+    let kept: String = name
+        .chars()
+        .filter(|c| {
+            !matches!(*c as u32,
+                0x034F | 0x180E | 0x200B..=0x200F | 0x2060..=0x2064 | 0xFE00..=0xFE0F | 0xFEFF)
+        })
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .collect();
+    kept.to_lowercase()
+        .split(' ')
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Whether a mention of one name could reach the other: they're the same,
+/// or one starts the other and then a word ends, as "Ana" and "Ana can",
+/// as `@Ana can you…` would reach "Ana can". But not someone's own thing,
+/// "Ana's Claude", nor a numbered one, "Claude 2": mentions take the
+/// longest name that fits, and nobody writes `@Ana's Claude` or
+/// `@Claude 2` meaning Ana or Claude.
+pub fn names_clash(a: &str, b: &str) -> bool {
+    let (a, b) = (folded(a), folded(b));
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let starts = |long: &str, short: &str| {
+        long.strip_prefix(short).is_some_and(|rest| {
+            let word_ends = rest
+                .chars()
+                .next()
+                .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+            let own = ["\u{2019}s ", "'s "].iter().any(|mark| {
+                rest.strip_prefix(mark)
+                    .is_some_and(|thing| !thing.is_empty())
+            });
+            let numbered = rest
+                .strip_prefix(' ')
+                .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+            word_ends && !own && !numbered
+        })
+    };
+    starts(&a, &b) || starts(&b, &a)
+}
+
 /// `text` on one line, without hidden characters or runs of spaces, at most
 /// `most` characters long: a name from somewhere else, tidied.
 pub fn one_line(text: &str, most: usize) -> String {
@@ -1761,6 +1811,30 @@ pub fn channel_name(typed: &str) -> Result<String, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_that_would_mix_up_mentions_clash() {
+        assert!(names_clash("Ana", "ana"));
+        assert!(names_clash("Ana can", "Ana"));
+        assert!(names_clash("Claude\u{FE0F}", "Claude"));
+        assert!(names_clash("Claude\u{034F}", "claude"));
+        assert!(names_clash("Ana\u{00A0}Lopez", "Ana Lopez"));
+        assert!(names_clash("Bob!", "Bob"));
+        assert!(!names_clash("Anabel", "Ana"));
+        assert!(!names_clash("Claude", "Codex"));
+        // Someone's own, and numbered ones, as the app suggests.
+        assert!(!names_clash("Cara\u{2019}s OpenCode", "Cara"));
+        assert!(!names_clash("Cara's OpenCode 2", "cara"));
+        assert!(!names_clash("OpenCode 2", "OpenCode"));
+        assert!(!names_clash(
+            "Cara\u{2019}s OpenCode 2",
+            "Cara\u{2019}s OpenCode"
+        ));
+        // But not just a possessive, or more than a number.
+        assert!(names_clash("Ana\u{2019}s", "Ana"));
+        assert!(names_clash("OpenCode 2b", "OpenCode"));
+        assert!(names_clash("OpenCode 2 go", "OpenCode"));
+    }
 
     #[test]
     fn wire_format_is_stable() {
