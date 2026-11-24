@@ -18,6 +18,11 @@
   --color-coral-wash: #fdecea;
   --color-mint: #17603c;
   --color-mint-wash: #dff3e8;
+
+  /* A strong ease-out: moves at once, then settles. For anything that
+     answers a press or appears; never ease-in, which waits before moving
+     just when someone's looking. */
+  --ease-snappy: cubic-bezier(0.23, 1, 0.32, 1);
 }
 
 html {
@@ -52,7 +57,7 @@ input {
 
 /* Anything pressable gives a little under the finger. */
 .pressable {
-  transition: transform 160ms cubic-bezier(0.23, 1, 0.32, 1);
+  transition: transform 160ms var(--ease-snappy);
 }
 .pressable:active:not(:disabled) {
   transform: scale(0.97);
@@ -64,6 +69,70 @@ input {
   }
   .pressable:active:not(:disabled) {
     transform: none;
+  }
+}
+
+/* What floats over the page (a menu, the emoji picker, a card): its edge
+   is a soft shadow, not a line, as something floating casts one. */
+.floating {
+  box-shadow:
+    0 0 0 1px rgb(23 43 77 / 0.08),
+    0 4px 12px rgb(23 43 77 / 0.08),
+    0 12px 32px rgb(23 43 77 / 0.12);
+}
+/* The same, close to the page: the bar of actions over a message. */
+.floating-low {
+  box-shadow:
+    0 0 0 1px rgb(23 43 77 / 0.08),
+    0 1px 4px rgb(23 43 77 / 0.08);
+}
+
+/* Appearing: from a little smaller and clear, quickly, out of where it was
+   opened (each sets its transform-origin). Only for what's opened now and
+   then, by a click: menus opened all day, often from the keyboard, and the
+   suggestions while typing appear at once, as anything slower would lag. */
+.appear {
+  transition:
+    opacity 150ms var(--ease-snappy),
+    transform 150ms var(--ease-snappy);
+}
+@starting-style {
+  .appear {
+    opacity: 0;
+    transform: scale(0.97);
+  }
+}
+/* A sheet from the bottom of a phone's screen rises a little. */
+.appear-up {
+  transition:
+    opacity 200ms var(--ease-snappy),
+    transform 200ms var(--ease-snappy);
+}
+@starting-style {
+  .appear-up {
+    opacity: 0;
+    transform: translateY(12px);
+  }
+}
+/* What's behind a card dims. */
+.fade-in {
+  transition: opacity 200ms var(--ease-snappy);
+}
+@starting-style {
+  .fade-in {
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .appear,
+  .appear-up {
+    transition: opacity 150ms ease-out;
+  }
+  @starting-style {
+    .appear,
+    .appear-up {
+      transform: none;
+    }
   }
 }
 
