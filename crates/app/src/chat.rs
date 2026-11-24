@@ -53,6 +53,7 @@ mod agent_pages;
 mod agents_pane;
 mod integrations;
 mod links;
+mod page_view;
 mod sharing;
 
 use integrations::Integration;
@@ -792,6 +793,10 @@ pub struct Chat {
     /// not seen for longest.
     shown_at: HashMap<String, u64>,
     frame: u64,
+    /// The page shown instead of its channel's messages, if one is, and
+    /// its WebKit view (`page_view.rs`).
+    page_shown: Option<page_view::PageShown>,
+    page_web: Rc<page_view::PageWeb>,
     unconfirmed: Vec<Unconfirmed>,
     put_back: Vec<PutBack>,
     /// Counts sends, for making up their ids.
@@ -1551,6 +1556,8 @@ impl Chat {
             images: HashMap::new(),
             shown_at: HashMap::new(),
             frame: 0,
+            page_shown: None,
+            page_web: Rc::default(),
             unconfirmed: Vec::new(),
             put_back: Vec::new(),
             sends: 0,
@@ -1858,6 +1865,16 @@ impl Chat {
                 self.channels = channels;
                 self.server_searches = search;
                 self.online = online.into_iter().collect();
+                // A page shown, changed or removed while the connection was
+                // down: opened again, or back to the messages.
+                if let Some(channel) = self
+                    .page_shown
+                    .as_ref()
+                    .and_then(|shown| self.channel(&shown.channel_id))
+                    .cloned()
+                {
+                    self.page_channel_changed(&channel, cx);
+                }
                 // Whoever was typing will say so again.
                 self.typing.clear();
                 // A search whose answer the connection dropped is asked
@@ -2413,6 +2430,11 @@ impl Chat {
             }
             NetEvent::Server(ServerMsg::Channel(channel)) => {
                 let open = self.selected.as_ref() == Some(&channel.id);
+                let page_changed = self
+                    .page_shown
+                    .as_ref()
+                    .is_some_and(|shown| shown.channel_id == channel.id)
+                    .then(|| channel.clone());
                 // Someone joined or left its share: its details ask again.
                 let shared_changed = open
                     && self
@@ -2421,6 +2443,9 @@ impl Chat {
                 self.upsert(channel);
                 if shared_changed {
                     self.sharing_changed(cx);
+                }
+                if let Some(channel) = page_changed {
+                    self.page_channel_changed(&channel, cx);
                 }
                 self.let_go_of_channels(window, cx);
                 // Renamed while open: its box says so.
@@ -3159,6 +3184,11 @@ impl Chat {
             // or on its way there.
             && !self.short_of_newest(channel_id)
             && !self.jump.as_ref().is_some_and(|(id, _)| id == channel_id)
+            // Not with one of its pages shown in their place.
+            && self
+                .page_shown
+                .as_ref()
+                .is_none_or(|shown| shown.channel_id != channel_id)
     }
 
     /// Marks the open channel read up to its newest message, if you're
@@ -12870,6 +12900,11 @@ impl Chat {
                 )
             });
         let people = (listed && self.people_open).then(|| self.render_people(channel, cx));
+        // A page, shown instead of the messages and their box.
+        let page = self
+            .page_for_channel(channel)
+            .map(|page| self.render_page(channel, page, cx));
+        let showing_page = page.is_some();
 
         let messages = match self.messages.get(&channel.id) {
             Some(messages) if messages.is_empty() => div()
@@ -13058,8 +13093,10 @@ impl Chat {
                 |column| column.child(drag_tracker(cx.entity().downgrade())),
             )
             .child(header)
-            .child(messages)
-            .child(
+            .children(self.render_page_tabs(channel, cx))
+            .when_some(page, |column, page| column.child(page))
+            .when(!showing_page, |column| column.child(messages))
+            .when(!showing_page, |column| column.child(
                 div()
                     .flex_none()
                     .relative()
@@ -13125,7 +13162,7 @@ impl Chat {
                             .text_color(rgb(CORAL))
                             .child(problem)
                     })),
-            )
+            ))
             .children(people)
             .into_any_element()
     }
@@ -17674,7 +17711,7 @@ impl Render for Chat {
             (false, true) => Some("Reconnecting…"),
         };
 
-        div()
+        let shown = div()
             .size_full()
             .relative()
             .flex()
@@ -17834,7 +17871,13 @@ impl Render for Chat {
             .children(self.render_dropdown(window.viewport_size(), cx))
             .children(preview)
             .children(file_view)
-            .children(profile_card)
+            .children(profile_card);
+        // Built with everything else: a page not shown now lets go of its
+        // view, which would otherwise stay over the window; and the window's
+        // focus moving takes the keyboard back from a page.
+        self.let_go_of_page_view();
+        self.page_keyboard_follows(window, cx);
+        shown
     }
 }
 

@@ -886,9 +886,12 @@ A channel can have **pages**: tabs beside its messages, each a small web page
 the workspace keeps (HTML, CSS, JavaScript and what they use). An agent makes
 one when asked ("make a pipeline dashboard for this channel") and changes it
 when asked again, and everyone in the channel sees it as it is now. In the web
-app they're tabs under the channel's name; a page's bar says which version
-it's at and who made it, opens it in a tab of its own, lists its versions to
-go back to, and removes it (whoever made it, or an owner or admin).
+app and the desktop app they're tabs under the channel's name; a page's bar
+says which version it's at and who made it, opens it in a browser tab of its
+own, lists its versions to go back to, and removes it (whoever made it, or an
+owner or admin). The desktop app shows it in a WebKit view that keeps nothing,
+never gets the camera or microphone, stays on the page, and opens a link in
+your browser only when you click it.
 
 A page runs sandboxed: on no site's origin, it can't read the site's cookies
 or storage, reach the chat around it, or call the API as whoever's looking.
@@ -1643,7 +1646,7 @@ The next sign-in as Ana, Bob or Cara creates them and Dev Team again.
 | Choosing an agent's model, mode and effort | `read_settings` and `set_setting` in `acp.rs`; `find_settings` in `agent_host.rs`; `settings_picker` in `chat.rs`; the model's name in `update_agent` in `crates/server/src/workspace.rs` |
 | Apps and webhooks        | `crates/server/src/workspace/apps.rs` (managing apps, the API's methods, webhooks, Slack's text); `hook_call` and `bot_call` in `crates/server/src/lib.rs`; `passApp` in `web/src/worker.ts`; `Apps` in `web/src/routes/w.$workspaceId.integrations.tsx`; `render_apps` in `crates/app/src/chat/integrations.rs` |
 | Email, or sign-in links instead | `email_on`, sign-in links (`make_link`, `use_link`), the setup link (`set_up`) and `send` (Resend or Email Service) in `crates/server/src/directory.rs`; `web/src/routes/signin.tsx` and `LinkToSend` and `OtherDevice` in `web/src/routes/w.$workspaceId.settings.tsx`; `crates/app/src/chat/links.rs` and the link screen in `crates/app/src/main.rs` |
-| Pages | `crates/server/src/workspace/pages.rs` (keeping them); `crates/server/src/lib.rs` (signed addresses, serving them sandboxed); `crates/protocol/src/pages.rs` (shapes, limits, paths); `docs/pages.md`; on the web, `web/src/components/chat/Pages.tsx` and `passPage` in `web/src/worker.ts`; agents' tools in `crates/app/src/agent_tools.rs` and `crates/app/src/chat/agent_pages.rs` |
+| Pages | `crates/server/src/workspace/pages.rs` (keeping them); `crates/server/src/lib.rs` (signed addresses, serving them sandboxed); `crates/protocol/src/pages.rs` (shapes, limits, paths); `docs/pages.md`; on the web, `web/src/components/chat/Pages.tsx` and `passPage` in `web/src/worker.ts`; in the desktop app, `crates/app/src/chat/page_view.rs` (tabs, and the WebKit view); agents' tools in `crates/app/src/agent_tools.rs` and `crates/app/src/chat/agent_pages.rs` |
 | Sharing channels (Connect) | `crates/server/src/hub.rs` (the hub); `crates/server/src/workspace/connect.rs` (sharing, joining, sending to and hearing from the hub); `crates/protocol/src/connect.rs` (what they say); `docs/connect.md`; in the apps, `crates/app/src/chat/sharing.rs` and `Sharing` and `JoinShared` in `web/src/components/chat/Panes.tsx` |
 | Turning AI off           | `crates/server/src/workspace/ai.rs` (`agents_on` is the server's check); `set_ai` and `render_ai_switches` in `crates/app/src/chat.rs` and `chat/integrations.rs`; `web/src/components/AiCard.tsx` |
 | Integrations             | `crates/app/src/chat/integrations.rs`; `web/src/routes/w.$workspaceId.integrations.tsx`; what's left to spend in `crates/server/src/workspace/balances.rs`, with each service's in `web.rs` and `models.rs` |

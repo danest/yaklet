@@ -590,7 +590,8 @@ async fn serve_page(req: &Request, env: &Env, token: &str, rest: &[&str]) -> Res
     headers.set("Referrer-Policy", "no-referrer")?;
     headers.set(
         "Permissions-Policy",
-        "camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), hid=()",
+        "camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), hid=(), \
+         fullscreen=(), display-capture=(), picture-in-picture=()",
     )?;
     headers.set("Access-Control-Allow-Origin", "*")?;
     let refuse = |status: u16, said: &str| -> Result<Response> {
