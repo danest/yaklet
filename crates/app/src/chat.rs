@@ -49,6 +49,7 @@ actions!(
     ]
 );
 
+mod agent_pages;
 mod agents_pane;
 mod integrations;
 mod links;
@@ -6926,6 +6927,9 @@ impl Chat {
                 reply,
                 cx,
             ),
+            "list_pages" | "make_page" | "update_page" | "read_page" => {
+                self.page_tool(&call, &conversation, &readable, cx)
+            }
             "web_search" | "read_web_page" => {
                 let on = self.web_tools.get();
                 if !on.any() {
@@ -18925,6 +18929,7 @@ mod tests {
             created_by: String::new(),
             group: false,
             shared_with: Vec::new(),
+            pages: Vec::new(),
         };
         let plans = channel("c1", "plans", ChannelKind::Public, false);
         let team_plans = channel("c2", "team-plans", ChannelKind::Private, false);

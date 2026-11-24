@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod api;
 pub mod connect;
+pub mod pages;
 
 /// Longest message body the server accepts, in characters.
 pub const MAX_BODY_CHARS: usize = 4000;
@@ -166,6 +167,10 @@ pub struct Channel {
     /// their organizations' names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shared_with: Vec<String>,
+    /// Its pages, as tabs beside its messages, in their order (see
+    /// [`pages`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pages: Vec<pages::PageTab>,
 }
 
 impl Channel {

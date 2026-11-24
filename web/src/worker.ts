@@ -57,6 +57,11 @@ const ALLOWED: [RegExp, string[], string[]?][] = [
   [/^\/workspaces\/[A-Za-z0-9_-]+\/(images|files)$/, ["POST"], ["channel_id", "name", "width", "height", "preview_id"]],
   // Images, files and profile pictures.
   [/^\/workspaces\/[A-Za-z0-9_-]+\/(images|files|pictures)\/[A-Za-z0-9_-]+$/, ["GET", "HEAD"]],
+  // A channel's pages (docs/pages.md): an address to see one by, its
+  // versions, going back to one, renaming and removing it.
+  [/^\/workspaces\/[A-Za-z0-9_-]+\/pages\/[A-Za-z0-9_-]+\/(open|versions)$/, ["GET"]],
+  [/^\/workspaces\/[A-Za-z0-9_-]+\/pages\/[A-Za-z0-9_-]+\/restore$/, ["POST"]],
+  [/^\/workspaces\/[A-Za-z0-9_-]+\/pages\/[A-Za-z0-9_-]+$/, ["PATCH", "DELETE"]],
 ];
 
 /** The most a body passed on can be, as the largest upload. */
@@ -68,6 +73,7 @@ export default {
     // Apps' calls and webhooks, with their own token or secret: passed on as
     // they are, never with the cookie.
     if (APP_CALL.test(url.pathname) || HOOK.test(url.pathname)) return passApp(request, url);
+    if (PAGE.test(url.pathname)) return passPage(request, url);
     if (url.pathname.startsWith("/api/")) return pass(request, url);
     return (start.fetch as (request: Request, ...rest: unknown[]) => Promise<Response>)(
       request,
@@ -158,6 +164,25 @@ async function passApp(request: Request, url: URL): Promise<Response> {
     (init as RequestInit & { duplex?: string }).duplex = "half";
   }
   const target = `${url.pathname}${url.search}`;
+  if (import.meta.env.DEV) {
+    const base = import.meta.env.VITE_YAKLET_API ?? "http://localhost:8787";
+    return fetch(`${base}${target}`, init);
+  }
+  return (env as { API: Fetcher }).API.fetch(`https://api${target}`, init);
+}
+
+/** A page's file, by the address the API signed (docs/pages.md). */
+const PAGE = /^\/p\/[A-Za-z0-9._-]+(\/[A-Za-z0-9._\/-]*)?$/;
+
+/**
+ * Passes a page's file on from the API, by its signed address: never with
+ * the cookie, reading only, with the API's headers, which sandbox it so its
+ * code runs on no site's origin and can't reach this one's session.
+ */
+async function passPage(request: Request, url: URL): Promise<Response> {
+  if (!["GET", "HEAD"].includes(request.method)) return problem(405, "Not that way.");
+  const init: RequestInit = { method: request.method };
+  const target = url.pathname;
   if (import.meta.env.DEV) {
     const base = import.meta.env.VITE_YAKLET_API ?? "http://localhost:8787";
     return fetch(`${base}${target}`, init);

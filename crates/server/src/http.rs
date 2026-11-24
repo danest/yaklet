@@ -32,7 +32,7 @@ pub struct Count {
 
 /// The largest JSON body read. Every body the API takes is small; this
 /// stops a huge one being read into an object's memory.
-const MAX_BODY_BYTES: usize = 64 * 1024;
+pub const MAX_BODY_BYTES: usize = 64 * 1024;
 
 /// Reads a JSON body of at most [`MAX_BODY_BYTES`]; see [`read_body`].
 pub async fn body<T: serde::de::DeserializeOwned>(req: &mut Request) -> Api<T> {

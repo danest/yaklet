@@ -148,6 +148,8 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         [""] => Response::ok("yaklet server is running"),
         // Reserved for calls between the Worker and its Durable Objects.
         ["internal", ..] => Response::error("not found", 404),
+        // A page's file, by the address `open` signed (workspace/pages.rs).
+        ["p", token, rest @ ..] => serve_page(&req, &env, token, rest).await,
         // An app's incoming webhook, as Slack's are: a secret address that
         // posts to one channel.
         ["hooks", workspace, hook, secret] if plain(workspace) && plain(hook) => {
@@ -163,6 +165,9 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
             if !plain(workspace) || !rest.iter().all(|s| plain(s)) =>
         {
             Response::error("not found", 404)
+        }
+        ["workspaces", workspace, "pages", page, "open"] => {
+            open_page(&req, &env, &directory, workspace, page).await
         }
         ["workspaces", workspace, "images", rest @ ..] => {
             images::handle(req, &env, &directory, workspace, rest, images::Kind::Image).await
@@ -205,6 +210,7 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
                         | &"profile"
                         | &"status"
                         | &"export"
+                        | &"pages"
                 )
             ) =>
         {
@@ -237,13 +243,18 @@ async fn to_workspace(
         Err(refusal) => return Ok(refusal),
     };
     let path = rest.join("/");
+    // A page's files, made or changed, are bigger than other requests.
+    let most = match rest {
+        ["channels", _, "pages"] | ["pages", _] => yaklet_protocol::pages::MAX_PAGE_REQUEST_BYTES,
+        _ => http::MAX_BODY_BYTES,
+    };
     let body = if req.headers().get("Upgrade")?.as_deref() == Some("websocket") {
         Body::WebSocket
     } else if req.method() == Method::Get {
         Body::Empty
     } else {
         // Capped here too, so the Worker never holds a huge body either.
-        match http::read_body(&mut req).await {
+        match http::read_body_up_to(&mut req, most).await {
             Ok(bytes) => Body::Json(String::from_utf8_lossy(&bytes).into_owned()),
             Err(failure) => return http::failure_response(failure),
         }
@@ -287,6 +298,167 @@ pub(crate) fn token_signature(env: &Env, label: &str, about: &str, random: &str)
         .finalize();
     let mac = hmac_sha256(&key, format!("{about}.{random}").as_bytes());
     Some(http::hex(&mac[..16]))
+}
+
+/// What page addresses are signed for, apart from every other token.
+const PAGE_ADDRESSES: &str = "yaklet pages";
+
+/// An address that shows `page` of `workspace` at `version` until
+/// `expires_at_ms`, without signing in: its parts, then their signature.
+fn page_token(
+    env: &Env,
+    workspace: &str,
+    page: &str,
+    version: u32,
+    expires_at_ms: i64,
+) -> Option<String> {
+    let about = format!("{workspace}.{page}.{version}");
+    let signature = token_signature(env, PAGE_ADDRESSES, &about, &expires_at_ms.to_string())?;
+    Some(format!("{about}.{expires_at_ms}.{signature}"))
+}
+
+/// A page address's parts: its workspace, page, version, when it runs out,
+/// and its signature, if it has their shape.
+fn page_token_parts(token: &str) -> Option<(&str, &str, u32, i64, &str)> {
+    let mut parts = token.split('.');
+    let (workspace, page, version, expires, signature) = (
+        parts.next()?,
+        parts.next()?,
+        parts.next()?,
+        parts.next()?,
+        parts.next()?,
+    );
+    if parts.next().is_some() || !plain(workspace) || !plain(page) || !plain(signature) {
+        return None;
+    }
+    if !version.bytes().all(|b| b.is_ascii_digit()) || !expires.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((
+        workspace,
+        page,
+        version.parse().ok()?,
+        expires.parse().ok()?,
+        signature,
+    ))
+}
+
+/// The page a signed address shows, if it's signed by this server and
+/// hasn't run out: its workspace, page and version.
+fn read_page_token<'a>(env: &Env, token: &'a str, now: i64) -> Option<(&'a str, &'a str, u32)> {
+    let (workspace, page, version, expires, signature) = page_token_parts(token)?;
+    if expires < now {
+        return None;
+    }
+    let expected = token_signature(
+        env,
+        PAGE_ADDRESSES,
+        &format!("{workspace}.{page}.{version}"),
+        &expires.to_string(),
+    )?;
+    same(&expected, signature).then_some((workspace, page, version))
+}
+
+/// An address to see a page by, for someone who sees it: its workspace
+/// says which version, and this signs it.
+async fn open_page(
+    req: &Request,
+    env: &Env,
+    directory: &Stub,
+    workspace: &str,
+    page: &str,
+) -> Result<Response> {
+    if !plain(workspace) || !plain(page) {
+        return Response::error("not found", 404);
+    }
+    if !matches!(req.method(), Method::Get | Method::Post) {
+        return http::failure_response(http::Failure(405, "Not that way.".to_string()));
+    }
+    let caller = match authorize(req, directory, workspace).await? {
+        Ok(caller) => caller,
+        Err(refusal) => return Ok(refusal),
+    };
+    let mut answer = call_workspace(
+        env,
+        workspace,
+        &caller,
+        Method::Get,
+        &format!("pages/{page}/open"),
+        Body::Empty,
+    )
+    .await?;
+    if answer.status_code() != 200 {
+        return Ok(answer);
+    }
+    #[derive(Deserialize)]
+    struct Opened {
+        version: u32,
+    }
+    let opened: Opened = answer.json().await?;
+    let expires_at_ms = http::now_ms() + yaklet_protocol::pages::PAGE_OPEN_MS;
+    let Some(token) = page_token(env, workspace, page, opened.version, expires_at_ms) else {
+        return http::failure_response(http::Failure(
+            503,
+            "This server has no VAULT_KEY to sign pages' addresses with.".to_string(),
+        ));
+    };
+    Response::from_json(&yaklet_protocol::pages::PageOpen {
+        url: format!("/p/{token}/"),
+        version: opened.version,
+        expires_at_ms,
+    })
+}
+
+/// A page's file, by an address [`open_page`] signed: sandboxed, so its
+/// code runs on no site's origin, reaching nobody's session, cookies or
+/// storage, even opened on its own; and never saying where it came from.
+async fn serve_page(req: &Request, env: &Env, token: &str, rest: &[&str]) -> Result<Response> {
+    let headers = Headers::new();
+    headers.set(
+        "Content-Security-Policy",
+        "sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox \
+         allow-modals allow-downloads; frame-ancestors 'self'",
+    )?;
+    headers.set("X-Content-Type-Options", "nosniff")?;
+    headers.set("Referrer-Policy", "no-referrer")?;
+    headers.set(
+        "Permissions-Policy",
+        "camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), hid=()",
+    )?;
+    headers.set("Cache-Control", "private, max-age=300")?;
+    let refuse = |status: u16, said: &str| -> Result<Response> {
+        headers.set("Content-Type", "text/plain; charset=utf-8")?;
+        Ok(Response::error(said, status)?.with_headers(headers.clone()))
+    };
+    if !matches!(req.method(), Method::Get | Method::Head) {
+        return refuse(405, "Not that way.");
+    }
+    let Some((workspace, page, version)) = read_page_token(env, token, http::now_ms()) else {
+        return refuse(404, "That page's address has run out, or isn't one.");
+    };
+    let path = rest.join("/");
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post);
+    let body = serde_json::json!({ "page": page, "version": version, "path": path });
+    init.with_body(Some(JsValue::from_str(&body.to_string())));
+    let answer = env
+        .durable_object("WORKSPACE")?
+        .get_by_name(workspace)?
+        .fetch_with_request(Request::new_with_init(
+            "https://workspace/internal/pages/serve",
+            &init,
+        )?)
+        .await?;
+    if answer.status_code() != 200 {
+        return refuse(404, "That page has no file there.");
+    }
+    let kind = answer
+        .headers()
+        .get("Content-Type")?
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+    headers.set("Content-Type", &kind)?;
+    Ok(answer.with_headers(headers))
 }
 
 /// HMAC-SHA256 (RFC 2104), for a key of at most 64 bytes.
@@ -578,4 +750,56 @@ async fn call_workspace(
         .get_by_name(workspace)?
         .fetch_with_request(Request::new_with_init(url.as_str(), &init)?)
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_addresses_have_their_shape() {
+        assert_eq!(
+            page_token_parts("ws_1.0a1b.3.1800000000000.deadbeef"),
+            Some(("ws_1", "0a1b", 3, 1_800_000_000_000, "deadbeef"))
+        );
+        for token in [
+            "",
+            "a.b.c.d",
+            "a.b.1.2.sig.extra",
+            "a.b.-1.2.sig",
+            "a.b.1.-2.sig",
+            "a/b.c.1.2.sig",
+            "a.b.1.2.",
+            "a.b.99999999999.2.sig",
+            "a.b.+1.2.sig",
+        ] {
+            assert_eq!(page_token_parts(token), None, "{token:?}");
+        }
+    }
+
+    proptest::proptest! {
+        // Whatever an address says, reading its parts never panics, and
+        // what's read is plain enough to route by.
+        #[test]
+        fn fuzzed_page_addresses_are_read_safely(token in "\\PC{0,80}") {
+            if let Some((workspace, page, _, _, signature)) = page_token_parts(&token) {
+                proptest::prop_assert!(plain(workspace) && plain(page) && plain(signature));
+            }
+        }
+
+        #[test]
+        fn page_addresses_read_back(
+            workspace in "[A-Za-z0-9_-]{1,20}",
+            page in "[0-9a-f]{16}",
+            version in 1u32..100_000,
+            expires in 0i64..4_000_000_000_000,
+            signature in "[0-9a-f]{32}",
+        ) {
+            let token = format!("{workspace}.{page}.{version}.{expires}.{signature}");
+            proptest::prop_assert_eq!(
+                page_token_parts(&token),
+                Some((workspace.as_str(), page.as_str(), version, expires, signature.as_str()))
+            );
+        }
+    }
 }

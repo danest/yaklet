@@ -18,6 +18,7 @@ use yaklet_protocol::api::{
     UpdateAgent, UpdateApp, UpdateChannel, UpdateMe, UpdateMember, UpdateProfile, UpdateWorkspace,
     UseLink, User, VerifyCode, WebFound, WebSearch, WebTools, Webhook, Workspace,
 };
+use yaklet_protocol::pages::{NewPage, PageInfo, UpdatePage};
 use yaklet_protocol::{Channel, FileInfo, ImageInfo, MAX_FILE_BYTES, MAX_IMAGE_BYTES, Person};
 
 use crate::devtools::Logger;
@@ -30,6 +31,8 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 const PAGES_TIMEOUT: Duration = Duration::from_secs(100);
 /// Images can take a while on a slow connection.
 const IMAGE_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long making or changing a page may take: up to 5 MB of its files.
+const PAGE_UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 /// And other files longer: up to 100 MB.
 const FILE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
@@ -398,6 +401,38 @@ impl Api {
     ) -> Result<Channel> {
         let path = format!("/workspaces/{workspace}/channels/{channel}");
         json(self.send("PATCH", &path, Some(update))?)
+    }
+
+    // --- Pages, a channel's tabs (docs/pages.md) ---
+
+    /// A channel's pages, with their files.
+    pub fn list_pages(&self, workspace: &str, channel: &str) -> Result<Vec<PageInfo>> {
+        let path = format!("/workspaces/{workspace}/channels/{channel}/pages");
+        json(self.send("GET", &path, None::<&()>)?)
+    }
+
+    /// Makes a page on a channel.
+    pub fn create_page(&self, workspace: &str, channel: &str, page: &NewPage) -> Result<PageInfo> {
+        let path = format!("/workspaces/{workspace}/channels/{channel}/pages");
+        json(self.send_within("POST", &path, Some(page), PAGE_UPLOAD_TIMEOUT)?)
+    }
+
+    /// Changes a page, as a new version.
+    pub fn update_page(
+        &self,
+        workspace: &str,
+        page: &str,
+        update: &UpdatePage,
+    ) -> Result<PageInfo> {
+        let path = format!("/workspaces/{workspace}/pages/{page}");
+        json(self.send_within("PATCH", &path, Some(update), PAGE_UPLOAD_TIMEOUT)?)
+    }
+
+    /// One of a page's files, as the server reads it out: its text, or
+    /// its bytes in base64.
+    pub fn read_page(&self, workspace: &str, page: &str, file: &str) -> Result<serde_json::Value> {
+        let path = format!("/workspaces/{workspace}/pages/{page}/read");
+        json(self.send("POST", &path, Some(&json!({ "path": file })))?)
     }
 
     // --- Channels shared with other organizations (docs/connect.md) ---

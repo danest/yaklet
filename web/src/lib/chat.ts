@@ -26,6 +26,8 @@ import type {
   Label,
   LabelChange,
   Message,
+  PageOpen,
+  PageVersion,
   Person,
   SearchQuery,
   ServerMsg,
@@ -1593,6 +1595,33 @@ export class Chat {
   /** Adds someone to a private channel, or a guest to a public one. */
   async addToChannel(channelId: string, userId: string) {
     this.adopt(await this.call<Channel>("POST", `/channels/${channelId}/members`, { user_id: userId }));
+  }
+
+  // --- Pages, a channel's tabs (docs/pages.md) ---
+
+  /** Where to see a page now. */
+  async openPage(pageId: string): Promise<PageOpen> {
+    return this.call<PageOpen>("GET", `/pages/${pageId}/open`);
+  }
+
+  /** A page's versions that are kept, newest first. */
+  async pageVersions(pageId: string): Promise<PageVersion[]> {
+    return this.call<PageVersion[]>("GET", `/pages/${pageId}/versions`);
+  }
+
+  /** Makes a page as it was at `version`, as a new version. */
+  async restorePage(pageId: string, version: number) {
+    await this.call<unknown>("POST", `/pages/${pageId}/restore`, { version });
+  }
+
+  /** Renames a page. */
+  async renamePage(pageId: string, title: string) {
+    await this.call<unknown>("PATCH", `/pages/${pageId}`, { title });
+  }
+
+  /** Removes a page, for everyone. */
+  async removePage(pageId: string) {
+    await this.call<null>("DELETE", `/pages/${pageId}`);
   }
 
   // --- Channels shared with other organizations ---

@@ -60,6 +60,36 @@ export interface Channel {
   /** Shared with other organizations' workspaces (docs/connect.md): their
    * names. */
   shared_with?: string[];
+  /** Its pages, as tabs beside its messages (docs/pages.md). */
+  pages?: PageTab[];
+}
+
+/** A page, as a channel's tab. */
+export interface PageTab {
+  id: string;
+  title: string;
+  version: number;
+  created_by: string;
+  updated_by: string;
+  updated_at_ms: number;
+}
+
+/** Where to see a page now: a path on this site, which works for an hour
+ * without signing in, so a frame can load it. */
+export interface PageOpen {
+  url: string;
+  version: number;
+  expires_at_ms: number;
+}
+
+/** One of a page's versions that's kept. */
+export interface PageVersion {
+  version: number;
+  made_by: string;
+  made_at_ms: number;
+  note?: string;
+  files: number;
+  bytes: number;
 }
 
 /** A heading in someone's sidebar, with the channels and direct messages

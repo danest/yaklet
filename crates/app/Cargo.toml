@@ -32,6 +32,7 @@ cpal = "0.18.2"
 tempfile = "3.27"
 hound = "3.5.1"
 sha2 = "0.11.1"
+base64 = "0.22"
 # Speech to text on this computer (see voice.rs): Metal on Macs.
 whisper-rs = "0.16.0"
 rodio = { version = "0.23.0", default-features = false, features = ["playback", "wav", "mp3", "symphonia-all"] }
@@ -52,3 +53,6 @@ block2 = "0.6"
 objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "bitflags", "block2", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSound", "UNNotificationTrigger", "UNUserNotificationCenter"] }
 # Whisper on the GPU, through Metal (see voice.rs).
 whisper-rs = { version = "0.16.0", features = ["metal"] }
+
+[dev-dependencies]
+proptest = "1"
