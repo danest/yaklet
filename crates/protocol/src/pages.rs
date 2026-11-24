@@ -47,6 +47,10 @@ pub struct PageTab {
     /// milliseconds since the Unix epoch.
     pub updated_by: String,
     pub updated_at_ms: i64,
+    /// Published at a public address (step 4): the address's id, and the
+    /// version it shows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published: Option<PagePublishedAt>,
 }
 
 /// One of a page's files, sent to make or change it.
@@ -142,6 +146,25 @@ pub struct PageOpen {
     pub url: String,
     pub version: u32,
     pub expires_at_ms: i64,
+    /// Its public address, if it's published: as `url` is, a path on the
+    /// server's address, or a whole one on pages' own site.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_url: Option<String>,
+}
+
+/// Where and which version a page is published at: its public address's
+/// id (unlisted, for those who see the page), and the version it shows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PagePublishedAt {
+    pub id: String,
+    pub version: u32,
+}
+
+/// A page published: its public address, which shows the version that was
+/// published to anyone, without signing in, until it's unpublished.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PagePublished {
+    pub url: String,
 }
 
 /// What's wrong with `path` as a page file's, if anything: relative, in

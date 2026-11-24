@@ -1631,6 +1631,16 @@ export class Chat {
     await this.call<null>("DELETE", `/pages/${pageId}`);
   }
 
+  /** Publishes a page at a public address, for anyone: owners and admins. */
+  async publishPage(pageId: string): Promise<{ url: string }> {
+    return this.call<{ url: string }>("POST", `/pages/${pageId}/publish`);
+  }
+
+  /** Takes a page's public address away. */
+  async unpublishPage(pageId: string) {
+    await this.call<null>("DELETE", `/pages/${pageId}/publish`);
+  }
+
   /** A page's values. */
   async pageData(pageId: string): Promise<PageDatum[]> {
     return this.call<PageDatum[]>("GET", `/pages/${pageId}/data`);

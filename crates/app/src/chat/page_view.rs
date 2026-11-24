@@ -36,6 +36,12 @@ pub(super) struct PageShown {
     removing: bool,
     /// Counts its openings: a renewal from an earlier one stops.
     opening: u64,
+    /// Its public address, if it's published, and whether publishing it
+    /// is being asked about.
+    public_url: Option<String>,
+    publishing: bool,
+    /// The public address's id `public_url` is for.
+    public_id: Option<String>,
     /// Whether the page hears of its channel's new messages: once it's
     /// asked, and yaklet's said it may read them.
     listening: bool,
@@ -125,6 +131,9 @@ impl Chat {
                 busy: false,
                 removing: false,
                 opening: 0,
+                public_url: None,
+                publishing: false,
+                public_id: None,
                 listening: false,
                 asking: 0,
                 asked: (0, 0),
@@ -386,6 +395,19 @@ impl Chat {
                 shown.versions = None;
                 self.open_shown_page(cx);
             }
+            // Published or unpublished, here or by someone else, at
+            // whichever address: its public address, asked for, or gone.
+            Some(tab)
+                if tab.published.as_ref().map(|published| &published.id)
+                    != shown.public_id.as_ref() =>
+            {
+                shown.public_url = None;
+                shown.public_id = None;
+                if tab.published.is_some() {
+                    self.open_shown_page(cx);
+                }
+                cx.notify();
+            }
             Some(_) => {}
         }
     }
@@ -473,6 +495,8 @@ impl Chat {
                                 shown.loaded = Some((version, open.url.clone()));
                             }
                             shown.url = Some(open.url);
+                            shown.public_id = open.published_url.as_deref().and_then(publish_id_of);
+                            shown.public_url = open.published_url;
                             shown.expires_at_ms = open.expires_at_ms;
                             shown.problem = None;
                             (open.expires_at_ms - now_ms() - 5 * 60_000).max(60_000)
@@ -602,6 +626,73 @@ impl Chat {
             bar = bar.child(
                 link_button("page-open-browser", "Open in the browser")
                     .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&url))),
+            );
+        }
+        if let (Some(public), Some(published)) = (shown.public_url.clone(), page.published.as_ref())
+        {
+            let label = if published.version == page.version {
+                "Public".to_string()
+            } else {
+                format!("Public: version {}", published.version)
+            };
+            bar = bar.child(
+                link_button("page-public", label)
+                    .text_color(rgb(MINT))
+                    .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&public))),
+            );
+        }
+        let manages = !self.guest && self.role.manages_people();
+        let may_publish = writable && manages;
+        // Taking it away only shows it to fewer: whoever can change it, too,
+        // and owners and admins even in an archived channel.
+        let may_unpublish = manages || writable;
+        let newer = page
+            .published
+            .as_ref()
+            .is_none_or(|published| published.version != page.version);
+        if may_publish && shown.publishing {
+            bar = bar
+                .child(div().text_color(rgb(INK)).child(format!(
+                    "Anyone with its address sees version {}?",
+                    page.version
+                )))
+                .child(
+                    link_button("page-publish-yes", "Publish").on_click(cx.listener({
+                        let page_id = page_id.clone();
+                        move |chat, _, _, cx| chat.publish_shown_page(&page_id, true, cx)
+                    })),
+                )
+                .child(
+                    link_button("page-publish-no", "Not now").on_click(cx.listener(
+                        |chat, _, _, cx| {
+                            if let Some(shown) = chat.page_shown.as_mut() {
+                                shown.publishing = false;
+                            }
+                            cx.notify();
+                        },
+                    )),
+                );
+        } else if may_publish && newer {
+            let label = if page.published.is_some() {
+                format!("Publish version {}", page.version)
+            } else {
+                "Publish".to_string()
+            };
+            bar = bar.child(link_button("page-publish", label).on_click(cx.listener(
+                |chat, _, _, cx| {
+                    if let Some(shown) = chat.page_shown.as_mut() {
+                        shown.publishing = true;
+                    }
+                    cx.notify();
+                },
+            )));
+        }
+        if may_unpublish && page.published.is_some() && !shown.publishing {
+            bar = bar.child(
+                link_button("page-unpublish", "Unpublish").on_click(cx.listener({
+                    let page_id = page_id.clone();
+                    move |chat, _, _, cx| chat.publish_shown_page(&page_id, false, cx)
+                })),
             );
         }
         bar = bar.child(
@@ -904,6 +995,52 @@ impl Chat {
         });
     }
 
+    /// Publishes the page shown, or takes its public address away.
+    fn publish_shown_page(&mut self, page_id: &str, publish: bool, cx: &mut Context<Self>) {
+        let Some(shown) = self.page_shown.as_mut() else {
+            return;
+        };
+        shown.publishing = false;
+        let (api, workspace, page) = (
+            self.api.clone(),
+            self.workspace_id.clone(),
+            page_id.to_string(),
+        );
+        cx.spawn(async move |this, cx| {
+            let done = cx
+                .background_executor()
+                .spawn({
+                    let page = page.clone();
+                    async move {
+                        if publish {
+                            api.publish_page(&workspace, &page).map(Some)
+                        } else {
+                            api.unpublish_page(&workspace, &page).map(|_| None)
+                        }
+                    }
+                })
+                .await;
+            this.update(cx, |chat, cx| {
+                if let Some(shown) = chat
+                    .page_shown
+                    .as_mut()
+                    .filter(|shown| shown.page_id == page)
+                {
+                    match done {
+                        Ok(public) => {
+                            shown.public_id = public.as_deref().and_then(publish_id_of);
+                            shown.public_url = public;
+                        }
+                        Err(problem) => shown.problem = Some(problem),
+                    }
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn remove_shown_page(&mut self, page_id: &str, cx: &mut Context<Self>) {
         self.page_change(page_id, cx, |api, workspace, page_id| {
             api.remove_page(workspace, page_id)
@@ -1047,6 +1184,15 @@ fn page_of_address(address: &str) -> Option<String> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
     .then(|| page.to_string())
+}
+
+/// The id of a public address, `…/s/{id}/`.
+fn publish_id_of(address: &str) -> Option<String> {
+    let address = url::Url::parse(address).ok()?;
+    let mut path = address.path_segments()?;
+    (path.next()? == "s")
+        .then(|| path.next().map(str::to_string))
+        .flatten()
 }
 
 /// An answer, as the page reads it.

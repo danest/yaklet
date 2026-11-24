@@ -27,8 +27,9 @@ use yaklet_protocol::pages::{
     MAX_PAGE_BYTES, MAX_PAGE_DATA_BYTES, MAX_PAGE_DATA_KEYS, MAX_PAGE_DATA_VALUE_BYTES,
     MAX_PAGE_FILE_BYTES, MAX_PAGE_FILES, MAX_PAGE_MESSAGES, MAX_PAGE_NOTE_CHARS,
     MAX_PAGES_PER_CHANNEL, NewPage, PAGE_INDEX, PAGE_VERSIONS_KEPT, PageChannel, PageDatum,
-    PageFile, PageFileInfo, PageInfo, PageMessage, PageVersion, RestorePage, SetPageDatum,
-    UpdatePage, page_content_type, page_data_key_problem, page_path_problem, page_title_problem,
+    PageFile, PageFileInfo, PageInfo, PageMessage, PagePublishedAt, PageVersion, RestorePage,
+    SetPageDatum, UpdatePage, page_content_type, page_data_key_problem, page_path_problem,
+    page_title_problem,
 };
 
 use super::*;
@@ -61,6 +62,21 @@ pub(crate) struct Kept {
 /// Where a page's file is kept in R2, by its hash, under its workspace.
 pub(crate) fn page_file_key(workspace: &str, page_id: &str, hash: &str) -> String {
     format!("{workspace}/pages/{page_id}/{hash}")
+}
+
+/// What a public address shows, kept in R2 for the Worker: the
+/// workspace, page and version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PublishedPointer {
+    pub(crate) workspace: String,
+    pub(crate) page: String,
+    pub(crate) version: u32,
+}
+
+/// Where what a public address shows is kept in R2: apart from every
+/// workspace's files, as no workspace's name starts with a dot.
+pub(crate) fn published_key(publish_id: &str) -> String {
+    format!(".published/{publish_id}.json")
 }
 
 /// Where a version's manifest is kept in R2: beside its files, never named
@@ -234,10 +250,197 @@ impl Workspace {
     }
 
     /// That `caller` may see a page now: which version it's at, for the
-    /// Worker to sign an address to it.
-    pub(super) fn may_open_page(&self, caller: &Identity, page_id: &str) -> Api<u32> {
+    /// Worker to sign an address to it, and its public address's id, if
+    /// it's published.
+    pub(super) fn may_open_page(
+        &self,
+        caller: &Identity,
+        page_id: &str,
+    ) -> Api<(u32, Option<String>)> {
         let (row, _) = self.seen_page(caller, page_id)?;
-        Ok(row.version as u32)
+        Ok((row.version as u32, self.publish_id(&row.id)?))
+    }
+
+    // --- Published ---
+
+    /// Publishes a page at a public address (its id, which the Worker makes
+    /// an address of), showing its version as it is now, until it's
+    /// unpublished or this is asked again for a newer one: owners and
+    /// admins, who see it, outside an archived channel, on a server with a
+    /// site of pages' own (`PAGES_URL`), so a page anyone can see is never
+    /// on yaklet's own.
+    pub(super) async fn publish_page(&self, caller: &Identity, page_id: &str) -> Api<String> {
+        let (row, channel) = self.seen_page(caller, page_id)?;
+        if caller.guest || !caller.role.unwrap_or_default().manages_people() {
+            return fail(
+                403,
+                "Only owners and admins publish pages, for anyone to see.",
+            );
+        }
+        if channel.archived {
+            return fail(
+                403,
+                &format!(
+                    "#{} is archived: unarchive it to change its pages.",
+                    channel.name
+                ),
+            );
+        }
+        if crate::pages_origin(&self.env).is_none() && !crate::dev_tools(&self.env) {
+            return fail(
+                409,
+                "Publishing needs a site of pages' own, apart from yaklet's: set PAGES_URL (see \
+                 the README).",
+            );
+        }
+        let version = row.version as u32;
+        if let Some(published) = self.published_at(&row.id)? {
+            if published.version != version {
+                // The pointer first: failing, it still shows what the row
+                // says it does.
+                self.keep_published_pointer(&published.id, &row.id, version)
+                    .await?;
+                self.sql.exec(
+                    "UPDATE published_pages SET version = ?, published_by = ?, published_at_ms = ?
+                     WHERE page_id = ?",
+                    vec![
+                        (version as i64).into(),
+                        caller.user_id.clone().into(),
+                        now_ms().into(),
+                        row.id.clone().into(),
+                    ],
+                )?;
+                self.pages_changed(&row.channel_id)?;
+            }
+            return Ok(published.id);
+        }
+        // The row first, so there's never a public address nothing names
+        // (and nobody could take away).
+        let publish_id = random_hex(16)?;
+        self.sql.exec(
+            "INSERT INTO published_pages (page_id, publish_id, published_by, published_at_ms, version)
+             VALUES (?, ?, ?, ?, ?)",
+            vec![
+                row.id.clone().into(),
+                publish_id.clone().into(),
+                caller.user_id.clone().into(),
+                now_ms().into(),
+                (version as i64).into(),
+            ],
+        )?;
+        if let Err(failure) = self
+            .keep_published_pointer(&publish_id, &row.id, version)
+            .await
+        {
+            let _ = self.sql.exec(
+                "DELETE FROM published_pages WHERE page_id = ?",
+                vec![row.id.clone().into()],
+            );
+            return Err(failure);
+        }
+        self.pages_changed(&row.channel_id)?;
+        Ok(publish_id)
+    }
+
+    /// Takes a page's public address away: owners and admins who see it,
+    /// or anyone who can change it, as that only shows it to fewer.
+    pub(super) async fn unpublish_page(&self, caller: &Identity, page_id: &str) -> Api<()> {
+        let (row, _) = self.seen_page(caller, page_id)?;
+        let manages = !caller.guest && caller.role.unwrap_or_default().manages_people();
+        if !manages && self.written_page(caller, page_id).is_err() {
+            return fail(
+                403,
+                "Only owners and admins, and whoever can change it, unpublish a page.",
+            );
+        }
+        let Some(published) = self.published_at(&row.id)? else {
+            return Ok(());
+        };
+        // Its address goes first, and if it can't, it's said, and kept to
+        // try again: never said to be gone while it's there.
+        if self
+            .env
+            .bucket("FILES")?
+            .delete(published_key(&published.id))
+            .await
+            .is_err()
+        {
+            return fail(
+                503,
+                "Its public address couldn't be taken away just now. Try again in a moment.",
+            );
+        }
+        self.sql.exec(
+            "DELETE FROM published_pages WHERE page_id = ?",
+            vec![row.id.clone().into()],
+        )?;
+        self.pages_changed(&row.channel_id)?;
+        Ok(())
+    }
+
+    /// Where and which version a page is published at, if it is.
+    fn published_at(&self, page_id: &str) -> Api<Option<PagePublishedAt>> {
+        #[derive(Deserialize)]
+        struct PublishedRow {
+            publish_id: String,
+            version: Option<i64>,
+        }
+        Ok(self
+            .sql
+            .exec(
+                "SELECT publish_id, version FROM published_pages WHERE page_id = ?",
+                vec![page_id.into()],
+            )?
+            .to_array::<PublishedRow>()?
+            .pop()
+            .map(|row| PagePublishedAt {
+                id: row.publish_id,
+                version: row.version.unwrap_or(1) as u32,
+            }))
+    }
+
+    /// A page's public address's id, if it's published.
+    fn publish_id(&self, page_id: &str) -> Api<Option<String>> {
+        Ok(self.published_at(page_id)?.map(|published| published.id))
+    }
+
+    /// Where the Worker finds what a public address shows: the workspace,
+    /// page and version, kept in R2, so it never wakes the workspace.
+    async fn keep_published_pointer(
+        &self,
+        publish_id: &str,
+        page_id: &str,
+        version: u32,
+    ) -> Api<()> {
+        let pointer = PublishedPointer {
+            workspace: self.page_prefix()?,
+            page: page_id.to_string(),
+            version,
+        };
+        let pointer =
+            serde_json::to_vec(&pointer).map_err(|error| Failure(500, error.to_string()))?;
+        self.env
+            .bucket("FILES")?
+            .put(published_key(publish_id), pointer)
+            .execute()
+            .await?;
+        Ok(())
+    }
+
+    /// Takes a page's public address away, if it has one.
+    async fn let_go_of_published(&self, page_id: &str) {
+        let Ok(Some(publish_id)) = self.publish_id(page_id) else {
+            return;
+        };
+        let _ = self.sql.exec(
+            "DELETE FROM published_pages WHERE page_id = ?",
+            vec![page_id.into()],
+        );
+        if let Ok(bucket) = self.env.bucket("FILES")
+            && let Err(error) = bucket.delete(published_key(&publish_id)).await
+        {
+            console_error!("unpublishing a page: {error}");
+        }
     }
 
     // --- Live data ---
@@ -703,6 +906,7 @@ impl Workspace {
             "DELETE FROM page_data WHERE page_id = ?",
             vec![row.id.clone().into()],
         )?;
+        self.let_go_of_published(&row.id).await;
         self.pages_changed(&row.channel_id)?;
         let hashes: HashSet<String> = versions
             .iter()
@@ -883,9 +1087,18 @@ impl Workspace {
         if versions.len() <= PAGE_VERSIONS_KEPT {
             return Ok(());
         }
-        let (kept, old) = versions.split_at(PAGE_VERSIONS_KEPT);
-        let still: HashSet<String> = kept
+        // The version published is kept too, however old: its public
+        // address shows it.
+        let published = self
+            .published_at(page_id)?
+            .map(|published| published.version as i64);
+        let (newest, older) = versions.split_at(PAGE_VERSIONS_KEPT);
+        let (also, old): (Vec<&VersionRow>, Vec<&VersionRow>) = older
             .iter()
+            .partition(|version| Some(version.version) == published);
+        let still: HashSet<String> = newest
+            .iter()
+            .chain(also)
             .flat_map(|version| {
                 serde_json::from_str::<Vec<Kept>>(&version.files).unwrap_or_default()
             })
@@ -899,11 +1112,12 @@ impl Workspace {
             .map(|file| file.hash)
             .filter(|hash| !still.contains(hash))
             .collect();
-        let oldest_kept = kept.last().map_or(0, |version| version.version);
-        self.sql.exec(
-            "DELETE FROM page_versions WHERE page_id = ? AND version < ?",
-            vec![page_id.into(), oldest_kept.into()],
-        )?;
+        for version in &old {
+            self.sql.exec(
+                "DELETE FROM page_versions WHERE page_id = ? AND version = ?",
+                vec![page_id.into(), version.version.into()],
+            )?;
+        }
         let manifests: Vec<u32> = old.iter().map(|version| version.version as u32).collect();
         self.forget_page_files(page_id, gone, &manifests).await;
         Ok(())

@@ -19,7 +19,8 @@ use yaklet_protocol::api::{
     UseLink, User, VerifyCode, WebFound, WebSearch, WebTools, Webhook, Workspace,
 };
 use yaklet_protocol::pages::{
-    NewPage, PageChannel, PageDatum, PageInfo, PageOpen, PageVersion, SetPageDatum, UpdatePage,
+    NewPage, PageChannel, PageDatum, PageInfo, PageOpen, PagePublished, PageVersion, SetPageDatum,
+    UpdatePage,
 };
 use yaklet_protocol::{Channel, FileInfo, ImageInfo, MAX_FILE_BYTES, MAX_IMAGE_BYTES, Person};
 
@@ -437,6 +438,23 @@ impl Api {
         json(self.send("POST", &path, Some(&json!({ "path": file })))?)
     }
 
+    /// Publishes a page at a public address, for anyone: owners and
+    /// admins. Its address.
+    pub fn publish_page(&self, workspace: &str, page: &str) -> Result<String> {
+        let path = format!("/workspaces/{workspace}/pages/{page}/publish");
+        let published: PagePublished = json(self.send("POST", &path, None::<&()>)?)?;
+        Ok(match published.url.strip_prefix('/') {
+            Some(_) => format!("{}{}", self.base.trim_end_matches('/'), published.url),
+            None => published.url,
+        })
+    }
+
+    /// Takes a page's public address away.
+    pub fn unpublish_page(&self, workspace: &str, page: &str) -> Result<()> {
+        let path = format!("/workspaces/{workspace}/pages/{page}/publish");
+        self.send("DELETE", &path, None::<&()>).map(drop)
+    }
+
     /// A page's values (docs/pages.md, live data).
     pub fn page_data(&self, workspace: &str, page: &str) -> Result<Vec<PageDatum>> {
         let path = format!("/workspaces/{workspace}/pages/{page}/data");
@@ -472,8 +490,14 @@ impl Api {
         let mut open: PageOpen = json(self.send("GET", &path, None::<&()>)?)?;
         // A path on the server's own address, unless pages have a site of
         // their own (PAGES_URL), whose whole address it is.
+        let base = self.base.trim_end_matches('/');
         if open.url.starts_with('/') {
-            open.url = format!("{}{}", self.base.trim_end_matches('/'), open.url);
+            open.url = format!("{base}{}", open.url);
+        }
+        if let Some(public) = open.published_url.as_mut()
+            && public.starts_with('/')
+        {
+            *public = format!("{base}{public}");
         }
         Ok(open)
     }

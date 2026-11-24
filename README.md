@@ -908,12 +908,19 @@ newest messages, and hear each new one, while whoever changed it last can see
 the channel. It loads `.yaklet/page.js` and uses `yaklet.data` and
 `yaklet.channel`, through the app showing it, as whoever's looking.
 
+**Publishing:** an owner or admin publishes a page in one step (**Publish**
+in its bar), at an unlisted public address that shows the version they
+published to anyone, sandboxed, until they publish a newer one or it's
+unpublished. It needs `PAGES_URL` (below): a page anyone can see is never on
+yaklet's own site.
+
 **On a server people use**, give pages a site of their own: add a second
-domain to the API's Worker (say `pages.example.com`, in the Cloudflare
+domain to the API's Worker (best a domain of its own, say
+`yourcompany-pages.com`, rather than a subdomain of yours; in the Cloudflare
 dashboard under the Worker's Domains & Routes) and set
-`PAGES_URL=https://pages.example.com` in `crates/server/wrangler.toml`. A page
-opened on its own is then on no site of yours at all, and `APP_URL` says which
-site may show it in a frame.
+`PAGES_URL=https://yourcompany-pages.com` in `crates/server/wrangler.toml`. A
+page opened on its own is then on no site of yours at all, `APP_URL` says
+which site may show it in a frame, and pages can be published.
 
 ### Sharing channels with other organizations
 
