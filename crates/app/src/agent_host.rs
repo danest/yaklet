@@ -334,6 +334,9 @@ pub struct AgentHost {
     finding: HashSet<String>,
     /// Why finding an agent's models didn't work, the last time.
     find_problems: HashMap<String, String>,
+    /// Why an agent's last answer failed, as it said, for its owner's eyes
+    /// on this computer only, until it answers again.
+    problems: HashMap<String, String>,
 }
 
 /// What a session's settings are set to, and, for a new one, what they
@@ -393,6 +396,7 @@ impl AgentHost {
             vault: HashMap::new(),
             finding: HashSet::new(),
             find_problems: HashMap::new(),
+            problems: HashMap::new(),
         }
     }
 
@@ -419,6 +423,12 @@ impl AgentHost {
     /// Why finding its settings didn't work, the last time, if it didn't.
     pub fn find_problem(&self, agent_id: &str) -> Option<&str> {
         self.find_problems.get(agent_id).map(String::as_str)
+    }
+
+    /// Why its last answer failed, as it said, if it did: shown only on
+    /// this computer, as it can be about its files.
+    pub fn last_problem(&self, agent_id: &str) -> Option<&str> {
+        self.problems.get(agent_id).map(String::as_str)
     }
 
     /// Finds out the settings an agent offers (its models, modes and so on),
@@ -503,10 +513,9 @@ impl AgentHost {
                     }
                     Err(failure) => {
                         eprintln!("finding {id}'s settings: {}", failure.message);
-                        host.find_problems.insert(
-                            id.clone(),
-                            format!("Its models couldn’t be found: {}", failure.message),
-                        );
+                        let said = redact(&failure.message, &host.hidden);
+                        host.find_problems
+                            .insert(id.clone(), format!("Its models couldn’t be found: {said}"));
                     }
                 }
                 cx.notify();
@@ -598,6 +607,7 @@ impl AgentHost {
         for id in gone {
             // Dropped, it stops.
             self.runners.remove(&id);
+            self.problems.remove(&id);
             for reply in self.replies.iter_mut().filter(|reply| reply.agent_id == id) {
                 if reply.state == WorkState::Working {
                     reply.asking.clear();
@@ -1192,6 +1202,24 @@ impl AgentHost {
             .runners
             .get(agent_id)
             .map_or("It".to_string(), |runner| runner.name().to_string());
+        match &result {
+            Err(failure) if !failure.is_local() && failure.code != acp::AUTH_REQUIRED => {
+                let said: String = redact(&failure.message, &self.hidden)
+                    .chars()
+                    .take(MOST_PROBLEM_CHARS)
+                    .collect();
+                self.problems.insert(agent_id.to_string(), said);
+            }
+            // Stopped, or not signed in: what it said last is no longer why.
+            Err(_) => {
+                self.problems.remove(agent_id);
+            }
+            // Stopped by its owner, perhaps before it was asked: no answer.
+            Ok(why) if why == "cancelled" => {}
+            Ok(_) => {
+                self.problems.remove(agent_id);
+            }
+        }
         if let Some(reply) = self.reply_mut(client_id) {
             let (state, note) = match result {
                 Ok(why) => match why.as_str() {
@@ -1327,11 +1355,17 @@ impl AgentHost {
                         Ok(hello) => Ok((agent, hello, secrets, vault)),
                         Err(failure) => {
                             agent.kill();
-                            Err(failure.message)
+                            eprintln!("starting {agent_id}: {}", failure.message);
+                            // What it said stays here, with what it was given
+                            // hidden, as it never got to hide them itself.
+                            Err((
+                                "it didn’t start properly".to_string(),
+                                Some(redact(&failure.message, &secrets)),
+                            ))
                         }
                     }
                 }
-                Err(problem) => Err(problem),
+                Err(problem) => Err((problem, None)),
             };
             this.update(cx, |host, cx| host.started(&agent_id, started, cx))
                 .ok();
@@ -1386,12 +1420,24 @@ impl AgentHost {
                     self.ask(ask, cx);
                 }
             }
-            Err(problem) => {
-                let note = format!("Couldn’t start {}: {problem}", runner.name());
-                if std::mem::take(&mut runner.looking) {
+            Err((problem, said)) => {
+                let stop = if problem.ends_with('.') { "" } else { "." };
+                let note = format!("Couldn’t start {}: {problem}{stop}", runner.name());
+                let looking = std::mem::take(&mut runner.looking);
+                let detail = match &said {
+                    Some(said) => format!("{note} It said: {said}"),
+                    None => note.clone(),
+                };
+                if looking {
                     self.finding.remove(agent_id);
                     self.find_problems
-                        .insert(agent_id.to_string(), note.clone());
+                        .insert(agent_id.to_string(), detail.clone());
+                }
+                if let Some(said) = said {
+                    self.problems.insert(
+                        agent_id.to_string(),
+                        said.chars().take(MOST_PROBLEM_CHARS).collect(),
+                    );
                 }
                 for ask in waiting {
                     let client_id = self.post(&ask, cx);
@@ -1553,7 +1599,10 @@ impl AgentHost {
 
 /// How an agent came to start: it, what it said as it did, and the
 /// vault's secrets it was given, and when each was set; or why not.
-type Started = Result<(Rc<acp::Agent>, Value, Vec<(String, String)>, Vault), String>;
+/// An agent started, or why not: what can be said to everyone, and what it
+/// said itself, for its owner on this computer only, if it said anything.
+type Started =
+    Result<(Rc<acp::Agent>, Value, Vec<(String, String)>, Vault), (String, Option<String>)>;
 
 /// The shortest line of a value written over several lines that's hidden
 /// on its own, as a key's lines can be shown without the rest.
@@ -1616,8 +1665,22 @@ fn held_back(text: &str, hidden: &[(String, String)]) -> usize {
     cut
 }
 
+/// Whether `phrase` is in `text` as words of their own, not inside others
+/// ("rate limit", not "separate limit").
+fn has_phrase(text: &str, phrase: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric();
+    text.match_indices(phrase).any(|(at, _)| {
+        !text[..at].chars().next_back().is_some_and(word)
+            && !text[at + phrase.len()..].chars().next().is_some_and(word)
+    })
+}
+
+/// Most of what an agent said of a problem kept to show its owner.
+const MOST_PROBLEM_CHARS: usize = 600;
+
 /// What an answer says when the agent couldn't answer: never what it said
-/// on its own, which stays on this computer, as it can be about its files.
+/// on its own, which stays on this computer, as it can be about its files,
+/// but what kind of problem it was, when that's a common one.
 fn failure_note(name: &str, failure: &acp::Failure) -> String {
     if failure.code == acp::AUTH_REQUIRED {
         return format!(
@@ -1626,10 +1689,57 @@ fn failure_note(name: &str, failure: &acp::Failure) -> String {
     }
     eprintln!("{name}: {}", failure.message);
     if failure.is_local() {
-        format!("{name} stopped before it finished.")
-    } else {
-        format!("{name} ran into a problem, and stopped.")
+        return format!("{name} stopped before it finished.");
     }
+    // Its words, but not its paths or links, which could say "billing"
+    // or "rate_limit" of a folder.
+    let said = failure
+        .message
+        .to_lowercase()
+        .split_whitespace()
+        .filter(|word| !word.contains('/') && !word.contains('\\'))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let says = |phrases: &[&str]| phrases.iter().any(|phrase| has_phrase(&said, phrase));
+    // A rate limit first: some say how to pay to lift it.
+    if says(&[
+        "rate limit",
+        "rate limited",
+        "rate_limit_exceeded",
+        "too many requests",
+        "overloaded",
+    ]) {
+        return format!(
+            "{name}’s model is busy, or has had too many questions lately. Try again in a \
+             little while."
+        );
+    }
+    if says(&[
+        "insufficient balance",
+        "insufficient credit",
+        "insufficient credits",
+        "insufficient_quota",
+        "out of credits",
+        "credit balance",
+        "payment required",
+        "exceeded your current quota",
+    ]) {
+        return format!(
+            "{name} couldn’t answer: its model is pay as you go, and that account is out of \
+             credits. Choose a model your plan covers, or a free one, or add credits, then \
+             ask again."
+        );
+    }
+    if says(&[
+        "model not found",
+        "model_not_found",
+        "unknown model",
+        "no such model",
+        "invalid model",
+    ]) {
+        return format!("{name}’s model isn’t available. Choose another, then ask again.");
+    }
+    format!("{name} ran into a problem, and stopped.")
 }
 
 /// Closes the sessions an agent's used least lately, past
@@ -1851,6 +1961,49 @@ mod tests {
             message: "ENOENT: /Users/ana/secret/project".into(),
         };
         assert!(!failure_note("Codex", &theirs).contains("/Users"));
+    }
+
+    #[test]
+    fn common_problems_say_what_kind_they_are() {
+        let said = |message: &str| {
+            failure_note(
+                "OpenCode",
+                &acp::Failure {
+                    code: -32603,
+                    message: message.into(),
+                },
+            )
+        };
+        assert!(
+            said(
+                "Internal error: Insufficient balance. This request is pay-as-you-go, billed \
+                 to OpenCode Models credits. Top up at https://opencode.ai/console/org_1/billing"
+            )
+            .contains("out of credits")
+        );
+        assert!(
+            !said("Insufficient balance at https://opencode.ai/console/org_1").contains("org_1")
+        );
+        assert!(said("429 Too Many Requests").contains("busy"));
+        assert!(said("Model not found: openai/gpt-9").contains("isn’t available"));
+        // Not a folder's name, nor a word inside another.
+        assert_eq!(
+            said("ENOENT: /Users/ana/src/billing-api/rate_limit.rs"),
+            "OpenCode ran into a problem, and stopped."
+        );
+        assert_eq!(
+            said("Can't stop updating: separate limit reached"),
+            "OpenCode ran into a problem, and stopped."
+        );
+        // A rate limit that says how to pay to lift it is a rate limit.
+        assert!(
+            said(
+                "Rate limit reached for requests. Add a payment method at \
+                 https://platform.openai.com/account/billing"
+            )
+            .contains("busy")
+        );
+        assert_eq!(said("boom"), "OpenCode ran into a problem, and stopped.");
     }
 
     fn hidden(secrets: &[(&str, &str)]) -> Vec<(String, String)> {

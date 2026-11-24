@@ -39,6 +39,92 @@ struct Choice {
     group: String,
 }
 
+/// How a model is paid for, as OpenCode lists them ("provider/model"):
+/// what its dropdown lists it under, in this order, as the same model can
+/// be in several, and only some cost anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Paid {
+    /// OpenCode Go's: covered by its plan.
+    Plan,
+    /// Free, from whichever provider.
+    Free,
+    /// OpenCode Zen's: pay as you go, from OpenCode credits.
+    Credits,
+    /// Another provider's, on the owner's own account with it.
+    Account,
+}
+
+/// How the model `value` is paid for, and its provider, if it's named as
+/// OpenCode names them.
+fn paid_for(value: &str) -> Option<(Paid, &str)> {
+    let (provider, model) = value.split_once('/')?;
+    let paid = if provider == "opencode-go" {
+        Paid::Plan
+    } else if model.ends_with("-free") || model.ends_with(":free") {
+        Paid::Free
+    } else if provider == "opencode" {
+        Paid::Credits
+    } else {
+        Paid::Account
+    };
+    Some((paid, provider))
+}
+
+/// A provider's name, as it calls itself.
+fn provider_title(provider: &str) -> String {
+    match provider {
+        "opencode" => "OpenCode Zen",
+        "opencode-go" => "OpenCode Go",
+        "openrouter" => "OpenRouter",
+        "openai" => "OpenAI",
+        "anthropic" => "Anthropic",
+        "google" => "Google",
+        "nvidia" => "NVIDIA",
+        "cloudflare-ai-gateway" => "Cloudflare AI Gateway",
+        "cloudflare-workers-ai" => "Cloudflare Workers AI",
+        "deepseek" => "DeepSeek",
+        "github-copilot" => "GitHub Copilot",
+        other => other,
+    }
+    .to_string()
+}
+
+/// What models paid for so are listed under.
+fn paid_heading(paid: Paid, provider: &str) -> String {
+    match paid {
+        Paid::Plan => "Covered by your OpenCode Go plan".to_string(),
+        Paid::Free => "Free".to_string(),
+        Paid::Credits => "OpenCode Zen: pay as you go, from OpenCode credits".to_string(),
+        Paid::Account => format!("{}: billed to your own account", provider_title(provider)),
+    }
+}
+
+/// What a dropdown's search matches a choice by: its name, value, group,
+/// description, and how it's paid for, lowercase.
+fn search_text(value: &crate::acp::SettingValue) -> String {
+    let paid = paid_for(&value.value)
+        .map(|(paid, provider)| paid_heading(paid, provider))
+        .unwrap_or_default();
+    format!(
+        "{} {} {} {} {paid}",
+        value.name, value.value, value.group, value.description
+    )
+    .to_lowercase()
+}
+
+/// A model's name on its dropdown's button: without its provider, with
+/// how it's paid for, as "DeepSeek V4.1 Flash · Go plan".
+fn model_label(value: &str, name: &str) -> String {
+    let model = name.split_once('/').map_or(name, |(_, model)| model);
+    match paid_for(value) {
+        Some((Paid::Plan, _)) => format!("{model} · Go plan"),
+        Some((Paid::Free, _)) => format!("{model} · free"),
+        Some((Paid::Credits, _)) => format!("{model} · pay as you go"),
+        Some((Paid::Account, provider)) => format!("{model} · {}", provider_title(provider)),
+        None => name.to_string(),
+    }
+}
+
 /// Where an agent runs, as its card says.
 fn runs_where(chat: &Chat, agent_id: &str) -> &'static str {
     if chat.hosting.iter().any(|id| id == agent_id) {
@@ -187,6 +273,20 @@ impl Chat {
                     ),
             )
             .child(settings)
+            .children(
+                self.agent_host
+                    .read(cx)
+                    .last_problem(agent_id)
+                    .filter(|_| here)
+                    .map(|problem| {
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(CORAL))
+                            .child(format!(
+                                "Its last answer failed, as it said (shown only here): {problem}"
+                            ))
+                    }),
+            )
             .into_any_element()
     }
 
@@ -320,7 +420,7 @@ impl Chat {
             .filter(|_| offered)
             .is_some_and(|chosen| skips_asking(chosen));
         let shown = match chosen.as_ref().filter(|_| offered) {
-            Some(value) => setting.name_of(value).unwrap_or(value).to_string(),
+            Some(value) => model_label(value, setting.name_of(value).unwrap_or(value)),
             None => match self.default_name(agent_id, setting, cx) {
                 Some(name) => format!("{name} (its default)"),
                 None => "Its default".to_string(),
@@ -406,10 +506,8 @@ impl Chat {
         setting: &Setting,
         cx: &Context<Self>,
     ) -> Option<String> {
-        self.agent_host
-            .read(cx)
-            .default_of(agent_id, &setting.id)
-            .and_then(|value| setting.name_of(&value).map(str::to_string))
+        let value = self.agent_host.read(cx).default_of(agent_id, &setting.id)?;
+        Some(model_label(&value, setting.name_of(&value)?))
     }
 
     /// Opens the dropdown for one of an agent's settings, below its button,
@@ -596,7 +694,7 @@ impl Chat {
             .agent_host
             .read(cx)
             .default_of(&open.agent_id, &setting.id)
-            .and_then(|value| setting.name_of(&value).map(str::to_string));
+            .and_then(|value| Some(model_label(&value, setting.name_of(&value)?)));
         let mut choices = Vec::new();
         if words.is_empty()
             || matches(format!("default {}", default.clone().unwrap_or_default()).to_lowercase())
@@ -617,47 +715,46 @@ impl Chat {
             .values
             .iter()
             .filter(|value| chosen.as_ref() == Some(&value.value));
-        let rest = setting
+        let mut rest: Vec<&crate::acp::SettingValue> = setting
             .values
             .iter()
             .filter(|value| chosen.as_ref() != Some(&value.value))
-            .filter(|value| {
-                matches(
-                    format!(
-                        "{} {} {} {}",
-                        value.name, value.value, value.group, value.description
-                    )
-                    .to_lowercase(),
-                )
-            })
-            .take(MOST_SHOWN);
-        choices.extend(
-            first
-                .chain(rest)
-                .map(|value| {
-                    // "provider/model", as OpenCode names them, listed under
-                    // the provider.
-                    let (group, name) = match value.name.split_once('/') {
-                        Some((provider, model)) if value.group.is_empty() => {
-                            (provider.to_string(), model.to_string())
-                        }
-                        _ => (value.group.clone(), value.name.clone()),
-                    };
-                    (value, group, name)
-                })
-                .map(|(value, group, name)| Choice {
-                    value: Some(value.value.clone()),
-                    name,
-                    detail: if skips_asking(&value.value) {
-                        format!("{} It won’t ask you first.", value.description)
-                            .trim()
-                            .to_string()
-                    } else {
-                        value.description.clone()
-                    },
-                    group,
-                }),
-        );
+            .filter(|value| matches(search_text(value)))
+            .collect();
+        // Those a plan covers first, then free ones, then those that cost,
+        // each in the agent's order.
+        rest.sort_by_key(|value| paid_for(&value.value).map(|(paid, _)| paid));
+        choices.extend(first.chain(rest.into_iter().take(MOST_SHOWN)).map(|value| {
+            // "provider/model", as OpenCode names them: under how it's paid
+            // for, with a free one's provider beside it.
+            let model = value
+                .name
+                .split_once('/')
+                .map_or(value.name.as_str(), |(_, model)| model);
+            let (group, name, from) = match paid_for(&value.value) {
+                Some((paid, provider)) if value.group.is_empty() => (
+                    paid_heading(paid, provider),
+                    model.to_string(),
+                    (paid == Paid::Free).then(|| format!("From {}", provider_title(provider))),
+                ),
+                _ => (value.group.clone(), value.name.clone(), None),
+            };
+            let detail = if skips_asking(&value.value) {
+                format!("{} It won’t ask you first.", value.description)
+                    .trim()
+                    .to_string()
+            } else if value.description.is_empty() {
+                from.unwrap_or_default()
+            } else {
+                value.description.clone()
+            };
+            Choice {
+                value: Some(value.value.clone()),
+                name,
+                detail,
+                group,
+            }
+        }));
         choices
     }
 
@@ -686,11 +783,7 @@ impl Chat {
                 .values
                 .iter()
                 .filter(|value| {
-                    let text = format!(
-                        "{} {} {} {}",
-                        value.name, value.value, value.group, value.description
-                    )
-                    .to_lowercase();
+                    let text = search_text(value);
                     words.iter().all(|word| text.contains(word))
                 })
                 .count()
@@ -866,5 +959,56 @@ impl Chat {
                     .child(icon("list", 14.).text_color(rgb(INK_SOFT))),
             )
             .child("All agents")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn models_say_how_theyre_paid_for() {
+        assert_eq!(
+            paid_for("opencode-go/deepseek-v4.1-flash"),
+            Some((Paid::Plan, "opencode-go"))
+        );
+        assert_eq!(
+            paid_for("opencode/deepseek-v4.1-flash-free"),
+            Some((Paid::Free, "opencode"))
+        );
+        assert_eq!(
+            paid_for("openrouter/meta/llama-3:free"),
+            Some((Paid::Free, "openrouter"))
+        );
+        assert_eq!(
+            paid_for("opencode/deepseek-v4.1-flash"),
+            Some((Paid::Credits, "opencode"))
+        );
+        assert_eq!(
+            paid_for("nvidia/deepseek-ai/deepseek-v4.1-flash"),
+            Some((Paid::Account, "nvidia"))
+        );
+        assert_eq!(paid_for("claude-opus-5-5"), None);
+        assert!(Paid::Plan < Paid::Free && Paid::Free < Paid::Credits);
+        assert!(Paid::Credits < Paid::Account);
+        assert_eq!(
+            model_label(
+                "opencode-go/deepseek-v4.1-flash",
+                "opencode-go/DeepSeek V4.1 Flash"
+            ),
+            "DeepSeek V4.1 Flash · Go plan"
+        );
+        assert_eq!(
+            model_label(
+                "opencode/deepseek-v4.1-flash",
+                "opencode/DeepSeek V4.1 Flash"
+            ),
+            "DeepSeek V4.1 Flash · pay as you go"
+        );
+        assert_eq!(
+            paid_heading(Paid::Account, "openrouter"),
+            "OpenRouter: billed to your own account"
+        );
+        assert_eq!(model_label("opus", "Opus"), "Opus");
     }
 }
