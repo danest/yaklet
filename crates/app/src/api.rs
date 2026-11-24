@@ -18,7 +18,7 @@ use yaklet_protocol::api::{
     UpdateAgent, UpdateApp, UpdateChannel, UpdateMe, UpdateMember, UpdateProfile, UpdateWorkspace,
     UseLink, User, VerifyCode, WebFound, WebSearch, WebTools, Webhook, Workspace,
 };
-use yaklet_protocol::pages::{NewPage, PageInfo, UpdatePage};
+use yaklet_protocol::pages::{NewPage, PageInfo, PageOpen, PageVersion, UpdatePage};
 use yaklet_protocol::{Channel, FileInfo, ImageInfo, MAX_FILE_BYTES, MAX_IMAGE_BYTES, Person};
 
 use crate::devtools::Logger;
@@ -433,6 +433,34 @@ impl Api {
     pub fn read_page(&self, workspace: &str, page: &str, file: &str) -> Result<serde_json::Value> {
         let path = format!("/workspaces/{workspace}/pages/{page}/read");
         json(self.send("POST", &path, Some(&json!({ "path": file })))?)
+    }
+
+    /// Where to see a page now: an address on this server, for a while.
+    pub fn open_page(&self, workspace: &str, page: &str) -> Result<PageOpen> {
+        let path = format!("/workspaces/{workspace}/pages/{page}/open");
+        let mut open: PageOpen = json(self.send("GET", &path, None::<&()>)?)?;
+        // A path on the server's own address.
+        open.url = format!("{}{}", self.base.trim_end_matches('/'), open.url);
+        Ok(open)
+    }
+
+    /// A page's versions that are kept, newest first.
+    pub fn page_versions(&self, workspace: &str, page: &str) -> Result<Vec<PageVersion>> {
+        let path = format!("/workspaces/{workspace}/pages/{page}/versions");
+        json(self.send("GET", &path, None::<&()>)?)
+    }
+
+    /// Makes a page as it was at `version`, as a new version.
+    pub fn restore_page(&self, workspace: &str, page: &str, version: u32) -> Result<PageInfo> {
+        let path = format!("/workspaces/{workspace}/pages/{page}/restore");
+        json(self.send("POST", &path, Some(&json!({ "version": version })))?)
+    }
+
+    /// Removes a page, for everyone.
+    pub fn remove_page(&self, workspace: &str, page: &str) -> Result<()> {
+        let path = format!("/workspaces/{workspace}/pages/{page}");
+        self.send("DELETE", &path, None::<&()>)?;
+        Ok(())
     }
 
     // --- Channels shared with other organizations (docs/connect.md) ---

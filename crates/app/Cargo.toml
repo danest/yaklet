@@ -33,6 +33,8 @@ tempfile = "3.27"
 hound = "3.5.1"
 sha2 = "0.11.1"
 base64 = "0.22"
+# Pages (docs/pages.md): a WebKit view in the window, for a channel's page.
+wry = { version = "0.57", default-features = false, features = ["os-webview"] }
 # Speech to text on this computer (see voice.rs): Metal on Macs.
 whisper-rs = "0.16.0"
 rodio = { version = "0.23.0", default-features = false, features = ["playback", "wav", "mp3", "symphonia-all"] }
@@ -51,6 +53,9 @@ objc2-core-graphics = { version = "0.3", features = ["CGAffineTransform", "CGBit
 # Notifications for direct messages and mentions.
 block2 = "0.6"
 objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "bitflags", "block2", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSound", "UNNotificationTrigger", "UNUserNotificationCenter"] }
+# A page's WebKit view (chat/page_view.rs) opening windows only on a
+# click. wry already builds it with these.
+objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "objc2-app-kit", "WKWebView", "WKWebViewConfiguration", "WKPreferences"] }
 # Whisper on the GPU, through Metal (see voice.rs).
 whisper-rs = { version = "0.16.0", features = ["metal"] }
 
