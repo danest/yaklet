@@ -6,11 +6,11 @@ make and change them, and everyone in the channel sees each one as it is now.
 A sales channel can have a pipeline page an agent keeps up to date; a project
 channel, a page of its plan. They live in the workspace, with no public address.
 
-This is step one of four:
+This is the first two steps of four:
 
-1. **Pages** (this): kept and served by the server, shown as tabs in the web
-   app, made and changed by agents' tools.
-2. **In the desktop app**, in an embedded WebKit view.
+1. **Pages**: kept and served by the server, shown as tabs in the web app,
+   made and changed by agents' tools.
+2. **In the desktop app** (this), in an embedded WebKit view.
 3. **Live data**: each page's own data store, reading its channel, and drawing
    again when its data changes.
 4. **Server-side code** that can use the vault's keys safely, and publishing a
@@ -67,7 +67,8 @@ A page's code is someone else's code, so it never runs as the site:
   folder, and the root sent on to itself with its slash.
 - **On the web**, the web app's Worker passes `/p/…` on to the API without the
   session cookie, reading only, and sets the sandbox headers below itself on
-  whatever comes back. **In the desktop app**, the API serves it.
+  whatever comes back. **In the desktop app**, the API (or `PAGES_URL`)
+  serves it to the page's own view.
 - **On a site of its own**, with `PAGES_URL` set (say a second domain on the
   API's Worker, `https://pages.example`): `open` gives addresses there, so a
   page opened on its own is on no site of yaklet's at all. Recommended for a
@@ -86,6 +87,36 @@ A page's code is someone else's code, so it never runs as the site:
 - **Open to its own requests:** `Access-Control-Allow-Origin: *`, never with
   credentials, so a page on no origin can load its own modules, fonts, JSON
   and WebAssembly. The address is all the access there is anyway.
+
+## In the desktop app
+
+The same tabs, under a channel's name: Messages, then each page. A page is
+shown where the messages are, in a WebKit view (through
+[wry](https://github.com/tauri-apps/wry)) placed over the window each frame,
+with the same bar: its version, who changed it and when, Open in the browser,
+Versions (to go back to one), and Remove (asked once more). It's opened again
+when it changes, and its address renewed before it runs out without loading
+it again.
+
+The view is a browser of its own, and kept to the page:
+
+- **Keeping nothing:** no cookies or storage of its own between pages
+  (incognito), and never signed in to anything.
+- **Never given** the camera, microphone, location or the like, whatever the
+  page asks (WebKit's default would grant them, and the app has the
+  microphone, for talking instead of typing).
+- **Moving only within pages' addresses**, on the site its address is on,
+  with `..` and the like resolved first, or to a blank frame. It can't take
+  the view to another site, nor frame one; it isn't refused anything else it
+  loads (scripts, images, data from public addresses).
+- **Opening in the browser only what a click asks for:** a click on a link
+  to another site opens it there (a script the app runs in the page makes it
+  a new window, which WebKit asks the app for only on a click: scripts can't
+  open windows by themselves), at most one a second. Nothing a page does by
+  itself reaches the browser.
+- **Hidden while something's open over it** (a card, a menu, a picker, a
+  preview), as it's drawn above the window; gone when the page isn't shown,
+  with the keyboard given back to the window.
 
 ## The API
 

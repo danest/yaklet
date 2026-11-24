@@ -439,8 +439,11 @@ impl Api {
     pub fn open_page(&self, workspace: &str, page: &str) -> Result<PageOpen> {
         let path = format!("/workspaces/{workspace}/pages/{page}/open");
         let mut open: PageOpen = json(self.send("GET", &path, None::<&()>)?)?;
-        // A path on the server's own address.
-        open.url = format!("{}{}", self.base.trim_end_matches('/'), open.url);
+        // A path on the server's own address, unless pages have a site of
+        // their own (PAGES_URL), whose whole address it is.
+        if open.url.starts_with('/') {
+            open.url = format!("{}{}", self.base.trim_end_matches('/'), open.url);
+        }
         Ok(open)
     }
 

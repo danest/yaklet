@@ -24,6 +24,10 @@ pub(super) struct PageShown {
     version: u32,
     /// Its address, once the server's said, and when that runs out.
     url: Option<String>,
+    /// The address its view loaded the version it shows by: kept when the
+    /// address is renewed, so the page isn't loaded again, losing its
+    /// state.
+    loaded: Option<(u32, String)>,
     expires_at_ms: i64,
     problem: Option<String>,
     versions: Option<Vec<PageVersion>>,
@@ -61,6 +65,7 @@ impl Chat {
                 page_id,
                 version: tab.version,
                 url: None,
+                loaded: None,
                 expires_at_ms: 0,
                 problem: None,
                 versions: None,
@@ -120,6 +125,9 @@ impl Chat {
                         .filter(|shown| shown.page_id == page_id && shown.version == version)?;
                     let renew = match opened {
                         Ok(open) => {
+                            if shown.loaded.as_ref().is_none_or(|(at, _)| *at != version) {
+                                shown.loaded = Some((version, open.url.clone()));
+                            }
                             shown.url = Some(open.url);
                             shown.expires_at_ms = open.expires_at_ms;
                             shown.problem = None;
@@ -366,8 +374,8 @@ impl Chat {
                 .text_color(rgb(CORAL))
                 .child(problem)
         });
-        let body = match shown.url.clone() {
-            Some(url) => self.page_surface(url).into_any_element(),
+        let body = match shown.loaded.clone() {
+            Some((_, url)) => self.page_surface(url).into_any_element(),
             None if shown.problem.is_none() => div()
                 .flex_1()
                 .p(px(16.))
@@ -401,7 +409,6 @@ impl Chat {
             || self.people_open
             || self.preview.is_some()
             || self.file_view.is_some();
-        let server = self.api.base().to_string();
         canvas(
             move |bounds, window, _| {
                 let rect = wry::Rect {
@@ -426,7 +433,7 @@ impl Chat {
                         let _ = webview.set_bounds(rect);
                         let _ = webview.set_visible(!covered);
                     }
-                    None => match page_webview(&server, &url, rect, window) {
+                    None => match page_webview(&url, rect, window) {
                         Ok(webview) => {
                             let _ = webview.set_visible(!covered);
                             *view = Some((url, webview));
@@ -551,17 +558,12 @@ impl Chat {
     }
 }
 
-/// A WebKit view for a page at `url`, in the window, at `rect`, from
-/// `server`: keeping nothing, never given the camera, microphone or the
-/// like, moving only within pages' addresses, and opening in the browser
-/// only what a click on a link asks to.
-fn page_webview(
-    server: &str,
-    url: &str,
-    rect: wry::Rect,
-    window: &Window,
-) -> Result<wry::WebView, String> {
-    let pages = pages_root(server).ok_or_else(|| format!("{server} isn't a web address"))?;
+/// A WebKit view for a page at `url`, in the window, at `rect`: keeping
+/// nothing, never given the camera, microphone or the like, moving only
+/// within pages' addresses where it is, and opening in the browser only
+/// what a click on a link asks to.
+fn page_webview(url: &str, rect: wry::Rect, window: &Window) -> Result<wry::WebView, String> {
+    let pages = pages_root(url).ok_or_else(|| format!("{url} isn't a page's address"))?;
     let links = links_script(pages.as_str());
     let view = wry::WebViewBuilder::new()
         .with_bounds(rect)
@@ -598,10 +600,14 @@ fn page_webview(
     Ok(view)
 }
 
-/// Where pages' addresses start on `server`: `{server}/p/`.
-fn pages_root(server: &str) -> Option<url::Url> {
-    let root = url::Url::parse(&format!("{}/p/", server.trim_end_matches('/'))).ok()?;
-    matches!(root.scheme(), "http" | "https").then_some(root)
+/// Where pages' addresses start, on the site a page's address is on (the
+/// server's, or the pages' own, `PAGES_URL`): `{its origin}/p/`.
+fn pages_root(page: &str) -> Option<url::Url> {
+    let page = url::Url::parse(page).ok()?;
+    if !matches!(page.scheme(), "http" | "https") {
+        return None;
+    }
+    url::Url::parse(&format!("{}/p/", page.origin().ascii_serialization())).ok()
 }
 
 /// Whether a page's view may go to `to`, in it or in a frame in it: one of
@@ -674,17 +680,19 @@ mod tests {
     use proptest::prelude::*;
 
     fn pages() -> url::Url {
-        pages_root("http://localhost:8788").unwrap()
+        pages_root("http://localhost:8788/p/ws.page.1.2.sig/").unwrap()
     }
 
     #[test]
-    fn pages_live_under_the_server() {
+    fn pages_live_where_their_address_is() {
         assert_eq!(pages().as_str(), "http://localhost:8788/p/");
         assert_eq!(
-            pages_root("https://api.yaklet.app/").unwrap().as_str(),
-            "https://api.yaklet.app/p/"
+            pages_root("https://pages.example.com/p/ws.page.1.2.sig/css/a.css")
+                .unwrap()
+                .as_str(),
+            "https://pages.example.com/p/"
         );
-        assert!(pages_root("file:///tmp").is_none());
+        assert!(pages_root("file:///tmp/p/x/").is_none());
         assert!(pages_root("not an address").is_none());
     }
 
