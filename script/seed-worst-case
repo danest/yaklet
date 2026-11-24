@@ -1,0 +1,445 @@
+#!/usr/bin/env node
+// Fills a workspace with the worst data real people send, to see what the
+// web and desktop apps do with it: long names with accents and hyphens,
+// one-letter names, emoji and right-to-left names, unbreakable emails and
+// links, 40-letter channels, a 250-letter topic, 100-letter statuses, ten
+// files with long names, a panorama and a tall image, twenty reactions, a
+// group message of nine, ten pages on one channel, a hundred and twenty
+// unread, and the longest message the server takes.
+//
+//   script/seed-worst-case                    against script/dev (8787)
+//   script/seed-worst-case http://localhost:8788
+//
+// Needs a server with DEV_TOOLS on (script/dev), whose inbox catches the
+// sign-in codes for the people it makes. Ana owns two new workspaces:
+//
+//   Northwind Industries Holdings AG   everything above
+//   J                                  nothing, for the empty states
+//
+// Switch between them and Dev Team in the app to compare the worst case
+// with the demo data. Running it again does nothing if they're there.
+
+import { deflateSync, crc32 } from "node:zlib";
+
+const API = process.argv[2] ?? "http://localhost:8787";
+const WORST = "Northwind Industries Holdings AG";
+const EMPTY = "J";
+const DOMAIN = "northwind-industries-holdings.example.com";
+
+async function call(token, method, path, body, headers = {}) {
+  const raw = body instanceof Uint8Array;
+  const response = await fetch(`${API}${path}`, {
+    method,
+    headers: {
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(body !== undefined && !raw ? { "Content-Type": "application/json" } : {}),
+      ...headers,
+    },
+    body: body === undefined ? undefined : raw ? body : JSON.stringify(body),
+  });
+  const text = await response.text();
+  let data = text;
+  try {
+    data = JSON.parse(text);
+  } catch {}
+  if (!response.ok) throw new Error(`${method} ${path}: ${response.status} ${text.slice(0, 300)}`);
+  return data;
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Someone new (or again), by a code from the development inbox.
+async function signInByCode(email) {
+  const before = (await call(null, "GET", "/dev/mail/latest?after=0"))?.id ?? 0;
+  await call(null, "POST", "/auth/code", { email });
+  for (let i = 0; i < 40; i++) {
+    const latest = (await call(null, "GET", `/dev/mail/latest?after=${before}`))?.id;
+    if (latest) {
+      const page = await call(null, "GET", `/dev/mail?id=${latest}&view=text`);
+      const code = /sign-in code is ([A-Za-z0-9-]+)/.exec(page)?.[1];
+      if (code) return (await call(null, "POST", "/auth/verify", { email, code })).token;
+    }
+    await sleep(100);
+  }
+  throw new Error(`no sign-in code came for ${email}`);
+}
+
+function connect(token, workspace) {
+  return new Promise((resolve, reject) => {
+    const socket = new WebSocket(`${API.replace(/^http/, "ws")}/workspaces/${workspace}/ws`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const heard = [];
+    socket.onmessage = (event) => {
+      if (event.data === "pong") return;
+      const said = JSON.parse(event.data);
+      heard.push(said);
+      if (said.type === "hello") resolve({ socket, hello: said, heard });
+    };
+    socket.onerror = () => reject(new Error("couldn't connect; is the server running?"));
+  });
+}
+
+// Sends a message and waits for it to come back, for its id.
+let sent = 0;
+async function say(app, channel, body, more = {}) {
+  const client_id = `worst-${Date.now()}-${++sent}`;
+  app.socket.send(JSON.stringify({ type: "send", channel_id: channel.id, body, client_id, ...more }));
+  for (let i = 0; i < 100; i++) {
+    const back = app.heard.find((m) => m.type === "message" && m.client_id === client_id);
+    if (back) return back;
+    await sleep(30);
+  }
+  throw new Error(`a message to #${channel.name} didn't come back`);
+}
+
+// A PNG of one colour band per row, so a panorama and a tall image look like what they are.
+function png(width, height, color) {
+  const row = Buffer.alloc(1 + width * 3);
+  const rows = [];
+  for (let y = 0; y < height; y++) {
+    const shade = 0.6 + 0.4 * (y / Math.max(1, height - 1));
+    for (let x = 0; x < width; x++) {
+      const stripe = Math.floor((x / width) * 8) % 2 ? 1 : 0.85;
+      row[1 + x * 3] = color[0] * shade * stripe;
+      row[2 + x * 3] = color[1] * shade * stripe;
+      row[3 + x * 3] = color[2] * shade * stripe;
+    }
+    rows.push(Buffer.from(row));
+  }
+  const chunk = (type, data) => {
+    const length = Buffer.alloc(4);
+    length.writeUInt32BE(data.length);
+    const typed = Buffer.concat([Buffer.from(type), data]);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(crc32(typed));
+    return Buffer.concat([length, typed, crc]);
+  };
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width, 0);
+  header.writeUInt32BE(height, 4);
+  header[8] = 8;
+  header[9] = 2;
+  return new Uint8Array(
+    Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      chunk("IHDR", header),
+      chunk("IDAT", deflateSync(Buffer.concat(rows))),
+      chunk("IEND", Buffer.alloc(0)),
+    ]),
+  );
+}
+
+// Who's in the worst case, spread so the first rows of any list differ.
+const PEOPLE = [
+  {
+    key: "aleksandra",
+    email: `aleksandra.wisniewska-kowalczyk@${DOMAIN}`,
+    name: "Aleksandra Wiśniewska-Kowalczyk",
+    status: { emoji: "🌴", text: "Out of office until the 14th; for anything urgent on the Q3 launch ask Konstantin or Jo", days: 18 },
+    bio:
+      "Senior Product Design Engineer, Platform Infrastructure. Based in Kraków, working with the Zürich and Singapore " +
+      "teams, so my mornings are your evenings. I own onboarding for enterprise customers end to end: contracts, SSO, " +
+      "the migration from the old portal, and the twelve-week enablement plan. Before Northwind I spent six years at a " +
+      "logistics startup. Ask me about Polish poetry, bouldering, or why our invoices still say 'Rechnung' in the footer.",
+  },
+  {
+    key: "bartholomew",
+    email: `bartholomew.fitzgerald@${DOMAIN}`,
+    name: "Bartholomew Fitzgerald",
+    status: { emoji: "📅", text: "Invitation expired 12 days ago" },
+  },
+  { key: "jo", email: "jo@nw.example.com", name: "Jo", status: { emoji: "🤒", text: "Sick" } },
+  { key: "konstantin", email: "konstantin@nw.example.com", name: "Konstantin Oberhauser-Wettstein" },
+  { key: "j", email: "j@nw.example.com", name: "J" },
+  {
+    key: "hân",
+    email: "han.dang@nw.example.com",
+    name: "Đặng Thị Ngọc Hân",
+    status: { emoji: "🎧", text: "Đang tập trung, sẽ trả lời sau" },
+  },
+  { key: "wang", email: "wang.xiuying@nw.example.com", name: "王秀英", status: { emoji: "✈️", text: "出差中" } },
+  { key: "nour", email: "nour@nw.example.com", name: "نور الهدى عبد الرحمن", status: { emoji: "🌙", text: "في إجازة حتى الأحد" } },
+  { key: "sean", email: "sean.obrien@nw.example.com", name: "Seán O'Brien-Ó Súilleabháin" },
+  { key: "maria", email: "mariajose@nw.example.com", name: "María José de la Cruz Fernández" },
+  { key: "dana", email: "dana@nw.example.com", name: "dana" },
+  { key: "fox", email: "fox@nw.example.com", name: "🦊 Fox" },
+  { key: "priya", email: "priya@nw.example.com", name: "👩🏽‍💻 Priya", status: { emoji: "💻", text: "Heads down" } },
+  { key: "chris", email: "chris.montgomery@nw.example.com", name: "Christopher A. Montgomery III" },
+  { key: "olafur", email: "olafur@nw.example.com", name: "Ólafur Darri Ólafsson" },
+  // Never says a name: the app has only the address to go by.
+  { key: "billing", email: "first.last+billing-notifications@example.com" },
+];
+
+// As long as a topic can be.
+const TOPIC = (
+  "Enterprise onboarding calls. Notes: " +
+  "https://example.com/workspaces/acme/projects/q3-launch/docs/9f8e7d6c5b4a?tab=comments&filter=unresolved " +
+  "· escalations to Bartholomew · weekly sync Thursdays 16:00 CET / 10:00 ET / 22:00 SGT, bring your numbers and the tracker"
+).slice(0, 250);
+
+const CHANNELS = [
+  { name: "customer-feedback-enterprise-onboarding", topic: TOPIC },
+  { name: "benachrichtigungseinstellungen" },
+  { name: "q3" },
+  { name: "王秀英的团队" },
+  { name: "فريق-التسويق" },
+  { name: "đặng-thị-ngọc-hân-và-đội-thiết-kế" },
+  { name: "board-deck-final-revised-v12-approved", private: true },
+  ...[
+    "launch-2026-emea-partner-enablement",
+    "ops",
+    "design-systems-and-accessibility-guild",
+    "random",
+    "sales-dach",
+    "support-escalations-tier-2-and-tier-3",
+    "hiring",
+    "incidents",
+    "eng-platform-infrastructure-oncall",
+    "kraków-office",
+    "zürich-office",
+    "singapore-office",
+    "finance",
+    "legal-contracts-review",
+    "x",
+  ].map((name) => ({ name })),
+];
+
+const LONG_MESSAGE = (() => {
+  const lines = [
+    "Pasting the full export from the onboarding tracker so we have it in one place (sorry, it's long):",
+    "",
+  ];
+  let n = 1;
+  while (lines.join("\n").length < 3800) {
+    lines.push(
+      `${n}. Account ${1000 + n * 37}: SSO ${n % 3 ? "configured" : "pending"}, ${n * 12} seats, owner ${
+        ["Aleksandra", "Konstantin", "Jo", "Hân", "María José"][n % 5]
+      }, next step: ${n % 2 ? "kick-off call with their IT team" : "send the migration checklist and the DPA"}.`,
+    );
+    n++;
+  }
+  return lines.join("\n").slice(0, 4000);
+})();
+
+const FILES = [
+  "Q3 Board Deck — FINAL (revised) v12 [approved by legal].pdf",
+  "IMG_20250914_183022_HDR_portrait_edited_edited.HEIC",
+  "Benachrichtigungseinstellungen_Übersicht_2026-11-25_endgültig.xlsx",
+  "enterprise-onboarding-checklist.docx",
+  "9f8e7d6c-5b4a-4c3d-8e2f-1a0b9c8d7e6f.json",
+  "a.txt",
+  "Northwind Industries Holdings AG — Master Services Agreement — Schedule 4 (Data Processing) — redline.pdf",
+  "王秀英_季度报告.pptx",
+  "migration-logs-2026-11-24T23-59-59Z.tar.gz",
+  "README",
+];
+
+const PAGES = [
+  "Enablement dashboard — EMEA & APAC (Q3)",
+  "Benachrichtigungseinstellungen",
+  "Q3",
+  "Onboarding tracker",
+  "王秀英的报告",
+  "لوحة التسويق",
+  "Seats by account (live)",
+  "Board deck v12",
+  "Customer feedback themes, Oct–Nov 2026",
+  "x",
+];
+
+async function main() {
+  const ana = (await call(null, "POST", "/dev/sign-in", { name: "Ana" })).token;
+  const me = await call(ana, "GET", "/me");
+  if (me.workspaces.some((w) => w.name === WORST)) {
+    console.log(`${WORST} is already there: switch to it in the app.`);
+    return;
+  }
+
+  const worst = await call(ana, "POST", "/workspaces", { name: WORST });
+  const empty = me.workspaces.some((w) => w.name === EMPTY) ? null : await call(ana, "POST", "/workspaces", { name: EMPTY });
+  const W = `/workspaces/${worst.id}`;
+  console.log(`made ${WORST} (${worst.id})${empty ? ` and ${EMPTY} (${empty.id})` : ""}`);
+
+  // Everyone joins, by an invite and a code, as people do.
+  const people = {};
+  for (const person of PEOPLE) {
+    await call(ana, "POST", `${W}/invites`, { email: person.email });
+    const token = await signInByCode(person.email);
+    const invite = (await call(token, "GET", "/me")).invites.find((i) => i.workspace_id === worst.id);
+    await call(token, "POST", `/invites/${invite.id}/accept`);
+    if (person.name) await call(token, "PATCH", "/me", { name: person.name });
+    const user = (await call(token, "GET", "/me")).user;
+    people[person.key] = { ...person, token, id: user.id };
+    if (person.status) {
+      const until_ms = person.status.days ? Date.now() + person.status.days * 86400000 : undefined;
+      await call(token, "POST", `${W}/status`, { status: { emoji: person.status.emoji, text: person.status.text, until_ms } });
+    }
+    if (person.bio) await call(token, "POST", `${W}/profile`, { bio: person.bio });
+    process.stdout.write(".");
+  }
+  console.log(` ${PEOPLE.length} people`);
+  // Ana's own status, the longest the server takes.
+  await call(ana, "POST", `${W}/status`, {
+    status: {
+      emoji: "🗓️",
+      text: "In back-to-back customer calls until 18:00 CET; ping me in #customer-feedback-enterprise-onboarding",
+    },
+  });
+
+  // Channels, everyone in each, Ana's labels over them.
+  const channels = {};
+  for (const wanted of CHANNELS) {
+    const channel = await call(ana, "POST", `${W}/channels`, { name: wanted.name, private: !!wanted.private });
+    channels[wanted.name] = channel;
+    if (wanted.topic) await call(ana, "PATCH", `${W}/channels/${channel.id}`, { topic: wanted.topic });
+    for (const person of Object.values(people)) {
+      // Someone's added to a private channel, and joins a public one.
+      if (!wanted.private) await call(person.token, "POST", `${W}/channels/${channel.id}/members`, { user_id: person.id });
+      else if (["aleksandra", "bartholomew", "jo"].includes(person.key)) {
+        await call(ana, "POST", `${W}/channels/${channel.id}/members`, { user_id: person.id });
+      }
+    }
+  }
+  console.log(`${CHANNELS.length} channels`);
+
+  const apps = { ana: await connect(ana, worst.id) };
+  for (const person of Object.values(people)) apps[person.key] = await connect(person.token, worst.id);
+  const general = apps.ana.hello.channels.find((c) => c.name === "general");
+  const feedback = channels["customer-feedback-enterprise-onboarding"];
+
+  const labels = [
+    ["Paramètres de confidentialité & sécurité", ["customer-feedback-enterprise-onboarding", "legal-contracts-review", "board-deck-final-revised-v12-approved"]],
+    ["Benachrichtigungseinstellungen", ["benachrichtigungseinstellungen", "sales-dach", "zürich-office"]],
+    ["Q3", ["q3", "launch-2026-emea-partner-enablement"]],
+  ];
+  for (const [name, names] of labels) {
+    const label_id = `worst-${Math.random().toString(36).slice(2, 10)}`;
+    apps.ana.socket.send(JSON.stringify({ type: "change_labels", change: { op: "create", label_id, name } }));
+    await sleep(150);
+    for (const channelName of names) {
+      apps.ana.socket.send(
+        JSON.stringify({ type: "change_labels", change: { op: "move", channel_id: channels[channelName].id, label_id } }),
+      );
+      await sleep(60);
+    }
+  }
+
+  // The worst channel: one of each, in the order a busy day would bring them.
+  const at = (key) => apps[key];
+  await say(at("aleksandra"), feedback, "Morning! Quick round-up from yesterday's calls before the sync. Three things: SSO for Rheinmetall-Logistik is still blocked on their IdP metadata, the DPA redline is back from legal, and @Konstantin Oberhauser-Wettstein has the migration numbers. Please read before Thursday, the agenda is in the topic.");
+  await say(at("bartholomew"), feedback, "Can someone forward the redline to bartholomew.fitzgerald@northwind-industries-holdings.example.com and first.last+billing-notifications@example.com? My alias still bounces.");
+  await say(at("konstantin"), feedback, "https://example.com/workspaces/acme/projects/q3-launch/docs/9f8e7d6c5b4a?tab=comments&filter=unresolved&highlight=migration-numbers-for-the-thursday-sync");
+  await say(at("jo"), feedback, "ok");
+  await say(at("j"), feedback, "👍");
+  await say(at("wang"), feedback, "我已经和他们的技术团队确认过了单点登录的元数据明天上午会发过来迁移清单我会在周四之前更新到共享文档里如果有任何问题请直接联系我或者在这个频道里留言谢谢大家的配合");
+  await say(at("nour"), feedback, "مرحباً بالجميع، أرسلت ملف SSO إلى فريق تقنية المعلومات لديهم اليوم. ننتظر الرد قبل يوم الخميس الساعة 16:00، وسأحدّث الجدول بعد 3 اجتماعات.");
+  await say(at("sean"), feedback, "Pasting what their form showed, literally: <script>alert(1)</script> &amp; **bold** _not italics_ `code` <b>not bold</b>");
+  await say(at("maria"), feedback, "Notes from the call:\n• SSO: pending\n• Seats: 1,284 → 1,500 in January\n• Contract: signed\n\nLine one\nLine two\n\n\nAnd one after three blank lines.");
+  await say(at("dana"), feedback, "The failing request, in full:\n```\ncurl -X POST 'https://api.example.com/v2/organizations/9f8e7d6c-5b4a-4c3d-8e2f-1a0b9c8d7e6f/identity-providers/saml/metadata?validate=true&strict=true&include_certificates=true' -H 'Authorization: Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9' --data-binary @metadata.xml\n```");
+  await say(at("chris"), feedback, "Rindfleischetikettierungsüberwachungsaufgabenübertragungsgesetz is apparently the word their compliance team used for it. Not joking.");
+  await say(at("olafur"), feedback, "Benachrichtigungseinstellungen Paramètres de confidentialité et de sécurité Configurações de privacidade — the three labels on their settings page, all of which overflow their buttons.");
+
+  // Ten files with long names, as one message.
+  const files = [];
+  for (const name of FILES) {
+    const bytes = new TextEncoder().encode(`${name}\n`.repeat(40));
+    const contentType = name.endsWith(".pdf") ? "application/pdf" : "application/octet-stream";
+    const query = new URLSearchParams({ channel_id: feedback.id, name });
+    files.push((await call(people.fox.token, "POST", `${W}/files?${query}`, bytes, { "Content-Type": contentType })).id);
+  }
+  await say(at("fox"), feedback, "All the attachments from the thread with their legal team:", { file_ids: files });
+
+  // A panorama, a tall image, and an ordinary one.
+  const images = [];
+  for (const [name, width, height, color] of [
+    ["panorama-of-the-zürich-office-from-the-roof.png", 4000, 200, [70, 130, 220]],
+    ["IMG_20251102_tall_screenshot_of_the_whole_settings_page.png", 200, 4000, [220, 120, 60]],
+    ["whiteboard.png", 1200, 900, [90, 170, 110]],
+  ]) {
+    const query = new URLSearchParams({ channel_id: feedback.id, name, width, height });
+    images.push((await call(people.priya.token, "POST", `${W}/images?${query}`, png(width, height, color), { "Content-Type": "image/png" })).id);
+  }
+  await say(at("priya"), feedback, "", { image_ids: images });
+
+  // Twenty different reactions, from many people.
+  const reacted = await say(at("aleksandra"), feedback, "We're live for all 1,284 seats 🎉");
+  const EMOJI = ["🎉", "👍", "❤️", "😂", "🔥", "🚀", "👏", "🙌", "💯", "✅", "👀", "🥳", "😮", "🙏", "💪", "🤩", "🍾", "🇵🇱", "🇨🇭", "🏁"];
+  const everyone = ["ana", ...PEOPLE.map((p) => p.key)];
+  EMOJI.forEach((emoji, i) => {
+    for (const key of everyone.slice(0, Math.max(1, everyone.length - i))) {
+      at(key).socket.send(JSON.stringify({ type: "react", channel_id: feedback.id, message_id: reacted.id, emoji, on: true }));
+    }
+  });
+  await sleep(1500);
+
+  // A thread with many people in it.
+  const parent = await say(at("konstantin"), feedback, "Migration numbers for the sync, thread please so we don't bury the channel.");
+  const replies = [
+    ["aleksandra", "Thanks! Can you split them by region?"],
+    ["konstantin", "EMEA 812, APAC 301, Americas 171. Total 1,284."],
+    ["jo", "👍"],
+    ["hân", "APAC con số này đã bao gồm cả Việt Nam chưa?"],
+    ["konstantin", "Yes, Vietnam is in APAC."],
+    ["wang", "新加坡的数据我明天再核对一下"],
+    ["nour", "شكراً!"],
+    ["sean", "Can we get last quarter's for comparison?"],
+    ["maria", "Last quarter: 1,102. So +16.5%."],
+    ["dana", "nice"],
+    ["fox", "🦊"],
+    ["priya", "Chart incoming."],
+    ["chris", "Approved for the board deck."],
+  ];
+  for (const [key, body] of replies) await say(at(key), feedback, body, { parent_id: parent.id });
+
+  // The longest message the server takes, pinned.
+  const long = await say(at("maria"), feedback, LONG_MESSAGE);
+  apps.ana.socket.send(JSON.stringify({ type: "pin", channel_id: feedback.id, message_id: long.id, pinned: true }));
+
+  // An edited one, and the last word from someone whose name is only an address.
+  const edited = await say(at("bartholomew"), feedback, "Moving the sync to Friday");
+  at("bartholomew").socket.send(JSON.stringify({ type: "edit", channel_id: feedback.id, message_id: edited.id, body: "Moving the sync to Friday 16:00 CET (edited: it was Thursday, sorry)" }));
+  await say(at("billing"), feedback, "Invoice NW-2026-11-0042 for 1,284 seats is ready.");
+
+  // Ten pages, the most a channel can have.
+  const page = (title) =>
+    Buffer.from(
+      `<!doctype html><meta charset=utf-8><title>${title}</title><body style="font:16px system-ui;padding:24px"><h1>${title}</h1><p>A page from the worst-case seed.</p>`,
+    ).toString("base64");
+  for (const title of PAGES) {
+    await call(ana, "POST", `${W}/channels/${feedback.id}/pages`, { title, files: [{ path: "index.html", content: page(title) }] });
+  }
+
+  // A hundred and twenty unread in #q3, past what's counted.
+  for (let i = 1; i <= 120; i++) await say(at(i % 2 ? "konstantin" : "jo"), channels.q3, `Update ${i} of 120 on the Q3 numbers.`);
+
+  // The rest a little busy, so their previews and unreads aren't empty.
+  for (const [name, key, body] of [
+    ["benachrichtigungseinstellungen", "olafur", "Die Benachrichtigungseinstellungen für das Team sind aktualisiert."],
+    ["王秀英的团队", "wang", "大家好！"],
+    ["فريق-التسويق", "nour", "اجتماع التسويق غداً الساعة العاشرة."],
+    ["đặng-thị-ngọc-hân-và-đội-thiết-kế", "hân", "Bản thiết kế mới đã sẵn sàng."],
+    ["board-deck-final-revised-v12-approved", "aleksandra", "v12 is final. Really final."],
+  ]) {
+    await say(at(key), channels[name], body);
+  }
+  await say(at("j"), general, "hi");
+
+  // Direct messages: one to one, and the biggest group there can be.
+  const dm = await call(people.aleksandra.token, "POST", `${W}/dms`, { user_id: apps.ana.hello.user_id });
+  await say(at("aleksandra"), dm, "Do you have five minutes before the sync? It's about the Rheinmetall-Logistik contract and who signs it.");
+  const group = await call(ana, "POST", `${W}/dms`, {
+    user_ids: ["aleksandra", "bartholomew", "konstantin", "hân", "nour", "sean", "maria", "chris"].map((key) => people[key].id),
+  });
+  await say(at("chris"), group, "Who's taking the board deck to Zürich?");
+  const jo = await call(people.jo.token, "POST", `${W}/dms`, { user_id: apps.ana.hello.user_id });
+  await say(at("jo"), jo, "?");
+
+  for (const app of Object.values(apps)) app.socket.close();
+  console.log(`seeded: sign in as Ana and switch to ${WORST}${empty ? `, or ${EMPTY} for the empty states` : ""}`);
+}
+
+main().catch((error) => {
+  console.error(error.message);
+  process.exit(1);
+});

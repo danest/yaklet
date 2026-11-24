@@ -3,6 +3,7 @@
 // find_links in crates/protocol/src/lib.rs), so a message looks the same in
 // both; keep them in step. A message is kept as typed; this is only how it's
 // drawn.
+import { cloneElement, isValidElement } from "react";
 import type { ReactNode } from "react";
 
 /** Someone a message can mention. */
@@ -18,6 +19,9 @@ interface Options {
   me?: string;
   /** Called when a mention is clicked. */
   onMention?: (userId: string) => void;
+  /** Shown at the end of the last line, as "(edited)" is, rather than on
+   * a line of its own. */
+  after?: ReactNode;
 }
 
 type Range = [number, number];
@@ -153,11 +157,14 @@ export function formatBody(body: string, options: Options): ReactNode[] {
     part.kind === "code" ? part.text === "" : body.slice(part.start, part.end).trim() === "",
   );
   if (empty && body.trim()) {
-    return body.split("\n").map((line, n) => (
-      <div key={n} className="min-h-[1.45em] break-words whitespace-pre-wrap">
+    return ending(
+      body.split("\n").map((line, n) => (
+      <div key={n} dir="auto" className="min-h-[1.45em] break-words whitespace-pre-wrap">
         {line}
       </div>
-    ));
+      )),
+      options.after,
+    );
   }
 
   const out: ReactNode[] = [];
@@ -168,7 +175,7 @@ export function formatBody(body: string, options: Options): ReactNode[] {
         out.push(
           <pre
             key={key++}
-            className="my-1 overflow-x-auto rounded-md border border-line bg-blue-tint px-2.5 py-1.5 font-mono text-[13px] whitespace-pre-wrap"
+            className="my-1 rounded-md border border-line bg-blue-tint px-2.5 py-1.5 font-mono text-[13px] break-words whitespace-pre-wrap"
           >
             {part.text}
           </pre>,
@@ -183,7 +190,18 @@ export function formatBody(body: string, options: Options): ReactNode[] {
     if (start >= end) return;
     for (const node of lines(body, start, end, links, options, () => key++)) out.push(node);
   });
-  return out;
+  return ending(out, options.after);
+}
+
+/** `after` at the end of the last line, if the body ends in one, or else
+ * after it. */
+function ending(out: ReactNode[], after: ReactNode): ReactNode[] {
+  if (!after) return out;
+  const last = out.at(-1);
+  if (isValidElement<{ children?: ReactNode }>(last) && last.type === "div") {
+    return [...out.slice(0, -1), cloneElement(last, undefined, last.props.children, after)];
+  }
+  return [...out, after];
 }
 
 /** Formats `body[start..end]` line by line: quotes, lists, then the marks. */
@@ -221,21 +239,23 @@ function lines(body: string, start: number, end: number, links: Range[], options
     if (quoted >= 0) {
       if (list.length) flush();
       quote.push(
-        <div key={nextKey()} className="min-h-[1.45em] break-words whitespace-pre-wrap">
+        <div key={nextKey()} dir="auto" className="min-h-[1.45em] break-words whitespace-pre-wrap">
           {marks(body, at + quoted, textEnd, links, options)}
         </div>,
       );
     } else if (listed) {
       if (quote.length) flush();
       list.push(
-        <li key={nextKey()} className="break-words whitespace-pre-wrap">
+        <li key={nextKey()} dir="auto" className="break-words whitespace-pre-wrap">
           {marks(body, at + 2, textEnd, links, options)}
         </li>,
       );
     } else {
       flush();
+      // Each line goes the way its first letter does: an Arabic line
+      // reads right to left among English ones.
       out.push(
-        <div key={nextKey()} className="min-h-[1.45em] break-words whitespace-pre-wrap">
+        <div key={nextKey()} dir="auto" className="min-h-[1.45em] break-words whitespace-pre-wrap">
           {marks(body, at, textEnd, links, options)}
         </div>,
       );

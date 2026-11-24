@@ -9,7 +9,7 @@ import type { Permission } from "#/lib/notify";
 import { MAX_LABELS, managesPeople } from "#/lib/protocol";
 import type { Channel, Label } from "#/lib/protocol";
 import type { Pane } from "./ChatApp";
-import { Dot, Icon, LockMark, PersonPicture, StatusMark, nextMorning, pauseNote, useRedrawAt } from "./shared";
+import { Dot, Icon, LockMark, PersonPicture, StatusMark, nextMorning, pauseNote, titleIfCut, useRedrawAt } from "./shared";
 
 export function Sidebar({
   chat,
@@ -67,7 +67,9 @@ export function Sidebar({
   return (
     <>
       <div className="flex items-center justify-between gap-2 px-4 pt-3 pb-2">
-        <h1 className="truncate text-[16px] font-bold">{workspaceName}</h1>
+        <h1 className="truncate text-[16px] font-bold" onMouseEnter={titleIfCut}>
+          {workspaceName}
+        </h1>
         <Link to="/w/$workspaceId/settings" params={{ workspaceId }} className="shrink-0 text-[13px] font-medium text-blue no-underline hover:underline">
           Settings
         </Link>
@@ -120,7 +122,9 @@ export function Sidebar({
                 }
                 icon={<PersonPicture person={agent} workspaceId={workspaceId} size={18} online={state.online.has(agent.user_id)} />}
               >
-                <span className="truncate">{agent.name}</span>
+                <span className="truncate" onMouseEnter={titleIfCut}>
+                  {agent.name}
+                </span>
               </PlainRow>
             ))}
           </>
@@ -232,7 +236,9 @@ function LabelHeading({ label, onToggle, onMenu }: { label: Label; onToggle: () 
         className="flex min-h-8 min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-md px-2 text-left text-[12px] font-semibold text-ink-soft group-hover:bg-[#e9eef6]"
       >
         <Icon name={label.collapsed ? "chevron-right" : "chevron-down"} size={12} />
-        <span className="truncate">{label.name}</span>
+        <span className="truncate" onMouseEnter={titleIfCut}>
+          {label.name}
+        </span>
       </button>
       <MoreButton label={`More for the label ${label.name}`} onMenu={onMenu} />
     </div>
@@ -387,7 +393,9 @@ function SidebarMenu({
             <div key={l.id}>
               {item(
                 <>
-                  <span className="min-w-0 flex-1 truncate">{l.name}</span>
+                  <span className="min-w-0 flex-1 truncate" onMouseEnter={titleIfCut}>
+                    {l.name}
+                  </span>
                   {current?.id === l.id && <span aria-label="(here now)">✓</span>}
                 </>,
                 () => {
@@ -499,7 +507,9 @@ function Row({ state, channel, chosen, onClick, onMenu }: { state: ChatState; ch
             "#"
           )}
         </span>
-        <span className="min-w-0 flex-1 truncate">{title}</span>
+        <span className="min-w-0 flex-1 truncate" onMouseEnter={titleIfCut}>
+          {title}
+        </span>
         {other && other !== state.me && <StatusMark status={statusOf(state, other)} />}
         {muted && <Icon name="bell-off" size={12} />}
         {!chosen && count > 0 && <span className="rounded-full bg-coral px-1.5 text-[11px] font-bold text-white tabular-nums">{count > 99 ? "99+" : count}</span>}
@@ -528,8 +538,14 @@ function You({ chat, state, workspaceId, chosen, onClick }: { chat: Chat; state:
         <button type="button" onClick={onClick} className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-left hover:bg-[#e9eef6]">
           <PersonPicture person={me} workspaceId={workspaceId} size={26} online={state.online.has(me.user_id)} />
           <span className="min-w-0">
-            <span className="block truncate text-[14px] font-semibold">{me.name}</span>
-            {note && <span className="block truncate text-[12px] text-ink-soft">{note}</span>}
+            <span className="block truncate text-[14px] font-semibold" onMouseEnter={titleIfCut}>
+              {me.name}
+            </span>
+            {note && (
+              <span className="block truncate text-[12px] text-ink-soft" onMouseEnter={titleIfCut}>
+                {note}
+              </span>
+            )}
           </span>
         </button>
         <button

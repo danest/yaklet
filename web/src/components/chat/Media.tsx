@@ -6,7 +6,7 @@ import { createPortal } from "react-dom";
 import type { FileInfo, ImageInfo, LinkPreview, Message, Work } from "#/lib/protocol";
 import { fileBadge, fileKind, humanSize } from "#/lib/uploads";
 import { VOICE_FILE, playable, player, usePlayer, voiceLength } from "#/lib/voice";
-import { Icon } from "./shared";
+import { Icon, MiddleCut } from "./shared";
 
 /** How big one image is shown at most, and each square of several. */
 const SINGLE_IMAGE = [360, 280] as const;
@@ -181,7 +181,7 @@ function FileCard({ file, workspaceId }: { file: FileInfo; workspaceId: string }
       <span className="flex items-center gap-2.5 px-3 py-2">
         <FileBadge name={file.name} />
         <span className="min-w-0 flex-1">
-          <span className="block truncate text-[14px] font-semibold">{file.name}</span>
+          <MiddleCut text={file.name} className="text-[14px] font-semibold" />
           <span className="block text-[12px] text-ink-soft">
             {fileKind(file.name)} · {humanSize(file.size)}
           </span>
@@ -245,7 +245,7 @@ function SoundCard({ file, workspaceId }: { file: FileInfo; workspaceId: string 
         )}
       </button>
       <div className="min-w-0 flex-1">
-        <div className="truncate text-[14px] font-semibold">{file.name === VOICE_FILE ? "Voice message" : file.name}</div>
+        <MiddleCut text={file.name === VOICE_FILE ? "Voice message" : file.name} className="text-[14px] font-semibold" />
         <div className="my-1 h-1 rounded-sm bg-line">
           <div className="h-full rounded-sm bg-blue" style={{ width: `${fraction * 100}%` }} />
         </div>

@@ -109,6 +109,15 @@ const ON_DARK_SOFT: u32 = 0xaab6c8;
 /// The most a PDF page is shown across, in points: half as many as it's
 /// drawn in pixels, for Retina screens.
 const MAX_PAGE_WIDTH: f32 = pdf::PIXELS_ACROSS as f32 / 2.;
+/// The narrowest window that shows a thread beside its channel: the
+/// sidebar, the messages at a readable width, and the thread at its
+/// narrowest.
+const SIDE_BY_SIDE_FROM: f32 = 900.;
+/// A message with more lines or letters than these is folded to its first
+/// lines (this tall), with "Show more".
+const FOLD_LINES: usize = 30;
+const FOLD_CHARS: usize = 3000;
+const FOLD_TO: f32 = 320.;
 /// How many drawn pages are kept while a PDF is read, letting go of those
 /// seen longest ago.
 const MAX_DRAWN_PAGES: usize = 8;
@@ -793,10 +802,18 @@ pub struct Chat {
     /// not seen for longest.
     shown_at: HashMap<String, u64>,
     frame: u64,
+    /// Whether the window is wide enough for a thread beside its channel;
+    /// in a narrower one, the thread takes the messages' place.
+    side_by_side: bool,
     /// The page shown instead of its channel's messages, if one is, and
     /// its WebKit view (`page_view.rs`).
     page_shown: Option<page_view::PageShown>,
     page_web: Rc<page_view::PageWeb>,
+    /// How far the open channel's tabs are scrolled, when there are more
+    /// than fit.
+    page_tabs_scroll: ScrollHandle,
+    /// Long messages opened in full with "Show more".
+    unfolded: HashSet<i64>,
     unconfirmed: Vec<Unconfirmed>,
     put_back: Vec<PutBack>,
     /// Counts sends, for making up their ids.
@@ -1556,8 +1573,11 @@ impl Chat {
             images: HashMap::new(),
             shown_at: HashMap::new(),
             frame: 0,
+            side_by_side: true,
             page_shown: None,
             page_web: Rc::default(),
+            page_tabs_scroll: ScrollHandle::new(),
+            unfolded: HashSet::new(),
             unconfirmed: Vec::new(),
             put_back: Vec::new(),
             sends: 0,
@@ -3109,6 +3129,10 @@ impl Chat {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Another channel's tabs start at their start.
+        if self.selected.as_ref() != Some(&channel_id) {
+            self.page_tabs_scroll.set_offset(point(px(0.), px(0.)));
+        }
         // Opened at a search result, or else at the newest: the messages
         // around an earlier search result go.
         let around = self
@@ -8545,13 +8569,18 @@ impl Chat {
                     .flex()
                     .flex_col()
                     .gap(px(4.))
-                    .child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(
-                        if voice_message {
-                            "Voice message".to_string()
-                        } else {
-                            file.name.clone()
-                        },
-                    ))
+                    // Cut in its middle, as the end tells files apart.
+                    .child(
+                        div()
+                            .truncate()
+                            .text_ellipsis_middle()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(if voice_message {
+                                "Voice message".to_string()
+                            } else {
+                                file.name.clone()
+                            }),
+                    )
                     .child(
                         div().h(px(4.)).rounded(px(2.)).bg(rgb(LINE)).child(
                             div()
@@ -10486,10 +10515,12 @@ impl Chat {
     /// or everyone else's in a group.
     fn title(&self, channel: &Channel) -> String {
         match channel.kind {
+            // Each name kept to its own direction, so the comma after an
+            // Arabic name doesn't land on its wrong side.
             ChannelKind::Direct if Self::is_group(channel) => self
                 .others_in(channel)
                 .iter()
-                .map(|id| self.name(id))
+                .map(|id| format!("\u{2068}{}\u{2069}", self.name(id)))
                 .collect::<Vec<_>>()
                 .join(", "),
             ChannelKind::Direct => self
@@ -12233,15 +12264,17 @@ impl Chat {
 
     fn render_main(&self, cx: &mut Context<Self>) -> AnyElement {
         match self.pane {
-            // With its open thread beside it.
+            // With its open thread beside it, or in a narrow window, in
+            // its place.
             Pane::Messages => match self.render_thread(cx) {
-                Some(thread) => div()
+                Some(thread) if self.side_by_side => div()
                     .flex_1()
                     .min_w_0()
                     .flex()
                     .child(self.render_channel(cx))
                     .child(thread)
                     .into_any_element(),
+                Some(thread) => thread,
                 None => self.render_channel(cx),
             },
             Pane::NewChannel => self.render_new_channel(cx),
@@ -13370,13 +13403,20 @@ impl Chat {
                 // Its messages' ids differ from the same message's in the
                 // channel, as the one it's about is shown in both.
                 .id("thread-panel")
-                .w(relative(0.42))
-                .min_w(px(300.))
-                .max_w(px(460.))
-                .flex_none()
+                .map(|panel| {
+                    if self.side_by_side {
+                        panel
+                            .w(relative(0.42))
+                            .min_w(px(300.))
+                            .max_w(px(460.))
+                            .flex_none()
+                    } else {
+                        panel.flex_1().min_w_0()
+                    }
+                })
                 .flex()
                 .flex_col()
-                .border_l_1()
+                .when(self.side_by_side, |panel| panel.border_l_1())
                 .border_color(rgb(LINE))
                 .bg(rgb(PAPER))
                 .child(header)
@@ -13722,6 +13762,7 @@ impl Chat {
                                 .child(
                                     div()
                                         .truncate()
+                                        .text_ellipsis_middle()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .child(attachment.name.clone()),
                                 )
@@ -14034,8 +14075,12 @@ impl Chat {
                                     .flex()
                                     .flex_col()
                                     .child(
+                                        // Cut in its middle: the end (the
+                                        // version, the date, the extension)
+                                        // tells files apart.
                                         div()
                                             .truncate()
+                                            .text_ellipsis_middle()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .child(file.name.clone()),
                                     )
@@ -14943,7 +14988,11 @@ impl Chat {
                                 .items_baseline()
                                 .gap_2()
                                 .child(
+                                    // A long name gives way, with "…"; the
+                                    // time beside it never does.
                                     div()
+                                        .min_w_0()
+                                        .truncate()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .when(top_selected, selected)
                                         .id(ElementId::NamedInteger("author".into(), id as u64))
@@ -14968,6 +15017,7 @@ impl Chat {
                                 ))
                                 .child(
                                     div()
+                                        .flex_none()
                                         .text_size(px(11.5))
                                         .font_features(tabular_digits())
                                         .text_color(rgb(INK_SOFT))
@@ -15006,39 +15056,73 @@ impl Chat {
                             .collect();
                         let id = message.id;
                         let chat = cx.entity().downgrade();
-                        column.child(
-                            div()
-                                .when(big, |text| text.text_size(px(32.)).line_height(px(42.)))
-                                .child(SelectableText::new(
-                                    shown.text.clone(),
-                                    &shown.marks,
-                                    message.edited_at_ms.filter(|_| !big).map(|_| " (edited)"),
-                                    text_selected,
-                                    links,
-                                    mentions,
-                                    self.hovered_link
-                                        .filter(|(message_id, _)| *message_id == id)
-                                        .map(|(_, start)| start),
-                                    TextColors {
-                                        selection: rgba(SELECTION).into(),
-                                        link: rgb(BLUE).into(),
-                                        mention: rgb(BLUE_DEEP).into(),
-                                        mention_wash: rgb(BLUE_WASH).into(),
-                                        you: rgb(MENTION_YOU).into(),
-                                        you_wash: rgb(MENTION_YOU_WASH).into(),
-                                        soft: rgb(INK_SOFT).into(),
-                                        code: rgb(CODE_INK).into(),
-                                        code_wash: rgb(CODE_WASH).into(),
-                                        bar: rgb(FIELD).into(),
-                                    },
-                                    id,
-                                    self.painted_in(in_thread).clone(),
-                                    move |start, _, cx| {
-                                        chat.update(cx, |chat, cx| chat.hover_link(id, start, cx))
+                        // A long one (a pasted log, an export) folded to its
+                        // first lines, so it doesn't push the conversation
+                        // off the screen.
+                        let foldable = !big
+                            && (shown.text.lines().count() > FOLD_LINES
+                                || shown.text.chars().count() > FOLD_CHARS);
+                        let folded = foldable && !self.unfolded.contains(&id);
+                        column
+                            .child(
+                                div()
+                                    .when(big, |text| text.text_size(px(32.)).line_height(px(42.)))
+                                    .when(folded, |text| text.max_h(px(FOLD_TO)).overflow_hidden())
+                                    .child(SelectableText::new(
+                                        shown.text.clone(),
+                                        &shown.marks,
+                                        message.edited_at_ms.filter(|_| !big).map(|_| " (edited)"),
+                                        text_selected,
+                                        links,
+                                        mentions,
+                                        self.hovered_link
+                                            .filter(|(message_id, _)| *message_id == id)
+                                            .map(|(_, start)| start),
+                                        TextColors {
+                                            selection: rgba(SELECTION).into(),
+                                            link: rgb(BLUE).into(),
+                                            mention: rgb(BLUE_DEEP).into(),
+                                            mention_wash: rgb(BLUE_WASH).into(),
+                                            you: rgb(MENTION_YOU).into(),
+                                            you_wash: rgb(MENTION_YOU_WASH).into(),
+                                            soft: rgb(INK_SOFT).into(),
+                                            code: rgb(CODE_INK).into(),
+                                            code_wash: rgb(CODE_WASH).into(),
+                                            bar: rgb(FIELD).into(),
+                                        },
+                                        id,
+                                        self.painted_in(in_thread).clone(),
+                                        move |start, _, cx| {
+                                            chat.update(cx, |chat, cx| {
+                                                chat.hover_link(id, start, cx)
+                                            })
                                             .ok();
-                                    },
-                                )),
-                        )
+                                        },
+                                    )),
+                            )
+                            .when(foldable, |column| {
+                                column.child(
+                                    div()
+                                        .id(ElementId::NamedInteger("fold".into(), id as u64))
+                                        .pt(px(2.))
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(BLUE))
+                                        .cursor_pointer()
+                                        .hover(|style| style.underline())
+                                        .on_click(cx.listener(move |chat, _, _, cx| {
+                                            if !chat.unfolded.remove(&id) {
+                                                chat.unfolded.insert(id);
+                                            }
+                                            // Its height changed, in the channel and
+                                            // the thread both.
+                                            chat.list.remeasure();
+                                            chat.thread_list.remeasure();
+                                            cx.notify();
+                                        }))
+                                        .child(if folded { "Show more" } else { "Show less" }),
+                                )
+                            })
                     })
                     // "(edited)" goes after the text, unless there's none or
                     // it's big emoji, when it goes under.
@@ -17690,6 +17774,7 @@ impl Render for Chat {
         self.painted.borrow_mut().clear();
         self.thread_painted.borrow_mut().clear();
         self.frame += 1;
+        self.side_by_side = window.viewport_size().width >= px(SIDE_BY_SIDE_FROM);
         self.let_go_of_images(window);
         // An agent setting's dropdown whose button wasn't drawn last frame
         // closes: its page left, or its agent's gone.

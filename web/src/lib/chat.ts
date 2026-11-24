@@ -1908,7 +1908,15 @@ export function channelTitle(state: ChatState, channel: Channel): string {
   if (channel.kind !== "direct") return channel.name;
   const others = channel.member_ids.filter((id) => id !== state.me);
   if (!others.length) return `${state.people[state.me ?? ""]?.name ?? "You"} (you)`;
-  return others.map((id) => state.people[id]?.name ?? "Someone").join(", ");
+  const names = others.map((id) => state.people[id]?.name ?? "Someone");
+  return names.length > 1 ? names.map(isolated).join(", ") : names[0];
+}
+
+/** A name kept to its own direction among others, as an Arabic name in a
+ * list of English ones: without it, the comma after it lands on its wrong
+ * side. */
+export function isolated(name: string): string {
+  return `\u2068${name}\u2069`;
 }
 
 /** A direct message with more than one other person, or made as a group. */

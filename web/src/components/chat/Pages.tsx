@@ -13,9 +13,30 @@ import { LinkButton, fileSize, whenSaid } from "./shared";
  * aren't sandboxed (links out), dialogs and downloads; never be its site. */
 export const PAGE_SANDBOX = "allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals allow-downloads";
 
-/** The tabs under a channel's header: its messages, then each page. */
+/** The tabs under a channel's header: its messages, then each page. With
+ * more than fit, they scroll sideways, fading at the edge that has more,
+ * and the chosen one scrolls into view. */
 export function PageTabs({ channel, open, choose }: { channel: Channel; open?: string; choose: (pageId?: string) => void }) {
   const pages = channel.pages ?? [];
+  const list = useRef<HTMLDivElement>(null);
+  // Whether there's more to the left, and to the right.
+  const [more, setMore] = useState<[boolean, boolean]>([false, false]);
+  const measure = () => {
+    const el = list.current;
+    if (!el) return;
+    const left = el.scrollLeft > 1;
+    const right = el.scrollLeft + el.clientWidth < el.scrollWidth - 1;
+    setMore((was) => (was[0] === left && was[1] === right ? was : [left, right]));
+  };
+  useEffect(() => {
+    const el = list.current;
+    if (!el) return;
+    el.querySelector<HTMLElement>("[aria-selected=true]")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    measure();
+    const watch = new ResizeObserver(measure);
+    watch.observe(el);
+    return () => watch.disconnect();
+  }, [open, pages.length]);
   if (pages.length === 0) return null;
   const tab = (key: string, label: string, chosen: boolean, onClick: () => void) => (
     <button
@@ -26,13 +47,29 @@ export function PageTabs({ channel, open, choose }: { channel: Channel; open?: s
       onClick={onClick}
       className={`shrink-0 cursor-pointer border-b-2 px-3 py-2 text-[14px] ${chosen ? "border-blue font-semibold text-ink" : "border-transparent text-ink-soft hover:text-ink"}`}
     >
-      {label}
+      <bdi>{label}</bdi>
     </button>
   );
+  const fade = (side: "left" | "right") => `${side === "left" ? "transparent, black 32px" : "black calc(100% - 32px), transparent"}`;
   return (
-    <div role="tablist" aria-label="Messages and pages" data-page-tabs className="flex shrink-0 overflow-x-auto border-b border-line px-2 md:px-3">
-      {tab("messages", "Messages", !open, () => choose(undefined))}
-      {pages.map((page) => tab(page.id, page.title, open === page.id, () => choose(page.id)))}
+    // The line under the tabs stays whole; only the tabs fade.
+    <div className="shrink-0 border-b border-line">
+      <div
+        ref={list}
+        role="tablist"
+        aria-label="Messages and pages"
+        data-page-tabs
+        onScroll={measure}
+        className="flex overflow-x-auto px-2 md:px-3"
+        style={
+          more[0] || more[1]
+            ? { maskImage: `linear-gradient(to right, ${more[0] ? fade("left") : "black, black"}, ${more[1] ? fade("right") : "black, black"})` }
+            : undefined
+        }
+      >
+        {tab("messages", "Messages", !open, () => choose(undefined))}
+        {pages.map((page) => tab(page.id, page.title, open === page.id, () => choose(page.id)))}
+      </div>
     </div>
   );
 }

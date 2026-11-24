@@ -1,7 +1,7 @@
 // Pieces the chat's parts share: pictures, marks, times, and the frame
 // panes are drawn in.
 import { useEffect, useState } from "react";
-import type { KeyboardEvent, ReactNode } from "react";
+import type { KeyboardEvent, MouseEvent, ReactNode } from "react";
 import { avatarColors } from "#/components/Avatar";
 import { MAX_STATUS_MS } from "#/lib/protocol";
 import type { GuestAccess, Role } from "#/lib/types";
@@ -19,6 +19,30 @@ export function isTouch(): boolean {
  * it arrives, flagging it only with keyCode 229. */
 export function composing(event: KeyboardEvent<HTMLElement>): boolean {
   return event.nativeEvent.isComposing || event.keyCode === 229;
+}
+
+/** For text cut short with "…": its whole, as the tooltip, but only while
+ * it's cut, so text that fits shows none. Given as `onMouseEnter`. */
+export function titleIfCut(event: MouseEvent<HTMLElement>) {
+  const el = event.currentTarget;
+  const cut = el.scrollWidth > el.clientWidth + 1;
+  if (cut) el.title = el.textContent ?? "";
+  else el.removeAttribute("title");
+}
+
+/** A file's name, cut short in its middle when it doesn't fit, so what
+ * tells files apart (the version, the date, the extension) stays:
+ * "IMG_20250914_183022_HD…_edited.HEIC". The start gives way; the last
+ * dozen letters never do. */
+export function MiddleCut({ text, className = "" }: { text: string; className?: string }) {
+  const letters = [...new Intl.Segmenter().segment(text)].map((part) => part.segment);
+  const keep = letters.length > 16 ? 12 : 0;
+  return (
+    <span className={`flex min-w-0 ${className}`} title={text}>
+      <span className="truncate whitespace-pre">{letters.slice(0, letters.length - keep).join("")}</span>
+      {keep > 0 && <span className="shrink-0 whitespace-pre">{letters.slice(-keep).join("")}</span>}
+    </span>
+  );
 }
 
 /** Draws again at `when`, for something that changes then, as a status

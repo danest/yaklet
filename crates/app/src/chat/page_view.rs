@@ -142,6 +142,15 @@ impl Chat {
                 asked: (0, 0),
             })
         });
+        // Its tab in sight, when there are more than fit.
+        let tab = self.page_shown.as_ref().and_then(|shown| {
+            self.selected_channel()?
+                .pages
+                .iter()
+                .position(|page| page.id == shown.page_id)
+        });
+        self.page_tabs_scroll
+            .scroll_to_item(tab.map_or(0, |at| at + 1));
         if self.page_shown.is_some() {
             self.hear_pages(cx);
             self.open_shown_page(cx);
@@ -615,7 +624,9 @@ impl Chat {
         }
     }
 
-    /// The tabs under a channel's name: its messages, then each page.
+    /// The tabs under a channel's name: its messages, then each page. With
+    /// more than fit, they scroll sideways, fading at the edge that has
+    /// more.
     pub(super) fn render_page_tabs(
         &self,
         channel: &Channel,
@@ -628,6 +639,8 @@ impl Chat {
         let tab = |id: ElementId, label: String, chosen: bool| {
             div()
                 .id(id)
+                .flex_none()
+                .whitespace_nowrap()
                 .px(px(12.))
                 .py(px(7.))
                 .border_b_2()
@@ -639,11 +652,11 @@ impl Chat {
                 .child(label)
         };
         let mut row = div()
-            .flex_none()
+            .id("page-tabs")
             .flex()
             .px(px(12.))
-            .border_b_1()
-            .border_color(rgb(LINE))
+            .overflow_x_scroll()
+            .track_scroll(&self.page_tabs_scroll)
             .child(
                 tab(
                     "page-tab-messages".into(),
@@ -663,7 +676,36 @@ impl Chat {
                 .on_click(cx.listener(move |chat, _, _, cx| chat.show_page(Some(id.clone()), cx))),
             );
         }
-        Some(row.into_any_element())
+        // How far it's scrolled, as last drawn: more to the left once it's
+        // moved, more to the right until it's at its end.
+        let at = -self.page_tabs_scroll.offset().x;
+        let most = self.page_tabs_scroll.max_offset().x;
+        let fade = |left: bool| {
+            let mut clear: gpui::Hsla = rgb(PAPER).into();
+            clear.a = 0.;
+            div()
+                .absolute()
+                .top_0()
+                .bottom(px(1.))
+                .w(px(32.))
+                .map(|fade| if left { fade.left_0() } else { fade.right_0() })
+                .bg(gpui::linear_gradient(
+                    if left { 270. } else { 90. },
+                    gpui::linear_color_stop(clear, 0.),
+                    gpui::linear_color_stop(rgb(PAPER), 1.),
+                ))
+        };
+        Some(
+            div()
+                .flex_none()
+                .relative()
+                .border_b_1()
+                .border_color(rgb(LINE))
+                .child(row)
+                .when(at > px(1.), |tabs| tabs.child(fade(true)))
+                .when(most - at > px(1.), |tabs| tabs.child(fade(false)))
+                .into_any_element(),
+        )
     }
 
     /// A page, where the channel's messages go: a bar saying which version

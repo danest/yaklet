@@ -86,7 +86,9 @@ export function ProfileCard({
         : "Offline";
 
   return (
-    <div className="fixed inset-0 z-40 flex items-start justify-center bg-[#0b1a33]/30 p-4 pt-[10vh]" onPointerDown={close}>
+    // A long bio on a short screen scrolls the card, rather than cutting it
+    // off with its button out of reach.
+    <div className="fixed inset-0 z-40 flex items-start justify-center overflow-y-auto bg-[#0b1a33]/30 p-4 pt-[10vh]" onPointerDown={close}>
       <div
         ref={card}
         tabIndex={-1}
@@ -98,7 +100,9 @@ export function ProfileCard({
       >
         <PersonPicture person={person} workspaceId={chat.workspaceId} size={120} />
         <div className="flex flex-col items-center gap-1">
-          <h2 className="text-[20px] font-bold">{name}</h2>
+          <h2 dir="auto" className="text-[20px] font-bold break-words">
+            {name}
+          </h2>
           <div className="flex flex-wrap justify-center gap-1">
             {person?.role && person.role !== "member" && <Pill tone="blue">{roleName(person.role)}</Pill>}
             {person?.guest && <Pill tone="amber">{guestLabel(person.guest)}</Pill>}
@@ -114,7 +118,11 @@ export function ProfileCard({
               {presence}
             </p>
           )}
-          {status && <p className="pt-1 text-[14px]">{statusLine(status)}</p>}
+          {status && (
+            <p dir="auto" className="pt-1 text-[14px] break-words">
+              {statusLine(status)}
+            </p>
+          )}
         </div>
         {agent ? (
           <p className="text-[14px] text-ink-soft">
@@ -123,7 +131,9 @@ export function ProfileCard({
               : `An AI assistant of ${state.people[agent.owner_id]?.name ?? "someone"}'s. It works while yaklet is open on their computer.`}
           </p>
         ) : person?.bio ? (
-          <p className="w-full text-[14px] break-words whitespace-pre-wrap">{person.bio}</p>
+          <p dir="auto" className="w-full text-[14px] break-words whitespace-pre-wrap">
+            {person.bio}
+          </p>
         ) : (
           <p className="text-[14px] text-ink-soft">{you ? "You haven't written anything about yourself yet." : "Nothing written here yet."}</p>
         )}

@@ -3,7 +3,7 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { ReactNode, RefObject } from "react";
 import type { Chat, ChatState, Pending } from "#/lib/chat";
-import { channelTitle } from "#/lib/chat";
+import { channelTitle, isolated } from "#/lib/chat";
 import { formatBody, onlyEmoji } from "#/lib/format";
 import type { Channel, Message, Person, Replies } from "#/lib/protocol";
 import { AttachmentTile, EditBox } from "./Composer";
@@ -359,10 +359,19 @@ export const MessageItem = memo(function MessageItem({
             cancel={() => setEditing(undefined)}
           />
         ) : (
-          <div className={big ? "text-[32px] leading-tight" : ""}>
-            {message.body && formatBody(message.body, { people, me, onMention: showProfile })}
-            {message.edited_at_ms && <span className="text-[12px] text-ink-soft"> (edited)</span>}
-          </div>
+          <Folded className={big ? "text-[32px] leading-tight" : ""}>
+            {formatBody(message.body ?? "", {
+              people,
+              me,
+              onMention: showProfile,
+              after: message.edited_at_ms ? (
+                <span key="edited" className="text-[12px] text-ink-soft">
+                  {" "}
+                  (edited)
+                </span>
+              ) : undefined,
+            })}
+          </Folded>
         )}
         {message.work && (
           <WorkView
@@ -447,9 +456,49 @@ export const MessageItem = memo(function MessageItem({
   );
 });
 
+/** How tall a message can be before it's folded, and how much of it shows
+ * folded: about thirty lines, and the first fifteen. */
+const FOLD_OVER = 640;
+const FOLD_TO = 320;
+
+/** A message's text, folded to its first lines with "Show more" when it's
+ * long, so a pasted log or export doesn't push the conversation off the
+ * screen. */
+function Folded({ className, children }: { className: string; children: ReactNode }) {
+  const text = useRef<HTMLDivElement>(null);
+  const [tall, setTall] = useState(false);
+  const [open, setOpen] = useState(false);
+  useLayoutEffect(() => {
+    const el = text.current;
+    if (!el) return;
+    const measure = () => setTall(el.scrollHeight > FOLD_OVER);
+    measure();
+    const watch = new ResizeObserver(measure);
+    watch.observe(el);
+    return () => watch.disconnect();
+  }, []);
+  const folded = tall && !open;
+  return (
+    <>
+      <div
+        ref={text}
+        className={`${className} ${folded ? "overflow-hidden" : ""}`}
+        style={folded ? { maxHeight: FOLD_TO, maskImage: "linear-gradient(to bottom, black 75%, transparent)" } : undefined}
+      >
+        {children}
+      </div>
+      {tall && (
+        <button type="button" aria-expanded={open} className="mt-0.5 cursor-pointer text-[13px] font-semibold text-blue hover:underline" onClick={() => setOpen(!open)}>
+          {open ? "Show less" : "Show more"}
+        </button>
+      )}
+    </>
+  );
+}
+
 /** Who reacted with an emoji, for pointing at it. */
 function reactedWith(me: string | undefined, people: Record<string, Person>, userIds: string[], emoji: string): string {
-  const names = userIds.map((id) => (id === me ? "You" : (people[id]?.name ?? "Someone")));
+  const names = userIds.map((id) => (id === me ? "You" : isolated(people[id]?.name ?? "Someone")));
   const list = names.length <= 2 ? names.join(" and ") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
   return `${list} reacted with ${emoji}`;
 }

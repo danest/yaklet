@@ -14,8 +14,8 @@ use gpui::{
     ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
     Focusable, GlobalElementId, Hsla, KeyBinding, KeyContext, KeyDownEvent, KeyUpEvent, LayoutId,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
-    ScrollEvent, SharedString, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
-    WrappedLine, actions, div, fill, point, prelude::*, px, relative, size,
+    ScrollEvent, SharedString, Style, TextAlign, TextRun, TruncateFrom, UTF16Selection,
+    UnderlineStyle, Window, WrappedLine, actions, div, fill, point, prelude::*, px, relative, size,
 };
 use unicode_segmentation::*;
 
@@ -1260,7 +1260,12 @@ impl Element for TextElement {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let input = self.input.read(cx);
         let (text, runs) = input.display(window);
-        let max_lines = input.max_lines;
+        // An empty box is one line tall, its hint cut short to fit.
+        let max_lines = if input.content.is_empty() {
+            1
+        } else {
+            input.max_lines
+        };
         let font_size = window.text_style().font_size.to_pixels(window.rem_size());
         let line_height = window.line_height();
 
@@ -1308,7 +1313,22 @@ impl Element for TextElement {
         let (text, runs) = input.display(window);
         let font_size = window.text_style().font_size.to_pixels(window.rem_size());
         let line_height = window.line_height();
-        let wrap_width = input.is_multiline().then_some(bounds.size.width);
+        // The hint of an empty box stays on one line, ending in "…" where
+        // it doesn't fit: "Message" and a long channel's name, or a group's
+        // eight names, would otherwise wrap a word at a time.
+        let (text, runs, wrap_width) = if input.content.is_empty() {
+            let (text, runs) = window
+                .text_system()
+                .line_wrapper(window.text_style().font(), font_size)
+                .truncate_line(text, bounds.size.width, "…", &runs, TruncateFrom::End);
+            (text, runs.into_owned(), None)
+        } else {
+            (
+                text,
+                runs,
+                input.is_multiline().then_some(bounds.size.width),
+            )
+        };
         let lines = Lines {
             lines: window
                 .text_system()
