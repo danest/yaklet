@@ -44,6 +44,7 @@ mod connect;
 mod guests;
 use guests::Guestness;
 mod models;
+pub(crate) mod pages;
 mod sites;
 mod vault;
 mod web;
@@ -194,6 +195,28 @@ const SCHEMA: &str = "
         event TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS share_outbox_by_share ON share_outbox (share_id, id);
+    -- Pages: a channel's tabs, each a small web page (pages.rs). Each
+    -- version lists its files, as JSON, whose bytes are in R2 by hash.
+    CREATE TABLE IF NOT EXISTS pages (
+        id TEXT PRIMARY KEY,
+        channel_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        created_by TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        updated_by TEXT NOT NULL,
+        updated_at_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS pages_by_channel ON pages (channel_id, created_at_ms);
+    CREATE TABLE IF NOT EXISTS page_versions (
+        page_id TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        files TEXT NOT NULL,
+        made_by TEXT NOT NULL,
+        made_at_ms INTEGER NOT NULL,
+        note TEXT,
+        PRIMARY KEY (page_id, version)
+    );
     -- Shares this workspace left while their hub couldn't be told, each as
     -- the member it was, to tell it later.
     CREATE TABLE IF NOT EXISTS shares_left (
@@ -387,7 +410,12 @@ const CHANNEL_COLUMNS: &str = "
             AS guest_ids,
         (SELECT json_group_array(DISTINCT json_extract(m.value, '$.org'))
              FROM shares s, json_each(s.members) m WHERE s.channel_id = c.id AND s.ended = 0)
-            AS shared_with
+            AS shared_with,
+        (SELECT json_group_array(json_object('id', p.id, 'title', p.title,
+                    'version', p.version, 'created_by', p.created_by,
+                    'updated_by', p.updated_by, 'updated_at_ms', p.updated_at_ms))
+             FROM (SELECT * FROM pages WHERE channel_id = c.id ORDER BY created_at_ms) p)
+            AS pages
     FROM channels c";
 
 const MESSAGE_COLUMNS: &str =
@@ -811,6 +839,9 @@ struct ChannelRow {
     /// Shared with other servers' workspaces: their organizations, as JSON.
     #[serde(default)]
     shared_with: Option<String>,
+    /// Its pages, as tabs, as JSON.
+    #[serde(default)]
+    pages: Option<String>,
 }
 
 impl From<ChannelRow> for Channel {
@@ -838,6 +869,10 @@ impl From<ChannelRow> for Channel {
             shared_with: row
                 .shared_with
                 .and_then(|orgs| serde_json::from_str(&orgs).ok())
+                .unwrap_or_default(),
+            pages: row
+                .pages
+                .and_then(|pages| serde_json::from_str(&pages).ok())
                 .unwrap_or_default(),
         }
     }
@@ -1048,6 +1083,8 @@ pub struct Workspace {
     hubs: connect::Hubs,
     /// Log every socket message, on a development server.
     trace: bool,
+    /// A page's being changed: one at a time (see pages.rs).
+    page_writing: Cell<bool>,
 }
 
 impl DurableObject for Workspace {
@@ -1103,6 +1140,7 @@ impl DurableObject for Workspace {
             sql,
             trace: dev_tools(&env),
             env,
+            page_writing: Cell::new(false),
             previewing: Cell::new(0),
             ended_sessions: RefCell::default(),
             typing_passed: RefCell::default(),
@@ -1516,6 +1554,40 @@ impl Workspace {
             (Method::Post, ["channels", channel, "members"]) => {
                 let body: AddToChannel = body(&mut req).await?;
                 self.add_to_channel(&caller, channel, body)
+            }
+            // Its pages, as tabs (pages.rs).
+            (Method::Get, ["channels", channel, "pages"]) => {
+                json(&self.list_pages(&caller, channel)?)
+            }
+            (Method::Post, ["channels", channel, "pages"]) => {
+                let _turn = self.page_writing().await?;
+                let new = page_body(&mut req).await?;
+                json(&self.create_page(&caller, channel, new).await?)
+            }
+            (Method::Get, ["pages", page]) => json(&self.page_for(&caller, page)?),
+            (Method::Patch, ["pages", page]) => {
+                let _turn = self.page_writing().await?;
+                let update = page_body(&mut req).await?;
+                json(&self.update_page(&caller, page, update).await?)
+            }
+            (Method::Delete, ["pages", page]) => {
+                let _turn = self.page_writing().await?;
+                self.remove_page(&caller, page).await?;
+                no_content()
+            }
+            (Method::Get, ["pages", page, "versions"]) => json(&self.page_versions(&caller, page)?),
+            (Method::Post, ["pages", page, "restore"]) => {
+                let _turn = self.page_writing().await?;
+                let restore = body(&mut req).await?;
+                json(&self.restore_page(&caller, page, restore).await?)
+            }
+            (Method::Post, ["pages", page, "read"]) => {
+                let read = body(&mut req).await?;
+                json(&self.read_page_file(&caller, page, read).await?)
+            }
+            // For the Worker, to sign an address to see it by.
+            (Method::Get, ["pages", page, "open"]) => {
+                json(&serde_json::json!({ "version": self.may_open_page(&caller, page)? }))
             }
             (Method::Delete, ["channels", channel, "members", member]) => {
                 self.take_out_of_channel(&caller, channel, member)?;
@@ -6275,6 +6347,17 @@ fn links_of(body: &str) -> Vec<String> {
         .into_iter()
         .map(|range| link_url(&body[range]))
         .collect()
+}
+
+/// A page made or changed: its files are bigger than most requests.
+async fn page_body<T: serde::de::DeserializeOwned>(req: &mut Request) -> Api<T> {
+    let bytes = read_body_up_to(req, yaklet_protocol::pages::MAX_PAGE_REQUEST_BYTES).await?;
+    serde_json::from_slice(&bytes).map_err(|_| {
+        Failure(
+            400,
+            "The request body is not the expected JSON.".to_string(),
+        )
+    })
 }
 
 #[cfg(test)]

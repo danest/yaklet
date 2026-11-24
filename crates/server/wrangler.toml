@@ -34,6 +34,11 @@ HOSTED = "false"
 # "yaklet-sign-in:…", to paste on the sign-in page.
 # APP_URL = "https://chat.yourdomain.com"
 
+# Where channels' pages are served from (docs/pages.md): a domain of their
+# own, added to this Worker, so a page is on no site of yours. Without it,
+# from wherever they're asked for.
+# PAGES_URL = "https://pages.yourdomain.com"
+
 # Email is optional. Without it, people sign in with links: owners and
 # admins invite people with one to send however they like, and make one for
 # anyone below them who's signed out (Settings, or People in the desktop

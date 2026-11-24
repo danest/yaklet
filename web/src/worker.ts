@@ -57,6 +57,11 @@ const ALLOWED: [RegExp, string[], string[]?][] = [
   [/^\/workspaces\/[A-Za-z0-9_-]+\/(images|files)$/, ["POST"], ["channel_id", "name", "width", "height", "preview_id"]],
   // Images, files and profile pictures.
   [/^\/workspaces\/[A-Za-z0-9_-]+\/(images|files|pictures)\/[A-Za-z0-9_-]+$/, ["GET", "HEAD"]],
+  // A channel's pages (docs/pages.md): an address to see one by, its
+  // versions, going back to one, renaming and removing it.
+  [/^\/workspaces\/[A-Za-z0-9_-]+\/pages\/[A-Za-z0-9_-]+\/(open|versions)$/, ["GET"]],
+  [/^\/workspaces\/[A-Za-z0-9_-]+\/pages\/[A-Za-z0-9_-]+\/restore$/, ["POST"]],
+  [/^\/workspaces\/[A-Za-z0-9_-]+\/pages\/[A-Za-z0-9_-]+$/, ["PATCH", "DELETE"]],
 ];
 
 /** The most a body passed on can be, as the largest upload. */
@@ -68,6 +73,7 @@ export default {
     // Apps' calls and webhooks, with their own token or secret: passed on as
     // they are, never with the cookie.
     if (APP_CALL.test(url.pathname) || HOOK.test(url.pathname)) return passApp(request, url);
+    if (PAGE.test(url.pathname)) return passPage(request, url);
     if (url.pathname.startsWith("/api/")) return pass(request, url);
     return (start.fetch as (request: Request, ...rest: unknown[]) => Promise<Response>)(
       request,
@@ -158,6 +164,53 @@ async function passApp(request: Request, url: URL): Promise<Response> {
     (init as RequestInit & { duplex?: string }).duplex = "half";
   }
   const target = `${url.pathname}${url.search}`;
+  if (import.meta.env.DEV) {
+    const base = import.meta.env.VITE_YAKLET_API ?? "http://localhost:8787";
+    return fetch(`${base}${target}`, init);
+  }
+  return (env as { API: Fetcher }).API.fetch(`https://api${target}`, init);
+}
+
+/** A page's file, by the address the API signed (docs/pages.md). */
+const PAGE = /^\/p\/[A-Za-z0-9._-]+(\/[A-Za-z0-9._\/-]*)?$/;
+
+/**
+ * How every page's file goes out from here, whatever the API said: sandboxed,
+ * so its code runs on no site's origin and can't reach this one's session,
+ * even should the API's own headers be lost on the way (docs/pages.md).
+ */
+const PAGE_HEADERS: Record<string, string> = {
+  "Content-Security-Policy":
+    "sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals allow-downloads; frame-ancestors 'self'",
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "no-referrer",
+  "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), hid=()",
+};
+
+/**
+ * Passes a page's file on from the API, by its signed address: never with
+ * the cookie, reading only, and sandboxed here whatever comes back.
+ */
+async function passPage(request: Request, url: URL): Promise<Response> {
+  const answer = await fetchPage(request, url).catch(() => problem(502, "The page couldn't be reached."));
+  const sandboxed = new Response(answer.body, answer);
+  for (const [name, value] of Object.entries(PAGE_HEADERS)) sandboxed.headers.set(name, value);
+  sandboxed.headers.delete("Set-Cookie");
+  return sandboxed;
+}
+
+async function fetchPage(request: Request, url: URL): Promise<Response> {
+  if (!["GET", "HEAD"].includes(request.method)) return problem(405, "Not that way.");
+  const headers = new Headers();
+  // A video's player asks for parts, and a browser asks whether it has
+  // the file already.
+  for (const name of ["Range", "If-None-Match"]) {
+    const value = request.headers.get(name);
+    if (value) headers.set(name, value);
+  }
+  // A page's root without its slash is sent to it: the browser follows.
+  const init: RequestInit = { method: request.method, headers, redirect: "manual" };
+  const target = url.pathname;
   if (import.meta.env.DEV) {
     const base = import.meta.env.VITE_YAKLET_API ?? "http://localhost:8787";
     return fetch(`${base}${target}`, init);

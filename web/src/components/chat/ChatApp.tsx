@@ -12,6 +12,7 @@ import type { Channel, Message } from "#/lib/protocol";
 import { Composer, DropZone } from "./Composer";
 import { MessageList } from "./Messages";
 import type { Editing, RowContext } from "./Messages";
+import { PageTabs, PageView } from "./Pages";
 import { AddPeople, Browse, ChannelDetails, NewChannel, NewDirect, Pins, Saved, SearchResults, directWith, findShortcuts } from "./Panes";
 import type { Shortcut } from "./Panes";
 import { ProfileCard, ProfilePane } from "./Profile";
@@ -548,6 +549,10 @@ function ChannelMessages({
   goneName?: string;
 }) {
   const [peopleOpen, setPeopleOpen] = useState(false);
+  // Its messages, or one of its pages, by its tab.
+  const [pageTab, setPageTab] = useState<string | undefined>();
+  useEffect(() => setPageTab(undefined), [channel.id]);
+  const page = channel.pages?.find((p) => p.id === pageTab);
   const messages = state.messages[channel.id];
   const pending = state.pending.filter((p) => p.channel_id === channel.id && p.parent_id === undefined);
   const typing = typingIn(state, channel.id);
@@ -642,6 +647,62 @@ function ChannelMessages({
           />
         )}
       </header>
+      <PageTabs channel={channel} open={page?.id} choose={setPageTab} />
+      {page ? (
+        <PageView chat={chat} state={state} channel={channel} page={page} close={() => setPageTab(undefined)} />
+      ) : (
+        <ChannelTalk
+          chat={chat}
+          state={state}
+          editing={editing}
+          channel={channel}
+          context={context}
+          messages={messages}
+          pending={pending}
+          typing={typing}
+          gone={gone}
+          goneName={goneName}
+          left={left}
+          title={title}
+          lastMine={lastMine}
+        />
+      )}
+    </>
+  );
+}
+
+/** A channel's messages, who's typing, and its message box. */
+function ChannelTalk({
+  chat,
+  state,
+  editing,
+  channel,
+  context,
+  messages,
+  pending,
+  typing,
+  gone,
+  goneName,
+  left,
+  title,
+  lastMine,
+}: {
+  chat: Chat;
+  state: ChatState;
+  editing?: Editing;
+  channel: Channel;
+  context: RowContext;
+  messages: Message[] | undefined;
+  pending: ChatState["pending"];
+  typing: string[];
+  gone: boolean;
+  goneName?: string;
+  left: boolean;
+  title: string;
+  lastMine?: Message;
+}) {
+  return (
+    <>
       <MessageList context={context} state={state} editing={editing} messages={messages} pending={pending} />
       <div className="min-h-5 px-4 text-[12px] text-ink-soft">{typing.length > 0 && typingLine(typing.map((id) => state.people[id]?.name ?? "Someone"))}</div>
       {channel.archived ? (

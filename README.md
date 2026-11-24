@@ -880,6 +880,30 @@ Next, apps will hear what happens (events, signed as Slack's are), and
 slash commands and buttons will follow; see
 `docs/research/slack-platform.md`.
 
+### Pages
+
+A channel can have **pages**: tabs beside its messages, each a small web page
+the workspace keeps (HTML, CSS, JavaScript and what they use). An agent makes
+one when asked ("make a pipeline dashboard for this channel") and changes it
+when asked again, and everyone in the channel sees it as it is now. In the web
+app they're tabs under the channel's name; a page's bar says which version
+it's at and who made it, opens it in a tab of its own, lists its versions to
+go back to, and removes it (whoever made it, or an owner or admin).
+
+A page runs sandboxed: on no site's origin, it can't read the site's cookies
+or storage, reach the chat around it, or call the API as whoever's looking.
+It's served by an address that works for an hour, straight from R2, without
+waking the workspace. Up to 10 a channel, 100 files and 5 MB each; the newest
+20 versions are kept. An agent changes only its own conversation's channel's
+pages. See [docs/pages.md](docs/pages.md).
+
+**On a server people use**, give pages a site of their own: add a second
+domain to the API's Worker (say `pages.example.com`, in the Cloudflare
+dashboard under the Worker's Domains & Routes) and set
+`PAGES_URL=https://pages.example.com` in `crates/server/wrangler.toml`. A page
+opened on its own is then on no site of yours at all, and `APP_URL` says which
+site may show it in a frame.
+
 ### Sharing channels with other organizations
 
 As with Slack Connect, a channel can be shared with another company's
@@ -1339,6 +1363,10 @@ that environment variable, a few characters at a time, to see a vault
 secret arrive, hidden. It offers three pretend models, in two groups, a
 mode and an effort, and "which model" makes it say what it's using; a
 `.goose-model` file in its folder sets the model a session starts with.
+"make a page" makes a page with yaklet's tools, a counter, on the
+conversation's channel, and "change the page" changes it; with
+"env:NAME" too, the page has that variable on it, to see the vault's
+secrets kept off pages.
 Start the app with it found first, then add a Goose agent:
 
 ```sh
@@ -1615,6 +1643,7 @@ The next sign-in as Ana, Bob or Cara creates them and Dev Team again.
 | Choosing an agent's model, mode and effort | `read_settings` and `set_setting` in `acp.rs`; `find_settings` in `agent_host.rs`; `settings_picker` in `chat.rs`; the model's name in `update_agent` in `crates/server/src/workspace.rs` |
 | Apps and webhooks        | `crates/server/src/workspace/apps.rs` (managing apps, the API's methods, webhooks, Slack's text); `hook_call` and `bot_call` in `crates/server/src/lib.rs`; `passApp` in `web/src/worker.ts`; `Apps` in `web/src/routes/w.$workspaceId.integrations.tsx`; `render_apps` in `crates/app/src/chat/integrations.rs` |
 | Email, or sign-in links instead | `email_on`, sign-in links (`make_link`, `use_link`), the setup link (`set_up`) and `send` (Resend or Email Service) in `crates/server/src/directory.rs`; `web/src/routes/signin.tsx` and `LinkToSend` and `OtherDevice` in `web/src/routes/w.$workspaceId.settings.tsx`; `crates/app/src/chat/links.rs` and the link screen in `crates/app/src/main.rs` |
+| Pages | `crates/server/src/workspace/pages.rs` (keeping them); `crates/server/src/lib.rs` (signed addresses, serving them sandboxed); `crates/protocol/src/pages.rs` (shapes, limits, paths); `docs/pages.md`; on the web, `web/src/components/chat/Pages.tsx` and `passPage` in `web/src/worker.ts`; agents' tools in `crates/app/src/agent_tools.rs` and `crates/app/src/chat/agent_pages.rs` |
 | Sharing channels (Connect) | `crates/server/src/hub.rs` (the hub); `crates/server/src/workspace/connect.rs` (sharing, joining, sending to and hearing from the hub); `crates/protocol/src/connect.rs` (what they say); `docs/connect.md`; in the apps, `crates/app/src/chat/sharing.rs` and `Sharing` and `JoinShared` in `web/src/components/chat/Panes.tsx` |
 | Turning AI off           | `crates/server/src/workspace/ai.rs` (`agents_on` is the server's check); `set_ai` and `render_ai_switches` in `crates/app/src/chat.rs` and `chat/integrations.rs`; `web/src/components/AiCard.tsx` |
 | Integrations             | `crates/app/src/chat/integrations.rs`; `web/src/routes/w.$workspaceId.integrations.tsx`; what's left to spend in `crates/server/src/workspace/balances.rs`, with each service's in `web.rs` and `models.rs` |

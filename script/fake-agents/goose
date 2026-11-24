@@ -10,7 +10,11 @@
 // and whether it started again. It offers three pretend models, a mode
 // and an effort, and a speed only with Goose Deep; "which model" says what
 // it's using, and a .goose-model file in its folder sets the model a
-// session starts with. It exits when yaklet does. See "Agents without a
+// session starts with. "make a page" makes a page on the conversation's
+// channel with yaklet's tools, a counter, and "change the page" changes
+// the last it made (or with page:ID, that one); with env:NAME, with that
+// variable's value on it, and with note-env:NAME, as its note. It
+// exits when yaklet does. See "Agents without a
 // model" in the README.
 const readline = require("node:readline");
 const send = (m) => process.stdout.write(JSON.stringify(m) + "\n");
@@ -23,6 +27,10 @@ const MODELS = [
   { value: "goose-local", name: "Goose Local", group: "On this computer" },
 ];
 const models = new Map();
+// Each session's way to yaklet's tools, as session/new gives it, and the
+// last page it made.
+const tools = new Map();
+let lastPage = null;
 // Its other settings, as Claude Code's adapter offers: a mode, and how
 // hard it thinks.
 const OTHERS = {
@@ -63,6 +71,8 @@ lines.on("line", async (line) => {
     let start = "goose-quick";
     try { start = require("node:fs").readFileSync(require("node:path").join(m.params.cwd, ".goose-model"), "utf8").trim() || start; } catch {}
     models.set(sessionId, start);
+    const yaklet = (m.params.mcpServers ?? []).find((server) => server.name === "yaklet");
+    if (yaklet) tools.set(sessionId, yaklet);
     return send({ jsonrpc: "2.0", id: m.id, result: { sessionId, configOptions: options(sessionId) } });
   }
   if (m.method === "session/set_config_option") {
@@ -87,6 +97,31 @@ lines.on("line", async (line) => {
       const model = MODELS.find((one) => one.value === models.get(s));
       const named = (id) => OTHERS[id].values.find((one) => one.value === value(s, id))?.name;
       update(s, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: ` I'm using ${model?.name ?? "no model"}${model?.value === "goose-deep" ? ` (${named("speed")})` : ""}, in ${named("mode")} mode, with ${named("effort")} effort.` } });
+      return send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    }
+    if (text.includes("make a page") || text.includes("change the page")) {
+      const making = text.includes("make a page");
+      const page = `<!doctype html><title>Counter</title><h1>${making ? "Counter" : "Counter, changed"}</h1>
+<button id=add>Add one</button> <output id=n>0</output>
+<script>let n = 0; add.onclick = () => { n += 1; document.getElementById("n").value = n; };</script>${
+        // With env:NAME, that variable's value on the page too, to see the
+        // vault's secrets kept off pages.
+        text.match(/(?:^|\s)env:([A-Z0-9_]+)/) ? `<p>${process.env[text.match(/(?:^|\s)env:([A-Z0-9_]+)/)[1]] ?? ""}</p>` : ""}`;
+      try {
+        // With note-env:NAME, that value as the version's note; with
+        // page:ID, that page changed rather than the last it made.
+        const noteFrom = text.match(/note-env:([A-Z0-9_]+)/);
+        const note = noteFrom ? process.env[noteFrom[1]] ?? "" : making ? "A counter" : "Changed";
+        const pageId = text.match(/page:([A-Za-z0-9_-]+)/)?.[1] ?? lastPage;
+        const said = await callTool(s, making ? "make_page" : "update_page", making
+          ? { title: "Counter", files: [{ path: "index.html", content: page }], note }
+          : { page_id: pageId, files: [{ path: "index.html", content: page }], note });
+        const made = JSON.parse(said);
+        lastPage = made.page_id ?? lastPage;
+        update(s, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: ` ${making ? "Made" : "Changed"} the page "${made.title}", version ${made.version}: it's a tab on this channel.` } });
+      } catch (error) {
+        update(s, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: ` The page tool said: ${error.message}` } });
+      }
       return send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
     }
     // Said a few characters at a time, as a model writes, and which
@@ -127,3 +162,31 @@ lines.on("line", async (line) => {
     send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
   }
 });
+
+// Calls one of yaklet's tools, as an agent does: it starts the session's
+// MCP server, as session/new gave it, says hello, and asks.
+function callTool(sessionId, name, args) {
+  const server = tools.get(sessionId);
+  if (!server) return Promise.reject(new Error("no yaklet tools in this session"));
+  const { spawn } = require("node:child_process");
+  const env = { ...process.env };
+  for (const { name: key, value } of server.env ?? []) env[key] = value;
+  const child = spawn(server.command, server.args ?? [], { env, stdio: ["pipe", "pipe", "inherit"] });
+  const answers = readline.createInterface({ input: child.stdout });
+  const ask = (id, method, params) => child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+  return new Promise((resolve, reject) => {
+    answers.on("line", (line) => {
+      const answer = JSON.parse(line);
+      if (answer.id === 1) {
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
+        ask(2, "tools/call", { name, arguments: args });
+      } else if (answer.id === 2) {
+        child.kill();
+        const text = answer.result?.content?.[0]?.text ?? answer.error?.message ?? "";
+        answer.result && !answer.result.isError ? resolve(text) : reject(new Error(text));
+      }
+    });
+    ask(1, "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "pretend-goose", version: "1" } });
+  });
+}
+

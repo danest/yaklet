@@ -13,13 +13,17 @@
 use chrono::{Local, TimeZone};
 use serde_json::{Value, json};
 use yaklet_protocol::api::{MAX_WEB_PAGES, PagesRead, WebFound};
+use yaklet_protocol::pages::{
+    MAX_PAGE_BYTES, MAX_PAGE_FILE_BYTES, MAX_PAGE_FILES, PAGE_INDEX, page_path_problem,
+};
 use yaklet_protocol::{Channel, ChannelKind, Message, WebToolSet, find_links, link_url};
 
 /// What the tools are for, as the MCP server introduces them.
 pub const INSTRUCTIONS: &str = "Tools for the yaklet workspace you're in: read its channels and \
-threads, search what's been said, see who's here, get files people attached, and share files \
-from your folder into the conversation you're in. You see only what everyone in your \
-conversation can see.";
+threads, search what's been said, see who's here, get files people attached, share files \
+from your folder into the conversation you're in, and make pages: tabs of HTML, CSS and \
+JavaScript on this conversation's channel, which everyone there sees as they are now. You see \
+only what everyone in your conversation can see.";
 
 /// The same, with the web tools the workspace lets agents use.
 pub fn instructions(web: WebToolSet) -> String {
@@ -50,6 +54,9 @@ pub fn tools(web: WebToolSet) -> Value {
     let Some(list) = tools.as_array_mut() else {
         return tools;
     };
+    if let Some(pages) = page_tools().as_array() {
+        list.extend(pages.iter().cloned());
+    }
     if web.search {
         list.push(json!({
             "name": "web_search",
@@ -302,6 +309,302 @@ fn workspace_tools() -> Value {
     ])
 }
 
+/// The tools for pages: a channel's tabs, each a small web page.
+fn page_tools() -> Value {
+    let files = json!({
+        "type": "array",
+        "description": "Files, each a path in the page (as index.html or css/site.css) and its text.",
+        "items": {
+            "type": "object",
+            "properties": {
+                "path": { "type": "string" },
+                "content": { "type": "string" },
+            },
+            "required": ["path", "content"],
+        },
+    });
+    json!([
+        {
+            "name": "list_pages",
+            "description": "A channel's pages, its tabs beside its messages: each's id, title, \
+                version and files. Without a channel, this conversation's.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "channel": { "type": "string", "description": "The channel's name or id." },
+                },
+            },
+        },
+        {
+            "name": "make_page",
+            "description": "Makes a page: a small web page shown as a tab on this conversation's \
+                channel, beside its messages, which everyone there sees. Its files are an \
+                index.html and what it uses (CSS, JavaScript, images, fonts, JSON), up to 100 \
+                files and 5 MB, by relative paths. It runs sandboxed: it can fetch public \
+                addresses, but nothing of yaklet's, and nobody's sign-in. Give its files as \
+                `folder`, a folder in your folder whose files make the page, with index.html \
+                at its top, or as `files`, each a path and its text. It's kept: update_page \
+                changes it, and everyone sees each change at once.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string", "description": "Its tab's name, up to 40 characters." },
+                    "folder": { "type": "string", "description": "In your folder, or relative to it." },
+                    "files": files,
+                    "note": { "type": "string", "description": "What this version is, briefly." },
+                },
+                "required": ["title"],
+            },
+        },
+        {
+            "name": "update_page",
+            "description": "Changes one of this conversation's channel's pages, as a new version \
+                everyone sees at once. `folder` replaces all its files with that folder's; \
+                `files` adds or replaces those, and `remove` removes paths; `title` renames \
+                it. Earlier versions are kept, to go back to.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "page_id": { "type": "string" },
+                    "title": { "type": "string" },
+                    "folder": { "type": "string" },
+                    "files": files,
+                    "remove": { "type": "array", "items": { "type": "string" } },
+                    "note": { "type": "string" },
+                },
+                "required": ["page_id"],
+            },
+        },
+        {
+            "name": "read_page",
+            "description": "One of a page's files, as list_pages lists them: its text, or for \
+                an image or font, its size.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "page_id": { "type": "string" },
+                    "path": { "type": "string" },
+                },
+                "required": ["page_id", "path"],
+            },
+        },
+    ])
+}
+
+/// A page's files given inline, as `files` in a page tool's arguments:
+/// each a plain path a page serves and its text. Empty without any.
+pub fn inline_page_files(args: &Value) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let Some(files) = args.get("files").filter(|files| !files.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let Some(files) = files.as_array() else {
+        return Err("files is a list, each a path and its text.".to_string());
+    };
+    if files.len() > MAX_PAGE_FILES {
+        return Err(format!("A page has up to {MAX_PAGE_FILES} files."));
+    }
+    let mut taken: Vec<(String, Vec<u8>)> = Vec::with_capacity(files.len());
+    for file in files {
+        let (Some(path), Some(content)) = (file["path"].as_str(), file["content"].as_str()) else {
+            return Err("Each of files is a path and its text.".to_string());
+        };
+        if let Some(problem) = page_path_problem(path) {
+            return Err(format!("{problem} ({path})"));
+        }
+        if taken.iter().any(|(other, _)| other == path) {
+            return Err(format!("{path} is there twice."));
+        }
+        if content.len() > MAX_PAGE_FILE_BYTES {
+            return Err(format!("{path} is bigger than a page's file can be, 2 MB."));
+        }
+        taken.push((path.to_string(), content.as_bytes().to_vec()));
+    }
+    Ok(taken)
+}
+
+/// A page's files, each its path and bytes, and the paths left out.
+pub type PageFolder = (Vec<(String, Vec<u8>)>, Vec<String>);
+
+/// The most a folder a page is made from can have in it, of anything,
+/// looked at, so a big project's folder is refused rather than walked.
+const MAX_FOLDER_ENTRIES: usize = 5000;
+
+/// The most of what's left out of a page that's said by name.
+const LEFT_OUT_SAID: usize = 50;
+
+/// A page's files from `asked`, a folder in an agent's folder `root`: each
+/// file of a kind a page serves, by its path in that folder, read without
+/// following links; not hidden ones, nor anything of the attachments
+/// folder, which has what other conversations got. Those of other kinds are
+/// left out, and said (the first [`LEFT_OUT_SAID`]). Refused past a page's
+/// limits, with more than [`MAX_FOLDER_ENTRIES`] things in it, or without
+/// an index.html at its top. Slow on a big folder: not on the window's
+/// thread.
+pub fn page_folder(root: &std::path::Path, asked: &str) -> Result<PageFolder, String> {
+    let root = root
+        .canonicalize()
+        .map_err(|_| "Your folder isn't there.".to_string())?;
+    let wanted = std::path::Path::new(asked.trim());
+    let wanted = if wanted.is_absolute() {
+        wanted.to_path_buf()
+    } else {
+        root.join(wanted)
+    };
+    let top = wanted
+        .canonicalize()
+        .map_err(|_| format!("There's no folder at {}.", wanted.display()))?;
+    let attachments = root.join("attachments");
+    let inside = |path: &std::path::Path| path.starts_with(&top) && !path.starts_with(&attachments);
+    if !top.starts_with(&root) || top.starts_with(&attachments) || !top.is_dir() {
+        return Err(format!(
+            "A page is made from a folder in your folder, {}, not its attachments.",
+            root.display()
+        ));
+    }
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut left_out: Vec<String> = Vec::new();
+    let (mut bytes, mut seen) = (0usize, 0usize);
+    let mut folders = vec![top.clone()];
+    while let Some(folder) = folders.pop() {
+        let entries = std::fs::read_dir(&folder).map_err(|error| error.to_string())?;
+        for entry in entries.flatten() {
+            seen += 1;
+            if seen > MAX_FOLDER_ENTRIES {
+                return Err(format!(
+                    "That folder has more than {MAX_FOLDER_ENTRIES} things in it. Make the page \
+                     from a folder of its own, with only what it needs."
+                ));
+            }
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            // Hidden files, links, and what isn't a folder or a file stay.
+            if name.starts_with('.') || kind.is_symlink() || path.starts_with(&attachments) {
+                continue;
+            }
+            if kind.is_dir() {
+                if name != "node_modules" {
+                    folders.push(path);
+                }
+                continue;
+            }
+            if !kind.is_file() {
+                continue;
+            }
+            let relative = path
+                .strip_prefix(&top)
+                .map_err(|error| error.to_string())?
+                .to_string_lossy()
+                .replace('\\', "/");
+            if page_path_problem(&relative).is_some() {
+                left_out.push(relative);
+                continue;
+            }
+            let read = read_plain(&path, &inside)?;
+            if read.len() > MAX_PAGE_FILE_BYTES {
+                return Err(format!(
+                    "{relative} is bigger than a page's file can be, 2 MB."
+                ));
+            }
+            bytes += read.len();
+            files.push((relative, read));
+            if files.len() > MAX_PAGE_FILES {
+                return Err(format!(
+                    "That folder has more than {MAX_PAGE_FILES} files a page serves."
+                ));
+            }
+            if bytes > MAX_PAGE_BYTES {
+                return Err("That folder's files come to more than a page's 5 MB.".to_string());
+            }
+        }
+    }
+    if !files.iter().any(|(path, _)| path == PAGE_INDEX) {
+        return Err(
+            "That folder needs an index.html at its top, which the page opens with.".to_string(),
+        );
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    left_out.sort();
+    if left_out.len() > LEFT_OUT_SAID {
+        let more = left_out.len() - LEFT_OUT_SAID;
+        left_out.truncate(LEFT_OUT_SAID);
+        left_out.push(format!("and {more} more"));
+    }
+    Ok((files, left_out))
+}
+
+/// A plain file's bytes: opened once, not through a link, without waiting
+/// on what isn't a file (a pipe); refused if it has other names, or if
+/// where it really is, as the opened file says, isn't `inside` (a folder
+/// on its way swapped for a link somewhere else).
+fn read_plain(
+    path: &std::path::Path,
+    inside: &dyn Fn(&std::path::Path) -> bool,
+) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    #[cfg(target_os = "macos")]
+    const NO_FOLLOW: i32 = 0x0100;
+    #[cfg(not(target_os = "macos"))]
+    const NO_FOLLOW: i32 = 0o400000;
+    #[cfg(target_os = "macos")]
+    const NON_BLOCKING: i32 = 0x0004;
+    #[cfg(not(target_os = "macos"))]
+    const NON_BLOCKING: i32 = 0o4000;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(NO_FOLLOW | NON_BLOCKING)
+        .open(path)
+        .map_err(|_| format!("{} can't be opened, or it's a link.", path.display()))?;
+    let metadata = file.metadata().map_err(|error| error.to_string())?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(format!("{} isn't a plain file of its own.", path.display()));
+    }
+    if !real_path(&file).is_some_and(|real| inside(&real)) {
+        return Err(format!(
+            "{} isn't in that folder, as it's reached.",
+            path.display()
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(MAX_PAGE_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    Ok(bytes)
+}
+
+/// Where an open file really is, as the system says of it: links and all
+/// resolved, whatever path opened it.
+#[cfg(target_os = "macos")]
+fn real_path(file: &std::fs::File) -> Option<std::path::PathBuf> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    unsafe extern "C" {
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    }
+    const F_GETPATH: i32 = 50;
+    const MAXPATHLEN: usize = 1024;
+    let mut buffer = [0u8; MAXPATHLEN];
+    // SAFETY: F_GETPATH writes at most MAXPATHLEN bytes, ending in a nul.
+    let done = unsafe { fcntl(file.as_raw_fd(), F_GETPATH, buffer.as_mut_ptr()) };
+    if done == -1 {
+        return None;
+    }
+    let end = buffer.iter().position(|&b| b == 0)?;
+    Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(
+        &buffer[..end],
+    )))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn real_path(file: &std::fs::File) -> Option<std::path::PathBuf> {
+    use std::os::fd::AsRawFd;
+    std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()
+}
+
 /// The channels a conversation in `conversation`'s tools can read, of
 /// `channels`, which are those its owner can see.
 pub fn readable<'a>(channels: &'a [Channel], conversation: &Channel) -> Vec<&'a Channel> {
@@ -507,6 +810,133 @@ pub fn copy_to_share(path: &std::path::Path) -> Result<Copy, String> {
 mod tests {
     use super::*;
     use yaklet_protocol::api::{PageFailure, WebPage, WebResult};
+
+    #[test]
+    fn a_page_s_file_is_read_only_where_it_really_is() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let site = root.path().join("site");
+        std::fs::create_dir_all(&site).unwrap();
+        std::fs::write(outside.path().join("secret.html"), "theirs").unwrap();
+        // A folder on the way swapped for a link elsewhere: opening the file
+        // through it works, but it isn't where it's said to be.
+        std::os::unix::fs::symlink(outside.path(), site.join("sub")).unwrap();
+        let top = site.canonicalize().unwrap();
+        let inside = |path: &std::path::Path| path.starts_with(&top);
+        let refused = read_plain(&site.join("sub/secret.html"), &inside).unwrap_err();
+        assert!(refused.contains("isn't in that folder"), "{refused}");
+        std::fs::write(site.join("index.html"), "ours").unwrap();
+        assert_eq!(
+            read_plain(&site.join("index.html"), &inside).unwrap(),
+            b"ours"
+        );
+        // A pipe is refused at once, not waited on.
+        let pipe = site.join("pipe.html");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&pipe)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(read_plain(&pipe, &inside).is_err());
+    }
+
+    #[test]
+    fn a_big_folder_is_refused_and_what_s_left_out_is_said_shortly() {
+        let root = tempfile::tempdir().unwrap();
+        let site = root.path().join("site");
+        std::fs::create_dir_all(&site).unwrap();
+        std::fs::write(site.join("index.html"), "<h1>Hi</h1>").unwrap();
+        for n in 0..60 {
+            std::fs::write(site.join(format!("build-{n:02}.sh")), "").unwrap();
+        }
+        let (_, left_out) = page_folder(root.path(), "site").unwrap();
+        assert_eq!(left_out.len(), LEFT_OUT_SAID + 1);
+        assert_eq!(left_out.last().unwrap(), "and 10 more");
+        let data = site.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        for n in 0..MAX_FOLDER_ENTRIES {
+            std::fs::write(data.join(format!("{n}.bin")), "").unwrap();
+        }
+        let refused = page_folder(root.path(), "site").unwrap_err();
+        assert!(refused.contains("more than 5000 things"), "{refused}");
+    }
+
+    #[test]
+    fn a_page_is_made_from_a_folder_in_the_agents_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let site = root.path().join("site");
+        std::fs::create_dir_all(site.join("css")).unwrap();
+        std::fs::create_dir_all(site.join(".git")).unwrap();
+        std::fs::write(site.join("index.html"), "<h1>Hi</h1>").unwrap();
+        std::fs::write(site.join("css/site.css"), "h1{}").unwrap();
+        std::fs::write(site.join("build.sh"), "rm -rf /").unwrap();
+        std::fs::write(site.join(".env"), "SECRET=1").unwrap();
+        std::fs::write(site.join(".git/config"), "x").unwrap();
+        std::os::unix::fs::symlink("/etc/hosts", site.join("hosts.txt")).unwrap();
+        let (files, left_out) = page_folder(root.path(), "site").unwrap();
+        assert_eq!(
+            files
+                .iter()
+                .map(|(path, _)| path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["css/site.css", "index.html"]
+        );
+        assert_eq!(left_out, vec!["build.sh"]);
+        // Not outside it, nor its attachments, nor a folder without its
+        // index.
+        assert!(page_folder(root.path(), "..").is_err());
+        assert!(page_folder(root.path(), "/etc").is_err());
+        std::fs::create_dir_all(root.path().join("attachments/c1")).unwrap();
+        std::fs::write(root.path().join("attachments/c1/index.html"), "x").unwrap();
+        assert!(page_folder(root.path(), "attachments/c1").is_err());
+        std::fs::create_dir_all(root.path().join("empty")).unwrap();
+        assert!(page_folder(root.path(), "empty").is_err());
+        // Its top is its own: the root's attachments aren't in a page of it.
+        std::fs::write(root.path().join("index.html"), "top").unwrap();
+        let (files, _) = page_folder(root.path(), ".").unwrap();
+        assert!(
+            files
+                .iter()
+                .all(|(path, _)| !path.starts_with("attachments"))
+        );
+    }
+
+    #[test]
+    fn inline_files_are_checked() {
+        let ok = inline_page_files(&json!({ "files": [{ "path": "index.html", "content": "x" }] }));
+        assert_eq!(ok.unwrap().len(), 1);
+        assert!(inline_page_files(&json!({})).unwrap().is_empty());
+        for bad in [
+            json!({ "files": "index.html" }),
+            json!({ "files": [{ "path": "../x.html", "content": "x" }] }),
+            json!({ "files": [{ "path": "a.html" }] }),
+            json!({ "files": [{ "path": "a.html", "content": "1" }, { "path": "a.html", "content": "2" }] }),
+        ] {
+            assert!(inline_page_files(&bad).is_err(), "{bad}");
+        }
+    }
+
+    proptest::proptest! {
+        // Whatever an agent sends as files, reading them never panics, and
+        // what's taken is plain paths, each once.
+        #[test]
+        fn fuzzed_inline_files(
+            paths in proptest::collection::vec("\\PC{0,20}", 0..6),
+            content in "\\PC{0,40}",
+        ) {
+            let args = json!({ "files": paths.iter().map(|path| json!({ "path": path, "content": content })).collect::<Vec<_>>() });
+            if let Ok(files) = inline_page_files(&args) {
+                for (path, _) in &files {
+                    proptest::prop_assert!(page_path_problem(path).is_none());
+                }
+                let mut seen: Vec<&String> = files.iter().map(|(path, _)| path).collect();
+                seen.dedup();
+                proptest::prop_assert_eq!(seen.len(), files.len());
+            }
+        }
+    }
 
     #[test]
     fn web_answers_read_plainly_and_pages_say_they_are_from_the_web() {
