@@ -1048,6 +1048,11 @@ impl Chat {
         }
         self.integration_open = integration;
         self.integration_removing = false;
+        // Back at the list, whatever box had the cursor is gone: the page
+        // has it, for Esc.
+        if integration.is_none() {
+            window.focus(&self.pane_focus, cx);
+        }
         // A token or address shown once goes once it's been left.
         self.app_shown = None;
         self.app_removing = None;
@@ -1073,6 +1078,7 @@ impl Chat {
         cx: &mut Context<Self>,
     ) -> Div {
         div()
+            .track_focus(&self.pane_focus)
             .flex_1()
             .min_w_0()
             .px(px(20.))
@@ -1095,6 +1101,9 @@ impl Chat {
             None => self.render_integration_list(cx),
         };
         pane.children(self.problem_note())
+            // Esc goes back from an integration to the list, and from the
+            // list to the conversation.
+            .track_focus(&self.pane_focus)
             .id("integrations-pane")
             .min_h_0()
             .overflow_y_scroll()
@@ -1106,13 +1115,13 @@ impl Chat {
         let added = self.integrations_added();
         let loaded =
             self.web_settings.is_some() || self.models_settings.is_some() || self.vault.is_some();
-        let mut pane =
-            self.pane("Integrations")
-                .child(div().max_w(px(560.)).text_color(rgb(INK_SOFT)).child(
-                    "The services your workspace’s agents use, set up once for everyone here: \
+        let mut pane = self.pane("Integrations", cx).child(
+            div().max_w(px(560.)).text_color(rgb(INK_SOFT)).child(
+                "The services your workspace’s agents use, set up once for everyone here: \
                  nobody needs them on their own computer. Keys stay on the server, or in the \
                  vault for tools agents run themselves.",
-                ));
+            ),
+        );
         if !loaded {
             return pane.child(div().pt(px(6.)).text_color(rgb(INK_SOFT)).child("One sec…"));
         }

@@ -162,6 +162,9 @@ pub fn link_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> 
         .text_color(rgb(BLUE))
         .cursor_pointer()
         .hover(|style| style.text_color(rgb(BLUE_DEEP)))
+        // Fainter the moment it's pressed, not only once it's let go: in
+        // whatever colour it's given (a red Remove stays red).
+        .active(|style| style.opacity(0.65))
         .child(label.into())
 }
 

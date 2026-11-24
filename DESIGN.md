@@ -93,3 +93,17 @@ desktop) and at 320 px wide in a browser, as well as at a normal size.
   solid border under a heavy shadow. The bar of actions over a message is
   `.floating-low`. Cards on the page are `.raised`.
 - **A picture that won't load shows the figure**, not a broken image.
+
+## Finding your way
+
+- **Every pane says where you are and has a way out.** A pane's title has
+  a back arrow beside it, to the conversation (on desktop as on the web),
+  and Esc does the same; from an integration, the vault or sites, Esc goes
+  back to Integrations. Something open over a pane (a card, a picture, the
+  emoji picker) takes Esc first, then a question the pane is asking
+  (archive this? remove them?) or the pause menu; a token shown only once
+  isn't thrown away by Esc. On desktop the pane itself holds the focus when
+  nothing in it does, or Esc would go nowhere.
+- **A press shows at once.** Buttons and links change on the press, not
+  only on release: `.active` on desktop, `.pressable` or `:active` on the
+  web.
