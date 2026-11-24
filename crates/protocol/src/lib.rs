@@ -805,54 +805,97 @@ pub fn visible(text: &str) -> String {
         .collect()
 }
 
-/// `name` with what changes how it looks but not how it's read taken out,
-/// as mentions are matched: lowercase, without the marks that only choose
-/// a character's style or join it to the next, and with every kind of
-/// space as one.
-pub fn folded(name: &str) -> String {
-    let kept: String = name
-        .chars()
+/// `name` without the marks that only choose a character's style or join
+/// it to the next, and with every kind of space, and runs of them, as one:
+/// as it's kept, so it's typed as it looks.
+pub fn spaced(name: &str) -> String {
+    name.chars()
         .filter(|c| {
             !matches!(*c as u32,
                 0x034F | 0x180E | 0x200B..=0x200F | 0x2060..=0x2064 | 0xFE00..=0xFE0F | 0xFEFF)
         })
         .map(|c| if c.is_whitespace() { ' ' } else { c })
-        .collect();
-    kept.to_lowercase()
+        .collect::<String>()
         .split(' ')
         .filter(|word| !word.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
 }
 
-/// Whether a mention of one name could reach the other: they're the same,
-/// or one starts the other and then a word ends, as "Ana" and "Ana can",
-/// as `@Ana can you…` would reach "Ana can". But not someone's own thing,
-/// "Ana's Claude", nor a numbered one, "Claude 2": mentions take the
-/// longest name that fits, and nobody writes `@Ana's Claude` or
-/// `@Claude 2` meaning Ana or Claude.
-pub fn names_clash(a: &str, b: &str) -> bool {
-    let (a, b) = (folded(a), folded(b));
-    if a.is_empty() || b.is_empty() {
-        return false;
+/// `name` as mentions are matched: [`spaced`], lowercase, and with a curly
+/// apostrophe as a straight one, as keyboards type it.
+pub fn folded(name: &str) -> String {
+    spaced(name).to_lowercase().replace('\u{2019}', "'")
+}
+
+/// How a new agent's or app's name meets someone else's, for mentions,
+/// which take the longest name that fits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NamesMeet {
+    /// Neither starts the other.
+    Apart,
+    /// The same, or one starts the other and then a word ends: as "Ana
+    /// can", which `@Ana can you…` would reach.
+    Clash,
+    /// The new one is the other's own thing: "Ana's Claude".
+    Own,
+    /// One is the other with a number after it: "Claude 2".
+    Numbered,
+}
+
+pub fn names_meet(new: &str, other: &str) -> NamesMeet {
+    let (new, other) = (folded(new), folded(other));
+    if new.is_empty() || other.is_empty() {
+        return NamesMeet::Apart;
     }
-    let starts = |long: &str, short: &str| {
-        long.strip_prefix(short).is_some_and(|rest| {
-            let word_ends = rest
-                .chars()
-                .next()
-                .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
-            let own = ["\u{2019}s ", "'s "].iter().any(|mark| {
-                rest.strip_prefix(mark)
-                    .is_some_and(|thing| !thing.is_empty())
-            });
-            let numbered = rest
-                .strip_prefix(' ')
-                .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
-            word_ends && !own && !numbered
-        })
+    if new == other {
+        return NamesMeet::Clash;
+    }
+    let after = |long: &str, short: &str| -> Option<String> {
+        let rest = long.strip_prefix(short)?;
+        let word_ends = rest
+            .chars()
+            .next()
+            .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+        word_ends.then(|| rest.to_string())
     };
-    starts(&a, &b) || starts(&b, &a)
+    let numbered = |rest: &str| {
+        rest.strip_prefix(' ')
+            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+    };
+    if let Some(rest) = after(&new, &other) {
+        if rest
+            .strip_prefix("'s ")
+            .is_some_and(|thing| !thing.is_empty())
+        {
+            return NamesMeet::Own;
+        }
+        return if numbered(&rest) {
+            NamesMeet::Numbered
+        } else {
+            NamesMeet::Clash
+        };
+    }
+    match after(&other, &new) {
+        Some(rest) if numbered(&rest) => NamesMeet::Numbered,
+        Some(_) => NamesMeet::Clash,
+        None => NamesMeet::Apart,
+    }
+}
+
+/// Whether a new agent or app couldn't be called `new` beside someone
+/// called `other`, as mentions of one could reach the other. Its owner's
+/// own thing ("Ana's Claude", by Ana) and a numbered one beside another
+/// agent or app ("Claude 2") are fine: nobody writes `@Ana's Claude` or
+/// `@Claude 2` meaning Ana or Claude. Beside a person, a number isn't:
+/// `@Ana 5 minutes late` is for Ana.
+pub fn name_mixes_up(new: &str, other: &str, other_is_owner: bool, other_is_bot: bool) -> bool {
+    match names_meet(new, other) {
+        NamesMeet::Apart => false,
+        NamesMeet::Clash => true,
+        NamesMeet::Own => !other_is_owner,
+        NamesMeet::Numbered => !other_is_bot,
+    }
 }
 
 /// `text` on one line, without hidden characters or runs of spaces, at most
@@ -1600,7 +1643,11 @@ fn starts_with_name(text: &str, name: &str) -> Option<usize> {
     let mut chars = text.chars();
     for wanted in name.chars() {
         let c = chars.next()?;
-        if c != wanted && !c.to_lowercase().eq(wanted.to_lowercase()) {
+        let apostrophe = |c: char| c == '\'' || c == '\u{2019}';
+        if c != wanted
+            && !c.to_lowercase().eq(wanted.to_lowercase())
+            && !(apostrophe(c) && apostrophe(wanted))
+        {
             return None;
         }
         len += c.len_utf8();
@@ -1814,26 +1861,61 @@ mod tests {
 
     #[test]
     fn names_that_would_mix_up_mentions_clash() {
-        assert!(names_clash("Ana", "ana"));
-        assert!(names_clash("Ana can", "Ana"));
-        assert!(names_clash("Claude\u{FE0F}", "Claude"));
-        assert!(names_clash("Claude\u{034F}", "claude"));
-        assert!(names_clash("Ana\u{00A0}Lopez", "Ana Lopez"));
-        assert!(names_clash("Bob!", "Bob"));
-        assert!(!names_clash("Anabel", "Ana"));
-        assert!(!names_clash("Claude", "Codex"));
-        // Someone's own, and numbered ones, as the app suggests.
-        assert!(!names_clash("Cara\u{2019}s OpenCode", "Cara"));
-        assert!(!names_clash("Cara's OpenCode 2", "cara"));
-        assert!(!names_clash("OpenCode 2", "OpenCode"));
-        assert!(!names_clash(
-            "Cara\u{2019}s OpenCode 2",
-            "Cara\u{2019}s OpenCode"
-        ));
-        // But not just a possessive, or more than a number.
-        assert!(names_clash("Ana\u{2019}s", "Ana"));
-        assert!(names_clash("OpenCode 2b", "OpenCode"));
-        assert!(names_clash("OpenCode 2 go", "OpenCode"));
+        let clash = |a: &str, b: &str| names_meet(a, b) == NamesMeet::Clash;
+        assert!(clash("Ana", "ana"));
+        assert!(clash("Ana can", "Ana"));
+        assert!(clash("Ana", "Ana can"));
+        assert!(clash("Claude\u{FE0F}", "Claude"));
+        assert!(clash("Claude\u{034F}", "claude"));
+        assert!(clash("Ana\u{00A0}Lopez", "Ana Lopez"));
+        assert!(clash("Bob!", "Bob"));
+        assert!(clash("Ana\u{2019}s", "Ana"));
+        assert!(clash("OpenCode 2b", "OpenCode"));
+        assert!(clash("OpenCode 2 go", "OpenCode"));
+        assert!(clash("Cara", "Cara\u{2019}s OpenCode"));
+        assert_eq!(names_meet("Anabel", "Ana"), NamesMeet::Apart);
+        assert_eq!(names_meet("Claude", "Codex"), NamesMeet::Apart);
+        assert_eq!(names_meet("Cara\u{2019}s OpenCode", "Cara"), NamesMeet::Own);
+        assert_eq!(names_meet("Cara's OpenCode 2", "cara"), NamesMeet::Own);
+        assert_eq!(names_meet("OpenCode 2", "OpenCode"), NamesMeet::Numbered);
+        assert_eq!(names_meet("OpenCode", "OpenCode 2"), NamesMeet::Numbered);
+        // Curly and straight apostrophes are one.
+        assert_eq!(
+            names_meet("Cara's OpenCode", "Cara\u{2019}s OpenCode"),
+            NamesMeet::Clash
+        );
+    }
+
+    #[test]
+    fn only_the_owners_own_and_numbered_bots_are_allowed() {
+        // Ana's own, by Ana; but not by Bob.
+        assert!(!name_mixes_up("Ana\u{2019}s Claude", "Ana", true, false));
+        assert!(name_mixes_up("Ana's PR", "Ana", false, false));
+        // A number beside another agent; not beside a person.
+        assert!(!name_mixes_up("Claude 2", "Claude", false, true));
+        assert!(name_mixes_up("Ana 5", "Ana", false, false));
+        assert!(name_mixes_up("Ana can", "Ana", true, false));
+    }
+
+    #[test]
+    fn mentions_take_the_longest_name_that_fits() {
+        let people = [
+            ("cara", "Cara"),
+            ("own", "Cara\u{2019}s OpenCode"),
+            ("one", "OpenCode"),
+            ("two", "OpenCode 2"),
+        ];
+        let who = |text: &str| -> Vec<Vec<&str>> {
+            find_mentions(text, &people)
+                .into_iter()
+                .map(|(_, ids)| ids)
+                .collect()
+        };
+        assert_eq!(who("@OpenCode 2 run the tests"), vec![vec!["two"]]);
+        assert_eq!(who("@OpenCode run the tests"), vec![vec!["one"]]);
+        assert_eq!(who("@Cara's idea is good"), vec![vec!["cara"]]);
+        // Typed with a straight apostrophe, as keyboards do.
+        assert_eq!(who("@Cara's OpenCode, look"), vec![vec!["own"]]);
     }
 
     #[test]

@@ -34,7 +34,7 @@ use yaklet_protocol::{
 };
 use yaklet_protocol::{
     MAX_AGENT_BODY_CHARS, MAX_AGENTS_EACH, MAX_NAME_CHARS, PING, PONG, Work, folded,
-    is_broadcast_name, is_runtime_id, names_clash, tidy_work, visible,
+    is_broadcast_name, is_runtime_id, name_mixes_up, spaced, tidy_work, visible,
 };
 
 mod ai;
@@ -5649,7 +5649,7 @@ impl Workspace {
 
     /// Adds an agent of `caller`'s, and tells everyone connected.
     fn create_agent(&self, caller: &Identity, new: NewAgent) -> Api<Person> {
-        let name = self.agent_name(&new.name, None)?;
+        let name = self.agent_name(&new.name, None, &caller.user_id)?;
         if !is_runtime_id(&new.runtime) {
             return fail(400, "That isn’t a kind of agent.");
         }
@@ -5695,18 +5695,24 @@ impl Workspace {
     /// `typed` tidied into a name for an agent, `agent_id` or a new one, as
     /// a person's is, unless it's no name, means everyone, or is someone
     /// else's here: mentioning it mustn't mention anyone else too.
-    fn agent_name(&self, typed: &str, agent_id: Option<&str>) -> Api<String> {
-        self.member_name(typed, agent_id, "agent")
+    fn agent_name(&self, typed: &str, agent_id: Option<&str>, owner: &str) -> Api<String> {
+        self.member_name(typed, agent_id, owner, "agent")
     }
 
-    /// As [`Self::agent_name`], for an agent or an app (`what`).
+    /// As [`Self::agent_name`], for an agent or an app (`what`), whose
+    /// owner may name it as their own ("Ana's Claude").
     pub(super) fn member_name(
         &self,
         typed: &str,
         agent_id: Option<&str>,
+        owner: &str,
         what: &str,
     ) -> Api<String> {
-        let name: String = visible(typed).trim().chars().take(MAX_NAME_CHARS).collect();
+        // Kept as it's typed: its spaces plain, without invisible marks.
+        let name: String = spaced(&visible(typed))
+            .chars()
+            .take(MAX_NAME_CHARS)
+            .collect();
         let name = name.trim().to_string();
         let a = if what.starts_with(['a', 'e', 'i', 'o', 'u']) {
             "an"
@@ -5739,10 +5745,11 @@ impl Workspace {
         // nor someone from another organization, whose name is theirs to
         // choose: they're only ever in a shared channel.
         let taken = self.people()?.into_iter().find(|person| {
+            let bot = person.agent.is_some() || person.app.is_some();
             Some(person.user_id.as_str()) != agent_id
-                && !(person.removed && (person.agent.is_some() || person.app.is_some()))
+                && !(person.removed && bot)
                 && person.external.is_none()
-                && names_clash(&name, &person.name)
+                && name_mixes_up(&name, &person.name, person.user_id == owner, bot)
         });
         if let Some(person) = taken {
             return fail(
@@ -5775,7 +5782,7 @@ impl Workspace {
         self.own_agent(caller, agent_id)?;
         // Both checked before either's changed.
         let name = match &update.name {
-            Some(typed) => Some(self.agent_name(typed, Some(agent_id))?),
+            Some(typed) => Some(self.agent_name(typed, Some(agent_id), &caller.user_id)?),
             None => None,
         };
         let model = match &update.model {
