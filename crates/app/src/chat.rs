@@ -1865,6 +1865,16 @@ impl Chat {
                 self.channels = channels;
                 self.server_searches = search;
                 self.online = online.into_iter().collect();
+                // A page shown, changed or removed while the connection was
+                // down: opened again, or back to the messages.
+                if let Some(channel) = self
+                    .page_shown
+                    .as_ref()
+                    .and_then(|shown| self.channel(&shown.channel_id))
+                    .cloned()
+                {
+                    self.page_channel_changed(&channel, cx);
+                }
                 // Whoever was typing will say so again.
                 self.typing.clear();
                 // A search whose answer the connection dropped is asked
@@ -3174,6 +3184,11 @@ impl Chat {
             // or on its way there.
             && !self.short_of_newest(channel_id)
             && !self.jump.as_ref().is_some_and(|(id, _)| id == channel_id)
+            // Not with one of its pages shown in their place.
+            && self
+                .page_shown
+                .as_ref()
+                .is_none_or(|shown| shown.channel_id != channel_id)
     }
 
     /// Marks the open channel read up to its newest message, if you're
@@ -17858,8 +17873,10 @@ impl Render for Chat {
             .children(file_view)
             .children(profile_card);
         // Built with everything else: a page not shown now lets go of its
-        // view, which would otherwise stay over the window.
+        // view, which would otherwise stay over the window; and the window's
+        // focus moving takes the keyboard back from a page.
         self.let_go_of_page_view();
+        self.page_keyboard_follows(window, cx);
         shown
     }
 }

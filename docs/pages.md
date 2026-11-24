@@ -104,19 +104,29 @@ The view is a browser of its own, and kept to the page:
   (incognito), and never signed in to anything.
 - **Never given** the camera, microphone, location or the like, whatever the
   page asks (WebKit's default would grant them, and the app has the
-  microphone, for talking instead of typing).
+  microphone, for talking instead of typing). Nor full screen or picture in
+  picture, where it could look like anything; nor files dropped on it; nor a
+  link's force-click preview, which would load it past these rules. It
+  doesn't bring the app forward when it's made.
 - **Moving only within pages' addresses**, on the site its address is on,
   with `..` and the like resolved first, or to a blank frame. It can't take
   the view to another site, nor frame one; it isn't refused anything else it
   loads (scripts, images, data from public addresses).
 - **Opening in the browser only what a click asks for:** a click on a link
-  to another site opens it there (a script the app runs in the page makes it
-  a new window, which WebKit asks the app for only on a click: scripts can't
-  open windows by themselves), at most one a second. Nothing a page does by
-  itself reaches the browser.
+  to another site opens it there (a script the app runs in the page, seeing
+  the click first, makes it a new window, which WebKit asks the app for only
+  on a click or a key press: scripts can't open windows by themselves), at
+  most one a second. Nothing a page does by itself reaches the browser.
 - **Hidden while something's open over it** (a card, a menu, a picker, a
-  preview), as it's drawn above the window; gone when the page isn't shown,
-  with the keyboard given back to the window.
+  preview), as it's drawn above the window; gone when the page isn't shown.
+- **The keyboard comes back:** WebKit keeps it once the page is clicked, and
+  the window's own view doesn't take it back by itself, so the app does, on
+  any press in the window outside the page, whenever the window's own focus
+  moves (to the search box, say), when something's open over the page, and
+  when the page goes. So nothing typed for yaklet reaches a page.
+- **Like Safari,** a page can reach addresses on this computer's network
+  (WebKit has no protection for private networks), as the web app's frame
+  can.
 
 ## The API
 
