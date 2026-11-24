@@ -12,7 +12,7 @@
 
 use std::cell::{Cell, RefCell};
 
-use yaklet_protocol::pages::{PageTab, PageVersion};
+use yaklet_protocol::pages::{PageTab, PageVersion, SetPageDatum};
 
 use super::*;
 
@@ -36,14 +36,31 @@ pub(super) struct PageShown {
     removing: bool,
     /// Counts its openings: a renewal from an earlier one stops.
     opening: u64,
+    /// Whether the page hears of its channel's new messages: once it's
+    /// asked, and yaklet's said it may read them.
+    listening: bool,
+    /// Its questions being answered now, and how many it's asked this
+    /// second, and since when.
+    asking: usize,
+    asked: (i64, usize),
 }
 
-/// The WebKit view, while there is one, with the address it's at, and the
-/// frame a page was last shown in: one not shown in this frame goes.
+/// How many of a page's questions the app answers at once, and in a
+/// second: a page asking in a loop is told to slow down.
+const PAGE_ASKS_AT_ONCE: usize = 4;
+const PAGE_ASKS_A_SECOND: usize = 20;
+/// The most one of its questions can be.
+const PAGE_ASK_MOST: usize = 512 * 1024;
+/// How often whether a listening page may still read its channel is asked
+/// again, besides whenever the channel changes.
+const PAGE_LISTEN_CHECK: Duration = Duration::from_secs(120);
+
 /// Where a page's view was placed: left, top, width, height, and whether
 /// it was shown.
 type Placed = (f32, f32, f32, f32, bool);
 
+/// The WebKit view, while there is one, with the address it's at, and the
+/// frame a page was last shown in: one not shown in this frame goes.
 #[derive(Default)]
 pub(super) struct PageWeb {
     view: RefCell<Option<(String, wry::WebView)>>,
@@ -54,6 +71,9 @@ pub(super) struct PageWeb {
     /// What had the window's keyboard focus last frame: when it moves, the
     /// keyboard comes back from the page to the window.
     focus_seen: RefCell<Option<FocusHandle>>,
+    /// Where a page's questions go, from its view, each with the address
+    /// it was asked from, to be answered on the window's thread.
+    asks: RefCell<Option<async_channel::Sender<(String, String)>>>,
 }
 
 impl PageWeb {
@@ -105,9 +125,13 @@ impl Chat {
                 busy: false,
                 removing: false,
                 opening: 0,
+                listening: false,
+                asking: 0,
+                asked: (0, 0),
             })
         });
         if self.page_shown.is_some() {
+            self.hear_pages(cx);
             self.open_shown_page(cx);
         } else {
             // Back to the messages, which have been seen now.
@@ -116,9 +140,236 @@ impl Chat {
         cx.notify();
     }
 
+    /// Answers pages' questions, as they come from their view, for as long
+    /// as the window's open: started the first time a page is shown.
+    fn hear_pages(&self, cx: &mut Context<Self>) {
+        if self.page_web.asks.borrow().is_some() {
+            return;
+        }
+        // Questions past these wait no more: a page asking in a loop loses
+        // some.
+        let (sender, asks) = async_channel::bounded::<(String, String)>(32);
+        *self.page_web.asks.borrow_mut() = Some(sender);
+        cx.spawn(async move |this, cx| {
+            while let Ok((from, asked)) = asks.recv().await {
+                if this
+                    .update(cx, |chat, cx| chat.page_asked(&from, &asked, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// A question from the page in the view (its `.yaklet/page.js`), asked
+    /// from `from`: answered as whoever's looking, which yaklet checks,
+    /// about the page shown, if it's the one that asked.
+    fn page_asked(&mut self, from: &str, asked: &str, cx: &mut Context<Self>) {
+        let Ok(asked) = serde_json::from_str::<serde_json::Value>(asked) else {
+            return;
+        };
+        let (Some(id), Some(op)) = (asked["id"].as_i64(), asked["op"].as_str()) else {
+            return;
+        };
+        if asked["yaklet"] != 1 {
+            return;
+        }
+        let Some(page_id) = page_of_address(from) else {
+            return;
+        };
+        let Some(shown) = self
+            .page_shown
+            .as_mut()
+            .filter(|shown| shown.page_id == page_id)
+        else {
+            return;
+        };
+        let now = now_ms();
+        if now - shown.asked.0 >= 1000 {
+            shown.asked = (now, 0);
+        }
+        shown.asked.1 += 1;
+        if shown.asking >= PAGE_ASKS_AT_ONCE || shown.asked.1 > PAGE_ASKS_A_SECOND {
+            self.tell_page(serde_json::json!({
+                "id": id,
+                "error": "This page is asking too often. Slow down.",
+            }));
+            return;
+        }
+        let args = asked["args"].clone();
+        let (api, workspace) = (self.api.clone(), self.workspace_id.clone());
+        let page = page_id.clone();
+        let work: Box<dyn FnOnce() -> api::Result<serde_json::Value> + Send> = match op {
+            "data.get" => Box::new(move || to_value(api.page_data(&workspace, &page)?)),
+            "data.set" => Box::new(move || {
+                let set = SetPageDatum {
+                    key: args["key"].as_str().unwrap_or_default().to_string(),
+                    value: args.get("value").cloned().unwrap_or_default(),
+                    agent_id: None,
+                };
+                to_value(api.set_page_datum(&workspace, &page, &set)?)
+            }),
+            "channel.messages" => Box::new(move || {
+                let limit = args["limit"].as_u64().map(|limit| limit as usize);
+                to_value(api.page_channel(&workspace, &page, limit)?)
+            }),
+            "channel.listen" => {
+                Box::new(move || to_value(api.page_channel(&workspace, &page, Some(1))?))
+            }
+            _ => {
+                self.tell_page(
+                    serde_json::json!({ "id": id, "error": "yaklet doesn't know that." }),
+                );
+                return;
+            }
+        };
+        shown.asking += 1;
+        let listen = op == "channel.listen";
+        cx.spawn(async move |this, cx| {
+            let done = cx.background_executor().spawn(async move { work() }).await;
+            let mut started = false;
+            this.update(cx, |chat, _| {
+                let Some(shown) = chat
+                    .page_shown
+                    .as_mut()
+                    .filter(|shown| shown.page_id == page_id)
+                else {
+                    return;
+                };
+                shown.asking = shown.asking.saturating_sub(1);
+                let said = match done {
+                    Ok(read) if listen => {
+                        let was = shown.listening;
+                        shown.listening = read["readable"] == true;
+                        started = shown.listening && !was;
+                        if shown.listening {
+                            serde_json::json!({ "id": id, "result": null })
+                        } else {
+                            let why = read["why_not"]
+                                .as_str()
+                                .unwrap_or("This page can't read its channel.");
+                            serde_json::json!({ "id": id, "error": why })
+                        }
+                    }
+                    Ok(result) => serde_json::json!({ "id": id, "result": result }),
+                    Err(problem) => serde_json::json!({ "id": id, "error": problem }),
+                };
+                chat.tell_page(said);
+            })
+            .ok();
+            // Listening now: asked again every so often whether it may.
+            while started {
+                cx.background_executor().timer(PAGE_LISTEN_CHECK).await;
+                started = this
+                    .update(cx, |chat, cx| {
+                        let still = chat
+                            .page_shown
+                            .as_ref()
+                            .is_some_and(|shown| shown.page_id == page_id && shown.listening);
+                        if still {
+                            chat.check_page_listening(cx);
+                        }
+                        still
+                    })
+                    .unwrap_or(false);
+            }
+        })
+        .detach();
+    }
+
+    /// A message said in a channel, or with `edited`, edited (an agent's
+    /// answer as it's written, say): the page shown of it hears, if it's
+    /// listening.
+    pub(super) fn page_heard_message(&self, message: &Message, edited: bool) {
+        if !self.page_listening(&message.channel_id) || message.parent_id.is_some() {
+            return;
+        }
+        self.tell_page(serde_json::json!({
+            "event": "message",
+            "change": {
+                "id": message.id,
+                "author_id": message.author_id,
+                "author": message.author,
+                "text": message.body,
+                "sent_at_ms": message.sent_at_ms,
+                "edited": edited,
+            },
+        }));
+    }
+
+    /// A message deleted in a channel: the page shown of it hears, if it's
+    /// listening.
+    pub(super) fn page_heard_deleted(&self, channel_id: &str, message_id: i64) {
+        if self.page_listening(channel_id) {
+            self.tell_page(serde_json::json!({
+                "event": "message",
+                "change": { "id": message_id, "deleted": true },
+            }));
+        }
+    }
+
+    /// Back after the connection dropped: the page shown reads its values
+    /// again, as what changed meanwhile wasn't heard.
+    pub(super) fn page_reconnected(&self) {
+        if self.page_shown.is_some() {
+            self.tell_page(serde_json::json!({ "event": "data", "change": { "resync": true } }));
+        }
+    }
+
+    /// Whether the page shown is of `channel_id`, and hears its messages.
+    fn page_listening(&self, channel_id: &str) -> bool {
+        self.page_shown
+            .as_ref()
+            .is_some_and(|shown| shown.listening && shown.channel_id == channel_id)
+    }
+
+    /// Whether the page shown may still read its channel, asked again (as
+    /// the channel changes, and every so often while it listens): once
+    /// whoever wrote it can't see the channel, it hears nothing more.
+    fn check_page_listening(&mut self, cx: &mut Context<Self>) {
+        let Some(shown) = self.page_shown.as_ref().filter(|shown| shown.listening) else {
+            return;
+        };
+        let (api, workspace, page) = (
+            self.api.clone(),
+            self.workspace_id.clone(),
+            shown.page_id.clone(),
+        );
+        cx.spawn(async move |this, cx| {
+            let read = {
+                let page = page.clone();
+                cx.background_executor()
+                    .spawn(async move { api.page_channel(&workspace, &page, Some(1)) })
+                    .await
+            };
+            this.update(cx, |chat, _| {
+                if let Some(shown) = chat
+                    .page_shown
+                    .as_mut()
+                    .filter(|shown| shown.page_id == page)
+                    && let Ok(read) = read
+                {
+                    shown.listening = shown.listening && read.readable;
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// A channel changed: the page shown of it, if any, is opened again at
     /// its new version, or goes back to the messages if it's gone.
     pub(super) fn page_channel_changed(&mut self, channel: &Channel, cx: &mut Context<Self>) {
+        // Someone left it, say: whether the page may still read it.
+        if self
+            .page_shown
+            .as_ref()
+            .is_some_and(|shown| shown.channel_id == channel.id)
+        {
+            self.check_page_listening(cx);
+        }
         let Some(shown) = self.page_shown.as_mut() else {
             return;
         };
@@ -137,6 +388,56 @@ impl Chat {
             }
             Some(_) => {}
         }
+    }
+
+    /// One of a page's values changed: the page hears, if it's the one
+    /// open, to draw again.
+    pub(super) fn page_data_changed(
+        &self,
+        page_id: &str,
+        key: String,
+        value: serde_json::Value,
+        updated_by: String,
+        updated_at_ms: i64,
+    ) {
+        if self
+            .page_shown
+            .as_ref()
+            .is_none_or(|shown| shown.page_id != page_id)
+        {
+            return;
+        }
+        self.tell_page(serde_json::json!({
+            "event": "data",
+            "change": { "key": key, "value": value, "updated_by": updated_by, "updated_at_ms": updated_at_ms },
+        }));
+    }
+
+    /// Tells the page in the view something, as its `.yaklet/page.js`
+    /// hears: an answer, or news.
+    fn tell_page(&self, mut said: serde_json::Value) {
+        said["yaklet"] = serde_json::json!(1);
+        let Some(shown) = self.page_shown.as_ref() else {
+            return;
+        };
+        let view = self.page_web.view.borrow();
+        let Some((_, view)) = view.as_ref() else {
+            return;
+        };
+        // Only the page shown, should another's address be in the view.
+        if view
+            .url()
+            .ok()
+            .and_then(|at| page_of_address(&at))
+            .is_none_or(|at| at != shown.page_id)
+        {
+            return;
+        }
+        // As a string, read as JSON there: a value is data, never code.
+        let said = serde_json::to_string(&said.to_string()).unwrap_or_default();
+        let _ = view.evaluate_script(&format!(
+            "window.__yakletHear && window.__yakletHear(JSON.parse({said}))"
+        ));
     }
 
     /// Asks for an address for the page shown, at its version, and asks
@@ -458,6 +759,7 @@ impl Chat {
         let web = self.page_web.clone();
         let keyboard = self.page_web.clone();
         web.shown_in.set(self.frame);
+        let asks = web.asks.borrow().clone();
         let covered = self.profile_card.is_some()
             || self.picker.is_some()
             || self.dropdown.is_some()
@@ -511,7 +813,7 @@ impl Chat {
                             web.placed.set(Some(placed));
                         }
                     }
-                    None => match page_webview(&url, rect, !covered, window) {
+                    None => match page_webview(&url, rect, !covered, window, asks.clone()) {
                         Ok(webview) => {
                             web.placed.set(Some(placed));
                             *view = Some((url, webview));
@@ -664,10 +966,12 @@ fn page_webview(
     rect: wry::Rect,
     visible: bool,
     window: &Window,
+    asks: Option<async_channel::Sender<(String, String)>>,
 ) -> Result<wry::WebView, String> {
     use wry::WebViewBuilderExtDarwin;
     let pages = pages_root(url).ok_or_else(|| format!("{url} isn't a page's address"))?;
     let links = links_script(pages.as_str());
+    let heard = pages.clone();
     let view = wry::WebViewBuilder::new()
         .with_bounds(rect)
         .with_visible(visible)
@@ -684,6 +988,17 @@ fn page_webview(
         .with_permission_handler(|_| wry::PermissionResponse::Deny)
         .with_initialization_script_for_main_only(links, false)
         .with_navigation_handler(move |to| page_may_load(&pages, &to))
+        // A page's questions, only from pages' addresses, for the window to
+        // answer; past what's waiting, dropped.
+        .with_ipc_handler(move |request| {
+            let from = request.uri().to_string();
+            if page_may_load(&heard, &from)
+                && request.body().len() <= PAGE_ASK_MOST
+                && let Some(asks) = asks.as_ref()
+            {
+                let _ = asks.try_send((from, request.into_body()));
+            }
+        })
         // WebKit asks only for a window a click (or a key press) opens.
         .with_new_window_req_handler(|to, _| {
             if let Some(to) = page_may_open(&to, now_ms(), &LAST_OPENED_MS)
@@ -716,6 +1031,27 @@ fn page_webview(
     }
     view.load_url(url).map_err(|error| error.to_string())?;
     Ok(view)
+}
+
+/// The page an address of one is for: the page in its token,
+/// `/p/{workspace}.{page}.{version}.{expires}.{signature}/…`.
+fn page_of_address(address: &str) -> Option<String> {
+    let address = url::Url::parse(address).ok()?;
+    let mut path = address.path_segments()?;
+    if path.next()? != "p" {
+        return None;
+    }
+    let page = path.next()?.split('.').nth(1)?;
+    (!page.is_empty()
+        && page
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+    .then(|| page.to_string())
+}
+
+/// An answer, as the page reads it.
+fn to_value(answer: impl serde::Serialize) -> api::Result<serde_json::Value> {
+    serde_json::to_value(answer).map_err(|error| error.to_string())
 }
 
 /// Where pages' addresses start, on the site a page's address is on (the
@@ -808,6 +1144,26 @@ mod tests {
 
     fn pages() -> url::Url {
         pages_root("http://localhost:8788/p/ws.page.1.2.sig/").unwrap()
+    }
+
+    #[test]
+    fn questions_are_from_the_page_their_address_names() {
+        assert_eq!(
+            page_of_address("http://localhost:8788/p/dev-team.0a1b2c.3.1800.sig/").as_deref(),
+            Some("0a1b2c")
+        );
+        assert_eq!(
+            page_of_address("https://pages.example/p/w.page_1.1.2.s/docs/a.html").as_deref(),
+            Some("page_1")
+        );
+        assert_eq!(page_of_address("http://localhost:8788/x/w.p.1.2.s/"), None);
+        assert_eq!(page_of_address("http://localhost:8788/p/"), None);
+        assert_eq!(page_of_address("http://localhost:8788/p/w..1.2.s/"), None);
+        assert_eq!(
+            page_of_address("http://localhost:8788/p/w.%2e.1.2.s/"),
+            None
+        );
+        assert_eq!(page_of_address("about:blank"), None);
     }
 
     #[test]

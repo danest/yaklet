@@ -341,7 +341,10 @@ fn page_tools() -> Value {
                 channel, beside its messages, which everyone there sees. Its files are an \
                 index.html and what it uses (CSS, JavaScript, images, fonts, JSON), up to 100 \
                 files and 5 MB, by relative paths. It runs sandboxed: it can fetch public \
-                addresses, but nothing of yaklet's, and nobody's sign-in. Give its files as \
+                addresses, but nothing of yaklet's itself, and nobody's sign-in. With \
+                <script src=\".yaklet/page.js\"></script>, it has yaklet.data (get(), set(key, \
+                value), onChange: values everyone sees and sets, which set_page_data sets too) \
+                and yaklet.channel (messages(), onMessage: its channel's newest messages). Give its files as \
                 `folder`, a folder in your folder whose files make the page, with index.html \
                 at its top, or as `files`, each a path and its text. It's kept: update_page \
                 changes it, and everyone sees each change at once.",
@@ -386,6 +389,33 @@ fn page_tools() -> Value {
                     "path": { "type": "string" },
                 },
                 "required": ["page_id", "path"],
+            },
+        },
+        {
+            "name": "page_data",
+            "description": "A page's values: data it keeps by key, any JSON, which the page \
+                reads and shows (with yaklet.data in its .yaklet/page.js), and which everyone \
+                who sees it can set. Each with who set it, when.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "page_id": { "type": "string" } },
+                "required": ["page_id"],
+            },
+        },
+        {
+            "name": "set_page_data",
+            "description": "Sets one of the values of one of this conversation's channel's pages, \
+                for everyone, and the page draws again wherever it's open, without changing its \
+                files: how to keep a dashboard's numbers current. `value` is any JSON; null \
+                removes it. Up to 500 values, 16 KB each.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "page_id": { "type": "string" },
+                    "key": { "type": "string", "description": "One line, up to 100 bytes." },
+                    "value": { "description": "Any JSON; null removes it." },
+                },
+                "required": ["page_id", "key", "value"],
             },
         },
     ])

@@ -13,7 +13,8 @@
 // session starts with. "make a page" makes a page on the conversation's
 // channel with yaklet's tools, a counter, and "change the page" changes
 // the last it made (or with page:ID, that one); with env:NAME, with that
-// variable's value on it, and with note-env:NAME, as its note. It
+// variable's value on it, and with note-env:NAME, as its note; "set the
+// value KEY=VALUE" sets one of its values, and "read the values" says them. It
 // exits when yaklet does. See "Agents without a
 // model" in the README.
 const readline = require("node:readline");
@@ -97,6 +98,27 @@ lines.on("line", async (line) => {
       const model = MODELS.find((one) => one.value === models.get(s));
       const named = (id) => OTHERS[id].values.find((one) => one.value === value(s, id))?.name;
       update(s, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: ` I'm using ${model?.name ?? "no model"}${model?.value === "goose-deep" ? ` (${named("speed")})` : ""}, in ${named("mode")} mode, with ${named("effort")} effort.` } });
+      return send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    }
+    // "set the value KEY=VALUE" sets one of the last page's values (VALUE
+    // as JSON, or with env:NAME, that variable's value); "read the values"
+    // says them.
+    const setting = text.match(/set the value ([A-Za-z0-9_.-]+)=(\S+)/);
+    if (setting || text.includes("read the values")) {
+      try {
+        let said;
+        if (setting) {
+          const [, key, raw] = setting;
+          const value = raw.startsWith("env:") ? process.env[raw.slice(4)] ?? "" : JSON.parse(raw);
+          said = JSON.parse(await callTool(s, "set_page_data", { page_id: lastPage, key, value }));
+          update(s, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: ` Set ${said.key} to ${JSON.stringify(said.value)}.` } });
+        } else {
+          said = JSON.parse(await callTool(s, "page_data", { page_id: lastPage }));
+          update(s, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: ` The values: ${said.map((d) => `${d.key}=${JSON.stringify(d.value)}`).join(", ")}.` } });
+        }
+      } catch (error) {
+        update(s, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: ` The page tool said: ${error.message}` } });
+      }
       return send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
     }
     if (text.includes("make a page") || text.includes("change the page")) {

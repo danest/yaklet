@@ -61,6 +61,10 @@ const ALLOWED: [RegExp, string[], string[]?][] = [
   // versions, going back to one, renaming and removing it.
   [/^\/workspaces\/[A-Za-z0-9_-]+\/pages\/[A-Za-z0-9_-]+\/(open|versions)$/, ["GET"]],
   [/^\/workspaces\/[A-Za-z0-9_-]+\/pages\/[A-Za-z0-9_-]+\/restore$/, ["POST"]],
+  // A page's values, and its channel's newest messages, which the page asks
+  // for through its frame, as whoever's looking.
+  [/^\/workspaces\/[A-Za-z0-9_-]+\/pages\/[A-Za-z0-9_-]+\/data$/, ["GET", "PUT"]],
+  [/^\/workspaces\/[A-Za-z0-9_-]+\/pages\/[A-Za-z0-9_-]+\/channel$/, ["POST"]],
   [/^\/workspaces\/[A-Za-z0-9_-]+\/pages\/[A-Za-z0-9_-]+$/, ["PATCH", "DELETE"]],
 ];
 

@@ -217,6 +217,15 @@ const SCHEMA: &str = "
         note TEXT,
         PRIMARY KEY (page_id, version)
     );
+    -- Pages' data: their values, by key, as any JSON (see workspace/pages.rs).
+    CREATE TABLE IF NOT EXISTS page_data (
+        page_id TEXT NOT NULL,
+        key TEXT NOT NULL,
+        value TEXT NOT NULL,
+        updated_by TEXT NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (page_id, key)
+    );
     -- Shares this workspace left while their hub couldn't be told, each as
     -- the member it was, to tell it later.
     CREATE TABLE IF NOT EXISTS shares_left (
@@ -482,7 +491,14 @@ enum Page {
 
 /// Changes to tables made by earlier versions, run after [`SCHEMA`]. Each
 /// runs once: it's skipped when what it adds is already there.
-const MIGRATIONS: [(&str, &str, &str); 32] = [
+const MIGRATIONS: [(&str, &str, &str); 33] = [
+    // Who wrote a page's version's files, when that's not whoever made it
+    // (a rename, or going back): whose rights its channel reading follows.
+    (
+        "page_versions",
+        "files_by",
+        "ALTER TABLE page_versions ADD COLUMN files_by TEXT",
+    ),
     (
         "messages",
         "client_id",
@@ -1085,6 +1101,9 @@ pub struct Workspace {
     trace: bool,
     /// A page's being changed: one at a time (see pages.rs).
     page_writing: Cell<bool>,
+    /// For each person (or agent) and page, when ten seconds began in which
+    /// they last set its values, and how many times in them.
+    page_data_passed: RefCell<HashMap<String, (i64, u32)>>,
 }
 
 impl DurableObject for Workspace {
@@ -1141,6 +1160,7 @@ impl DurableObject for Workspace {
             trace: dev_tools(&env),
             env,
             page_writing: Cell::new(false),
+            page_data_passed: RefCell::default(),
             previewing: Cell::new(0),
             ended_sessions: RefCell::default(),
             typing_passed: RefCell::default(),
@@ -1580,6 +1600,15 @@ impl Workspace {
                 let _turn = self.page_writing().await?;
                 let restore = body(&mut req).await?;
                 json(&self.restore_page(&caller, page, restore).await?)
+            }
+            (Method::Get, ["pages", page, "data"]) => json(&self.page_data(&caller, page)?),
+            (Method::Put, ["pages", page, "data"]) => {
+                let set = body(&mut req).await?;
+                json(&self.set_page_datum(&caller, page, set)?)
+            }
+            (Method::Post, ["pages", page, "channel"]) => {
+                let read: pages::ReadPageChannel = body(&mut req).await?;
+                json(&self.page_channel(&caller, page, read)?)
             }
             (Method::Post, ["pages", page, "read"]) => {
                 let read = body(&mut req).await?;

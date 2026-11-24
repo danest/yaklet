@@ -1433,6 +1433,16 @@ pub enum ServerMsg {
     /// archiving changed. A private channel that no longer lists you is one
     /// you've left or been taken out of.
     Channel(Channel),
+    /// One of a page's values changed, or with `value` null, went (see
+    /// `pages.rs`): for the page to draw again wherever it's open.
+    PageData {
+        channel_id: String,
+        page_id: String,
+        key: String,
+        value: serde_json::Value,
+        updated_by: String,
+        updated_at_ms: i64,
+    },
     /// A channel you can no longer see, such as one a guest was taken out
     /// of.
     ChannelGone { channel_id: String },

@@ -13,7 +13,7 @@
 //!   everyone in the channel sees a page.
 
 use base64::Engine;
-use yaklet_protocol::pages::{NewPage, PageFile, PageInfo, UpdatePage};
+use yaklet_protocol::pages::{NewPage, PageFile, PageInfo, SetPageDatum, UpdatePage};
 
 use super::*;
 
@@ -230,6 +230,57 @@ impl Chat {
                     Ok(serde_json::to_string_pretty(&said).unwrap_or_default())
                 });
             }
+            "page_data" => {
+                let page = args["page_id"].as_str().unwrap_or_default().to_string();
+                if !readable_page(&page) {
+                    return refuse(
+                        "No page you can see from here has that id. list_pages lists them."
+                            .to_string(),
+                    );
+                }
+                self.page_work(reply, cx, move || {
+                    let data = api.page_data(&workspace, &page)?;
+                    Ok(serde_json::to_string_pretty(&data).unwrap_or_default())
+                });
+            }
+            "set_page_data" => {
+                let page = args["page_id"].as_str().unwrap_or_default().to_string();
+                if !own_page(&page) {
+                    return refuse(
+                        "You set only this conversation's channel's pages' values. list_pages \
+                         lists them."
+                            .to_string(),
+                    );
+                }
+                let key = args["key"].as_str().unwrap_or_default().to_string();
+                // Never by leaving it out: null removes one, said.
+                let Some(value) = args.get("value").cloned() else {
+                    return refuse("Say its value: any JSON, or null to remove it.".to_string());
+                };
+                // Nothing of the vault's goes on a page.
+                let hidden = self.agent_host.read(cx).hidden();
+                self.page_work(reply, cx, move || {
+                    if hidden.found_in(&key)
+                        || json_strings(&value).any(|text| hidden.found_in(text))
+                    {
+                        return Err(
+                            "That has one of the vault's secrets in it, and everyone who sees \
+                             the page sees its values. Leave it out."
+                                .to_string(),
+                        );
+                    }
+                    let set = api.set_page_datum(
+                        &workspace,
+                        &page,
+                        &SetPageDatum {
+                            key,
+                            value,
+                            agent_id: Some(agent_id),
+                        },
+                    )?;
+                    Ok(serde_json::to_string_pretty(&set).unwrap_or_default())
+                });
+            }
             _ => refuse(format!("No tool called {}.", call.tool)),
         }
     }
@@ -246,5 +297,36 @@ impl Chat {
             let _ = reply.send(done);
         })
         .detach();
+    }
+}
+
+/// Every string in a JSON value, keys and all, as they are (not as JSON
+/// writes them, escaped), to look for a secret in.
+fn json_strings(value: &serde_json::Value) -> Box<dyn Iterator<Item = &str> + '_> {
+    match value {
+        serde_json::Value::String(text) => Box::new(std::iter::once(text.as_str())),
+        serde_json::Value::Array(items) => Box::new(items.iter().flat_map(json_strings)),
+        serde_json::Value::Object(fields) => Box::new(
+            fields
+                .iter()
+                .flat_map(|(key, value)| std::iter::once(key.as_str()).chain(json_strings(value))),
+        ),
+        _ => Box::new(std::iter::empty()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_string_in_a_value_is_looked_at_as_it_is() {
+        let value =
+            serde_json::json!({ "a\"key": ["x", { "deep": "sk-\"quoted\\secret" }], "n": 1 });
+        let strings: Vec<&str> = json_strings(&value).collect();
+        assert!(strings.contains(&"a\"key"));
+        assert!(strings.contains(&"sk-\"quoted\\secret"));
+        assert!(strings.contains(&"x"));
+        assert_eq!(strings.len(), 5);
     }
 }

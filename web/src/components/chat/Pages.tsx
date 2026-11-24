@@ -1,7 +1,8 @@
 // A channel's pages, as tabs beside its messages (docs/pages.md): each a
 // small web page the workspace keeps, shown in a sandboxed frame, so its
 // code runs on no site's origin and can't reach anyone's session.
-import { useEffect, useState } from "react";
+import { forwardRef, useEffect, useRef, useState } from "react";
+import type { RefObject } from "react";
 import type { Chat, ChatState } from "#/lib/chat";
 import { managesPeople } from "#/lib/protocol";
 import type { Channel, PageOpen, PageTab, PageVersion } from "#/lib/protocol";
@@ -47,6 +48,8 @@ export function PageView({ chat, state, channel, page, close }: { chat: Chat; st
   const [busy, setBusy] = useState(false);
   const pageId = page.id;
   const version = page.version;
+  const frameRef = useRef<HTMLIFrameElement>(null);
+  usePageBridge(chat, state, pageId, channel, frameUrl, frameRef);
 
   // An address for the version it's at now, and a new one before it runs
   // out, for opening it in a new tab; the frame keeps the first.
@@ -143,7 +146,7 @@ export function PageView({ chat, state, channel, page, close }: { chat: Chat; st
       )}
       {problem && <p className="shrink-0 bg-coral-wash px-3 py-2 text-[14px] text-coral">{problem}</p>}
       {frameUrl ? (
-        <PageFrame key={frameUrl} title={page.title} url={frameUrl} />
+        <PageFrame key={frameUrl} ref={frameRef} title={page.title} url={frameUrl} />
       ) : (
         !problem && <p className="p-4 text-[14px] text-ink-soft">Opening {page.title}…</p>
       )}
@@ -151,10 +154,180 @@ export function PageView({ chat, state, channel, page, close }: { chat: Chat; st
   );
 }
 
+/** How many of a page's questions the app answers at once, and in a
+ * second, and the most one can be: a page asking in a loop, or sending a
+ * lot, is told to slow down. */
+const PAGE_ASKS_AT_ONCE = 4;
+const PAGE_ASKS_A_SECOND = 20;
+const PAGE_ASK_MOST = 512 * 1024;
+
+/** How often whether a page may still read its channel is asked again,
+ * besides whenever the channel changes. */
+const PAGE_LISTEN_CHECK_MS = 2 * 60_000;
+
+/**
+ * Answers a page's questions (its `.yaklet/page.js`), as whoever's looking,
+ * which yaklet checks: its values, setting one, and its channel's newest
+ * messages. Tells it as its values change, and of its channel's messages,
+ * once yaklet says it may read them, as they're said, edited and deleted.
+ *
+ * Only the page loaded by `frameUrl` is answered: it says hello with its own
+ * address, which has the token no other site knows (the frame says nothing
+ * of where it is), and gets a port of its own. Everything goes through that
+ * port, which goes when the frame goes anywhere else: so a site the frame's
+ * taken to by a link never hears anything, nor asks.
+ */
+function usePageBridge(chat: Chat, state: ChatState, pageId: string, channel: Channel, frameUrl: string | undefined, frameRef: RefObject<HTMLIFrameElement | null>) {
+  const port = useRef<MessagePort | null>(null);
+  const listening = useRef(false);
+  const tell = (said: object) => port.current?.postMessage({ yaklet: 1, ...said });
+
+  useEffect(() => {
+    if (!frameUrl) return;
+    const root = new URL(frameUrl, window.location.href).href;
+    let live = true;
+    let mine: MessagePort | null = null;
+    let answered = "";
+    let atOnce = 0;
+    let second = { began: 0, count: 0 };
+    const ask = (asked: { yaklet?: unknown; id?: unknown; op?: unknown; args?: unknown } | null, from: MessagePort) => {
+      if (!asked || asked.yaklet !== 1 || typeof asked.id !== "number" || typeof asked.op !== "string") return;
+      const id = asked.id;
+      const answer = (result: unknown, error?: string) => {
+        if (live && from === mine) from.postMessage(error === undefined ? { yaklet: 1, id, result } : { yaklet: 1, id, error });
+      };
+      const now = Date.now();
+      if (now - second.began >= 1000) second = { began: now, count: 0 };
+      second.count += 1;
+      if (atOnce >= PAGE_ASKS_AT_ONCE || second.count > PAGE_ASKS_A_SECOND) return answer(undefined, "This page is asking too often. Slow down.");
+      if (JSON.stringify(asked).length > PAGE_ASK_MOST) return answer(undefined, "That's more than a page asks at once.");
+      const args = (asked.args && typeof asked.args === "object" ? asked.args : {}) as Record<string, unknown>;
+      let work: Promise<unknown>;
+      switch (asked.op) {
+        case "data.get":
+          work = chat.pageData(pageId);
+          break;
+        case "data.set":
+          work = chat.setPageDatum(pageId, String(args.key ?? ""), args.value ?? null);
+          break;
+        case "channel.messages":
+          work = chat.pageChannel(pageId, typeof args.limit === "number" ? args.limit : undefined);
+          break;
+        case "channel.listen":
+          work = chat.pageChannel(pageId, 1).then((read) => {
+            if (live && from === mine) listening.current = read.readable;
+            if (!read.readable) throw new Error(read.why_not ?? "This page can't read its channel.");
+            return null;
+          });
+          break;
+        default:
+          return answer(undefined, "yaklet doesn't know that.");
+      }
+      atOnce += 1;
+      work
+        .then((result) => answer(result), (error: Error) => answer(undefined, error.message))
+        .finally(() => {
+          atOnce -= 1;
+        });
+    };
+    const onHello = (event: MessageEvent) => {
+      const frame = frameRef.current;
+      if (!frame || event.source !== frame.contentWindow) return;
+      const said = event.data as { yaklet?: unknown; hello?: unknown; from?: unknown; nonce?: unknown } | null;
+      if (!said || said.yaklet !== 1 || said.hello !== true || typeof said.from !== "string" || typeof said.nonce !== "string") return;
+      if (!said.from.startsWith(root)) return;
+      // Its hello again (it says it until it's heard): it has its port.
+      if (said.nonce === answered) return;
+      answered = said.nonce;
+      // A page loaded again (or another of its files) starts again.
+      mine?.close();
+      const pair = new MessageChannel();
+      const ours = pair.port1;
+      mine = ours;
+      port.current = ours;
+      listening.current = false;
+      ours.onmessage = (asked) => live && ask(asked.data, ours);
+      (event.source as Window).postMessage({ yaklet: 1, port: true }, "*", [pair.port2]);
+    };
+    window.addEventListener("message", onHello);
+    const stop = chat.onPageData((change) => {
+      if (change.page_id !== pageId) return;
+      const { key, value, updated_by, updated_at_ms } = change;
+      tell({ event: "data", change: { key, value, updated_by, updated_at_ms } });
+    });
+    return () => {
+      live = false;
+      mine?.close();
+      port.current = null;
+      listening.current = false;
+      window.removeEventListener("message", onHello);
+      stop();
+    };
+  }, [chat, pageId, frameUrl]);
+
+  // Whether it may still read its channel, asked again as the channel
+  // changes (someone leaving it, say) and every so often: once whoever
+  // wrote it can't see the channel, it hears nothing more.
+  useEffect(() => {
+    let gone = false;
+    const check = () => {
+      if (!listening.current) return;
+      chat
+        .pageChannel(pageId, 1)
+        .then((read) => {
+          if (!gone) listening.current = listening.current && read.readable;
+        })
+        .catch(() => {});
+    };
+    check();
+    const every = setInterval(check, PAGE_LISTEN_CHECK_MS);
+    return () => {
+      gone = true;
+      clearInterval(every);
+    };
+  }, [chat, pageId, channel]);
+
+  // Back after the connection dropped: what changed meanwhile wasn't heard,
+  // so the page reads its values (and messages) again.
+  const connection = state.connection;
+  const wasOpen = useRef(connection === "open");
+  useEffect(() => {
+    if (connection === "open" && !wasOpen.current) tell({ event: "data", change: { resync: true } });
+    wasOpen.current = connection === "open";
+  }, [connection]);
+
+  // Its channel's messages, once it may read them: new ones (after the
+  // newest there was when it opened), and those edited (an agent's answer
+  // as it's written, say) or deleted.
+  const messages = state.messages[channel.id];
+  const said = useRef<Map<number, string> | undefined>(undefined);
+  useEffect(() => {
+    // Not loaded yet: what loads later isn't new.
+    if (!messages) return;
+    const before = said.current;
+    const now = new Map(messages.map((message) => [message.id, message.body]));
+    said.current = now;
+    if (!before) return;
+    const newest = Math.max(0, ...before.keys());
+    for (const message of messages) {
+      const was = before.get(message.id);
+      if (was === message.body || (was === undefined && message.id < newest)) continue;
+      if (!listening.current) continue;
+      const { id, author_id, author, body, sent_at_ms } = message;
+      tell({ event: "message", change: { id, author_id, author, text: body, sent_at_ms, edited: was !== undefined } });
+    }
+    const oldest = messages[0]?.id ?? 0;
+    for (const id of before.keys()) {
+      if (id >= oldest && !now.has(id) && listening.current) tell({ event: "message", change: { id, deleted: true } });
+    }
+  }, [messages]);
+}
+
 /** The page's frame, sandboxed as its address is served. */
-function PageFrame({ title, url }: { title: string; url: string }) {
+const PageFrame = forwardRef<HTMLIFrameElement, { title: string; url: string }>(function PageFrame({ title, url }, ref) {
   return (
     <iframe
+      ref={ref}
       title={title}
       src={url}
       sandbox={PAGE_SANDBOX}
@@ -164,4 +337,4 @@ function PageFrame({ title, url }: { title: string; url: string }) {
       className="min-h-0 w-full flex-1 border-0 bg-white"
     />
   );
-}
+});

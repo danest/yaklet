@@ -416,6 +416,10 @@ async fn open_page(
     })
 }
 
+/// The client a page loads to reach its data and channel through the app
+/// showing it (`.yaklet/page.js`).
+const PAGE_CLIENT: &str = include_str!("page_client.js");
+
 /// Where pages are served from, if not from wherever they're asked for:
 /// `PAGES_URL`, a site of their own (a second domain on this Worker), so
 /// a page opened on its own is on no site of yaklet's, even should its
@@ -611,6 +615,17 @@ async fn serve_page(req: &Request, env: &Env, token: &str, rest: &[&str]) -> Res
         headers.set("Location", &format!("/p/{token}/"))?;
         headers.set("Cache-Control", "no-store")?;
         return Ok(Response::empty()?.with_status(301).with_headers(headers));
+    }
+    // yaklet's client, beside every page's files.
+    if rest.join("/") == yaklet_protocol::pages::PAGE_CLIENT_PATH {
+        headers.set("Content-Type", "text/javascript; charset=utf-8")?;
+        headers.set("Cache-Control", "private, max-age=3600")?;
+        let response = if head {
+            Response::empty()?
+        } else {
+            Response::ok(PAGE_CLIENT)?
+        };
+        return Ok(response.with_headers(headers));
     }
     let Some(path) = page_file_path(rest, req.path().ends_with('/')) else {
         return refuse(404, "That page has no file there.");

@@ -900,6 +900,14 @@ waking the workspace. Up to 10 a channel, 100 files and 5 MB each; the newest
 20 versions are kept. An agent changes only its own conversation's channel's
 pages. See [docs/pages.md](docs/pages.md).
 
+Pages are **live**: each keeps values (any JSON, by key) that everyone in
+the channel can set and the page hears of at once, so an agent keeps a
+dashboard's numbers current with `set_page_data` rather than new files, and a
+vote or checklist is the same for everyone. A page can also read its channel's
+newest messages, and hear each new one, while whoever changed it last can see
+the channel. It loads `.yaklet/page.js` and uses `yaklet.data` and
+`yaklet.channel`, through the app showing it, as whoever's looking.
+
 **On a server people use**, give pages a site of their own: add a second
 domain to the API's Worker (say `pages.example.com`, in the Cloudflare
 dashboard under the Worker's Domains & Routes) and set
@@ -1369,7 +1377,10 @@ mode and an effort, and "which model" makes it say what it's using; a
 "make a page" makes a page with yaklet's tools, a counter, on the
 conversation's channel, and "change the page" changes it; with
 "env:NAME" too, the page has that variable on it, to see the vault's
-secrets kept off pages.
+secrets kept off pages ("note-env:NAME" puts it in the version's note, and
+"page:ID" changes that page instead). "set the value KEY=VALUE" sets one of
+the page's values (VALUE as JSON, or env:NAME), and "read the values" says
+them.
 Start the app with it found first, then add a Goose agent:
 
 ```sh

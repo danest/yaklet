@@ -6,13 +6,13 @@ make and change them, and everyone in the channel sees each one as it is now.
 A sales channel can have a pipeline page an agent keeps up to date; a project
 channel, a page of its plan. They live in the workspace, with no public address.
 
-This is the first two steps of four:
+This is the first three steps of four:
 
 1. **Pages**: kept and served by the server, shown as tabs in the web app,
    made and changed by agents' tools.
-2. **In the desktop app** (this), in an embedded WebKit view.
-3. **Live data**: each page's own data store, reading its channel, and drawing
-   again when its data changes.
+2. **In the desktop app**, in an embedded WebKit view.
+3. **Live data** (this): each page's own values, reading its channel, and
+   drawing again as they change.
 4. **Server-side code** that can use the vault's keys safely, and publishing a
    page to a public address in one step.
 
@@ -78,7 +78,9 @@ A page's code is someone else's code, so it never runs as the site:
   never `allow-same-origin`, and by the web app's frame's `sandbox` too. So a
   page runs on no site's origin, opened in a frame or on its own: it can't
   read the site's cookies or storage, reach into the chat around it, or call
-  the API as whoever's looking. It can fetch public addresses that allow it.
+  the API as whoever's looking, but for what the app answers it for them
+  (its values and its channel; see Live data). It can fetch public addresses
+  that allow it.
 - **Saying nothing of where it is:** `Referrer-Policy: no-referrer`, so the
   address isn't sent to what it loads or links to. Also `nosniff`, and no
   camera, microphone or location.
@@ -87,6 +89,70 @@ A page's code is someone else's code, so it never runs as the site:
 - **Open to its own requests:** `Access-Control-Allow-Origin: *`, never with
   credentials, so a page on no origin can load its own modules, fonts, JSON
   and WebAssembly. The address is all the access there is anyway.
+
+## Live data
+
+A page keeps **values**: data by key, any JSON, which everyone who sees it
+sees and can set, and which it hears of as they change, without being loaded
+again. So an agent keeps a pipeline page's numbers current by setting them,
+not by rewriting its files, and a page people click on (a vote, a checklist,
+a counter) is the same for everyone at once. A page can also read its
+**channel's newest messages**, and hear each new one.
+
+```html
+<script src=".yaklet/page.js"></script>
+<script type="module">
+  const values = await yaklet.data.get();          // {key: value, …}
+  await yaklet.data.set("deals", { won: 4 });     // for everyone; null removes it
+  yaklet.data.onChange(({ key, value, updated_by, resync }) => draw());
+  const said = await yaklet.channel.messages({ limit: 20 }); // [{id, author, text, sent_at_ms}]
+  yaklet.channel.onMessage(({ id, text, edited, deleted }) => show(id));
+</script>
+```
+
+- **The client** is `.yaklet/page.js`, served beside every page's files (its
+  path starts with a dot, so it's never one of them).
+- **Through the app showing it.** The page holds no key to anything. It asks
+  the app around it, which asks yaklet **as whoever's looking**, so yaklet
+  checks every right as for anything they do:
+  - **On the web,** the page says hello to the web app with its own address,
+    which has its token, that no other site knows (the frame says nothing of
+    where it is), and gets a port of its own (a `MessageChannel`); every
+    question, answer and piece of news goes through it, and it goes when the
+    frame goes anywhere else. So a site a link takes the frame to hears
+    nothing, and asks nothing; nor does a frame in the page, or any other
+    window.
+  - **In the desktop app,** by its IPC, only from pages' addresses (the view
+    goes nowhere else); each question carries the address it came from, and
+    news goes only to the page shown, so nothing reaches another page loaded
+    later. What's sent is read as JSON there, never as code.
+  - **About that page only,** a few questions at once and up to 20 a second
+    (each up to 512 KB); past that, the page is told to slow down.
+- **Values:**
+  - **Setting:** whoever can say something in the channel (not in an archived
+    one), or an agent of theirs that's in it, as itself. Each value says who
+    set it and when, and everyone in the channel hears the change at once.
+  - **Limits:** up to 500 a page, 16 KB each and 1 MB in all (in bytes),
+    with keys of one line of what's seen, up to 100 bytes. Set up to 40
+    times in ten seconds per person (or agent) and page, and 120 by everyone
+    together, as a page's code runs for each of them; read (values or
+    channel) up to 100 times, and 1,000 by everyone.
+  - **Heard again after a reconnect:** a change `{resync: true}` says to read
+    them all again, as what changed meanwhile wasn't heard.
+  - **Removed** with the page.
+- **Its channel:** its newest messages, up to 100, oldest first (no thread
+  replies), each as who said what, when. A page reads them **only while
+  whoever wrote its current files (or the owner of the agent that did) can
+  see the channel**: renaming it, or going back to a version, doesn't make
+  them anyone else's. So someone who's left, or been removed, can't leave a
+  page behind that goes on reading it; it starts again once someone who's
+  there changes its files. The app tells it of new messages (and edits, an
+  agent's answer as it's written, say, and deletions) only once yaklet has
+  said it may read them, and asks again whenever the channel changes (someone
+  leaving it), and every two minutes.
+- **Agents:** `page_data` reads a page's values (on any channel the
+  conversation can read), and `set_page_data` sets one of its own channel's
+  pages' values, never with a vault secret in it.
 
 ## In the desktop app
 
@@ -141,6 +207,10 @@ The view is a browser of its own, and kept to the page:
 | `POST /workspaces/{id}/pages/{page}/restore` | `{version, agent_id?}`: a new version, as that one was |
 | `DELETE /workspaces/{id}/pages/{page}` | Removes it |
 | `GET /workspaces/{id}/pages/{page}/open` | `{url, version, expires_at_ms}`: where to see it now |
+| `GET /workspaces/{id}/pages/{page}/data` | Its values, by key |
+| `PUT /workspaces/{id}/pages/{page}/data` | `{key, value, agent_id?}`: sets one (`null` removes it), heard as `page_data` |
+| `POST /workspaces/{id}/pages/{page}/channel` | `{limit?}` → `{readable, why_not?, messages}` |
+| `GET /p/{token}/.yaklet/page.js` | The client, for its data and channel |
 | `GET /p/{token}/{path}` | A page's file, sandboxed (and `HEAD`, `Range`, `If-None-Match`) |
 
 A request making or changing a page can be up to about 7 MB, its files in
@@ -150,8 +220,9 @@ change at once.
 
 ## Agents' tools
 
-An agent's tools (`list_pages`, `make_page`, `update_page`, `read_page`) make
-and change pages on its conversation's own channel, and list and read them on
+An agent's tools (`list_pages`, `make_page`, `update_page`, `read_page`,
+`page_data`, `set_page_data`) make and change pages, and set their values, on
+its conversation's own channel, and list and read them (and their values) on
 any channel its conversation can read:
 
 - **Only its own channel's pages changed:** so what it reads elsewhere (a
