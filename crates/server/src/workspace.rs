@@ -1129,6 +1129,10 @@ pub struct Workspace {
     /// For each person (or agent) and page, when ten seconds began in which
     /// they last set its values, and how many times in them.
     page_data_passed: RefCell<HashMap<String, (i64, u32)>>,
+    /// Likewise for pages' requests with the vault's keys, and how many
+    /// are under way (see pages/requests.rs).
+    page_fetch_passed: RefCell<HashMap<String, (i64, u32)>>,
+    page_fetching: Cell<usize>,
 }
 
 impl DurableObject for Workspace {
@@ -1186,6 +1190,8 @@ impl DurableObject for Workspace {
             env,
             page_writing: Cell::new(false),
             page_data_passed: RefCell::default(),
+            page_fetch_passed: RefCell::default(),
+            page_fetching: Cell::new(0),
             previewing: Cell::new(0),
             ended_sessions: RefCell::default(),
             typing_passed: RefCell::default(),
@@ -1648,7 +1654,8 @@ impl Workspace {
                 json(&self.page_asks(&caller, page).await?)
             }
             (Method::Post, ["pages", page, "requests", "allow"]) => {
-                json(&self.allow_page_asks(&caller, page).await?)
+                let allow = body(&mut req).await?;
+                json(&self.allow_page_asks(&caller, page, allow).await?)
             }
             (Method::Delete, ["pages", page, "requests", "allow"]) => {
                 self.forbid_page_asks(&caller, page)?;

@@ -296,7 +296,8 @@ pub struct PageChannel {
 // --- Requests with the vault's keys (step 4) ---
 
 /// Where a page says what it asks to do with the vault's keys: a file at
-/// its root, `{"requests": [{"secret", "url", "methods"}]}`.
+/// its root, `{"requests": [{"secret", "url", "methods", "header" (and
+/// "prefix") or "query"}]}`.
 pub const PAGE_ASKS_PATH: &str = "yaklet.json";
 /// The most a page asks.
 pub const MAX_PAGE_ASKS: usize = 10;
@@ -309,15 +310,52 @@ pub const MAX_PAGE_FETCH_HEADER_BYTES: usize = 4096;
 /// The methods a page may ask for.
 pub const PAGE_FETCH_METHODS: [&str; 5] = ["GET", "POST", "PUT", "PATCH", "DELETE"];
 
+/// Headers a page's request may not set: what asks for part of an answer
+/// (so one with a secret in it could be read a piece at a time), how it's
+/// encoded, what turns one method into another, and the connection's own.
+/// Nor any starting `cf-`, `proxy-` or `sec-`.
+pub const PAGE_FETCH_REFUSED_HEADERS: [&str; 22] = [
+    "range",
+    "if-range",
+    "accept-encoding",
+    "te",
+    "trailer",
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "keep-alive",
+    "upgrade",
+    "expect",
+    "cookie",
+    "forwarded",
+    "via",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-real-ip",
+    "x-http-method",
+    "x-http-method-override",
+    "x-method-override",
+];
+
 /// One thing a page asks: to send one of the vault's secrets to addresses
-/// starting with `url` (https, no query), with these methods (GET, if
-/// none are said).
+/// starting with `url` (https, no query, written as it's read), with these
+/// methods (GET, if none are said), in the header named `header` (after
+/// `prefix`, as "Bearer "), or the query parameter named `query`. yaklet
+/// puts it there; the page never names it, and can't put it anywhere else.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageAsk {
     pub secret: String,
     pub url: String,
     #[serde(default)]
     pub methods: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
 }
 
 /// What a page asks of the vault, as its current version's `yaklet.json`
@@ -335,10 +373,14 @@ pub struct PageAsks {
     pub allowed_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_version: Option<u32>,
+    /// The version these asks are of: what's allowed, if it's allowed.
+    #[serde(default)]
+    pub version: u32,
 }
 
-/// A request a page makes through yaklet, with `{{SECRET}}` where a
-/// secret's value goes: in a header's value, or the address's query.
+/// A request a page makes through yaklet. Its secret, if one of the asks
+/// it matches has one, goes where that ask says; `secret` picks which ask,
+/// if more than one match.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageFetch {
     pub url: String,
@@ -348,10 +390,12 @@ pub struct PageFetch {
     pub headers: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub body: Option<String>,
+    #[serde(default)]
+    pub secret: Option<String>,
 }
 
 /// What came back: its status, kind and body (text, or base64 if it isn't
-/// text), with any secret sent taken out.
+/// text), with the secret sent taken out, as well as it can be.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageFetched {
     pub status: u16,
@@ -364,8 +408,11 @@ pub struct PageFetched {
     pub base64: bool,
 }
 
-/// A page's `yaklet.json` read: what it asks, and what's wrong with it.
-pub fn read_page_asks(json: &[u8]) -> (Vec<PageAsk>, Vec<String>) {
+/// A page's `yaklet.json` read: what it asks (each address as it's read,
+/// which is what the bar shows and what requests are matched against), and
+/// what's wrong with it. `local`: a development server, which may call this
+/// computer over plain http.
+pub fn read_page_asks(json: &[u8], local: bool) -> (Vec<PageAsk>, Vec<String>) {
     #[derive(Deserialize)]
     struct Declared {
         #[serde(default)]
@@ -397,8 +444,14 @@ pub fn read_page_asks(json: &[u8]) -> (Vec<PageAsk>, Vec<String>) {
             }
             ask.methods.sort();
             ask.methods.dedup();
-            if let Some(problem) = page_ask_problem(&ask) {
-                problems.push(format!("{}: {problem}", ask.secret));
+            match page_ask_problem(&ask, local) {
+                Some(problem) => problems.push(format!("{}: {problem}", ask.secret)),
+                // As it's read: what the bar shows is where it goes.
+                None => {
+                    if let Ok(url) = url::Url::parse(&ask.url) {
+                        ask.url = url.to_string();
+                    }
+                }
             }
             ask
         })
@@ -406,18 +459,29 @@ pub fn read_page_asks(json: &[u8]) -> (Vec<PageAsk>, Vec<String>) {
     (asks, problems)
 }
 
-/// What's wrong with an ask, if anything: a secret's name, an https
-/// address without a query, a fragment, or a name and password, and
-/// methods a page may ask for.
-pub fn page_ask_problem(ask: &PageAsk) -> Option<String> {
+/// What's wrong with an ask, if anything: a secret's name; an https
+/// address written in plain ASCII (so a look-alike can't pass for another),
+/// to a host on the internet, without a query, fragment or password;
+/// methods a page may ask for; and one place for the secret, a header that
+/// a request may have (with a prefix of one line) or a query parameter of a
+/// plain name.
+pub fn page_ask_problem(ask: &PageAsk, local: bool) -> Option<String> {
     if let Some(problem) = crate::api::secret_name_problem(&ask.secret) {
         return Some(problem.to_string());
+    }
+    if !ask.url.is_ascii()
+        || ask
+            .url
+            .chars()
+            .any(|c| c.is_ascii_whitespace() || c.is_ascii_control())
+    {
+        return Some("its url is written in plain letters, with no spaces.".to_string());
     }
     let Ok(url) = url::Url::parse(&ask.url) else {
         return Some("its url isn't a web address.".to_string());
     };
-    if !secure_or_local(&url) {
-        return Some("its url must be https.".to_string());
+    if !secure_or_local(&url, local) {
+        return Some("its url must be https, to a host on the internet.".to_string());
     }
     if url.query().is_some()
         || url.fragment().is_some()
@@ -428,8 +492,14 @@ pub fn page_ask_problem(ask: &PageAsk) -> Option<String> {
             "its url is where requests start: no query, fragment or password.".to_string(),
         );
     }
-    if url.host_str().is_none_or(str::is_empty) {
-        return Some("its url has no host.".to_string());
+    if url
+        .host_str()
+        .is_none_or(|host| host.starts_with("xn--") || host.contains(".xn--"))
+    {
+        return Some("its url's host is written in plain letters.".to_string());
+    }
+    if let Some(problem) = path_problem(url.path()) {
+        return Some(format!("its url {problem}"));
     }
     if let Some(method) = ask
         .methods
@@ -438,26 +508,71 @@ pub fn page_ask_problem(ask: &PageAsk) -> Option<String> {
     {
         return Some(format!("{method} isn't a method a page may ask for."));
     }
+    match (&ask.header, &ask.query) {
+        (Some(header), None) => {
+            if !header_name(header) || refused_header(header) {
+                return Some(format!("{header} isn't a header its secret can go in."));
+            }
+            if ask.prefix.as_ref().is_some_and(|prefix| {
+                prefix.len() > 64 || prefix.chars().any(|c| !(' '..='~').contains(&c))
+            }) {
+                return Some("its prefix is a little plain text, as \"Bearer \".".to_string());
+            }
+        }
+        (None, Some(query)) => {
+            let plain = !query.is_empty()
+                && query.len() <= 64
+                && query
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b));
+            if !plain || ask.prefix.is_some() || query == "_method" {
+                return Some(format!(
+                    "{query} isn't a query parameter its secret can go in."
+                ));
+            }
+        }
+        _ => {
+            return Some(
+                "it says where its secret goes: \"header\" (and \"prefix\"), or \"query\"."
+                    .to_string(),
+            );
+        }
+    }
     None
 }
 
-/// Whether a page's request matches what it was allowed: an https address
-/// starting with one of `asks`' (as a browser reads both, `..` and all),
-/// with one of its methods, sending (if any) only that ask's secret, as
-/// `{{NAME}}` in a header's value or the query, nowhere else. The secret
-/// to send, if one is.
-pub fn page_fetch_allowed(asks: &[PageAsk], fetch: &PageFetch) -> Result<Option<String>, String> {
+/// Whether a request from a page matches what it was allowed: an https
+/// address on an ask's host whose path is the ask's or under it (by whole
+/// segments, nothing encoded that could climb out), with one of its
+/// methods, headers it may set, and nothing that turns it into another
+/// method. Which ask (the first, or the one `secret` names), and the
+/// address as it's read, to send to.
+pub fn page_fetch_allowed(
+    asks: &[PageAsk],
+    fetch: &PageFetch,
+    local: bool,
+) -> Result<(usize, url::Url), String> {
     let method = fetch
         .method
         .as_deref()
         .unwrap_or("GET")
         .trim()
         .to_ascii_uppercase();
-    let Ok(url) = url::Url::parse(&fetch.url) else {
+    if !PAGE_FETCH_METHODS.contains(&method.as_str()) {
+        return Err(format!("{method} isn't a method a page may use."));
+    }
+    let Ok(mut url) = url::Url::parse(&fetch.url) else {
         return Err("That isn't a web address.".to_string());
     };
-    if !secure_or_local(&url) || !url.username().is_empty() || url.password().is_some() {
+    if !secure_or_local(&url, local) || !url.username().is_empty() || url.password().is_some() {
         return Err("A page's requests go to https addresses, without a password.".to_string());
+    }
+    url.set_fragment(None);
+    if let Some(problem) = path_problem(url.path()) {
+        return Err(format!("That address {problem}"));
+    }
+    if url.query_pairs().any(|(name, _)| name == "_method") {
+        return Err("A request can't say it's another method.".to_string());
     }
     if fetch.headers.len() > MAX_PAGE_FETCH_HEADERS {
         return Err(format!(
@@ -465,18 +580,14 @@ pub fn page_fetch_allowed(asks: &[PageAsk], fetch: &PageFetch) -> Result<Option<
         ));
     }
     for (name, value) in &fetch.headers {
-        let token = !name.is_empty()
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b));
-        if !token
-            || value.len() > MAX_PAGE_FETCH_HEADER_BYTES
+        let shown: String = name.chars().take(40).collect();
+        if !header_name(name) || refused_header(name) {
+            return Err(format!("A page's request can't set {shown}."));
+        }
+        if value.len() > MAX_PAGE_FETCH_HEADER_BYTES
             || value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
         {
-            return Err(format!(
-                "The header {} isn't one a request can have.",
-                name.chars().take(40).collect::<String>()
-            ));
+            return Err(format!("The header {shown} isn't one a request can have."));
         }
     }
     if fetch
@@ -486,33 +597,6 @@ pub fn page_fetch_allowed(asks: &[PageAsk], fetch: &PageFetch) -> Result<Option<
     {
         return Err("A request's body is up to 256 KB.".to_string());
     }
-    // Where secrets may go: header values and the query, only.
-    let mut where_named: Vec<String> = Vec::new();
-    for value in fetch.headers.values() {
-        where_named.extend(named_secrets(value));
-    }
-    where_named.extend(named_secrets(url.query().unwrap_or_default()));
-    let in_query = named_secrets(url.query().unwrap_or_default()).len();
-    if named_secrets(&fetch.url).len() != in_query {
-        return Err("A secret goes only in a header's value or the address's query.".to_string());
-    }
-    if fetch
-        .headers
-        .keys()
-        .any(|name| !named_secrets(name).is_empty())
-        || fetch
-            .body
-            .as_deref()
-            .is_some_and(|body| !named_secrets(body).is_empty())
-    {
-        return Err("A secret goes only in a header's value or the address's query.".to_string());
-    }
-    where_named.sort();
-    where_named.dedup();
-    if where_named.len() > 1 {
-        return Err("A request sends one secret at most.".to_string());
-    }
-    let secret = where_named.pop();
     let matches = |ask: &PageAsk| {
         let Ok(allowed) = url::Url::parse(&ask.url) else {
             return false;
@@ -520,49 +604,90 @@ pub fn page_fetch_allowed(asks: &[PageAsk], fetch: &PageFetch) -> Result<Option<
         allowed.scheme() == url.scheme()
             && allowed.host() == url.host()
             && allowed.port_or_known_default() == url.port_or_known_default()
-            && url.path().starts_with(allowed.path())
+            && under(url.path(), allowed.path())
             && ask.methods.contains(&method)
-            && secret.as_ref().is_none_or(|secret| *secret == ask.secret)
+            && fetch
+                .secret
+                .as_ref()
+                .is_none_or(|secret| *secret == ask.secret)
     };
-    if asks.iter().any(matches) {
-        Ok(secret)
-    } else {
-        Err(format!(
+    match asks.iter().position(matches) {
+        Some(ask) => Ok((ask, url)),
+        None => Err(format!(
             "This page wasn't allowed to {method} {}{}.",
             url.origin().ascii_serialization(),
             url.path()
-        ))
+        )),
     }
 }
 
-/// Whether a request may go to `url`: https; or http to this computer,
-/// which a server on Cloudflare can't reach anyway, for trying a page out
-/// against a pretend service while developing.
-fn secure_or_local(url: &url::Url) -> bool {
+/// Whether `path` is `prefix`, or under it by whole segments: `/v1/files`
+/// has `/v1/files/a`, not `/v1/files_admin`.
+fn under(path: &str, prefix: &str) -> bool {
+    path == prefix
+        || (prefix.ends_with('/') && path.starts_with(prefix))
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// What's wrong with a path a request goes to, if anything: something
+/// encoded, or that some servers read as more than a segment of it (an
+/// encoded slash or dot, a backslash, a `;`), which could climb out of
+/// what's allowed on the server it goes to.
+fn path_problem(path: &str) -> Option<&'static str> {
+    let lower = path.to_ascii_lowercase();
+    ["%2f", "%5c", "%2e", "%00", ";", "\\"]
+        .iter()
+        .any(|bad| lower.contains(bad))
+        .then_some("has something encoded in its path, or a ;, that could lead elsewhere.")
+}
+
+/// Whether `name` is a header's name, as HTTP writes one.
+fn header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+/// Whether a page may not set the header `name` (see
+/// [`PAGE_FETCH_REFUSED_HEADERS`]).
+fn refused_header(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    PAGE_FETCH_REFUSED_HEADERS.contains(&name.as_str())
+        || ["cf-", "proxy-", "sec-"]
+            .iter()
+            .any(|start| name.starts_with(start))
+}
+
+/// Whether a request may go to `url`: https, to a host on the internet (not
+/// a private network's address); or, on a development server (`local`),
+/// http to this computer, for trying a page out against a pretend service.
+fn secure_or_local(url: &url::Url, local: bool) -> bool {
+    let this_computer = matches!(
+        url.host(),
+        Some(url::Host::Domain("localhost")) | Some(url::Host::Ipv4(std::net::Ipv4Addr::LOCALHOST))
+    );
+    let private = match url.host() {
+        Some(url::Host::Ipv4(ip)) => {
+            ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified()
+        }
+        Some(url::Host::Ipv6(ip)) => {
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || (ip.segments()[0] & 0xfe00) == 0xfc00
+                || (ip.segments()[0] & 0xffc0) == 0xfe80
+        }
+        Some(url::Host::Domain(host)) => host == "localhost" || host.ends_with(".localhost"),
+        None => true,
+    };
     match url.scheme() {
-        "https" => true,
-        "http" => matches!(
-            url.host(),
-            Some(url::Host::Domain("localhost"))
-                | Some(url::Host::Ipv4(std::net::Ipv4Addr::LOCALHOST))
-        ),
+        "https" => !private || (local && this_computer),
+        "http" => local && this_computer,
         _ => false,
     }
-}
-
-/// The secrets named in `text`, as `{{NAME}}`.
-pub fn named_secrets(text: &str) -> Vec<String> {
-    let mut named = Vec::new();
-    let mut rest = text;
-    while let Some(start) = rest.find("{{") {
-        let after = &rest[start + 2..];
-        let Some(end) = after.find("}}") else {
-            break;
-        };
-        named.push(after[..end].trim().to_string());
-        rest = &after[end + 2..];
-    }
-    named
 }
 
 /// What's wrong with `key` as a page's data's, if anything: one line of
@@ -609,8 +734,9 @@ mod tests {
 
     fn hubspot() -> Vec<PageAsk> {
         let (asks, problems) = read_page_asks(
-            br#"{"requests":[{"secret":"HUBSPOT_TOKEN","url":"https://api.hubapi.com/crm/v3/"},
-                {"secret":"STRIPE_KEY","url":"https://api.stripe.com/v1/charges","methods":["get","post"]}]}"#,
+            br#"{"requests":[{"secret":"HUBSPOT_TOKEN","url":"https://api.hubapi.com/crm/v3/","header":"Authorization","prefix":"Bearer "},
+                {"secret":"STRIPE_KEY","url":"https://api.stripe.com/v1/charges","methods":["get","post"],"query":"key"}]}"#,
+            false,
         );
         assert!(problems.is_empty(), "{problems:?}");
         asks
@@ -625,6 +751,7 @@ mod tests {
                 .into_iter()
                 .collect(),
             body: None,
+            secret: None,
         }
     }
 
@@ -635,148 +762,219 @@ mod tests {
         assert_eq!(asks[1].methods, vec!["GET", "POST"]);
         for (json, wrong) in [
             (
-                r#"{"requests":[{"secret":"x","url":"https://a.com/"}]}"#,
+                r#"{"requests":[{"secret":"x","url":"https://a.com/","header":"X"}]}"#,
                 "lowercase name",
             ),
             (
-                r#"{"requests":[{"secret":"A_KEY","url":"http://a.com/"}]}"#,
+                r#"{"requests":[{"secret":"A_KEY","url":"http://a.com/","header":"X"}]}"#,
                 "http",
             ),
             (
-                r#"{"requests":[{"secret":"A_KEY","url":"https://a.com/?k=1"}]}"#,
+                r#"{"requests":[{"secret":"A_KEY","url":"https://a.com/?k=1","header":"X"}]}"#,
                 "a query",
             ),
             (
-                r#"{"requests":[{"secret":"A_KEY","url":"https://u:p@a.com/"}]}"#,
+                r#"{"requests":[{"secret":"A_KEY","url":"https://u:p@a.com/","header":"X"}]}"#,
                 "a password",
             ),
             (
-                r#"{"requests":[{"secret":"A_KEY","url":"https://a.com/","methods":["TRACE"]}]}"#,
+                r#"{"requests":[{"secret":"A_KEY","url":"https://a.com/","methods":["TRACE"],"header":"X"}]}"#,
                 "TRACE",
             ),
             (
-                r#"{"requests":[{"secret":"PATH","url":"https://a.com/"}]}"#,
+                r#"{"requests":[{"secret":"PATH","url":"https://a.com/","header":"X"}]}"#,
                 "a name that steers tools",
+            ),
+            (
+                r#"{"requests":[{"secret":"A_KEY","url":"https://a.com/"}]}"#,
+                "nowhere for the secret",
+            ),
+            (
+                r#"{"requests":[{"secret":"A_KEY","url":"https://a.com/","header":"X","query":"k"}]}"#,
+                "two places",
+            ),
+            (
+                r#"{"requests":[{"secret":"A_KEY","url":"https://a.com/","header":"Range"}]}"#,
+                "a header a page may not set",
+            ),
+            (
+                r#"{"requests":[{"secret":"A_KEY","url":"https://a.com/","header":"X","prefix":"a\nb"}]}"#,
+                "a prefix of two lines",
+            ),
+            (
+                r#"{"requests":[{"secret":"A_KEY","url":"https://a.com/","query":"a b"}]}"#,
+                "a query name that isn't plain",
+            ),
+            (
+                r#"{"requests":[{"secret":"A_KEY","url":"https://api.hubаpi.com/","header":"X"}]}"#,
+                "a look-alike host",
+            ),
+            (
+                r#"{"requests":[{"secret":"A_KEY","url":"https://xn--hubpi-6ve.com/","header":"X"}]}"#,
+                "a look-alike, encoded",
+            ),
+            (
+                r#"{"requests":[{"secret":"A_KEY","url":"https://api.hubapi.com	.evil.com/","header":"X"}]}"#,
+                "a tab",
+            ),
+            (
+                r#"{"requests":[{"secret":"A_KEY","url":"https://10.0.0.1/","header":"X"}]}"#,
+                "a private network",
+            ),
+            (
+                r#"{"requests":[{"secret":"A_KEY","url":"https://169.254.169.254/","header":"X"}]}"#,
+                "a cloud's own",
+            ),
+            (
+                r#"{"requests":[{"secret":"A_KEY","url":"https://[::1]/","header":"X"}]}"#,
+                "this computer",
+            ),
+            (
+                r#"{"requests":[{"secret":"A_KEY","url":"https://a.com/v1%2f..%2fadmin/","header":"X"}]}"#,
+                "an encoded slash",
             ),
             ("not json", "not JSON"),
         ] {
-            assert!(!read_page_asks(json.as_bytes()).1.is_empty(), "{wrong}");
+            assert!(
+                !read_page_asks(json.as_bytes(), false).1.is_empty(),
+                "{wrong}"
+            );
         }
+        // Read as it's read: what the bar shows is where it goes.
+        let (asks, _) = read_page_asks(
+            br#"{"requests":[{"secret":"A_KEY","url":"https://API.Example.com:443/v1","header":"X"}]}"#,
+            false,
+        );
+        assert_eq!(asks[0].url, "https://api.example.com/v1");
     }
 
     #[test]
     fn requests_go_only_where_and_as_allowed() {
         let asks = hubspot();
-        let bearer = Some(("Authorization", "Bearer {{HUBSPOT_TOKEN}}"));
+        let ok = |fetched: &PageFetch| {
+            page_fetch_allowed(&asks, fetched, false).map(|(ask, url)| (ask, url.to_string()))
+        };
         assert_eq!(
-            page_fetch_allowed(
-                &asks,
-                &fetch(
-                    "https://api.hubapi.com/crm/v3/objects/deals?limit=5",
-                    "GET",
-                    bearer
-                )
-            ),
-            Ok(Some("HUBSPOT_TOKEN".to_string()))
+            ok(&fetch(
+                "https://api.hubapi.com/crm/v3/objects/deals?limit=5#x",
+                "GET",
+                Some(("Accept", "application/json"))
+            )),
+            Ok((
+                0,
+                "https://api.hubapi.com/crm/v3/objects/deals?limit=5".to_string()
+            ))
         );
         assert_eq!(
-            page_fetch_allowed(
-                &asks,
-                &fetch(
-                    "https://api.stripe.com/v1/charges?key={{STRIPE_KEY}}",
-                    "post",
-                    None
-                )
-            ),
-            Ok(Some("STRIPE_KEY".to_string()))
+            ok(&fetch("https://api.stripe.com/v1/charges", "post", None)).map(|(ask, _)| ask),
+            Ok(1)
         );
         assert_eq!(
-            page_fetch_allowed(
-                &asks,
-                &fetch("https://api.hubapi.com/crm/v3/x", "GET", None)
-            ),
-            Ok(None)
+            ok(&fetch(
+                "https://api.stripe.com/v1/charges/ch_1",
+                "GET",
+                None
+            ))
+            .map(|(ask, _)| ask),
+            Ok(1)
         );
         for (fetched, why) in [
             (
-                fetch("https://api.hubapi.com/crm/v3/x", "DELETE", bearer),
+                fetch("https://api.hubapi.com/crm/v3/x", "DELETE", None),
                 "a method not asked for",
             ),
             (
-                fetch("https://api.hubapi.com/crm/v4/x", "GET", bearer),
+                fetch("https://api.hubapi.com/crm/v4/x", "GET", None),
                 "another path",
             ),
             (
-                fetch("https://api.hubapi.com/crm/v3/../../oauth", "GET", bearer),
+                fetch("https://api.stripe.com/v1/charges_admin", "GET", None),
+                "a path that starts the same",
+            ),
+            (
+                fetch("https://api.hubapi.com/crm/v3/../../oauth", "GET", None),
                 "climbing out",
             ),
             (
                 fetch(
                     "https://api.hubapi.com/crm/v3/%2e%2e/%2e%2e/oauth",
                     "GET",
-                    bearer,
+                    None,
                 ),
                 "climbing out, encoded",
             ),
             (
-                fetch("https://evil.com/crm/v3/", "GET", bearer),
+                fetch("https://api.hubapi.com/crm/v3/..%2f..%2foauth", "GET", None),
+                "an encoded slash",
+            ),
+            (
+                fetch("https://api.hubapi.com/crm/v3/..;/oauth", "GET", None),
+                "a ;",
+            ),
+            (
+                fetch("https://api.hubapi.com/crm/v3/a%5c..", "GET", None),
+                "an encoded backslash",
+            ),
+            (
+                fetch("https://evil.com/crm/v3/", "GET", None),
                 "another host",
             ),
             (
-                fetch("https://api.hubapi.com.evil.com/crm/v3/", "GET", bearer),
+                fetch("https://api.hubapi.com.evil.com/crm/v3/", "GET", None),
                 "a host that starts the same",
             ),
             (
-                fetch("https://api.hubapi.com:8443/crm/v3/", "GET", bearer),
+                fetch("https://api.hubapi.com	.evil.com/crm/v3/", "GET", None),
+                "a tab in the host",
+            ),
+            (
+                fetch("https://api.hubapi.com:8443/crm/v3/", "GET", None),
                 "another port",
             ),
+            (fetch("http://api.hubapi.com/crm/v3/", "GET", None), "http"),
             (
-                fetch("http://api.hubapi.com/crm/v3/", "GET", bearer),
-                "http",
-            ),
-            (
-                fetch("https://x@api.hubapi.com/crm/v3/", "GET", bearer),
+                fetch("https://x@api.hubapi.com/crm/v3/", "GET", None),
                 "a name",
             ),
             (
                 fetch(
-                    "https://api.hubapi.com/crm/v3/{{HUBSPOT_TOKEN}}",
+                    "https://api.hubapi.com/crm/v3/x",
                     "GET",
-                    None,
+                    Some(("Range", "bytes=0-3")),
                 ),
-                "a secret in the path",
-            ),
-            (
-                fetch(
-                    "https://api.hubapi.com/crm/v3/x#{{HUBSPOT_TOKEN}}",
-                    "GET",
-                    None,
-                ),
-                "a secret in the fragment",
+                "a range of the answer",
             ),
             (
                 fetch(
                     "https://api.hubapi.com/crm/v3/x",
                     "GET",
-                    Some(("X-{{HUBSPOT_TOKEN}}", "1")),
+                    Some(("Accept-Encoding", "gzip")),
                 ),
-                "a secret in a header's name",
+                "an encoding",
+            ),
+            (
+                fetch(
+                    "https://api.stripe.com/v1/charges",
+                    "POST",
+                    Some(("X-HTTP-Method-Override", "DELETE")),
+                ),
+                "another method, said",
+            ),
+            (
+                fetch(
+                    "https://api.stripe.com/v1/charges?_method=DELETE",
+                    "POST",
+                    None,
+                ),
+                "another method, in the query",
             ),
             (
                 fetch(
                     "https://api.hubapi.com/crm/v3/x",
                     "GET",
-                    Some(("Authorization", "{{STRIPE_KEY}}")),
+                    Some(("CF-Connecting-IP", "1.2.3.4")),
                 ),
-                "another ask's secret",
-            ),
-            (
-                fetch(
-                    "https://api.hubapi.com/crm/v3/x?a={{STRIPE_KEY}}",
-                    "GET",
-                    bearer,
-                ),
-                "two secrets",
+                "Cloudflare's own",
             ),
             (
                 fetch(
@@ -795,36 +993,55 @@ mod tests {
                 "a header split in two",
             ),
             (
+                fetch("https://api.hubapi.com/crm/v3/x", "TRACE", None),
+                "TRACE",
+            ),
+            (
                 fetch("https://example.com/", "GET", None),
-                "nowhere asked for, even without a secret",
+                "nowhere asked for",
             ),
         ] {
-            assert!(page_fetch_allowed(&asks, &fetched).is_err(), "{why}");
+            assert!(ok(&fetched).is_err(), "{why}");
         }
-        let mut with_body = fetch("https://api.stripe.com/v1/charges", "POST", None);
-        with_body.body = Some("token={{STRIPE_KEY}}".to_string());
-        assert!(
-            page_fetch_allowed(&asks, &with_body).is_err(),
-            "a secret in the body"
-        );
+        let mut named = fetch("https://api.hubapi.com/crm/v3/x", "GET", None);
+        named.secret = Some("STRIPE_KEY".to_string());
+        assert!(ok(&named).is_err(), "another ask's secret, named");
     }
 
     #[test]
-    fn plain_http_only_to_this_computer() {
-        let (asks, problems) = read_page_asks(
-            br#"{"requests":[{"secret":"A_KEY","url":"http://127.0.0.1:8799/api/"}]}"#,
+    fn plain_http_only_to_this_computer_and_only_while_developing() {
+        let json =
+            br#"{"requests":[{"secret":"A_KEY","url":"http://127.0.0.1:8799/api/","header":"X"}]}"#;
+        assert!(
+            !read_page_asks(json, false).1.is_empty(),
+            "not on a server people use"
         );
+        let (asks, problems) = read_page_asks(json, true);
         assert!(problems.is_empty(), "{problems:?}");
         assert!(
-            page_fetch_allowed(&asks, &fetch("http://127.0.0.1:8799/api/x", "GET", None)).is_ok()
+            page_fetch_allowed(
+                &asks,
+                &fetch("http://127.0.0.1:8799/api/x", "GET", None),
+                true
+            )
+            .is_ok()
+        );
+        assert!(
+            page_fetch_allowed(
+                &asks,
+                &fetch("http://127.0.0.1:8799/api/x", "GET", None),
+                false
+            )
+            .is_err()
         );
         for url in [
             "http://localhost.evil.com/api/",
             "http://127.0.0.2/api/",
             "http://example.com/api/",
         ] {
-            let json = format!(r#"{{"requests":[{{"secret":"A_KEY","url":"{url}"}}]}}"#);
-            assert!(!read_page_asks(json.as_bytes()).1.is_empty(), "{url}");
+            let json =
+                format!(r#"{{"requests":[{{"secret":"A_KEY","url":"{url}","header":"X"}}]}}"#);
+            assert!(!read_page_asks(json.as_bytes(), true).1.is_empty(), "{url}");
         }
     }
 
@@ -892,30 +1109,26 @@ mod tests {
     }
 
     proptest! {
-        // Whatever a page asks to fetch, what's allowed goes to an
-        // address an ask starts, with its method, sending only its secret.
+        // Whatever a page asks to fetch, what's allowed goes to an ask's
+        // host, under its path by whole segments, with one of its methods,
+        // and nothing in its path that could climb out.
         #[test]
         fn fuzzed_requests(
-            path in "[a-z0-9./%{}_-]{0,40}",
-            query in "[a-z0-9=&{}_A-Z%]{0,30}",
+            path in "[a-z0-9./%;_\\\\-]{0,40}",
+            query in "[a-z0-9=&_A-Z%]{0,30}",
             host in prop::sample::select(vec!["api.hubapi.com", "api.stripe.com", "evil.com", "api.hubapi.com.evil.com"]),
             method in prop::sample::select(vec!["GET", "POST", "DELETE", "get", "TRACE"]),
-            header in "[ -~]{0,40}",
+            header in prop::sample::select(vec!["Accept", "Range", "X-HTTP-Method-Override", "Authorization", "cf-ray"]),
         ) {
             let asks = hubspot();
-            let fetched = fetch(&format!("https://{host}/{path}?{query}"), method, Some(("Authorization", &header)));
-            if let Ok(secret) = page_fetch_allowed(&asks, &fetched) {
-                let url = url::Url::parse(&fetched.url).unwrap();
-                let method = method.to_ascii_uppercase();
-                let ask = asks.iter().find(|ask| {
-                    let allowed = url::Url::parse(&ask.url).unwrap();
-                    allowed.host() == url.host()
-                        && url.path().starts_with(allowed.path())
-                        && ask.methods.contains(&method)
-                        && secret.as_ref().is_none_or(|secret| *secret == ask.secret)
-                });
-                prop_assert!(ask.is_some(), "{:?}", fetched);
-                prop_assert!(!url.path().contains("{{"));
+            let fetched = fetch(&format!("https://{host}/{path}?{query}"), method, Some((header, "1")));
+            if let Ok((ask, url)) = page_fetch_allowed(&asks, &fetched, false) {
+                let allowed = url::Url::parse(&asks[ask].url).unwrap();
+                prop_assert_eq!(allowed.host(), url.host());
+                prop_assert!(under(url.path(), allowed.path()), "{} under {}", url.path(), allowed.path());
+                prop_assert!(asks[ask].methods.contains(&method.to_ascii_uppercase()));
+                prop_assert!(path_problem(url.path()).is_none());
+                prop_assert!(!refused_header(header));
             }
         }
 

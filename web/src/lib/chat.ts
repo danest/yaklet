@@ -1647,9 +1647,10 @@ export class Chat {
     return this.call<PageAsks>("GET", `/pages/${pageId}/requests`);
   }
 
-  /** Allows what a page asks, for its version as it is: owners and admins. */
-  async allowPageAsks(pageId: string): Promise<PageAsks> {
-    return this.call<PageAsks>("POST", `/pages/${pageId}/requests/allow`);
+  /** Allows what a page asks, at the version it was seen at (refused if
+   * it's changed since): owners and admins. */
+  async allowPageAsks(pageId: string, version: number): Promise<PageAsks> {
+    return this.call<PageAsks>("POST", `/pages/${pageId}/requests/allow`, { version });
   }
 
   /** Takes away what a page was allowed. */
@@ -1658,7 +1659,7 @@ export class Chat {
   }
 
   /** A request a page makes with what it was allowed, as whoever's looking. */
-  async pageFetch(pageId: string, fetch: { url: string; method?: string; headers?: Record<string, string>; body?: string }): Promise<unknown> {
+  async pageFetch(pageId: string, fetch: { url: string; method?: string; headers?: Record<string, string>; body?: string; secret?: string }): Promise<unknown> {
     return this.call<unknown>("POST", `/pages/${pageId}/fetch`, fetch);
   }
 

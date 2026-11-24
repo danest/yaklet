@@ -190,7 +190,7 @@ export function PageView({ chat, state, channel, page, close }: { chat: Chat; st
             {asks.asks.map((ask, n) => (
               <span key={n}>
                 {n > 0 && "; "}
-                <b>{ask.secret}</b> for {ask.url} ({ask.methods.join(", ")})
+                <b>{ask.secret}</b> to <b>{new URL(ask.url).host}</b> {ask.url} ({ask.methods.join(", ")}), {ask.header ? `in its ${ask.header} header` : `as its ${ask.query} parameter`}
               </span>
             ))}
             {asks.allowed
@@ -205,11 +205,11 @@ export function PageView({ chat, state, channel, page, close }: { chat: Chat; st
             ))}
           </span>
           {mayPublish && !asks.allowed && !(asks.problems ?? []).length && (
-            <LinkButton disabled={busy} onClick={() => act(() => chat.allowPageAsks(pageId).then(setAsks))}>
+            <LinkButton disabled={busy} onClick={() => act(() => chat.allowPageAsks(pageId, asks.version).then(setAsks))}>
               Allow
             </LinkButton>
           )}
-          {mayPublish && asks.allowed_by && (
+          {manages && asks.allowed_by && (
             <LinkButton danger disabled={busy} onClick={() => act(() => chat.forbidPageAsks(pageId).then(() => chat.pageAsks(pageId).then(setAsks)))}>
               Take back
             </LinkButton>
@@ -317,6 +317,7 @@ function usePageBridge(chat: Chat, state: ChatState, pageId: string, channel: Ch
             method: typeof args.method === "string" ? args.method : undefined,
             headers,
             body: typeof args.body === "string" ? args.body : undefined,
+            secret: typeof args.secret === "string" ? args.secret : undefined,
           });
           break;
         }

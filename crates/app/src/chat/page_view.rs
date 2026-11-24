@@ -568,7 +568,7 @@ impl Chat {
     }
 
     /// Allows what the page shown asks of the vault, or takes it away.
-    fn allow_shown_page(&mut self, allow: bool, cx: &mut Context<Self>) {
+    fn allow_shown_page(&mut self, allow: Option<u32>, cx: &mut Context<Self>) {
         let Some(shown) = self.page_shown.as_ref() else {
             return;
         };
@@ -896,8 +896,17 @@ impl Chat {
                     .asks
                     .iter()
                     .map(|ask| {
+                        let host = url::Url::parse(&ask.url)
+                            .ok()
+                            .and_then(|url| url.host_str().map(str::to_string))
+                            .unwrap_or_default();
+                        let place = match (&ask.header, &ask.query) {
+                            (Some(header), _) => format!("in its {header} header"),
+                            (_, Some(query)) => format!("as its {query} parameter"),
+                            _ => String::new(),
+                        };
                         format!(
-                            "{} for {} ({})",
+                            "{} to {host}: {} ({}), {place}",
                             ask.secret,
                             ask.url,
                             ask.methods.join(", ")
@@ -933,19 +942,19 @@ impl Chat {
                                 .map(|problem| div().text_color(rgb(CORAL)).child(problem.clone())),
                         ),
                     );
-                let manages = writable && self.role.manages_people();
-                if manages && !asks.allowed && asks.problems.is_empty() {
-                    line =
-                        line.child(link_button("page-asks-allow", "Allow").on_click(
-                            cx.listener(|chat, _, _, cx| chat.allow_shown_page(true, cx)),
-                        ));
+                let manages = !self.guest && self.role.manages_people();
+                if manages && writable && !asks.allowed && asks.problems.is_empty() {
+                    let version = asks.version;
+                    line = line.child(link_button("page-asks-allow", "Allow").on_click(
+                        cx.listener(move |chat, _, _, cx| chat.allow_shown_page(Some(version), cx)),
+                    ));
                 }
                 if manages && asks.allowed_by.is_some() {
                     line = line.child(
                         link_button("page-asks-forbid", "Take back")
                             .text_color(rgb(CORAL))
                             .on_click(
-                                cx.listener(|chat, _, _, cx| chat.allow_shown_page(false, cx)),
+                                cx.listener(|chat, _, _, cx| chat.allow_shown_page(None, cx)),
                             ),
                     );
                 }

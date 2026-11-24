@@ -20,8 +20,9 @@
   let port = null;
   const queued = [];
 
-  // A question for the app: answered, or refused, within 15 seconds.
-  const ask = (op, args) =>
+  // A question for the app: answered, or refused, within 15 seconds (a
+  // request, 25: yaklet gives it 15, and the app its turn).
+  const ask = (op, args, wait = 15000) =>
     new Promise((resolve, reject) => {
       if (!desktop && !framed) {
         reject(new Error("This page isn't open in yaklet, so it has no data or channel."));
@@ -35,7 +36,7 @@
       else queued.push(asked);
       setTimeout(() => {
         if (waiting.delete(id)) reject(new Error("yaklet didn't answer."));
-      }, 15000);
+      }, wait);
     });
 
   // What the app says: an answer, or news of a change.
@@ -106,20 +107,29 @@
   window.yaklet = Object.freeze({
     /**
      * A request this page was allowed (in its yaklet.json, by an owner or
-     * admin), made by yaklet with `{{SECRET}}` (in a header's value or the
-     * query) as the vault's secret, which the page never sees.
+     * admin), made by yaklet with the vault's secret where the ask says (a
+     * header, or a query parameter), which the page never sees. With
+     * `secret`, which ask's, if more than one match.
      */
     async fetch(url, init) {
       const options = init || {};
+      // As fetch takes them: an object, pairs, or Headers.
       const headers = {};
-      for (const [name, value] of Object.entries(options.headers || {})) headers[name] = String(value);
+      new Headers(options.headers || {}).forEach((value, name) => {
+        headers[name] = value;
+      });
       return answered(
-        await ask("fetch", {
-          url: String(url),
-          method: options.method,
-          headers,
-          body: options.body == null ? undefined : String(options.body),
-        }),
+        await ask(
+          "fetch",
+          {
+            url: String(url),
+            method: options.method,
+            headers,
+            body: options.body == null ? undefined : String(options.body),
+            secret: options.secret,
+          },
+          25000,
+        ),
       );
     },
     data: Object.freeze({

@@ -461,12 +461,16 @@ impl Api {
         json(self.send("GET", &path, None::<&()>)?)
     }
 
-    /// Allows what a page asks, for its version as it is (owners and
-    /// admins), or with `false`, takes it away.
-    pub fn allow_page_asks(&self, workspace: &str, page: &str, allow: bool) -> Result<()> {
+    /// Allows what a page asks, at the version it was seen at (owners and
+    /// admins; refused if it's changed since), or with `None`, takes it
+    /// away.
+    pub fn allow_page_asks(&self, workspace: &str, page: &str, version: Option<u32>) -> Result<()> {
         let path = format!("/workspaces/{workspace}/pages/{page}/requests/allow");
-        self.send(if allow { "POST" } else { "DELETE" }, &path, None::<&()>)
-            .map(drop)
+        match version {
+            Some(version) => self.send("POST", &path, Some(&json!({ "version": version }))),
+            None => self.send("DELETE", &path, None::<&()>),
+        }
+        .map(drop)
     }
 
     /// A request a page makes with what it was allowed, as you.
