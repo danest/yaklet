@@ -217,6 +217,15 @@ const SCHEMA: &str = "
         note TEXT,
         PRIMARY KEY (page_id, version)
     );
+    -- What a page was allowed to ask of the vault (its yaklet.json's asks),
+    -- for the version it was then, by an owner or admin.
+    CREATE TABLE IF NOT EXISTS page_approvals (
+        page_id TEXT PRIMARY KEY,
+        version INTEGER NOT NULL,
+        asks TEXT NOT NULL,
+        allowed_by TEXT NOT NULL,
+        allowed_at_ms INTEGER NOT NULL
+    );
     -- Pages published at a public address, by a random id the address has.
     CREATE TABLE IF NOT EXISTS published_pages (
         page_id TEXT PRIMARY KEY,
@@ -1634,6 +1643,20 @@ impl Workspace {
             (Method::Get, ["pages", page, "open"]) => {
                 let (version, published) = self.may_open_page(&caller, page)?;
                 json(&serde_json::json!({ "version": version, "published": published }))
+            }
+            (Method::Get, ["pages", page, "requests"]) => {
+                json(&self.page_asks(&caller, page).await?)
+            }
+            (Method::Post, ["pages", page, "requests", "allow"]) => {
+                json(&self.allow_page_asks(&caller, page).await?)
+            }
+            (Method::Delete, ["pages", page, "requests", "allow"]) => {
+                self.forbid_page_asks(&caller, page)?;
+                no_content()
+            }
+            (Method::Post, ["pages", page, "fetch"]) => {
+                let fetch = body(&mut req).await?;
+                json(&self.page_fetch(&caller, page, fetch).await?)
             }
             (Method::Post, ["pages", page, "publish"]) => {
                 let _turn = self.page_writing().await?;

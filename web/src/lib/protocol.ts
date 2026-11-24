@@ -112,6 +112,23 @@ export interface PageChannel {
   messages: PageMessage[];
 }
 
+/** One thing a page asks of the vault, in its yaklet.json. */
+export interface PageAsk {
+  secret: string;
+  url: string;
+  methods: string[];
+}
+
+/** What a page asks of the vault, and whether it's allowed. */
+export interface PageAsks {
+  asks: PageAsk[];
+  problems?: string[];
+  allowed: boolean;
+  allowed_by?: string;
+  allowed_at_ms?: number;
+  allowed_version?: number;
+}
+
 /** One of a page's versions that's kept. */
 export interface PageVersion {
   version: number;

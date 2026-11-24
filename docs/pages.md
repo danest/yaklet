@@ -7,15 +7,15 @@ A sales channel can have a pipeline page an agent keeps up to date; a project
 channel, a page of its plan. They live in the workspace, with no public address
 unless an owner or admin publishes one.
 
-This is the first three steps of four, and half the fourth:
+All four steps:
 
 1. **Pages**: kept and served by the server, shown as tabs in the web app,
    made and changed by agents' tools.
 2. **In the desktop app**, in an embedded WebKit view.
 3. **Live data** (this): each page's own values, reading its channel, and
    drawing again as they change.
-4. **Publishing** a page to a public address in one step (this), and
-   **server-side requests** that can use the vault's keys safely.
+4. **Publishing** a page to a public address in one step, and **requests
+   with the vault's keys**, made by yaklet so the page never sees them.
 
 ## What a page is
 
@@ -155,6 +155,56 @@ a counter) is the same for everyone at once. A page can also read its
   conversation can read), and `set_page_data` sets one of its own channel's
   pages' values, never with a vault secret in it.
 
+## Requests with the vault's keys
+
+A page can call an API with one of the vault's keys (a CRM's, say) without
+ever seeing it:
+
+1. **It asks**, in a `yaklet.json` at its root, which secret it would send
+   where, and how:
+
+   ```json
+   { "requests": [{ "secret": "HUBSPOT_TOKEN", "url": "https://api.hubapi.com/crm/v3/", "methods": ["GET"] }] }
+   ```
+
+   `url` is where its requests start (https, no query or password); a
+   request's address must start with it, as a browser reads both (with `..`
+   resolved). `methods` are GET (if none are said), POST, PUT, PATCH or
+   DELETE. Up to 10.
+2. **An owner or admin allows it**, in one step: the page's bar says what it
+   asks, and **Allow**. That's for **this version** of the page: once anyone
+   changes it, it asks again (the bar says it was allowed for an earlier
+   version), as the code that uses the key is new. **Take back** undoes it.
+3. **It asks yaklet** to make each request, through the app showing it, as
+   whoever's looking:
+
+   ```js
+   const answer = await yaklet.fetch("https://api.hubapi.com/crm/v3/objects/deals?limit=10", {
+     headers: { Authorization: "Bearer {{HUBSPOT_TOKEN}}" },
+   });
+   const deals = await answer.json();
+   ```
+
+   yaklet checks it's one the page was allowed (the address, the method, and
+   only that ask's secret, named as `{{NAME}}` in a header's value or the
+   query, nowhere else), puts the secret's value there, and makes it, giving
+   back the status, kind and body (up to 1 MB) **with the secret taken out**,
+   as it is, encoded for an address, or as JSON writes it (bytes with it in
+   aren't given at all). A redirect isn't followed; its address comes back,
+   the secret taken out. Each gets 15 seconds.
+
+- **Not too often:** 30 requests in ten seconds per person and page, and 120
+  a minute per page, for everyone looking at it, so a page open on many
+  screens doesn't run up the account the key is for. Better, an agent keeps
+  what's slow or costly in the page's values.
+- **What it can't stop:** whoever can change the page can change what it does
+  with a request within what's allowed, and anyone who sees the page sees
+  what comes back. Allow only what everyone in the channel may see, with a key
+  that can do only that.
+- For trying a page out against a pretend service, `http://localhost` and
+  `http://127.0.0.1` are allowed too (a server on Cloudflare can't reach
+  them).
+
 ## Published
 
 An owner or admin can **publish** a page (Publish, in its bar, asked once
@@ -251,6 +301,10 @@ The view is a browser of its own, and kept to the page:
 | `POST /workspaces/{id}/pages/{page}/publish` | Owners and admins: publishes the version it's at; `{url}`, its public address (the same, published already) |
 | `DELETE /workspaces/{id}/pages/{page}/publish` | Takes the public address away (owners and admins, and whoever can change it) |
 | `GET /s/{id}/{path}` | A published page's file, sandboxed, on pages' own site (and `HEAD`, `Range`, `If-None-Match`) |
+| `GET /workspaces/{id}/pages/{page}/requests` | What it asks of the vault, and whether it's allowed |
+| `POST /workspaces/{id}/pages/{page}/requests/allow` | Owners and admins: allows it, for this version |
+| `DELETE /workspaces/{id}/pages/{page}/requests/allow` | Takes it back |
+| `POST /workspaces/{id}/pages/{page}/fetch` | `{url, method?, headers?, body?}` → `{status, content_type?, location?, body, base64?}` |
 | `GET /p/{token}/{path}` | A page's file, sandboxed (and `HEAD`, `Range`, `If-None-Match`) |
 
 A request making or changing a page can be up to about 7 MB, its files in

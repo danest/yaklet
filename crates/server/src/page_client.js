@@ -90,7 +90,38 @@
   };
   const valuesOf = (data) => Object.fromEntries((data ?? []).map((datum) => [datum.key, datum.value]));
 
+  // What came back from a request, as fetch's answer is read.
+  const answered = (got) => {
+    const text = got.base64 ? atob(got.body) : got.body;
+    return Object.freeze({
+      status: got.status,
+      ok: got.status >= 200 && got.status < 300,
+      contentType: got.content_type ?? null,
+      location: got.location ?? null,
+      text: async () => text,
+      json: async () => JSON.parse(text),
+    });
+  };
+
   window.yaklet = Object.freeze({
+    /**
+     * A request this page was allowed (in its yaklet.json, by an owner or
+     * admin), made by yaklet with `{{SECRET}}` (in a header's value or the
+     * query) as the vault's secret, which the page never sees.
+     */
+    async fetch(url, init) {
+      const options = init || {};
+      const headers = {};
+      for (const [name, value] of Object.entries(options.headers || {})) headers[name] = String(value);
+      return answered(
+        await ask("fetch", {
+          url: String(url),
+          method: options.method,
+          headers,
+          body: options.body == null ? undefined : String(options.body),
+        }),
+      );
+    },
     data: Object.freeze({
       /** Every value, as `{key: value}`; or with a key, that one's value (or null). */
       async get(key) {

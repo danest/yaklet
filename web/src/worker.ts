@@ -68,6 +68,11 @@ const ALLOWED: [RegExp, string[], string[]?][] = [
   // for through its frame, as whoever's looking.
   [/^\/workspaces\/[A-Za-z0-9_-]+\/pages\/[A-Za-z0-9_-]+\/data$/, ["GET", "PUT"]],
   [/^\/workspaces\/[A-Za-z0-9_-]+\/pages\/[A-Za-z0-9_-]+\/channel$/, ["POST"]],
+  // What a page asks of the vault, allowing it (owners and admins, as the
+  // API checks), and its requests with it.
+  [/^\/workspaces\/[A-Za-z0-9_-]+\/pages\/[A-Za-z0-9_-]+\/requests$/, ["GET"]],
+  [/^\/workspaces\/[A-Za-z0-9_-]+\/pages\/[A-Za-z0-9_-]+\/requests\/allow$/, ["POST", "DELETE"]],
+  [/^\/workspaces\/[A-Za-z0-9_-]+\/pages\/[A-Za-z0-9_-]+\/fetch$/, ["POST"]],
   [/^\/workspaces\/[A-Za-z0-9_-]+\/pages\/[A-Za-z0-9_-]+$/, ["PATCH", "DELETE"]],
 ];
 

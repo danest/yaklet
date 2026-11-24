@@ -19,8 +19,8 @@ use yaklet_protocol::api::{
     UseLink, User, VerifyCode, WebFound, WebSearch, WebTools, Webhook, Workspace,
 };
 use yaklet_protocol::pages::{
-    NewPage, PageChannel, PageDatum, PageInfo, PageOpen, PagePublished, PageVersion, SetPageDatum,
-    UpdatePage,
+    NewPage, PageAsks, PageChannel, PageDatum, PageFetch, PageFetched, PageInfo, PageOpen,
+    PagePublished, PageVersion, SetPageDatum, UpdatePage,
 };
 use yaklet_protocol::{Channel, FileInfo, ImageInfo, MAX_FILE_BYTES, MAX_IMAGE_BYTES, Person};
 
@@ -453,6 +453,31 @@ impl Api {
     pub fn unpublish_page(&self, workspace: &str, page: &str) -> Result<()> {
         let path = format!("/workspaces/{workspace}/pages/{page}/publish");
         self.send("DELETE", &path, None::<&()>).map(drop)
+    }
+
+    /// What a page asks of the vault, and whether it's allowed.
+    pub fn page_asks(&self, workspace: &str, page: &str) -> Result<PageAsks> {
+        let path = format!("/workspaces/{workspace}/pages/{page}/requests");
+        json(self.send("GET", &path, None::<&()>)?)
+    }
+
+    /// Allows what a page asks, for its version as it is (owners and
+    /// admins), or with `false`, takes it away.
+    pub fn allow_page_asks(&self, workspace: &str, page: &str, allow: bool) -> Result<()> {
+        let path = format!("/workspaces/{workspace}/pages/{page}/requests/allow");
+        self.send(if allow { "POST" } else { "DELETE" }, &path, None::<&()>)
+            .map(drop)
+    }
+
+    /// A request a page makes with what it was allowed, as you.
+    pub fn page_fetch(
+        &self,
+        workspace: &str,
+        page: &str,
+        fetch: &PageFetch,
+    ) -> Result<PageFetched> {
+        let path = format!("/workspaces/{workspace}/pages/{page}/fetch");
+        json(self.send_within("POST", &path, Some(fetch), PAGE_UPLOAD_TIMEOUT)?)
     }
 
     /// A page's values (docs/pages.md, live data).

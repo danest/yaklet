@@ -344,7 +344,11 @@ fn page_tools() -> Value {
                 addresses, but nothing of yaklet's itself, and nobody's sign-in. With \
                 <script src=\".yaklet/page.js\"></script>, it has yaklet.data (get(), set(key, \
                 value), onChange: values everyone sees and sets, which set_page_data sets too) \
-                and yaklet.channel (messages(), onMessage: its channel's newest messages). Give its files as \
+                and yaklet.channel (messages(), onMessage: its channel's newest messages), and \
+                yaklet.fetch(url, init): to call an API with one of the vault's keys, list it \
+                in a yaklet.json at its root (see the docs' Requests with the vault's keys); an \
+                owner or admin allows it in the page's bar, and the page never sees the key. \
+                Give its files as \
                 `folder`, a folder in your folder whose files make the page, with index.html \
                 at its top, or as `files`, each a path and its text. It's kept: update_page \
                 changes it, and everyone sees each change at once.",
