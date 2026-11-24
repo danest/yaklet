@@ -192,7 +192,7 @@ impl Chat {
                     .children(others.iter().map(|id| self.others_agent_row(id, cx)))
             })
             .children(self.problem_note());
-        self.pane("Agents").child(list).into_any_element()
+        self.pane("Agents", cx).child(list).into_any_element()
     }
 
     /// One of your agents: what it is and where it runs, its settings to

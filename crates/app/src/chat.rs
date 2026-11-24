@@ -1243,7 +1243,10 @@ impl Chat {
         for input in [&share_org_input, &join_link_input, &join_org_input] {
             cx.observe(input, |_, _, cx| cx.notify()).detach();
         }
-        let topic_input = cx.new(|cx| TextInput::new("What it’s for", input_colors(), cx));
+        // A long topic wraps, all of it in sight as it's changed; Return
+        // still saves it.
+        let topic_input =
+            cx.new(|cx| TextInput::new("What it’s for", input_colors(), cx).multiline(4));
         let rename_input = cx.new(|cx| TextInput::new("sales", input_colors(), cx));
         for input in [&topic_input, &rename_input] {
             cx.subscribe_in(input, window, |chat, _, _: &Submitted, window, cx| {
@@ -11751,7 +11754,7 @@ impl Chat {
             format!("Invite people to {workspace}")
         };
         let mut pane =
-            self.pane(title)
+            self.pane(title, cx)
                 .child(div().max_w(px(460.)).text_color(rgb(INK_SOFT)).child(
                     if self.sends_email() {
                         format!(
@@ -15463,8 +15466,10 @@ impl Chat {
             )
     }
 
-    /// The frame every form pane sits in.
-    fn pane(&self, title: impl Into<SharedString>) -> Div {
+    /// The frame every form pane sits in, with a way back to the open
+    /// conversation beside its title, as the web app's panes have: where
+    /// you are, and how to get out.
+    fn pane(&self, title: impl Into<SharedString>, cx: &mut Context<Self>) -> Div {
         div()
             .flex_1()
             .min_w_0()
@@ -15473,7 +15478,33 @@ impl Chat {
             .flex()
             .flex_col()
             .gap(px(6.))
-            .child(heading_text(18.).pb(px(6.)).child(title.into()))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .pb(px(6.))
+                    .ml(px(-6.))
+                    .child(
+                        div()
+                            .id("pane-back")
+                            .size(px(26.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(BLUE_TINT)))
+                            .active(|style| style.bg(rgb(BLUE_WASH)))
+                            .tooltip(|_, cx| Tip::view("Back to the conversation (Esc)".into(), cx))
+                            .on_click(cx.listener(|chat, _, window, cx| {
+                                chat.show(Pane::Messages, window, cx)
+                            }))
+                            .child(icon("chevron-left", 16.).text_color(rgb(INK_SOFT))),
+                    )
+                    .child(heading_text(18.).min_w_0().truncate().child(title.into())),
+            )
     }
 
     fn problem_note(&self) -> Option<impl IntoElement> {
@@ -15556,7 +15587,7 @@ impl Chat {
                 );
         }
         let mut pane = self
-            .pane(format!("#{name}"))
+            .pane(format!("#{name}"), cx)
             .child(form)
             .children(self.problem_note());
 
@@ -15763,7 +15794,7 @@ impl Chat {
             ChannelKind::Direct => "this conversation".to_string(),
             _ => format!("#{}", channel.name),
         };
-        let pane = self.pane(format!("Pinned in {place}"));
+        let pane = self.pane(format!("Pinned in {place}"), cx);
         let Some((_, pins)) = self.pins.as_ref().filter(|(id, _)| *id == channel.id) else {
             return pane
                 .child(div().text_color(rgb(INK_SOFT)).child("Loading…"))
@@ -15799,7 +15830,7 @@ impl Chat {
     /// The messages you've saved for later, from every channel you can
     /// see, the most recently saved first, each opening where it was said.
     fn render_saved(&self, cx: &mut Context<Self>) -> AnyElement {
-        let pane = self.pane("Saved for later");
+        let pane = self.pane("Saved for later", cx);
         let Some(saved) = self.saved_list.as_ref() else {
             return pane
                 .child(div().text_color(rgb(INK_SOFT)).child("Loading…"))
@@ -16038,7 +16069,7 @@ impl Chat {
         };
 
         let mut pane = self
-            .pane("Browse channels")
+            .pane("Browse channels", cx)
             .child(div().text_color(rgb(INK_SOFT)).child(
                 "Every public channel. Open one to read it, or join it to keep it in your sidebar.",
             ))
@@ -16159,7 +16190,7 @@ impl Chat {
         };
         let workspace = self.workspace_name.clone();
 
-        self.pane("Create a channel")
+        self.pane("Create a channel", cx)
             .child(
                 div()
                     .w_full()
@@ -16274,7 +16305,7 @@ impl Chat {
                 }))
                 .into_any_element(),
         };
-        self.pane("Add an agent")
+        self.pane("Add an agent", cx)
             .child(
                 div()
                     .w_full()
@@ -16383,7 +16414,7 @@ impl Chat {
                             .child("A photo or a logo: its middle square is used."),
                     ),
             );
-        self.pane(format!("Edit {}", self.name(&agent_id)))
+        self.pane(format!("Edit {}", self.name(&agent_id)), cx)
             .child(
                 div()
                     .w_full()
@@ -16626,7 +16657,7 @@ impl Chat {
             .into_iter()
             .filter(|(id, _)| !self.is_agent(id) && self.org_of(id).is_none())
             .collect();
-        let pane = self.pane("Message someone");
+        let pane = self.pane("Message someone", cx);
         if others.is_empty() {
             return pane
                 .child(
@@ -17266,7 +17297,7 @@ impl Chat {
                     ),
             );
 
-        self.pane("Your profile")
+        self.pane("Your profile", cx)
             .child(
                 div()
                     .w_full()
@@ -17415,7 +17446,7 @@ impl Chat {
             )
         };
         let pane = self
-            .pane(title)
+            .pane(title, cx)
             .child(div().text_color(rgb(INK_SOFT)).child(intro));
         let pane = if addable.is_empty() {
             pane.child(div().child(nobody))
@@ -17868,10 +17899,33 @@ impl Render for Chat {
                 }
             }))
             // Escape stops talking, however it started, wherever the focus is.
-            .on_key_down(cx.listener(|chat, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" && chat.listening.is_some() {
+            .on_key_down(cx.listener(|chat, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key != "escape" {
+                    return;
+                }
+                if chat.listening.is_some() {
                     chat.cancel_listening(cx);
                     cx.stop_propagation();
+                    return;
+                }
+                // Otherwise it leaves a pane, as its back button does: an
+                // integration (or the vault, or sites) for the list of them,
+                // anything else for the conversation. (A card or list open
+                // over it took it first.)
+                match chat.pane {
+                    Pane::Messages | Pane::Search => {}
+                    Pane::Integrations if chat.integration_open.is_some() => {
+                        chat.open_integration(None, window, cx);
+                        cx.stop_propagation();
+                    }
+                    Pane::Vault | Pane::Sites => {
+                        chat.show(Pane::Integrations, window, cx);
+                        cx.stop_propagation();
+                    }
+                    _ => {
+                        chat.show(Pane::Messages, window, cx);
+                        cx.stop_propagation();
+                    }
                 }
             }))
             .on_mouse_down(

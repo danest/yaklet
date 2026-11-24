@@ -1106,13 +1106,13 @@ impl Chat {
         let added = self.integrations_added();
         let loaded =
             self.web_settings.is_some() || self.models_settings.is_some() || self.vault.is_some();
-        let mut pane =
-            self.pane("Integrations")
-                .child(div().max_w(px(560.)).text_color(rgb(INK_SOFT)).child(
-                    "The services your workspace’s agents use, set up once for everyone here: \
+        let mut pane = self.pane("Integrations", cx).child(
+            div().max_w(px(560.)).text_color(rgb(INK_SOFT)).child(
+                "The services your workspace’s agents use, set up once for everyone here: \
                  nobody needs them on their own computer. Keys stay on the server, or in the \
                  vault for tools agents run themselves.",
-                ));
+            ),
+        );
         if !loaded {
             return pane.child(div().pt(px(6.)).text_color(rgb(INK_SOFT)).child("One sec…"));
         }

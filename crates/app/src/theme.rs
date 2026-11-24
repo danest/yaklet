@@ -162,6 +162,8 @@ pub fn link_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> 
         .text_color(rgb(BLUE))
         .cursor_pointer()
         .hover(|style| style.text_color(rgb(BLUE_DEEP)))
+        // Darker the moment it's pressed, not only once it's let go.
+        .active(|style| style.text_color(rgb(BLUE_PRESSED)))
         .child(label.into())
 }
 
