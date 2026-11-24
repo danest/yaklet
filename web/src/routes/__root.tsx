@@ -15,13 +15,28 @@ import { forgetChats, forgetDrafts } from "#/lib/chat";
 import { getMe, signOut } from "#/server/yaklet";
 import appCss from "../styles.css?url";
 
+// The bar along the top: deep orange while developing, the same as the
+// desktop app's development builds, so a local page is never mistaken for
+// the real site.
+const BAR = import.meta.env.DEV ? "#c2560c" : "#1f5fbf";
+
 export const Route = createRootRoute({
   // Every page knows who is signed in. Runs again after router.invalidate().
   beforeLoad: async () => ({ me: await getMe() }),
   head: () => ({
     meta: [
       { charSet: "utf-8" },
-      { name: "viewport", content: "width=device-width, initial-scale=1" },
+      // Edge to edge on a phone (each part pads itself clear of the notch
+      // and the home bar), and the keyboard shrinks the page rather than
+      // covering the box being typed in.
+      {
+        name: "viewport",
+        content: "width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content",
+      },
+      // The phone's status bar and the browser's own the colour of the bar
+      // under them; the app is light only.
+      { name: "theme-color", content: BAR },
+      { name: "color-scheme", content: "light" },
       { title: "yaklet · chat for your team" },
       {
         name: "description",
@@ -84,12 +99,13 @@ function TopBar() {
     }
   }
 
-  // Deep orange while developing, the same as the desktop app's development
-  // builds, so a local page is never mistaken for the real site.
-  const bar = import.meta.env.DEV ? "#c2560c" : "#1f5fbf";
+  const bar = BAR;
 
   return (
-    <header className="text-white" style={{ backgroundColor: bar }}>
+    <header
+      className="pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pl-[env(safe-area-inset-left)] text-white"
+      style={{ backgroundColor: bar }}
+    >
       <div
         className={`mx-auto flex h-11 w-full items-center justify-between px-4 ${chat ? "" : home ? "max-w-4xl" : "max-w-xl"}`}
       >

@@ -325,8 +325,12 @@ export function ChatApp({ userId, workspaceId, workspaceName, guest }: { userId:
   const searchBox = state.searches && searchField();
 
   return (
-    <div className="flex h-[calc(100dvh-2.75rem)] min-h-0 bg-paper">
-      <aside className={`${pane.kind === "none" ? "flex" : "hidden"} w-full shrink-0 flex-col border-r border-line bg-[#f5f7fb] md:flex md:w-60`}>
+    // The whole window, under the bar. In landscape on a phone each column
+    // pads itself clear of the notch, so its own colour reaches the edge:
+    // the sidebar on the left, the messages on the right, or on a phone
+    // the one that's showing, on both.
+    <div data-chat-shell className="flex h-[calc(100dvh-2.75rem-env(safe-area-inset-top))] min-h-0 bg-paper">
+      <aside className={`${pane.kind === "none" ? "flex" : "hidden"} w-full shrink-0 flex-col border-r border-line bg-[#f5f7fb] pl-[env(safe-area-inset-left)] max-md:pr-[env(safe-area-inset-right)] md:flex md:w-[calc(15rem+env(safe-area-inset-left))]`}>
         <Sidebar
           chat={chat}
           state={state}
@@ -339,7 +343,7 @@ export function ChatApp({ userId, workspaceId, workspaceName, guest }: { userId:
           searchBox={searchBox}
         />
       </aside>
-      <section className={`${pane.kind === "none" ? "hidden" : "flex"} min-w-0 flex-1 flex-col md:flex`}>
+      <section className={`${pane.kind === "none" ? "hidden" : "flex"} min-w-0 flex-1 flex-col pr-[env(safe-area-inset-right)] max-md:pl-[env(safe-area-inset-left)] md:flex`}>
         {state.connection !== "open" && (
           <p className="bg-[#fdf0c4] px-4 py-1 text-center text-[13px] text-[#7a5300]">{state.connection === "connecting" ? "Connecting…" : "Reconnecting…"}</p>
         )}

@@ -28,11 +28,25 @@
 html {
   background: var(--color-ground);
   color: var(--color-ink);
+  /* Phones: no grey flash over whatever's tapped (each control shows its
+     own press), and no text grown larger on turning the phone sideways. */
+  -webkit-tap-highlight-color: transparent;
+  -webkit-text-size-adjust: 100%;
+}
+
+/* The chat is an app, not a page: pulling past its top doesn't reload it or
+   bounce the whole window. Its lists bounce on their own
+   (overscroll-contain). Only up and down: a sideways swipe still goes back
+   and forward. */
+html:has([data-chat-shell]) {
+  overscroll-behavior-y: none;
 }
 
 body {
   margin: 0;
   min-height: 100vh;
+  /* What's in sight with the browser's bars showing, on a phone. */
+  min-height: 100dvh;
   font-family: var(--font-sans);
   /* Dense UI: 15px body with snug leading. Inputs stay 16px (see Field)
      so phones don't zoom in on focus. */
@@ -47,12 +61,41 @@ h1 {
   line-height: 1.2;
 }
 
-/* Phones: no grey flash on tap, no double-tap delay. */
+/* Phones: a tap is a click at once, with no wait to see if it's a
+   double-tap to zoom. */
 a,
 button,
-input {
-  -webkit-tap-highlight-color: transparent;
+input,
+select,
+textarea,
+label,
+[role="button"],
+[role="tab"],
+[role="menuitem"] {
   touch-action: manipulation;
+}
+
+/* Holding a finger on a control doesn't select its label, as it never
+   would in a native app: the buttons that give when pressed, tabs and menu
+   items. Not every button: a name or an @mention in a message is one, and
+   copying the message must keep it. */
+.pressable,
+[role="tab"],
+[role="menuitem"] {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* A phone zooms into a field whose text is under 16px, and doesn't zoom
+   back out: on a touch screen, every field is 16px. (Never by turning off
+   zoom, which people need.) */
+@media (pointer: coarse) {
+  input,
+  textarea,
+  select,
+  [data-field-hint] {
+    font-size: 16px;
+  }
 }
 
 /* Anything pressable gives a little under the finger. */

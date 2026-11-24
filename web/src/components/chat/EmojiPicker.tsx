@@ -101,7 +101,7 @@ export function EmojiPicker({ anchor, onPick, onClose }: { anchor: HTMLElement |
       ref={panel}
       role="dialog"
       aria-label="Emoji"
-      className={`floating z-50 flex flex-col rounded-xl bg-paper ${sheet ? "appear-up fixed inset-x-2 bottom-2" : "appear fixed"}`}
+      className={`floating z-50 flex flex-col rounded-xl bg-paper ${sheet ? "appear-up fixed inset-x-2 bottom-[max(0.5rem,env(safe-area-inset-bottom))]" : "appear fixed"}`}
       style={sheet ? undefined : { width: WIDTH, left: place?.left ?? -9999, top: place?.top ?? -9999, transformOrigin: place?.origin }}
     >
       <div className="p-2 pb-1">
@@ -143,7 +143,7 @@ export function EmojiPicker({ anchor, onPick, onClose }: { anchor: HTMLElement |
           ))}
         </div>
       )}
-      <div ref={grid} className="relative overflow-y-auto px-2" style={{ height: GRID_HEIGHT }}>
+      <div ref={grid} className="relative overflow-y-auto overscroll-contain px-2" style={{ height: GRID_HEIGHT }}>
         {!data && <p className="p-4 text-center text-[13px] text-ink-soft">Loading…</p>}
         {data && searching && !first && <p className="p-4 text-center text-[13px] text-ink-soft">No emoji found.</p>}
         {sections.map((section) => (

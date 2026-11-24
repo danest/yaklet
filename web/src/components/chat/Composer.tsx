@@ -294,7 +294,7 @@ export function Composer({
   }
 
   return (
-    <div className="relative px-3 pb-3 md:px-4">
+    <div className="relative px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] md:px-4">
       {suggesting && (
         <ul
           role="listbox"
@@ -400,7 +400,7 @@ export function Composer({
             name, or a group's eight, stays one line, cut short. */}
         <div className="relative flex min-w-0 flex-1">
           {!text && (
-            <span aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 truncate text-base text-field md:text-[15px]">
+            <span aria-hidden="true" data-field-hint className="pointer-events-none absolute inset-x-0 top-0 truncate text-base text-field md:text-[15px]">
               {placeholder}
             </span>
           )}

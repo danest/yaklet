@@ -280,7 +280,7 @@ export function guestLabel(access: GuestAccess): string {
 
 export function PaneFrame({ title, back, children, wide }: { title: ReactNode; back: () => void; children: ReactNode; wide?: boolean }) {
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto">
+    <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
       <header className="flex min-h-12 items-center gap-2 border-b border-line px-3 md:px-4">
         <button type="button" onClick={back} className="cursor-pointer px-1 text-[18px] text-ink-soft" aria-label="Back">
           ‹

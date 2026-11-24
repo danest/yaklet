@@ -23,7 +23,8 @@ const quietLink =
 export function Landing() {
   return (
     <div className="bg-paper">
-      <div className="mx-auto w-full max-w-4xl px-4">
+      {/* Clear of the notch, turned sideways on a phone. */}
+      <div className="mx-auto w-full max-w-4xl pr-[max(1rem,env(safe-area-inset-right))] pl-[max(1rem,env(safe-area-inset-left))]">
         <Hero />
         <Setup />
         <Features />

@@ -100,7 +100,7 @@ export function ThreadPanel({
           const el = box.current;
           if (el) atBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
         }}
-        className="min-h-0 flex-1 overflow-y-auto py-2"
+        className="min-h-0 flex-1 overflow-y-auto overscroll-contain py-2"
       >
         <div ref={content} data-list>
         <StopFollowing.Provider value={stopFollowing}>
