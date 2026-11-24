@@ -77,8 +77,12 @@ pub(super) struct ReadPageChannel {
 }
 
 /// How many times someone may set a page's values in ten seconds: plenty
-/// for a person clicking, or a page saving as they type, and no flood.
+/// for a person clicking, or a page saving as they type, and no flood. Its
+/// viewers together, three times that.
 const PAGE_DATA_SETS_PER_10S: u32 = 40;
+/// How many times someone's page may read its values or channel in ten
+/// seconds, and its viewers together, ten times that.
+const PAGE_READS_PER_10S: u32 = 100;
 
 /// How long a page's change waits for another's in the workspace to finish.
 const PAGE_WRITE_WAIT_MS: i64 = 90_000;
@@ -241,6 +245,7 @@ impl Workspace {
     /// A page's values, by key, for whoever sees it.
     pub(super) fn page_data(&self, caller: &Identity, page_id: &str) -> Api<Vec<PageDatum>> {
         let (row, _) = self.seen_page(caller, page_id)?;
+        self.page_data_allowance(&caller.user_id, &row.id, true)?;
         #[derive(Deserialize)]
         struct DatumRow {
             key: String,
@@ -290,7 +295,7 @@ impl Workspace {
         if value.len() > MAX_PAGE_DATA_VALUE_BYTES {
             return fail(413, "A value is up to 16 KB, written as JSON.");
         }
-        self.page_data_allowance(&who, &row.id)?;
+        self.page_data_allowance(&who, &row.id, false)?;
         let now = now_ms();
         if set.value.is_null() {
             self.sql.exec(
@@ -307,8 +312,8 @@ impl Workspace {
             let room: Room = self
                 .sql
                 .exec(
-                    "SELECT COUNT(*) AS keys, SUM(LENGTH(value)) AS bytes,
-                        SUM(CASE WHEN key = ? THEN LENGTH(value) END) AS had
+                    "SELECT COUNT(*) AS keys, SUM(LENGTH(CAST(value AS BLOB))) AS bytes,
+                        SUM(CASE WHEN key = ? THEN LENGTH(CAST(value AS BLOB)) END) AS had
                      FROM page_data WHERE page_id = ?",
                     vec![set.key.clone().into(), row.id.clone().into()],
                 )?
@@ -358,21 +363,37 @@ impl Workspace {
         })
     }
 
-    /// That `who` hasn't set this page's values too often lately.
-    fn page_data_allowance(&self, who: &str, page_id: &str) -> Api<()> {
+    /// That `who` hasn't set this page's values (or read them, or its
+    /// channel) too often lately, nor everyone looking at it together, as
+    /// its code runs for each of them.
+    pub(super) fn page_data_allowance(&self, who: &str, page_id: &str, reading: bool) -> Api<()> {
         let now = now_ms();
         let mut passed = self.page_data_passed.borrow_mut();
-        if passed.len() > 1000 {
-            passed.retain(|_, (began, _)| now - *began < 10_000);
+        if passed.len() > 2000 {
+            passed.retain(|_, (began, _)| now - *began < 60_000);
         }
-        let (began, count) = passed.entry(format!("{who}:{page_id}")).or_insert((now, 0));
-        if now - *began >= 10_000 {
-            *began = now;
-            *count = 0;
-        }
-        *count += 1;
-        if *count > PAGE_DATA_SETS_PER_10S {
-            return fail(429, "That page is setting its values too often. Slow down.");
+        let mut within = |key: String, most: u32| {
+            let (began, count) = passed.entry(key).or_insert((now, 0));
+            if now - *began >= 10_000 {
+                *began = now;
+                *count = 0;
+            }
+            *count += 1;
+            *count <= most
+        };
+        let (mine, everyone) = if reading {
+            (
+                within(format!("read:{who}:{page_id}"), PAGE_READS_PER_10S),
+                within(format!("read:{page_id}"), PAGE_READS_PER_10S * 10),
+            )
+        } else {
+            (
+                within(format!("{who}:{page_id}"), PAGE_DATA_SETS_PER_10S),
+                within(format!("set:{page_id}"), PAGE_DATA_SETS_PER_10S * 3),
+            )
+        };
+        if !mine || !everyone {
+            return fail(429, "That page is asking too often. Slow down.");
         }
         Ok(())
     }
@@ -387,6 +408,7 @@ impl Workspace {
         read: ReadPageChannel,
     ) -> Api<PageChannel> {
         let (row, channel) = self.seen_page(caller, page_id)?;
+        self.page_data_allowance(&caller.user_id, &row.id, true)?;
         if let Some(why_not) = self.page_reading_problem(&row, &channel)? {
             return Ok(PageChannel {
                 readable: false,
@@ -404,7 +426,6 @@ impl Workspace {
                 author: message.author,
                 text: message.body,
                 sent_at_ms: message.sent_at_ms,
-                thread_of: message.parent_id,
             })
             .collect();
         Ok(PageChannel {
@@ -414,19 +435,18 @@ impl Workspace {
         })
     }
 
-    /// Why a page may not read its channel, if it may not: whoever made its
-    /// current version (or the owner of the agent that did) is gone, or
-    /// can't see the channel any more.
+    /// Why a page may not read its channel, if it may not: whoever wrote its
+    /// current files (or the owner of the agent that did) is gone, or can't
+    /// see the channel any more. Renaming it, or going back to a version,
+    /// doesn't make the files anyone else's.
     fn page_reading_problem(&self, row: &PageRow, channel: &Channel) -> Api<Option<String>> {
-        let made_by = row.updated_by.as_str();
-        let person = self
-            .owner_of(made_by)?
-            .unwrap_or_else(|| made_by.to_string());
+        let made_by = self.files_by(&row.id, row.version as u32)?;
+        let person = self.owner_of(&made_by)?.unwrap_or(made_by);
         let gone = self.person(&person)?.is_none_or(|person| person.removed);
         if gone || self.visible_channel(&channel.id, &person).is_err() {
             return Ok(Some(
-                "Whoever changed this page last can't see this channel any more, so it doesn't \
-                 read the channel until someone here changes it."
+                "Whoever wrote this page's files can't see this channel any more, so it doesn't \
+                 read the channel until someone here changes them."
                     .to_string(),
             ));
         }
@@ -479,7 +499,7 @@ impl Workspace {
                 now.into(),
             ],
         )?;
-        self.insert_version(&page_id, 1, &files, &author, note.as_deref())?;
+        self.insert_version(&page_id, 1, &files, &author, &author, note.as_deref())?;
         self.pages_changed(&channel.id)?;
         let row = self
             .page_row(&page_id)?
@@ -561,7 +581,20 @@ impl Workspace {
                 row.id.clone().into(),
             ],
         )?;
-        self.insert_version(&row.id, version, &files, &author, note.as_deref())?;
+        // Renamed only, its files are still whoever wrote them before's.
+        let files_by = if files == before {
+            self.files_by(&row.id, row.version as u32)?
+        } else {
+            author.clone()
+        };
+        self.insert_version(
+            &row.id,
+            version,
+            &files,
+            &author,
+            &files_by,
+            note.as_deref(),
+        )?;
         self.let_go_of_old_versions(&row.id).await?;
         self.pages_changed(&row.channel_id)?;
         let row = self
@@ -611,7 +644,15 @@ impl Workspace {
             ],
         )?;
         let note = format!("As version {} was", restore.version);
-        self.insert_version(&row.id, version as u32, &files, &author, Some(&note))?;
+        let files_by = self.files_by(&row.id, restore.version)?;
+        self.insert_version(
+            &row.id,
+            version as u32,
+            &files,
+            &author,
+            &files_by,
+            Some(&note),
+        )?;
         self.let_go_of_old_versions(&row.id).await?;
         self.pages_changed(&row.channel_id)?;
         let row = self
@@ -790,13 +831,14 @@ impl Workspace {
         version: u32,
         files: &[Kept],
         made_by: &str,
+        files_by: &str,
         note: Option<&str>,
     ) -> Api<()> {
         let files =
             serde_json::to_string(files).map_err(|error| Failure(500, error.to_string()))?;
         self.sql.exec(
-            "INSERT INTO page_versions (page_id, version, files, made_by, made_at_ms, note)
-             VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO page_versions (page_id, version, files, made_by, made_at_ms, note, files_by)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
             vec![
                 page_id.into(),
                 (version as i64).into(),
@@ -804,9 +846,27 @@ impl Workspace {
                 made_by.into(),
                 now_ms().into(),
                 note.map(str::to_string).into(),
+                files_by.into(),
             ],
         )?;
         Ok(())
+    }
+
+    /// Who wrote a version's files (a person, or an agent): whoever made
+    /// it, unless it only renamed the page, or went back to an earlier
+    /// version, whose files someone else wrote.
+    fn files_by(&self, page_id: &str, version: u32) -> Api<String> {
+        Ok(self
+            .sql
+            .exec(
+                "SELECT COALESCE(files_by, made_by) AS value FROM page_versions
+                 WHERE page_id = ? AND version = ?",
+                vec![page_id.into(), (version as i64).into()],
+            )?
+            .to_array::<ValueRow>()?
+            .pop()
+            .map(|row| row.value)
+            .unwrap_or_default())
     }
 
     /// Lets go of a page's versions past the newest [`PAGE_VERSIONS_KEPT`],

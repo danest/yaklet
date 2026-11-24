@@ -5,29 +5,34 @@
 //
 // and has `yaklet`: its data (values by key, any JSON, which everyone who
 // sees the page sees and can set) and its channel's newest messages, each
-// heard as they change. It asks the app showing it (the web app's frame's
-// window, or the desktop app's view), which asks yaklet as whoever's
-// looking: the page itself holds no key to anything.
+// heard as they change. It asks the app showing it (the desktop app's
+// view, or the web app, through a port of its own that the web app gives
+// it once it's said hello from its own address), which asks yaklet as
+// whoever's looking: the page itself holds no key to anything.
 (() => {
   if (window.yaklet) return;
   const waiting = new Map();
   const listeners = { data: new Set(), message: new Set() };
+  const desktop = window.ipc && typeof window.ipc.postMessage === "function";
+  const framed = window.parent !== window;
   let next = 0;
+  // On the web: its port, once given, and what's asked before.
+  let port = null;
+  const queued = [];
 
   // A question for the app: answered, or refused, within 15 seconds.
   const ask = (op, args) =>
     new Promise((resolve, reject) => {
-      const id = ++next;
-      const asked = { yaklet: 1, id, op, args };
-      if (window.ipc && typeof window.ipc.postMessage === "function") {
-        window.ipc.postMessage(JSON.stringify(asked));
-      } else if (window.parent !== window) {
-        window.parent.postMessage(asked, "*");
-      } else {
+      if (!desktop && !framed) {
         reject(new Error("This page isn't open in yaklet, so it has no data or channel."));
         return;
       }
+      const id = ++next;
+      const asked = { yaklet: 1, id, op, args };
       waiting.set(id, { resolve, reject });
+      if (desktop) window.ipc.postMessage(JSON.stringify(asked));
+      else if (port) port.postMessage(asked);
+      else queued.push(asked);
       setTimeout(() => {
         if (waiting.delete(id)) reject(new Error("yaklet didn't answer."));
       }, 15000);
@@ -54,9 +59,26 @@
       }
     }
   };
-  window.addEventListener("message", (event) => {
-    if (event.source === window.parent && window.parent !== window) hear(event.data);
-  });
+  // On the web: hello, from its own address, and its port in reply.
+  if (!desktop && framed) {
+    window.addEventListener("message", (event) => {
+      const said = event.data;
+      if (event.source !== window.parent || !said || said.yaklet !== 1 || !said.port || !event.ports[0]) return;
+      port = event.ports[0];
+      port.onmessage = (heard) => hear(heard.data);
+      for (const asked of queued.splice(0)) port.postMessage(asked);
+    });
+    // Said again until it's heard: the app may not be listening yet.
+    let hellos = 0;
+    // The same each time, so the app answers this page's hello once.
+    const nonce = Math.random().toString(36).slice(2) + Date.now().toString(36);
+    const hello = () => {
+      if (port || hellos++ > 20) return;
+      window.parent.postMessage({ yaklet: 1, hello: true, from: location.href, nonce }, "*");
+      setTimeout(hello, 250);
+    };
+    hello();
+  }
   try {
     Object.defineProperty(window, "__yakletHear", { value: hear });
   } catch {}
@@ -79,7 +101,10 @@
       set: (key, value) => ask("data.set", { key: String(key), value: value === undefined ? null : value }),
       /** Removes a value, for everyone. */
       remove: (key) => ask("data.set", { key: String(key), value: null }),
-      /** Calls `listener({key, value, updated_by, updated_at_ms})` as any value changes. */
+      /**
+       * Calls `listener({key, value, updated_by, updated_at_ms})` as any value
+       * changes; `{resync: true}` after the app was offline, to read them again.
+       */
       onChange: (listener) => listen("data", listener),
     }),
     channel: Object.freeze({
@@ -89,7 +114,11 @@
         if (!read.readable) throw new Error(read.why_not || "This page can't read its channel.");
         return read.messages;
       },
-      /** Calls `listener({id, author, text, sent_at_ms})` as each message is said. */
+      /**
+       * Calls `listener({id, author, text, sent_at_ms, edited})` as each message is
+       * said, and again (same id, `edited`) as it's edited (an agent's answer as
+       * it's written, say); `{id, deleted: true}` as one's deleted.
+       */
       onMessage(listener) {
         const stop = listen("message", listener);
         // The app tells of new messages once it knows the page may read them.

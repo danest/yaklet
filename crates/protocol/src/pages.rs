@@ -246,8 +246,8 @@ pub struct SetPageDatum {
     pub agent_id: Option<String>,
 }
 
-/// A message of a page's channel, as a page reads it: who said what, when,
-/// and the thread it's in, if it's a reply.
+/// A message of a page's channel, as a page reads it: who said what, when.
+/// Thread replies aren't read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageMessage {
     pub id: i64,
@@ -255,12 +255,10 @@ pub struct PageMessage {
     pub author: String,
     pub text: String,
     pub sent_at_ms: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thread_of: Option<i64>,
 }
 
 /// What a page reads of its channel: its newest messages, oldest first, if
-/// it may. It may while whoever made its current version (or the owner of
+/// it may. It may while whoever wrote its current files (or the owner of
 /// the agent that did) can still see the channel, so nobody leaves a page
 /// behind that goes on reading a channel they're out of.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -1865,6 +1865,9 @@ impl Chat {
                 self.channels = channels;
                 self.server_searches = search;
                 self.online = online.into_iter().collect();
+                // A page shown hears nothing of what changed while the
+                // connection was down: it reads its values again.
+                self.page_reconnected();
                 // A page shown, changed or removed while the connection was
                 // down: opened again, or back to the messages.
                 if let Some(channel) = self
@@ -2162,7 +2165,7 @@ impl Chat {
             NetEvent::Server(ServerMsg::Message(message)) => {
                 self.stopped_typing(&message);
                 self.consider_agents(&message, cx);
-                self.page_heard_message(&message);
+                self.page_heard_message(&message, false);
                 let showing = self.selected.as_deref() == Some(message.channel_id.as_str());
                 let mine = self.me.as_deref() == Some(message.author_id.as_str());
                 let seen = self.looking_at(&message.channel_id);
@@ -2233,6 +2236,7 @@ impl Chat {
                 }
             }
             NetEvent::Server(ServerMsg::Edited(mut message)) => {
+                self.page_heard_message(&message, true);
                 if message.work.is_some() {
                     self.agent_host.update(cx, |host, _| host.edited(&message));
                 }
@@ -2277,6 +2281,7 @@ impl Chat {
                 channel_id,
                 message_id,
             }) => {
+                self.page_heard_deleted(&channel_id, message_id);
                 // Its sound stops.
                 let sound = self.playing.as_ref().map(|p| p.file_id.clone());
                 if let Some(sound) = sound

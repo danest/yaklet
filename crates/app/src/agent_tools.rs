@@ -341,7 +341,10 @@ fn page_tools() -> Value {
                 channel, beside its messages, which everyone there sees. Its files are an \
                 index.html and what it uses (CSS, JavaScript, images, fonts, JSON), up to 100 \
                 files and 5 MB, by relative paths. It runs sandboxed: it can fetch public \
-                addresses, but nothing of yaklet's, and nobody's sign-in. Give its files as \
+                addresses, but nothing of yaklet's itself, and nobody's sign-in. With \
+                <script src=\".yaklet/page.js\"></script>, it has yaklet.data (get(), set(key, \
+                value), onChange: values everyone sees and sets, which set_page_data sets too) \
+                and yaklet.channel (messages(), onMessage: its channel's newest messages). Give its files as \
                 `folder`, a folder in your folder whose files make the page, with index.html \
                 at its top, or as `files`, each a path and its text. It's kept: update_page \
                 changes it, and everyone sees each change at once.",
@@ -412,7 +415,7 @@ fn page_tools() -> Value {
                     "key": { "type": "string", "description": "One line, up to 100 bytes." },
                     "value": { "description": "Any JSON; null removes it." },
                 },
-                "required": ["page_id", "key"],
+                "required": ["page_id", "key", "value"],
             },
         },
     ])

@@ -649,7 +649,7 @@ function ChannelMessages({
       </header>
       <PageTabs channel={channel} open={page?.id} choose={setPageTab} />
       {page ? (
-        <PageView chat={chat} state={state} channel={channel} page={page} close={() => setPageTab(undefined)} />
+        <PageView key={page.id} chat={chat} state={state} channel={channel} page={page} close={() => setPageTab(undefined)} />
       ) : (
         <ChannelTalk
           chat={chat}

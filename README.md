@@ -1377,7 +1377,10 @@ mode and an effort, and "which model" makes it say what it's using; a
 "make a page" makes a page with yaklet's tools, a counter, on the
 conversation's channel, and "change the page" changes it; with
 "env:NAME" too, the page has that variable on it, to see the vault's
-secrets kept off pages.
+secrets kept off pages ("note-env:NAME" puts it in the version's note, and
+"page:ID" changes that page instead). "set the value KEY=VALUE" sets one of
+the page's values (VALUE as JSON, or env:NAME), and "read the values" says
+them.
 Start the app with it found first, then add a Goose agent:
 
 ```sh

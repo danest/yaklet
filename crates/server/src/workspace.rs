@@ -491,7 +491,14 @@ enum Page {
 
 /// Changes to tables made by earlier versions, run after [`SCHEMA`]. Each
 /// runs once: it's skipped when what it adds is already there.
-const MIGRATIONS: [(&str, &str, &str); 32] = [
+const MIGRATIONS: [(&str, &str, &str); 33] = [
+    // Who wrote a page's version's files, when that's not whoever made it
+    // (a rename, or going back): whose rights its channel reading follows.
+    (
+        "page_versions",
+        "files_by",
+        "ALTER TABLE page_versions ADD COLUMN files_by TEXT",
+    ),
     (
         "messages",
         "client_id",
