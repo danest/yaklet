@@ -334,6 +334,9 @@ pub struct AgentHost {
     finding: HashSet<String>,
     /// Why finding an agent's models didn't work, the last time.
     find_problems: HashMap<String, String>,
+    /// Why an agent's last answer failed, as it said, for its owner's eyes
+    /// on this computer only, until it answers again.
+    problems: HashMap<String, String>,
 }
 
 /// What a session's settings are set to, and, for a new one, what they
@@ -393,6 +396,7 @@ impl AgentHost {
             vault: HashMap::new(),
             finding: HashSet::new(),
             find_problems: HashMap::new(),
+            problems: HashMap::new(),
         }
     }
 
@@ -419,6 +423,12 @@ impl AgentHost {
     /// Why finding its settings didn't work, the last time, if it didn't.
     pub fn find_problem(&self, agent_id: &str) -> Option<&str> {
         self.find_problems.get(agent_id).map(String::as_str)
+    }
+
+    /// Why its last answer failed, as it said, if it did: shown only on
+    /// this computer, as it can be about its files.
+    pub fn last_problem(&self, agent_id: &str) -> Option<&str> {
+        self.problems.get(agent_id).map(String::as_str)
     }
 
     /// Finds out the settings an agent offers (its models, modes and so on),
@@ -1192,6 +1202,19 @@ impl AgentHost {
             .runners
             .get(agent_id)
             .map_or("It".to_string(), |runner| runner.name().to_string());
+        match &result {
+            Err(failure) if !failure.is_local() && failure.code != acp::AUTH_REQUIRED => {
+                let said: String = redact(&failure.message, &self.hidden)
+                    .chars()
+                    .take(MOST_PROBLEM_CHARS)
+                    .collect();
+                self.problems.insert(agent_id.to_string(), said);
+            }
+            Err(_) => {}
+            Ok(_) => {
+                self.problems.remove(agent_id);
+            }
+        }
         if let Some(reply) = self.reply_mut(client_id) {
             let (state, note) = match result {
                 Ok(why) => match why.as_str() {
@@ -1616,8 +1639,12 @@ fn held_back(text: &str, hidden: &[(String, String)]) -> usize {
     cut
 }
 
+/// Most of what an agent said of a problem kept to show its owner.
+const MOST_PROBLEM_CHARS: usize = 600;
+
 /// What an answer says when the agent couldn't answer: never what it said
-/// on its own, which stays on this computer, as it can be about its files.
+/// on its own, which stays on this computer, as it can be about its files,
+/// but what kind of problem it was, when that's a common one.
 fn failure_note(name: &str, failure: &acp::Failure) -> String {
     if failure.code == acp::AUTH_REQUIRED {
         return format!(
@@ -1626,10 +1653,46 @@ fn failure_note(name: &str, failure: &acp::Failure) -> String {
     }
     eprintln!("{name}: {}", failure.message);
     if failure.is_local() {
-        format!("{name} stopped before it finished.")
-    } else {
-        format!("{name} ran into a problem, and stopped.")
+        return format!("{name} stopped before it finished.");
     }
+    let said = failure.message.to_lowercase();
+    let says = |words: &[&str]| words.iter().any(|word| said.contains(word));
+    if says(&[
+        "insufficient balance",
+        "insufficient credit",
+        "insufficient_quota",
+        "out of credits",
+        "credit balance",
+        "payment required",
+        "billing",
+        "top up",
+    ]) {
+        return format!(
+            "{name}’s model needs credits that aren’t there. Choose a free model, or one a \
+             plan covers, or add credits, then ask again."
+        );
+    }
+    if says(&[
+        "rate limit",
+        "rate_limit",
+        "too many requests",
+        "overloaded",
+    ]) {
+        return format!(
+            "{name}’s model is busy, or has had too many questions lately. Try again in a \
+             little while."
+        );
+    }
+    if says(&[
+        "model not found",
+        "model_not_found",
+        "unknown model",
+        "no such model",
+        "invalid model",
+    ]) {
+        return format!("{name}’s model isn’t available. Choose another, then ask again.");
+    }
+    format!("{name} ran into a problem, and stopped.")
 }
 
 /// Closes the sessions an agent's used least lately, past
@@ -1851,6 +1914,32 @@ mod tests {
             message: "ENOENT: /Users/ana/secret/project".into(),
         };
         assert!(!failure_note("Codex", &theirs).contains("/Users"));
+    }
+
+    #[test]
+    fn common_problems_say_what_kind_they_are() {
+        let said = |message: &str| {
+            failure_note(
+                "OpenCode",
+                &acp::Failure {
+                    code: -32603,
+                    message: message.into(),
+                },
+            )
+        };
+        assert!(
+            said(
+                "Internal error: Insufficient balance. This request is pay-as-you-go, billed \
+                 to OpenCode Models credits. Top up at https://opencode.ai/console/org_1/billing"
+            )
+            .contains("needs credits")
+        );
+        assert!(
+            !said("Insufficient balance at https://opencode.ai/console/org_1").contains("org_1")
+        );
+        assert!(said("429 Too Many Requests").contains("busy"));
+        assert!(said("Model not found: openai/gpt-9").contains("isn’t available"));
+        assert_eq!(said("boom"), "OpenCode ran into a problem, and stopped.");
     }
 
     fn hidden(secrets: &[(&str, &str)]) -> Vec<(String, String)> {

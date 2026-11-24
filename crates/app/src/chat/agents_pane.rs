@@ -39,6 +39,16 @@ struct Choice {
     group: String,
 }
 
+/// A provider's name in a dropdown: OpenCode's own two say how they're
+/// paid for, as the same model is in both and only one is a plan's.
+fn provider_name(provider: &str) -> String {
+    match provider {
+        "opencode-go" => "OpenCode Go: covered by the Go plan".to_string(),
+        "opencode" => "OpenCode Zen: pay as you go, but the free ones".to_string(),
+        other => other.to_string(),
+    }
+}
+
 /// Where an agent runs, as its card says.
 fn runs_where(chat: &Chat, agent_id: &str) -> &'static str {
     if chat.hosting.iter().any(|id| id == agent_id) {
@@ -187,6 +197,19 @@ impl Chat {
                     ),
             )
             .child(settings)
+            .children(
+                self.agent_host
+                    .read(cx)
+                    .last_problem(agent_id)
+                    .map(|problem| {
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(CORAL))
+                            .child(format!(
+                                "Its last answer failed, as it said (shown only here): {problem}"
+                            ))
+                    }),
+            )
             .into_any_element()
     }
 
@@ -639,7 +662,7 @@ impl Chat {
                     // the provider.
                     let (group, name) = match value.name.split_once('/') {
                         Some((provider, model)) if value.group.is_empty() => {
-                            (provider.to_string(), model.to_string())
+                            (provider_name(provider), model.to_string())
                         }
                         _ => (value.group.clone(), value.name.clone()),
                     };
