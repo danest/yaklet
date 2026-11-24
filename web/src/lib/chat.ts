@@ -875,7 +875,8 @@ export class Chat {
     if (!channel) return;
     const author = s.people[message.author_id]?.name ?? message.author;
     const group = isGroup(channel);
-    const place = channelTitle(s, channel);
+    // Plain: a notification's own system may not keep the marks invisible.
+    const place = channelTitle(s, channel).replace(/[\u2068\u2069]/g, "");
     let title: string;
     if (message.parent_id) {
       title = channel.kind === "direct" ? (group ? `${author} replied in ${place}` : `${author} replied`) : `${author} replied in #${channel.name}`;

@@ -88,7 +88,14 @@ export function ProfileCard({
   return (
     // A long bio on a short screen scrolls the card, rather than cutting it
     // off with its button out of reach.
-    <div className="fixed inset-0 z-40 flex items-start justify-center overflow-y-auto bg-[#0b1a33]/30 p-4 pt-[10vh]" onPointerDown={close}>
+    <div
+      className="fixed inset-0 z-40 flex items-start justify-center overflow-y-auto bg-[#0b1a33]/30 p-4 pt-[10vh]"
+      onPointerDown={(event) => {
+        // Not a press on its scrollbar, which is part of it.
+        const backdrop = event.currentTarget;
+        if (event.clientX - backdrop.getBoundingClientRect().left < backdrop.clientWidth) close();
+      }}
+    >
       <div
         ref={card}
         tabIndex={-1}

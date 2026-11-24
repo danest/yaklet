@@ -1292,6 +1292,7 @@ impl Chat {
                 cx,
             )
             .multiline(8)
+            .hint_wraps()
         });
         // The count under it changes as it's typed in.
         cx.observe(&bio_input, |_, _, cx| cx.notify()).detach();
@@ -3229,6 +3230,8 @@ impl Chat {
                 .page_shown
                 .as_ref()
                 .is_none_or(|shown| shown.channel_id != channel_id)
+            // Nor with a thread in its place, in a narrow window.
+            && (self.side_by_side || self.thread.is_none())
     }
 
     /// Marks the open channel read up to its newest message, if you're
@@ -3319,12 +3322,12 @@ impl Chat {
             // Replies reaching here are for you: in your thread, or
             // mentioning you.
             (ChannelKind::Direct, true) if Self::is_group(channel) => {
-                format!("{author} replied in {}", self.title(channel))
+                format!("{author} replied in {}", self.plain_title(channel))
             }
             (ChannelKind::Direct, true) => format!("{author} replied"),
             (_, true) => format!("{author} replied in #{}", channel.name),
             (ChannelKind::Direct, false) if Self::is_group(channel) => {
-                format!("{author} in {}", self.title(channel))
+                format!("{author} in {}", self.plain_title(channel))
             }
             (ChannelKind::Direct, false) => author,
             _ if mentions_me => format!("{author} in #{}", channel.name),
@@ -3954,6 +3957,9 @@ impl Chat {
         }
         self.thread_list.reset(0);
         self.reply_problem = None;
+        // In a narrow window the channel was out of sight under it, and is
+        // being seen again.
+        self.mark_read();
         cx.notify();
     }
 
@@ -5109,7 +5115,7 @@ impl Chat {
                 self.mark_read();
             }
             self.clear_search(window, cx);
-            window.focus(&self.composer.focus_handle(cx), cx);
+            window.focus(&self.typing_focus(cx), cx);
             return;
         }
         self.dismissed_at = Some(self.suggestion_range.start);
@@ -6341,7 +6347,7 @@ impl Chat {
         if let Some((_, full)) = self.preview.take().and_then(|preview| preview.full) {
             let _ = window.drop_image(full);
         }
-        window.focus(&self.composer.focus_handle(cx), cx);
+        window.focus(&self.typing_focus(cx), cx);
         cx.notify();
     }
 
@@ -10102,7 +10108,7 @@ impl Chat {
 
     fn close_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.profile_card.take().is_some() {
-            window.focus(&self.composer.focus_handle(cx), cx);
+            window.focus(&self.typing_focus(cx), cx);
             cx.notify();
         }
     }
@@ -10389,6 +10395,11 @@ impl Chat {
     fn typing_focus(&self, cx: &gpui::App) -> FocusHandle {
         match self.editing {
             Some(_) => self.edit_input.focus_handle(cx),
+            // In a narrow window an open thread hides the channel's box:
+            // the reply box is the one in sight.
+            None if self.thread.is_some() && !self.side_by_side => {
+                self.reply_input.focus_handle(cx)
+            }
             None => self.composer.focus_handle(cx),
         }
     }
@@ -10513,6 +10524,13 @@ impl Chat {
 
     /// A channel's name, or for a direct message the other person's name,
     /// or everyone else's in a group.
+    /// [`Self::title`] without the marks that keep each name's direction:
+    /// for sorting, as they'd sort a group after everything else, and for
+    /// the system's notifications.
+    fn plain_title(&self, channel: &Channel) -> String {
+        self.title(channel).replace(['\u{2068}', '\u{2069}'], "")
+    }
+
     fn title(&self, channel: &Channel) -> String {
         match channel.kind {
             // Each name kept to its own direction, so the comma after an
@@ -10580,7 +10598,7 @@ impl Chat {
                         .is_some_and(|other| agents.contains(&other))
             })
             .collect();
-        directs.sort_by_key(|channel| self.title(channel).to_lowercase());
+        directs.sort_by_key(|channel| self.plain_title(channel).to_lowercase());
         // Your agents, but not one whose conversation is under a label.
         let agent_rows: Vec<&String> = agents
             .iter()
@@ -10770,7 +10788,7 @@ impl Chat {
                     || self.sidebar_count(channel) > 0
             })
             .collect();
-        rows.sort_by_key(|channel| self.title(channel).to_lowercase());
+        rows.sort_by_key(|channel| self.plain_title(channel).to_lowercase());
         let toggle_id = label.id.clone();
         let menu_id = label.id.clone();
         div()
@@ -14225,7 +14243,7 @@ impl Chat {
         if let Showing::Ready(Viewable::Picture(picture)) = view.showing {
             let _ = window.drop_image(picture);
         }
-        window.focus(&self.composer.focus_handle(cx), cx);
+        window.focus(&self.typing_focus(cx), cx);
         cx.notify();
     }
 
@@ -15059,7 +15077,10 @@ impl Chat {
                         // A long one (a pasted log, an export) folded to its
                         // first lines, so it doesn't push the conversation
                         // off the screen.
+                        // An agent's answer isn't: it's what was asked for,
+                        // and it's written as it's read.
                         let foldable = !big
+                            && message.work.is_none()
                             && (shown.text.lines().count() > FOLD_LINES
                                 || shown.text.chars().count() > FOLD_CHARS);
                         let folded = foldable && !self.unfolded.contains(&id);
@@ -15115,9 +15136,14 @@ impl Chat {
                                                 chat.unfolded.insert(id);
                                             }
                                             // Its height changed, in the channel and
-                                            // the thread both.
-                                            chat.list.remeasure();
-                                            chat.thread_list.remeasure();
+                                            // the thread both: it grows and shrinks
+                                            // below where it is, rather than its
+                                            // list keeping to its end.
+                                            let top = chat.list.logical_scroll_top();
+                                            let thread_top = chat.thread_list.logical_scroll_top();
+                                            chat.remeasure_message(id);
+                                            chat.list.scroll_to(top);
+                                            chat.thread_list.scroll_to(thread_top);
                                             cx.notify();
                                         }))
                                         .child(if folded { "Show more" } else { "Show less" }),
@@ -16035,7 +16061,7 @@ impl Chat {
                     && self.closed.contains(&channel.id)
             })
             .collect();
-        closed.sort_by_key(|channel| self.title(channel).to_lowercase());
+        closed.sort_by_key(|channel| self.plain_title(channel).to_lowercase());
         if !closed.is_empty() {
             pane =
                 pane.child(section_title("Closed")).child(
@@ -17836,7 +17862,7 @@ impl Render for Chat {
                 }
                 if event.keystroke.key == "escape" && chat.sidebar_menu.is_some() {
                     chat.sidebar_menu = None;
-                    window.focus(&chat.composer.focus_handle(cx), cx);
+                    window.focus(&chat.typing_focus(cx), cx);
                     cx.stop_propagation();
                     cx.notify();
                 }

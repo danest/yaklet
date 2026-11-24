@@ -5,7 +5,7 @@ import type { ReactNode } from "react";
 import { channelTitle, typingIn } from "#/lib/chat";
 import type { ChatState, Thread } from "#/lib/chat";
 import { Composer } from "./Composer";
-import { MessageItem, PendingRow, groupedWith, rowState, useStayAtEnd } from "./Messages";
+import { MessageItem, PendingRow, StopFollowing, groupedWith, rowState, useStayAtEnd } from "./Messages";
 import type { Editing, RowContext } from "./Messages";
 import { Icon } from "./shared";
 
@@ -32,6 +32,9 @@ export function ThreadPanel({
   lit.current = state.lit;
   const [holdAtEnd] = useState(() => () => lit.current !== undefined);
   useStayAtEnd(box, content, atBottom, holdAtEnd);
+  const [stopFollowing] = useState(() => () => {
+    atBottom.current = false;
+  });
   const pending = state.pending.filter((p) => p.channel_id === thread.channel_id && p.parent_id === thread.parent_id);
   const typing = typingIn(state, thread.channel_id, thread.parent_id);
   const place = channel.kind === "direct" ? channelTitle(state, channel) : `#${channel.name}`;
@@ -100,6 +103,7 @@ export function ThreadPanel({
         className="min-h-0 flex-1 overflow-y-auto py-2"
       >
         <div ref={content} data-list>
+        <StopFollowing.Provider value={stopFollowing}>
         {thread.parent ? (
           <MessageItem
             context={context}
@@ -121,6 +125,7 @@ export function ThreadPanel({
         {pending.map((p) => (
           <PendingRow key={p.client_id} chat={chat} connected={state.connection === "open"} pending={p} />
         ))}
+        </StopFollowing.Provider>
         </div>
       </div>
       {blocked ? (
