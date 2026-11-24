@@ -914,6 +914,14 @@ published to anyone, sandboxed, until they publish a newer one or it's
 unpublished. It needs `PAGES_URL` (below): a page anyone can see is never on
 yaklet's own site.
 
+**With the vault's keys:** a page that lists in its `yaklet.json` which key
+it would send where (`{"requests": [{"secret", "url", "methods", "header"
+(and "prefix") or "query"}]}`) can, once an owner or admin allows it in its
+bar (for that version), call `yaklet.fetch(url)`: yaklet makes the request
+with the key where the ask says, and the page gets the answer with the key
+taken out, never the key. Allowing it lets everyone who sees the page make
+those requests.
+
 **On a server people use**, give pages a site of their own: add a second
 domain to the API's Worker (best a domain of its own, say
 `yourcompany-pages.com`, rather than a subdomain of yours; in the Cloudflare

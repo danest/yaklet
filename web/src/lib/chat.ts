@@ -26,6 +26,7 @@ import type {
   Label,
   LabelChange,
   Message,
+  PageAsks,
   PageChannel,
   PageDatum,
   PageOpen,
@@ -1639,6 +1640,27 @@ export class Chat {
   /** Takes a page's public address away. */
   async unpublishPage(pageId: string) {
     await this.call<null>("DELETE", `/pages/${pageId}/publish`);
+  }
+
+  /** What a page asks of the vault, and whether it's allowed. */
+  async pageAsks(pageId: string): Promise<PageAsks> {
+    return this.call<PageAsks>("GET", `/pages/${pageId}/requests`);
+  }
+
+  /** Allows what a page asks, at the version it was seen at (refused if
+   * it's changed since): owners and admins. */
+  async allowPageAsks(pageId: string, version: number): Promise<PageAsks> {
+    return this.call<PageAsks>("POST", `/pages/${pageId}/requests/allow`, { version });
+  }
+
+  /** Takes away what a page was allowed. */
+  async forbidPageAsks(pageId: string) {
+    await this.call<null>("DELETE", `/pages/${pageId}/requests/allow`);
+  }
+
+  /** A request a page makes with what it was allowed, as whoever's looking. */
+  async pageFetch(pageId: string, fetch: { url: string; method?: string; headers?: Record<string, string>; body?: string; secret?: string }): Promise<unknown> {
+    return this.call<unknown>("POST", `/pages/${pageId}/fetch`, fetch);
   }
 
   /** A page's values. */

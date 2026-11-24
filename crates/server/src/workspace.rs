@@ -217,6 +217,15 @@ const SCHEMA: &str = "
         note TEXT,
         PRIMARY KEY (page_id, version)
     );
+    -- What a page was allowed to ask of the vault (its yaklet.json's asks),
+    -- for the version it was then, by an owner or admin.
+    CREATE TABLE IF NOT EXISTS page_approvals (
+        page_id TEXT PRIMARY KEY,
+        version INTEGER NOT NULL,
+        asks TEXT NOT NULL,
+        allowed_by TEXT NOT NULL,
+        allowed_at_ms INTEGER NOT NULL
+    );
     -- Pages published at a public address, by a random id the address has.
     CREATE TABLE IF NOT EXISTS published_pages (
         page_id TEXT PRIMARY KEY,
@@ -1120,6 +1129,11 @@ pub struct Workspace {
     /// For each person (or agent) and page, when ten seconds began in which
     /// they last set its values, and how many times in them.
     page_data_passed: RefCell<HashMap<String, (i64, u32)>>,
+    /// Likewise for pages' requests with the vault's keys, and how many
+    /// are under way (see pages/requests.rs).
+    page_fetch_passed: RefCell<HashMap<String, (i64, u32)>>,
+    page_fetching: Cell<usize>,
+    page_fetching_each: RefCell<HashMap<String, usize>>,
 }
 
 impl DurableObject for Workspace {
@@ -1177,6 +1191,9 @@ impl DurableObject for Workspace {
             env,
             page_writing: Cell::new(false),
             page_data_passed: RefCell::default(),
+            page_fetch_passed: RefCell::default(),
+            page_fetching: Cell::new(0),
+            page_fetching_each: RefCell::default(),
             previewing: Cell::new(0),
             ended_sessions: RefCell::default(),
             typing_passed: RefCell::default(),
@@ -1634,6 +1651,21 @@ impl Workspace {
             (Method::Get, ["pages", page, "open"]) => {
                 let (version, published) = self.may_open_page(&caller, page)?;
                 json(&serde_json::json!({ "version": version, "published": published }))
+            }
+            (Method::Get, ["pages", page, "requests"]) => {
+                json(&self.page_asks(&caller, page).await?)
+            }
+            (Method::Post, ["pages", page, "requests", "allow"]) => {
+                let allow = body(&mut req).await?;
+                json(&self.allow_page_asks(&caller, page, allow).await?)
+            }
+            (Method::Delete, ["pages", page, "requests", "allow"]) => {
+                self.forbid_page_asks(&caller, page)?;
+                no_content()
+            }
+            (Method::Post, ["pages", page, "fetch"]) => {
+                let fetch = body(&mut req).await?;
+                json(&self.page_fetch(&caller, page, fetch).await?)
             }
             (Method::Post, ["pages", page, "publish"]) => {
                 let _turn = self.page_writing().await?;

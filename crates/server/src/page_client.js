@@ -20,8 +20,9 @@
   let port = null;
   const queued = [];
 
-  // A question for the app: answered, or refused, within 15 seconds.
-  const ask = (op, args) =>
+  // A question for the app: answered, or refused, within 15 seconds (a
+  // request, 25: yaklet gives it 15, and the app its turn).
+  const ask = (op, args, wait = 15000) =>
     new Promise((resolve, reject) => {
       if (!desktop && !framed) {
         reject(new Error("This page isn't open in yaklet, so it has no data or channel."));
@@ -35,7 +36,7 @@
       else queued.push(asked);
       setTimeout(() => {
         if (waiting.delete(id)) reject(new Error("yaklet didn't answer."));
-      }, 15000);
+      }, wait);
     });
 
   // What the app says: an answer, or news of a change.
@@ -90,7 +91,56 @@
   };
   const valuesOf = (data) => Object.fromEntries((data ?? []).map((datum) => [datum.key, datum.value]));
 
+  // What came back from a request, as fetch's answer is read.
+  const answered = (got) => {
+    const text = got.base64 ? atob(got.body) : got.body;
+    return Object.freeze({
+      status: got.status,
+      ok: got.status >= 200 && got.status < 300,
+      contentType: got.content_type ?? null,
+      location: got.location ?? null,
+      text: async () => text,
+      json: async () => JSON.parse(text),
+    });
+  };
+
+  // A request's body, as text: a string, or a form's fields; nothing else
+  // (files, bytes), which yaklet doesn't send for a page.
+  const textBody = (body) => {
+    if (body == null) return undefined;
+    if (typeof body === "string") return body;
+    if (body instanceof URLSearchParams) return body.toString();
+    throw new TypeError("A request's body is text: a string, or URLSearchParams.");
+  };
+
   window.yaklet = Object.freeze({
+    /**
+     * A request this page was allowed (in its yaklet.json, by an owner or
+     * admin), made by yaklet with the vault's secret where the ask says (a
+     * header, or a query parameter), which the page never sees. With
+     * `secret`, which ask's, if more than one match.
+     */
+    async fetch(url, init) {
+      const options = init || {};
+      // As fetch takes them: an object, pairs, or Headers.
+      const headers = {};
+      new Headers(options.headers || {}).forEach((value, name) => {
+        headers[name] = value;
+      });
+      return answered(
+        await ask(
+          "fetch",
+          {
+            url: String(url),
+            method: options.method,
+            headers,
+            body: textBody(options.body),
+            secret: options.secret,
+          },
+          25000,
+        ),
+      );
+    },
     data: Object.freeze({
       /** Every value, as `{key: value}`; or with a key, that one's value (or null). */
       async get(key) {

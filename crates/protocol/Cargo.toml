@@ -7,6 +7,9 @@ license.workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+# Checking where a page's requests go (pages.rs). The app and server
+# already build it.
+url = "2"
 
 [dev-dependencies]
 proptest = "1"

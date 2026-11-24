@@ -34,6 +34,8 @@ use yaklet_protocol::pages::{
 
 use super::*;
 
+mod requests;
+
 #[derive(Deserialize)]
 struct PageRow {
     id: String,
@@ -907,6 +909,10 @@ impl Workspace {
             vec![row.id.clone().into()],
         )?;
         self.let_go_of_published(&row.id).await;
+        self.sql.exec(
+            "DELETE FROM page_approvals WHERE page_id = ?",
+            vec![row.id.clone().into()],
+        )?;
         self.pages_changed(&row.channel_id)?;
         let hashes: HashSet<String> = versions
             .iter()

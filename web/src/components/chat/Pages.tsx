@@ -1,11 +1,12 @@
 // A channel's pages, as tabs beside its messages (docs/pages.md): each a
 // small web page the workspace keeps, shown in a sandboxed frame, so its
 // code runs on no site's origin and can't reach anyone's session.
-import { forwardRef, useEffect, useRef, useState } from "react";
+import { Component, forwardRef, useEffect, useRef, useState } from "react";
+import type { ReactNode } from "react";
 import type { RefObject } from "react";
 import type { Chat, ChatState } from "#/lib/chat";
 import { managesPeople } from "#/lib/protocol";
-import type { Channel, PageOpen, PageTab, PageVersion } from "#/lib/protocol";
+import type { Channel, PageAsks, PageOpen, PageTab, PageVersion } from "#/lib/protocol";
 import { LinkButton, fileSize, whenSaid } from "./shared";
 
 /** What a page's frame may do: run its code, show forms, open windows that
@@ -76,6 +77,20 @@ export function PageView({ chat, state, channel, page, close }: { chat: Chat; st
     return () => {
       gone = true;
       if (renew) clearTimeout(renew);
+    };
+  }, [chat, pageId, version]);
+
+  // What it asks of the vault, for the version it's at.
+  const [asks, setAsks] = useState<PageAsks | undefined>();
+  useEffect(() => {
+    let gone = false;
+    setAsks(undefined);
+    chat
+      .pageAsks(pageId)
+      .then((answer) => !gone && setAsks(answer))
+      .catch(() => {});
+    return () => {
+      gone = true;
     };
   }, [chat, pageId, version]);
 
@@ -169,6 +184,39 @@ export function PageView({ chat, state, channel, page, close }: { chat: Chat; st
           </LinkButton>
         )}
       </div>
+      {asks && asks.asks.length > 0 && (
+        <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-line bg-blue-tint px-3 py-1.5 text-[13px]" data-page-asks>
+          <span className="min-w-0 flex-1">
+            {asks.allowed ? "Uses " : "Asks to use "}
+            {asks.asks.map((ask, n) => (
+              <span key={n}>
+                {n > 0 && "; "}
+                <b>{ask.secret}</b> to <b>{hostOf(ask.url)}</b> {ask.url} ({ask.methods.join(", ")}), {ask.header ? `in its ${ask.header} header` : `as its ${ask.query} parameter`}
+              </span>
+            ))}
+            {asks.allowed
+              ? `, allowed by ${state.people[asks.allowed_by ?? ""]?.name ?? "someone"}.`
+              : asks.allowed_version
+                ? `: allowed for version ${asks.allowed_version}, and changed since.`
+                : ": not allowed yet."}
+            {(asks.problems ?? []).map((problem) => (
+              <span key={problem} className="block text-coral">
+                {problem}
+              </span>
+            ))}
+          </span>
+          {mayPublish && !asks.allowed && !(asks.problems ?? []).length && (
+            <LinkButton disabled={busy} onClick={() => act(() => chat.allowPageAsks(pageId, asks.version).then(setAsks))}>
+              Allow
+            </LinkButton>
+          )}
+          {manages && asks.allowed_by && (
+            <LinkButton danger disabled={busy} onClick={() => act(() => chat.forbidPageAsks(pageId).then(() => chat.pageAsks(pageId).then(setAsks)))}>
+              Take back
+            </LinkButton>
+          )}
+        </div>
+      )}
       {versions && (
         <ul className="max-h-56 shrink-0 overflow-y-auto border-b border-line px-3 py-1 text-[13px]" data-page-versions>
           {versions.map((kept) => (
@@ -260,6 +308,20 @@ function usePageBridge(chat: Chat, state: ChatState, pageId: string, channel: Ch
         case "channel.messages":
           work = chat.pageChannel(pageId, typeof args.limit === "number" ? args.limit : undefined);
           break;
+        case "fetch": {
+          const headers: Record<string, string> = {};
+          if (args.headers && typeof args.headers === "object") {
+            for (const [name, value] of Object.entries(args.headers as Record<string, unknown>)) headers[name] = String(value);
+          }
+          work = chat.pageFetch(pageId, {
+            url: String(args.url ?? ""),
+            method: typeof args.method === "string" ? args.method : undefined,
+            headers,
+            body: typeof args.body === "string" ? args.body : undefined,
+            secret: typeof args.secret === "string" ? args.secret : undefined,
+          });
+          break;
+        }
         case "channel.listen":
           work = chat.pageChannel(pageId, 1).then((read) => {
             if (live && from === mine) listening.current = read.readable;
@@ -368,6 +430,36 @@ function usePageBridge(chat: Chat, state: ChatState, pageId: string, channel: Ch
       if (id >= oldest && !now.has(id) && listening.current) tell({ event: "message", change: { id, deleted: true } });
     }
   }, [messages]);
+}
+
+/** An address's host, or the address itself if it isn't one. */
+function hostOf(url: string): string {
+  return URL.canParse(url) ? new URL(url).host : url;
+}
+
+/**
+ * Keeps whatever goes wrong showing a page to the page: a page (or its
+ * yaklet.json) is anyone's, and nothing in it should take the chat around
+ * it down. Its tabs, and the way back to the messages, stay.
+ */
+export class PageBoundary extends Component<{ children: ReactNode; close: () => void }, { failed: boolean }> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  render() {
+    if (!this.state.failed) return this.props.children;
+    return (
+      <div className="flex min-h-0 flex-1 flex-col items-start gap-2 p-4 text-[14px] text-ink-soft" data-page-failed>
+        <p>This page couldn't be shown here.</p>
+        <button type="button" className="cursor-pointer font-semibold text-blue hover:underline" onClick={this.props.close}>
+          Back to the messages
+        </button>
+      </div>
+    );
+  }
 }
 
 /** The page's frame, sandboxed as its address is served. */

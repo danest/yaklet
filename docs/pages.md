@@ -7,15 +7,15 @@ A sales channel can have a pipeline page an agent keeps up to date; a project
 channel, a page of its plan. They live in the workspace, with no public address
 unless an owner or admin publishes one.
 
-This is the first three steps of four, and half the fourth:
+All four steps:
 
 1. **Pages**: kept and served by the server, shown as tabs in the web app,
    made and changed by agents' tools.
 2. **In the desktop app**, in an embedded WebKit view.
 3. **Live data** (this): each page's own values, reading its channel, and
    drawing again as they change.
-4. **Publishing** a page to a public address in one step (this), and
-   **server-side requests** that can use the vault's keys safely.
+4. **Publishing** a page to a public address in one step, and **requests
+   with the vault's keys**, made by yaklet so the page never sees them.
 
 ## What a page is
 
@@ -155,6 +155,99 @@ a counter) is the same for everyone at once. A page can also read its
   conversation can read), and `set_page_data` sets one of its own channel's
   pages' values, never with a vault secret in it.
 
+## Requests with the vault's keys
+
+A page can call an API with one of the vault's keys (a CRM's, say) without
+ever seeing it:
+
+1. **It asks**, in a `yaklet.json` at its root, which secret it would send
+   where, how, and in what:
+
+   ```json
+   { "requests": [{
+       "secret": "HUBSPOT_TOKEN",
+       "url": "https://api.hubapi.com/crm/v3/",
+       "methods": ["GET"],
+       "header": "Authorization", "prefix": "Bearer "
+   }] }
+   ```
+
+   - `url` is where its requests start: https, written in plain ASCII (so a
+     look-alike can't pass for another; the bar shows it as it's read, host
+     first), to a host on the internet (not a private network's), with no
+     query, fragment or password. A request's path must be it, or under it
+     by whole segments (`/v1/files` has `/v1/files/a`, not
+     `/v1/files_admin`).
+   - `methods`: GET (if none are said), POST, PUT, PATCH or DELETE.
+   - **Where the secret goes:** a header (`header`, after an optional
+     `prefix` of plain text, as `"Bearer "`), or a query parameter (`query`,
+     a plain name). yaklet puts it there; the page never names it, and can't
+     put it anywhere else.
+   - `allow_headers`: headers its requests may set besides the few any may
+     (`Accept`, `Accept-Language`, `Content-Type`, `If-Match`,
+     `If-None-Match`, `If-Modified-Since`, `If-Unmodified-Since`,
+     `Idempotency-Key`, `Prefer`), as an API needs (`"Notion-Version"`).
+   - **Its secret:** 20 characters or more, at least 10 of them different,
+     on one line of plain characters: anything that says back what a page
+     sends could otherwise tell it whether it guessed the secret.
+   - Up to 10.
+2. **An owner or admin allows it**, in one step: the page's bar says what it
+   asks, and **Allow**, which allows **the version they saw** (refused if it
+   changed in between). Once anyone changes the page, it asks again (the bar
+   says it was allowed for an earlier version), as the code that uses the
+   key is new. **Take back** undoes it, even in an archived channel.
+3. **It asks yaklet** to make each request, through the app showing it, as
+   whoever's looking:
+
+   ```js
+   const answer = await yaklet.fetch("https://api.hubapi.com/crm/v3/objects/deals?limit=10");
+   const deals = await answer.json();
+   ```
+
+   yaklet checks it's one the page was allowed, puts the secret where the
+   ask says (in place of any such header or parameter the page set), and
+   makes it, giving back the status, kind and body (up to 1 MB). `secret`
+   in `fetch`'s options picks which ask's, if more than one match. A
+   redirect isn't followed; its address comes back. Each gets 15 seconds;
+   the page waits 25. A body is text (a string, or `URLSearchParams`).
+
+- **What a page's request can't have:** a path with anything encoded that
+  could climb out on some servers (an encoded slash, dot, backslash or `%`,
+  `%u…`, or a `;`); any header but those above; an `Accept` that asks for a
+  charset; `_method` in its query or body, which some frameworks read as
+  another method; a body on a GET. No ask can name a header that asks for
+  part of an answer (`Range`), another charset or encoding of it, another
+  method or path (`X-HTTP-Method-Override`, `X-Original-URL` and the like),
+  or the connection's own (`Host`, `Cookie`, `cf-…`, `x-forwarded-…` and so
+  on).
+- **Who:** anyone who sees the page, but a guest; anything but a GET, only
+  whoever can say something in its channel (not an archived one). **Allowing
+  a page lets everyone who sees it make those requests**, through the page or
+  not: allow only what everyone in the channel may do and see, with a key
+  that can do only that.
+- **An answer with the secret in it isn't given at all**, nor one in a
+  charset other than UTF-8 (in which it could pass unseen): yaklet looks for
+  it whatever its letters' case, with NULs between its characters (as
+  UTF-16 writes it), as addresses, JSON and HTML escape it (each alone and
+  all together, twice), in base64 however it lines up, across lines, and,
+  for a secret of several lines, any of them; in the body, its kind and a
+  redirect's address. That's as well as it can tell: an API can say a
+  secret back some other way, or a piece of it. Allow only APIs that don't
+  say credentials back.
+- **Not too often:** 30 requests in ten seconds and 40 a minute per person
+  and page, then 120 a minute per page, for everyone looking at it, so a page
+  open on many screens doesn't run up the account the key is for; two at
+  once per person, and a few at once in the workspace. Kept in memory, they
+  start again when a workspace that's been idle is woken. Better, an agent
+  keeps what's slow or costly in the page's values.
+- **Kept as allowed:** the approval stays if the secret's value is replaced,
+  or whoever allowed it stops being an admin; take it back if that matters.
+- On a development server, `http://localhost` and `http://127.0.0.1` are
+  allowed too, for trying a page out against a pretend service. Private
+  networks' addresses (however written) are refused; a name that leads to
+  one can't be told from here, and Cloudflare's network, which the server's
+  requests go out through, doesn't reach them.
+
 ## Published
 
 An owner or admin can **publish** a page (Publish, in its bar, asked once
@@ -251,6 +344,10 @@ The view is a browser of its own, and kept to the page:
 | `POST /workspaces/{id}/pages/{page}/publish` | Owners and admins: publishes the version it's at; `{url}`, its public address (the same, published already) |
 | `DELETE /workspaces/{id}/pages/{page}/publish` | Takes the public address away (owners and admins, and whoever can change it) |
 | `GET /s/{id}/{path}` | A published page's file, sandboxed, on pages' own site (and `HEAD`, `Range`, `If-None-Match`) |
+| `GET /workspaces/{id}/pages/{page}/requests` | What it asks of the vault, and whether it's allowed |
+| `POST /workspaces/{id}/pages/{page}/requests/allow` | Owners and admins: `{version}`, allows it, at the version they saw |
+| `DELETE /workspaces/{id}/pages/{page}/requests/allow` | Takes it back |
+| `POST /workspaces/{id}/pages/{page}/fetch` | `{url, method?, headers?, body?, secret?}` → `{status, content_type?, location?, body, base64?}` |
 | `GET /p/{token}/{path}` | A page's file, sandboxed (and `HEAD`, `Range`, `If-None-Match`) |
 
 A request making or changing a page can be up to about 7 MB, its files in

@@ -12,7 +12,7 @@
 
 use std::cell::{Cell, RefCell};
 
-use yaklet_protocol::pages::{PageTab, PageVersion, SetPageDatum};
+use yaklet_protocol::pages::{PageAsks, PageFetch, PageTab, PageVersion, SetPageDatum};
 
 use super::*;
 
@@ -42,6 +42,8 @@ pub(super) struct PageShown {
     publishing: bool,
     /// The public address's id `public_url` is for.
     public_id: Option<String>,
+    /// What it asks of the vault, for the version it's at, once known.
+    asks: Option<PageAsks>,
     /// Whether the page hears of its channel's new messages: once it's
     /// asked, and yaklet's said it may read them.
     listening: bool,
@@ -134,6 +136,7 @@ impl Chat {
                 public_url: None,
                 publishing: false,
                 public_id: None,
+                asks: None,
                 listening: false,
                 asking: 0,
                 asked: (0, 0),
@@ -142,6 +145,7 @@ impl Chat {
         if self.page_shown.is_some() {
             self.hear_pages(cx);
             self.open_shown_page(cx);
+            self.load_page_asks(cx);
         } else {
             // Back to the messages, which have been seen now.
             self.mark_read();
@@ -227,6 +231,11 @@ impl Chat {
             "channel.listen" => {
                 Box::new(move || to_value(api.page_channel(&workspace, &page, Some(1))?))
             }
+            "fetch" => Box::new(move || {
+                let fetch: PageFetch = serde_json::from_value(args)
+                    .map_err(|_| "A request is its url, method, headers and body.".to_string())?;
+                to_value(api.page_fetch(&workspace, &page, &fetch)?)
+            }),
             _ => {
                 self.tell_page(
                     serde_json::json!({ "id": id, "error": "yaklet doesn't know that." }),
@@ -393,7 +402,9 @@ impl Chat {
             Some(tab) if tab.version != shown.version => {
                 shown.version = tab.version;
                 shown.versions = None;
+                shown.asks = None;
                 self.open_shown_page(cx);
+                self.load_page_asks(cx);
             }
             // Published or unpublished, here or by someone else, at
             // whichever address: its public address, asked for, or gone.
@@ -520,6 +531,73 @@ impl Chat {
                 if current(chat) {
                     chat.open_shown_page(cx);
                 }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// What the page shown asks of the vault, for the version it's at.
+    fn load_page_asks(&mut self, cx: &mut Context<Self>) {
+        let Some(shown) = self.page_shown.as_ref() else {
+            return;
+        };
+        let (api, workspace) = (self.api.clone(), self.workspace_id.clone());
+        let (page, version) = (shown.page_id.clone(), shown.version);
+        cx.spawn(async move |this, cx| {
+            let asked = {
+                let page = page.clone();
+                cx.background_executor()
+                    .spawn(async move { api.page_asks(&workspace, &page) })
+                    .await
+            };
+            this.update(cx, |chat, cx| {
+                if let Some(shown) = chat
+                    .page_shown
+                    .as_mut()
+                    .filter(|shown| shown.page_id == page && shown.version == version)
+                    && let Ok(asks) = asked
+                {
+                    shown.asks = Some(asks);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Allows what the page shown asks of the vault, or takes it away.
+    fn allow_shown_page(&mut self, allow: Option<u32>, cx: &mut Context<Self>) {
+        let Some(shown) = self.page_shown.as_ref() else {
+            return;
+        };
+        let (api, workspace, page) = (
+            self.api.clone(),
+            self.workspace_id.clone(),
+            shown.page_id.clone(),
+        );
+        cx.spawn(async move |this, cx| {
+            let done = {
+                let page = page.clone();
+                cx.background_executor()
+                    .spawn(async move { api.allow_page_asks(&workspace, &page, allow) })
+                    .await
+            };
+            this.update(cx, |chat, cx| {
+                match done {
+                    Ok(()) => chat.load_page_asks(cx),
+                    Err(problem) => {
+                        if let Some(shown) = chat
+                            .page_shown
+                            .as_mut()
+                            .filter(|shown| shown.page_id == page)
+                        {
+                            shown.problem = Some(problem);
+                        }
+                    }
+                }
+                cx.notify();
             })
             .ok();
         })
@@ -807,6 +885,81 @@ impl Chat {
             }
             list
         });
+        // What it asks of the vault: allowed, or for an owner or admin to
+        // allow.
+        let asks = shown
+            .asks
+            .as_ref()
+            .filter(|asks| !asks.asks.is_empty())
+            .map(|asks| {
+                let what = asks
+                    .asks
+                    .iter()
+                    .map(|ask| {
+                        let host = url::Url::parse(&ask.url)
+                            .ok()
+                            .and_then(|url| url.host_str().map(str::to_string))
+                            .unwrap_or_default();
+                        let place = match (&ask.header, &ask.query) {
+                            (Some(header), _) => format!("in its {header} header"),
+                            (_, Some(query)) => format!("as its {query} parameter"),
+                            _ => String::new(),
+                        };
+                        format!(
+                            "{} to {host}: {} ({}), {place}",
+                            ask.secret,
+                            ask.url,
+                            ask.methods.join(", ")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                let said = if asks.allowed {
+                    format!(
+                        "Uses {what}, allowed by {}.",
+                        self.name(asks.allowed_by.as_deref().unwrap_or_default())
+                    )
+                } else if let Some(version) = asks.allowed_version {
+                    format!("Asks to use {what}: allowed for version {version}, and changed since.")
+                } else {
+                    format!("Asks to use {what}: not allowed yet.")
+                };
+                let mut line = div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(14.))
+                    .px(px(16.))
+                    .py(px(6.))
+                    .border_b_1()
+                    .border_color(rgb(LINE))
+                    .bg(rgb(BLUE_TINT))
+                    .text_size(px(13.))
+                    .child(
+                        div().flex_1().min_w_0().child(said).children(
+                            asks.problems
+                                .iter()
+                                .map(|problem| div().text_color(rgb(CORAL)).child(problem.clone())),
+                        ),
+                    );
+                let manages = !self.guest && self.role.manages_people();
+                if manages && writable && !asks.allowed && asks.problems.is_empty() {
+                    let version = asks.version;
+                    line = line.child(link_button("page-asks-allow", "Allow").on_click(
+                        cx.listener(move |chat, _, _, cx| chat.allow_shown_page(Some(version), cx)),
+                    ));
+                }
+                if manages && asks.allowed_by.is_some() {
+                    line = line.child(
+                        link_button("page-asks-forbid", "Take back")
+                            .text_color(rgb(CORAL))
+                            .on_click(
+                                cx.listener(|chat, _, _, cx| chat.allow_shown_page(None, cx)),
+                            ),
+                    );
+                }
+                line
+            });
         // The page's problem, or the window's (shown in the message box's
         // place otherwise, which a page takes).
         let problem = shown
@@ -838,6 +991,7 @@ impl Chat {
             .flex()
             .flex_col()
             .child(bar)
+            .children(asks)
             .children(versions)
             .children(problem)
             .child(body)
