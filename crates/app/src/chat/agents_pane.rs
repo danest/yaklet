@@ -99,6 +99,19 @@ fn paid_heading(paid: Paid, provider: &str) -> String {
     }
 }
 
+/// What a dropdown's search matches a choice by: its name, value, group,
+/// description, and how it's paid for, lowercase.
+fn search_text(value: &crate::acp::SettingValue) -> String {
+    let paid = paid_for(&value.value)
+        .map(|(paid, provider)| paid_heading(paid, provider))
+        .unwrap_or_default();
+    format!(
+        "{} {} {} {} {paid}",
+        value.name, value.value, value.group, value.description
+    )
+    .to_lowercase()
+}
+
 /// A model's name on its dropdown's button: without its provider, with
 /// how it's paid for, as "DeepSeek V4.1 Flash · Go plan".
 fn model_label(value: &str, name: &str) -> String {
@@ -264,6 +277,7 @@ impl Chat {
                 self.agent_host
                     .read(cx)
                     .last_problem(agent_id)
+                    .filter(|_| here)
                     .map(|problem| {
                         div()
                             .text_size(px(12.))
@@ -705,18 +719,7 @@ impl Chat {
             .values
             .iter()
             .filter(|value| chosen.as_ref() != Some(&value.value))
-            .filter(|value| {
-                let paid = paid_for(&value.value)
-                    .map(|(paid, provider)| paid_heading(paid, provider))
-                    .unwrap_or_default();
-                matches(
-                    format!(
-                        "{} {} {} {} {paid}",
-                        value.name, value.value, value.group, value.description
-                    )
-                    .to_lowercase(),
-                )
-            })
+            .filter(|value| matches(search_text(value)))
             .collect();
         // Those a plan covers first, then free ones, then those that cost,
         // each in the agent's order.
@@ -780,11 +783,7 @@ impl Chat {
                 .values
                 .iter()
                 .filter(|value| {
-                    let text = format!(
-                        "{} {} {} {}",
-                        value.name, value.value, value.group, value.description
-                    )
-                    .to_lowercase();
+                    let text = search_text(value);
                     words.iter().all(|word| text.contains(word))
                 })
                 .count()

@@ -513,10 +513,9 @@ impl AgentHost {
                     }
                     Err(failure) => {
                         eprintln!("finding {id}'s settings: {}", failure.message);
-                        host.find_problems.insert(
-                            id.clone(),
-                            format!("Its models couldn’t be found: {}", failure.message),
-                        );
+                        let said = redact(&failure.message, &host.hidden);
+                        host.find_problems
+                            .insert(id.clone(), format!("Its models couldn’t be found: {said}"));
                     }
                 }
                 cx.notify();
@@ -608,6 +607,7 @@ impl AgentHost {
         for id in gone {
             // Dropped, it stops.
             self.runners.remove(&id);
+            self.problems.remove(&id);
             for reply in self.replies.iter_mut().filter(|reply| reply.agent_id == id) {
                 if reply.state == WorkState::Working {
                     reply.asking.clear();
@@ -1210,7 +1210,12 @@ impl AgentHost {
                     .collect();
                 self.problems.insert(agent_id.to_string(), said);
             }
-            Err(_) => {}
+            // Stopped, or not signed in: what it said last is no longer why.
+            Err(_) => {
+                self.problems.remove(agent_id);
+            }
+            // Stopped by its owner, perhaps before it was asked: no answer.
+            Ok(why) if why == "cancelled" => {}
             Ok(_) => {
                 self.problems.remove(agent_id);
             }
@@ -1350,11 +1355,17 @@ impl AgentHost {
                         Ok(hello) => Ok((agent, hello, secrets, vault)),
                         Err(failure) => {
                             agent.kill();
-                            Err(failure.message)
+                            eprintln!("starting {agent_id}: {}", failure.message);
+                            // What it said stays here, with what it was given
+                            // hidden, as it never got to hide them itself.
+                            Err((
+                                "it didn’t start properly".to_string(),
+                                Some(redact(&failure.message, &secrets)),
+                            ))
                         }
                     }
                 }
-                Err(problem) => Err(problem),
+                Err(problem) => Err((problem, None)),
             };
             this.update(cx, |host, cx| host.started(&agent_id, started, cx))
                 .ok();
@@ -1409,12 +1420,24 @@ impl AgentHost {
                     self.ask(ask, cx);
                 }
             }
-            Err(problem) => {
-                let note = format!("Couldn’t start {}: {problem}", runner.name());
-                if std::mem::take(&mut runner.looking) {
+            Err((problem, said)) => {
+                let stop = if problem.ends_with('.') { "" } else { "." };
+                let note = format!("Couldn’t start {}: {problem}{stop}", runner.name());
+                let looking = std::mem::take(&mut runner.looking);
+                let detail = match &said {
+                    Some(said) => format!("{note} It said: {said}"),
+                    None => note.clone(),
+                };
+                if looking {
                     self.finding.remove(agent_id);
                     self.find_problems
-                        .insert(agent_id.to_string(), note.clone());
+                        .insert(agent_id.to_string(), detail.clone());
+                }
+                if let Some(said) = said {
+                    self.problems.insert(
+                        agent_id.to_string(),
+                        said.chars().take(MOST_PROBLEM_CHARS).collect(),
+                    );
                 }
                 for ask in waiting {
                     let client_id = self.post(&ask, cx);
@@ -1576,7 +1599,10 @@ impl AgentHost {
 
 /// How an agent came to start: it, what it said as it did, and the
 /// vault's secrets it was given, and when each was set; or why not.
-type Started = Result<(Rc<acp::Agent>, Value, Vec<(String, String)>, Vault), String>;
+/// An agent started, or why not: what can be said to everyone, and what it
+/// said itself, for its owner on this computer only, if it said anything.
+type Started =
+    Result<(Rc<acp::Agent>, Value, Vec<(String, String)>, Vault), (String, Option<String>)>;
 
 /// The shortest line of a value written over several lines that's hidden
 /// on its own, as a key's lines can be shown without the rest.
@@ -1639,6 +1665,16 @@ fn held_back(text: &str, hidden: &[(String, String)]) -> usize {
     cut
 }
 
+/// Whether `phrase` is in `text` as words of their own, not inside others
+/// ("rate limit", not "separate limit").
+fn has_phrase(text: &str, phrase: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric();
+    text.match_indices(phrase).any(|(at, _)| {
+        !text[..at].chars().next_back().is_some_and(word)
+            && !text[at + phrase.len()..].chars().next().is_some_and(word)
+    })
+}
+
 /// Most of what an agent said of a problem kept to show its owner.
 const MOST_PROBLEM_CHARS: usize = 600;
 
@@ -1655,33 +1691,43 @@ fn failure_note(name: &str, failure: &acp::Failure) -> String {
     if failure.is_local() {
         return format!("{name} stopped before it finished.");
     }
-    let said = failure.message.to_lowercase();
-    let says = |words: &[&str]| words.iter().any(|word| said.contains(word));
-    if says(&[
-        "insufficient balance",
-        "insufficient credit",
-        "insufficient_quota",
-        "out of credits",
-        "credit balance",
-        "payment required",
-        "billing",
-        "top up",
-    ]) {
-        return format!(
-            "{name} couldn’t answer: its model is pay as you go, and that account is out of \
-             credits. Choose a model your plan covers, or a free one, or add credits, then \
-             ask again."
-        );
-    }
+    // Its words, but not its paths or links, which could say "billing"
+    // or "rate_limit" of a folder.
+    let said = failure
+        .message
+        .to_lowercase()
+        .split_whitespace()
+        .filter(|word| !word.contains('/') && !word.contains('\\'))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let says = |phrases: &[&str]| phrases.iter().any(|phrase| has_phrase(&said, phrase));
+    // A rate limit first: some say how to pay to lift it.
     if says(&[
         "rate limit",
-        "rate_limit",
+        "rate limited",
+        "rate_limit_exceeded",
         "too many requests",
         "overloaded",
     ]) {
         return format!(
             "{name}’s model is busy, or has had too many questions lately. Try again in a \
              little while."
+        );
+    }
+    if says(&[
+        "insufficient balance",
+        "insufficient credit",
+        "insufficient credits",
+        "insufficient_quota",
+        "out of credits",
+        "credit balance",
+        "payment required",
+        "exceeded your current quota",
+    ]) {
+        return format!(
+            "{name} couldn’t answer: its model is pay as you go, and that account is out of \
+             credits. Choose a model your plan covers, or a free one, or add credits, then \
+             ask again."
         );
     }
     if says(&[
@@ -1940,6 +1986,23 @@ mod tests {
         );
         assert!(said("429 Too Many Requests").contains("busy"));
         assert!(said("Model not found: openai/gpt-9").contains("isn’t available"));
+        // Not a folder's name, nor a word inside another.
+        assert_eq!(
+            said("ENOENT: /Users/ana/src/billing-api/rate_limit.rs"),
+            "OpenCode ran into a problem, and stopped."
+        );
+        assert_eq!(
+            said("Can't stop updating: separate limit reached"),
+            "OpenCode ran into a problem, and stopped."
+        );
+        // A rate limit that says how to pay to lift it is a rate limit.
+        assert!(
+            said(
+                "Rate limit reached for requests. Add a payment method at \
+                 https://platform.openai.com/account/billing"
+            )
+            .contains("busy")
+        );
         assert_eq!(said("boom"), "OpenCode ran into a problem, and stopped.");
     }
 
