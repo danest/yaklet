@@ -4,17 +4,18 @@ A channel's pages are tabs beside its messages: small web pages the workspace
 keeps, each its own HTML, CSS, JavaScript and what they use. People and agents
 make and change them, and everyone in the channel sees each one as it is now.
 A sales channel can have a pipeline page an agent keeps up to date; a project
-channel, a page of its plan. They live in the workspace, with no public address.
+channel, a page of its plan. They live in the workspace, with no public address
+unless an owner or admin publishes one.
 
-This is the first three steps of four:
+This is the first three steps of four, and half the fourth:
 
 1. **Pages**: kept and served by the server, shown as tabs in the web app,
    made and changed by agents' tools.
 2. **In the desktop app**, in an embedded WebKit view.
 3. **Live data** (this): each page's own values, reading its channel, and
    drawing again as they change.
-4. **Server-side code** that can use the vault's keys safely, and publishing a
-   page to a public address in one step.
+4. **Publishing** a page to a public address in one step (this), and
+   **server-side requests** that can use the vault's keys safely.
 
 ## What a page is
 
@@ -154,6 +155,42 @@ a counter) is the same for everyone at once. A page can also read its
   conversation can read), and `set_page_data` sets one of its own channel's
   pages' values, never with a vault secret in it.
 
+## Published
+
+An owner or admin can **publish** a page (Publish, in its bar, asked once
+more): it gets a public address, `/s/{id}/`, that shows **the version they
+published** to anyone, without signing in. The id is random (128 bits), so
+the address is unlisted: only those it's given to find it.
+
+- **That version, until an owner or admin publishes another:** changes anyone
+  makes to the page afterwards (people, or their agents) aren't public until
+  then. The bar says which version is public, and offers **Publish version
+  N** for the newest. The version published is kept, however many changes
+  come after, so its address goes on working.
+- **Only on pages' own site,** so a page anyone can see is never on yaklet's
+  (where a page could look like yaklet asking you to sign in): publishing
+  needs `PAGES_URL`, and a public address is served only there. Better still,
+  a domain of its own, not a subdomain of yours. On a development server
+  without it, on the server's own address.
+- **Unpublished** by owners and admins (even in an archived channel), and by
+  whoever can change the page, as that only shows it to fewer; its address
+  goes first, and if that fails, it's said, and nothing changes, so nothing
+  is ever said to be unpublished while it's public. Removing the page
+  unpublishes it too.
+- **The same sandbox** as any page's address, framed by any site (it's public
+  anyway), with `Cache-Control: no-cache` and ETags, so a browser asks each
+  time and is told cheaply when nothing changed; `X-Robots-Tag: noindex`.
+- **Served by the Worker** without waking the workspace: a pointer in R2
+  (`.published/{id}.json`, apart from every workspace's files, as no
+  workspace's name starts with a dot) says which workspace, page and version;
+  an isolate keeps it (or that there's none) 5 seconds, and only an id of the
+  shape they're made in (32 hex digits) is looked for.
+- **Static:** a published page has no app around it, so `.yaklet/page.js`
+  has no data or channel there; framed by another site, it would ask that
+  site, which has nothing of yaklet's to answer with.
+- Not published in an archived channel; members and guests see the public
+  link, but don't publish.
+
 ## In the desktop app
 
 The same tabs, under a channel's name: Messages, then each page. A page is
@@ -206,11 +243,14 @@ The view is a browser of its own, and kept to the page:
 | `GET /workspaces/{id}/pages/{page}/versions` | The versions kept, newest first |
 | `POST /workspaces/{id}/pages/{page}/restore` | `{version, agent_id?}`: a new version, as that one was |
 | `DELETE /workspaces/{id}/pages/{page}` | Removes it |
-| `GET /workspaces/{id}/pages/{page}/open` | `{url, version, expires_at_ms}`: where to see it now |
+| `GET /workspaces/{id}/pages/{page}/open` | `{url, version, expires_at_ms, published_url?}`: where to see it now |
 | `GET /workspaces/{id}/pages/{page}/data` | Its values, by key |
 | `PUT /workspaces/{id}/pages/{page}/data` | `{key, value, agent_id?}`: sets one (`null` removes it), heard as `page_data` |
 | `POST /workspaces/{id}/pages/{page}/channel` | `{limit?}` → `{readable, why_not?, messages}` |
 | `GET /p/{token}/.yaklet/page.js` | The client, for its data and channel |
+| `POST /workspaces/{id}/pages/{page}/publish` | Owners and admins: publishes the version it's at; `{url}`, its public address (the same, published already) |
+| `DELETE /workspaces/{id}/pages/{page}/publish` | Takes the public address away (owners and admins, and whoever can change it) |
+| `GET /s/{id}/{path}` | A published page's file, sandboxed, on pages' own site (and `HEAD`, `Range`, `If-None-Match`) |
 | `GET /p/{token}/{path}` | A page's file, sandboxed (and `HEAD`, `Range`, `If-None-Match`) |
 
 A request making or changing a page can be up to about 7 MB, its files in

@@ -36,7 +36,7 @@ HOSTED = "false"
 
 # Where channels' pages are served from (docs/pages.md): a domain of their
 # own, added to this Worker, so a page is on no site of yours. Without it,
-# from wherever they're asked for.
+# from wherever they're asked for, and pages can't be published.
 # PAGES_URL = "https://pages.yourdomain.com"
 
 # Email is optional. Without it, people sign in with links: owners and

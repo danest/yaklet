@@ -57,6 +57,8 @@ pub const ON_BAR_SOFT: u32 = if cfg!(debug_assertions) {
 };
 pub const CORAL: u32 = 0xb3261e;
 pub const CORAL_WASH: u32 = 0xfdecea;
+/// What's public, as the web app's mint: a published page's link.
+pub const MINT: u32 = 0x17603c;
 /// A message that mentions you: its background, under the mouse, and the
 /// bar down its left side.
 pub const MENTION_WASH: u32 = 0xfff8e6;

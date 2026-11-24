@@ -217,6 +217,14 @@ const SCHEMA: &str = "
         note TEXT,
         PRIMARY KEY (page_id, version)
     );
+    -- Pages published at a public address, by a random id the address has.
+    CREATE TABLE IF NOT EXISTS published_pages (
+        page_id TEXT PRIMARY KEY,
+        publish_id TEXT NOT NULL UNIQUE,
+        published_by TEXT NOT NULL,
+        published_at_ms INTEGER NOT NULL,
+        version INTEGER
+    );
     -- Pages' data: their values, by key, as any JSON (see workspace/pages.rs).
     CREATE TABLE IF NOT EXISTS page_data (
         page_id TEXT NOT NULL,
@@ -422,7 +430,9 @@ const CHANNEL_COLUMNS: &str = "
             AS shared_with,
         (SELECT json_group_array(json_object('id', p.id, 'title', p.title,
                     'version', p.version, 'created_by', p.created_by,
-                    'updated_by', p.updated_by, 'updated_at_ms', p.updated_at_ms))
+                    'updated_by', p.updated_by, 'updated_at_ms', p.updated_at_ms,
+                    'published', (SELECT json_object('id', pp.publish_id, 'version', pp.version)
+                        FROM published_pages pp WHERE pp.page_id = p.id)))
              FROM (SELECT * FROM pages WHERE channel_id = c.id ORDER BY created_at_ms) p)
             AS pages
     FROM channels c";
@@ -491,7 +501,13 @@ enum Page {
 
 /// Changes to tables made by earlier versions, run after [`SCHEMA`]. Each
 /// runs once: it's skipped when what it adds is already there.
-const MIGRATIONS: [(&str, &str, &str); 33] = [
+const MIGRATIONS: [(&str, &str, &str); 34] = [
+    // The version a published page shows, which an owner or admin chose.
+    (
+        "published_pages",
+        "version",
+        "ALTER TABLE published_pages ADD COLUMN version INTEGER",
+    ),
     // Who wrote a page's version's files, when that's not whoever made it
     // (a rename, or going back): whose rights its channel reading follows.
     (
@@ -1616,7 +1632,17 @@ impl Workspace {
             }
             // For the Worker, to sign an address to see it by.
             (Method::Get, ["pages", page, "open"]) => {
-                json(&serde_json::json!({ "version": self.may_open_page(&caller, page)? }))
+                let (version, published) = self.may_open_page(&caller, page)?;
+                json(&serde_json::json!({ "version": version, "published": published }))
+            }
+            (Method::Post, ["pages", page, "publish"]) => {
+                let _turn = self.page_writing().await?;
+                json(&serde_json::json!({ "published": self.publish_page(&caller, page).await? }))
+            }
+            (Method::Delete, ["pages", page, "publish"]) => {
+                let _turn = self.page_writing().await?;
+                self.unpublish_page(&caller, page).await?;
+                no_content()
             }
             (Method::Delete, ["channels", channel, "members", member]) => {
                 self.take_out_of_channel(&caller, channel, member)?;

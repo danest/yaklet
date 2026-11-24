@@ -72,6 +72,8 @@ export interface PageTab {
   created_by: string;
   updated_by: string;
   updated_at_ms: number;
+  /** Published at a public address: its id, and the version it shows. */
+  published?: { id: string; version: number };
 }
 
 /** Where to see a page now: a path on this site (or with PAGES_URL, an
@@ -81,6 +83,8 @@ export interface PageOpen {
   url: string;
   version: number;
   expires_at_ms: number;
+  /** Its public address, if it's published. */
+  published_url?: string;
 }
 
 /** One of a page's values (docs/pages.md, live data). */

@@ -20,7 +20,7 @@ use worker::*;
 use yaklet_protocol::api::Role;
 use yaklet_protocol::{FileInfo, ImageInfo, Person};
 
-use workspace::pages::Kept;
+use workspace::pages::{Kept, PublishedPointer};
 
 mod directory;
 mod http;
@@ -139,7 +139,7 @@ struct UploadCheck {
 /// Whether this server runs under `wrangler dev` with `DEV_TOOLS=true`, as
 /// `script/dev` starts it. Turns on signing in without a code and logging
 /// every socket message.
-fn dev_tools(env: &Env) -> bool {
+pub(crate) fn dev_tools(env: &Env) -> bool {
     env.var("DEV_TOOLS")
         .is_ok_and(|value| value.to_string() == "true")
 }
@@ -156,6 +156,8 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         ["internal", ..] => Response::error("not found", 404),
         // A page's file, by the address `open` signed (workspace/pages.rs).
         ["p", token, rest @ ..] => serve_page(&req, &env, token, rest).await,
+        // A published page's file, by its public address.
+        ["s", publish_id, rest @ ..] => serve_published(&req, &env, publish_id, rest).await,
         // An app's incoming webhook, as Slack's are: a secret address that
         // posts to one channel.
         ["hooks", workspace, hook, secret] if plain(workspace) && plain(hook) => {
@@ -174,6 +176,9 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         }
         ["workspaces", workspace, "pages", page, "open"] => {
             open_page(&req, &env, &directory, workspace, page).await
+        }
+        ["workspaces", workspace, "pages", page, "publish"] => {
+            publish_page(&req, &env, &directory, workspace, page).await
         }
         ["workspaces", workspace, "images", rest @ ..] => {
             images::handle(req, &env, &directory, workspace, rest, images::Kind::Image).await
@@ -400,6 +405,8 @@ async fn open_page(
     #[derive(Deserialize)]
     struct Opened {
         version: u32,
+        #[serde(default)]
+        published: Option<String>,
     }
     let opened: Opened = answer.json().await?;
     let expires_at_ms = http::now_ms() + yaklet_protocol::pages::PAGE_OPEN_MS;
@@ -413,6 +420,9 @@ async fn open_page(
         url: format!("{}/p/{token}/", pages_origin(env).unwrap_or_default()),
         version: opened.version,
         expires_at_ms,
+        published_url: opened
+            .published
+            .map(|publish_id| published_url(env, req, &publish_id)),
     })
 }
 
@@ -424,7 +434,7 @@ const PAGE_CLIENT: &str = include_str!("page_client.js");
 /// `PAGES_URL`, a site of their own (a second domain on this Worker), so
 /// a page opened on its own is on no site of yaklet's, even should its
 /// sandbox be lost on the way. Its origin, as `https://pages.example`.
-fn pages_origin(env: &Env) -> Option<String> {
+pub(crate) fn pages_origin(env: &Env) -> Option<String> {
     let set = env.var("PAGES_URL").ok()?.to_string();
     let url = Url::parse(set.trim()).ok()?;
     matches!(url.scheme(), "http" | "https").then(|| url.origin().ascii_serialization())
@@ -573,21 +583,25 @@ async fn page_manifest(env: &Env, key: &str) -> Result<Option<Rc<Vec<Kept>>>> {
     Ok(Some(files))
 }
 
-/// A page's file, by an address [`open_page`] signed, straight from R2 by
-/// its version's manifest, without waking its workspace. Sandboxed, so its
-/// code runs on no site's origin, reaching nobody's session, cookies or
-/// storage, even opened on its own; never saying where it came from; and
-/// open to the page's own requests from that no-origin (its modules,
-/// fonts, JSON), as the address is all the access there is.
-async fn serve_page(req: &Request, env: &Env, token: &str, rest: &[&str]) -> Result<Response> {
+/// The headers every page's file goes out with: sandboxed, so its code
+/// runs on no site's origin, reaching nobody's session, cookies or storage,
+/// even opened on its own; never saying where it came from; open to the
+/// page's own requests from that no-origin (its modules, fonts, JSON), as
+/// the address is all the access there is. Framed only by its own site and
+/// the web app, or, published, by any site.
+fn page_headers(env: &Env, published: bool) -> Result<Headers> {
     let app_url = env.var("APP_URL").ok().map(|app| app.to_string());
+    let ancestors = if published {
+        "*".to_string()
+    } else {
+        page_frame_ancestors(app_url.as_deref())
+    };
     let headers = Headers::new();
     headers.set(
         "Content-Security-Policy",
         &format!(
             "sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox \
-             allow-modals allow-downloads; frame-ancestors {}",
-            page_frame_ancestors(app_url.as_deref())
+             allow-modals allow-downloads; frame-ancestors {ancestors}"
         ),
     )?;
     headers.set("X-Content-Type-Options", "nosniff")?;
@@ -598,28 +612,117 @@ async fn serve_page(req: &Request, env: &Env, token: &str, rest: &[&str]) -> Res
          fullscreen=(), display-capture=(), picture-in-picture=()",
     )?;
     headers.set("Access-Control-Allow-Origin", "*")?;
-    let refuse = |status: u16, said: &str| -> Result<Response> {
-        headers.set("Content-Type", "text/plain; charset=utf-8")?;
-        headers.set("Cache-Control", "no-store")?;
-        Ok(Response::error(said, status)?.with_headers(headers.clone()))
-    };
-    let head = req.method() == Method::Head;
+    Ok(headers)
+}
+
+/// A page's file not served, sandboxed still.
+fn page_refused(headers: &Headers, status: u16, said: &str) -> Result<Response> {
+    headers.set("Content-Type", "text/plain; charset=utf-8")?;
+    headers.set("Cache-Control", "no-store")?;
+    Ok(Response::error(said, status)?.with_headers(headers.clone()))
+}
+
+/// A page's file, by an address [`open_page`] signed, for an hour.
+async fn serve_page(req: &Request, env: &Env, token: &str, rest: &[&str]) -> Result<Response> {
+    let headers = page_headers(env, false)?;
     if !matches!(req.method(), Method::Get | Method::Head) {
-        return refuse(405, "Not that way.");
+        return page_refused(&headers, 405, "Not that way.");
     }
     let Some((workspace, page, version)) = read_page_token(env, token, http::now_ms()) else {
-        return refuse(404, "That page's address has run out, or isn't one.");
+        return page_refused(
+            &headers,
+            404,
+            "That page's address has run out, or isn't one.",
+        );
     };
+    // A version's files never change: kept a while.
+    headers.set("Cache-Control", "private, max-age=3600")?;
+    let served = Served {
+        workspace,
+        page,
+        version,
+        root: format!("/p/{token}/"),
+    };
+    serve_page_file(req, env, headers, &served, rest).await
+}
+
+/// A published page's file, by its public address: the version an owner or
+/// admin published, to anyone, until it's unpublished. Only on pages' own
+/// site (`PAGES_URL`; on a development server without one, anywhere), so a
+/// page anyone can see is never on yaklet's.
+async fn serve_published(
+    req: &Request,
+    env: &Env,
+    publish_id: &str,
+    rest: &[&str],
+) -> Result<Response> {
+    let headers = page_headers(env, true)?;
+    // Not to be found by searching: it's unlisted.
+    headers.set("X-Robots-Tag", "noindex, nofollow")?;
+    if !matches!(req.method(), Method::Get | Method::Head) {
+        return page_refused(&headers, 405, "Not that way.");
+    }
+    let on_pages_site = match pages_origin(env) {
+        Some(origin) => req.url()?.origin().ascii_serialization() == origin,
+        None => dev_tools(env),
+    };
+    let pointer = if on_pages_site && is_publish_id(publish_id) {
+        published_pointer(env, publish_id).await?
+    } else {
+        None
+    };
+    let Some(pointer) = pointer else {
+        return page_refused(&headers, 404, "No page is published there.");
+    };
+    // It can change any time: asked again each time, which its ETag
+    // makes cheap.
+    headers.set("Cache-Control", "no-cache")?;
+    let served = Served {
+        workspace: &pointer.workspace,
+        page: &pointer.page,
+        version: pointer.version,
+        root: format!("/s/{publish_id}/"),
+    };
+    serve_page_file(req, env, headers, &served, rest).await
+}
+
+/// Whether `id` could be a public address's id: 32 lowercase hex digits,
+/// as they're made. Anything else isn't looked for.
+fn is_publish_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Which page's version a request is for, and where its address starts.
+struct Served<'a> {
+    workspace: &'a str,
+    page: &'a str,
+    version: u32,
+    root: String,
+}
+
+/// A page's file, straight from R2 by its version's manifest, without
+/// waking its workspace: its root sent on to its slash, its client beside
+/// its files, and its files with ETags and byte ranges.
+async fn serve_page_file(
+    req: &Request,
+    env: &Env,
+    headers: Headers,
+    served: &Served<'_>,
+    rest: &[&str],
+) -> Result<Response> {
+    let head = req.method() == Method::Head;
     // Its root, without the slash its files' relative paths need.
     if rest.is_empty() && !req.path().ends_with('/') {
-        headers.set("Location", &format!("/p/{token}/"))?;
+        headers.set("Location", &served.root)?;
         headers.set("Cache-Control", "no-store")?;
         return Ok(Response::empty()?.with_status(301).with_headers(headers));
     }
     // yaklet's client, beside every page's files.
     if rest.join("/") == yaklet_protocol::pages::PAGE_CLIENT_PATH {
         headers.set("Content-Type", "text/javascript; charset=utf-8")?;
-        headers.set("Cache-Control", "private, max-age=3600")?;
         let response = if head {
             Response::empty()?
         } else {
@@ -628,20 +731,20 @@ async fn serve_page(req: &Request, env: &Env, token: &str, rest: &[&str]) -> Res
         return Ok(response.with_headers(headers));
     }
     let Some(path) = page_file_path(rest, req.path().ends_with('/')) else {
-        return refuse(404, "That page has no file there.");
+        return page_refused(&headers, 404, "That page has no file there.");
     };
-    let manifest = workspace::pages::page_manifest_key(workspace, page, version);
+    let manifest =
+        workspace::pages::page_manifest_key(served.workspace, served.page, served.version);
     let Some(files) = page_manifest(env, &manifest).await? else {
-        return refuse(404, "That version of the page is gone.");
+        return page_refused(&headers, 404, "That version of the page is gone.");
     };
     let Some(file) = files.iter().find(|file| file.path == path) else {
-        return refuse(404, "That page has no file there.");
+        return page_refused(&headers, 404, "That page has no file there.");
     };
     let etag = format!("\"{}\"", file.hash);
     headers.set("Content-Type", &file.content_type)?;
     headers.set("ETag", &etag)?;
     headers.set("Accept-Ranges", "bytes")?;
-    headers.set("Cache-Control", "private, max-age=3600")?;
     if req
         .headers()
         .get("If-None-Match")?
@@ -652,9 +755,9 @@ async fn serve_page(req: &Request, env: &Env, token: &str, rest: &[&str]) -> Res
     let range = byte_range(req.headers().get("Range")?.as_deref(), file.size);
     if range == ByteRange::Unsatisfiable {
         headers.set("Content-Range", &format!("bytes */{}", file.size))?;
-        return refuse(416, "That's past the end of the file.");
+        return page_refused(&headers, 416, "That's past the end of the file.");
     }
-    let key = workspace::pages::page_file_key(workspace, page, &file.hash);
+    let key = workspace::pages::page_file_key(served.workspace, served.page, &file.hash);
     let bucket = env.bucket("FILES")?;
     let mut get = bucket.get(key);
     let mut status = 200;
@@ -681,11 +784,109 @@ async fn serve_page(req: &Request, env: &Env, token: &str, rest: &[&str]) -> Res
     }
     let object = get.execute().await?;
     let Some(body) = object.as_ref().and_then(Object::body) else {
-        return refuse(404, "That file is missing.");
+        return page_refused(&headers, 404, "That file is missing.");
     };
     Ok(Response::from_body(body.response_body()?)?
         .with_status(status)
         .with_headers(headers))
+}
+
+/// A public address's pointer as read (or that there's none), and when.
+type ReadPointer = (i64, Option<Rc<PublishedPointer>>);
+
+thread_local! {
+    /// Public addresses' pointers, as read from R2 (or that there's none),
+    /// and when: kept a few seconds, so a page published again or
+    /// unpublished shows that soon.
+    static POINTERS: RefCell<HashMap<String, ReadPointer>> = RefCell::default();
+}
+
+/// How long an isolate keeps a public address's pointer.
+const POINTER_KEPT_MS: i64 = 5_000;
+
+/// What a public address shows, if a page is published there.
+async fn published_pointer(env: &Env, publish_id: &str) -> Result<Option<Rc<PublishedPointer>>> {
+    let now = http::now_ms();
+    let fresh = POINTERS.with(|kept| {
+        kept.borrow()
+            .get(publish_id)
+            .filter(|(read_at, _)| now - read_at < POINTER_KEPT_MS)
+            .map(|(_, pointer)| pointer.clone())
+    });
+    if let Some(pointer) = fresh {
+        return Ok(pointer);
+    }
+    let key = workspace::pages::published_key(publish_id);
+    let read = match env.bucket("FILES")?.get(key).execute().await? {
+        Some(object) => match object.body() {
+            Some(body) => serde_json::from_slice::<PublishedPointer>(&body.bytes().await?).ok(),
+            None => None,
+        },
+        None => None,
+    };
+    let pointer = read
+        .filter(|pointer| plain(&pointer.workspace) && plain(&pointer.page))
+        .map(Rc::new);
+    POINTERS.with(|kept| {
+        let mut kept = kept.borrow_mut();
+        if kept.len() >= MANIFESTS_KEPT {
+            kept.clear();
+        }
+        kept.insert(publish_id.to_string(), (now, pointer.clone()));
+    });
+    Ok(pointer)
+}
+
+/// Publishes a page, or takes its public address away, for an owner or
+/// admin who sees it: its workspace says so, and this makes the address.
+async fn publish_page(
+    req: &Request,
+    env: &Env,
+    directory: &Stub,
+    workspace: &str,
+    page: &str,
+) -> Result<Response> {
+    if !plain(workspace) || !plain(page) {
+        return Response::error("not found", 404);
+    }
+    if !matches!(req.method(), Method::Post | Method::Delete) {
+        return http::failure_response(http::Failure(405, "Not that way.".to_string()));
+    }
+    let caller = match authorize(req, directory, workspace).await? {
+        Ok(caller) => caller,
+        Err(refusal) => return Ok(refusal),
+    };
+    let mut answer = call_workspace(
+        env,
+        workspace,
+        &caller,
+        req.method(),
+        &format!("pages/{page}/publish"),
+        Body::Empty,
+    )
+    .await?;
+    if req.method() == Method::Delete || answer.status_code() != 200 {
+        return Ok(answer);
+    }
+    #[derive(Deserialize)]
+    struct Published {
+        published: String,
+    }
+    let published: Published = answer.json().await?;
+    Response::from_json(&yaklet_protocol::pages::PagePublished {
+        url: published_url(env, req, &published.published),
+    })
+}
+
+/// A published page's public address: on pages' own site, or (on a
+/// development server without one) this server's, as asked for.
+fn published_url(env: &Env, req: &Request, publish_id: &str) -> String {
+    let origin = pages_origin(env).unwrap_or_else(|| {
+        req.url()
+            .map(|url| url.origin().ascii_serialization())
+            .unwrap_or_default()
+    });
+    format!("{origin}/s/{publish_id}/")
 }
 
 /// HMAC-SHA256 (RFC 2104), for a key of at most 64 bytes.
@@ -1001,6 +1202,34 @@ mod tests {
             "a.b.+1.2.sig",
         ] {
             assert_eq!(page_token_parts(token), None, "{token:?}");
+        }
+    }
+
+    #[test]
+    fn a_published_pointer_reads_back_as_it_was_written() {
+        let pointer = PublishedPointer {
+            workspace: "dev-team".into(),
+            page: "0a1b2c".into(),
+            version: 7,
+        };
+        let written = serde_json::to_vec(&pointer).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<PublishedPointer>(&written).unwrap(),
+            pointer
+        );
+    }
+
+    #[test]
+    fn only_publish_ids_are_looked_for() {
+        assert!(is_publish_id("0123456789abcdef0123456789abcdef"));
+        for id in [
+            "",
+            "0123456789ABCDEF0123456789ABCDEF",
+            "0123456789abcdef",
+            "g123456789abcdef0123456789abcdef",
+            "../../etc/passwd/0123456789abcdef",
+        ] {
+            assert!(!is_publish_id(id), "{id}");
         }
     }
 

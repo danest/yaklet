@@ -49,6 +49,8 @@ export function PageView({ chat, state, channel, page, close }: { chat: Chat; st
   const pageId = page.id;
   const version = page.version;
   const frameRef = useRef<HTMLIFrameElement>(null);
+  // Its public address, if it's published.
+  const [publicUrl, setPublicUrl] = useState<string | undefined>();
   usePageBridge(chat, state, pageId, channel, frameUrl, frameRef);
 
   // An address for the version it's at now, and a new one before it runs
@@ -77,10 +79,32 @@ export function PageView({ chat, state, channel, page, close }: { chat: Chat; st
     };
   }, [chat, pageId, version]);
 
+  // Published (here or by someone else, at whichever address): its public
+  // address, from yaklet; unpublished, none.
+  const published = page.published;
+  const publishedId = published?.id;
+  useEffect(() => {
+    setPublicUrl(undefined);
+    if (!publishedId) return;
+    let gone = false;
+    chat
+      .openPage(pageId)
+      .then((answer) => !gone && setPublicUrl(answer.published_url))
+      .catch(() => {});
+    return () => {
+      gone = true;
+    };
+  }, [chat, pageId, publishedId]);
+
   const me = state.me ? state.people[state.me] : undefined;
   const madeByMe = page.created_by === state.me || state.people[page.created_by]?.agent?.owner_id === state.me;
   const mayRemove = !me?.guest && (madeByMe || managesPeople(me?.role));
   const writable = !channel.archived && !me?.guest;
+  const manages = !me?.guest && managesPeople(me?.role);
+  const mayPublish = writable && manages;
+  // Taking it away only shows it to fewer: whoever can change it, too, and
+  // owners and admins even in an archived channel.
+  const mayUnpublish = manages || writable;
   const who = state.people[page.updated_by]?.name ?? "Someone";
 
   const showVersions = () => {
@@ -108,6 +132,29 @@ export function PageView({ chat, state, channel, page, close }: { chat: Chat; st
           <a href={opened.url} target="_blank" rel="noreferrer" className="font-semibold text-blue hover:underline">
             Open in a new tab
           </a>
+        )}
+        {publicUrl && published && (
+          <a href={publicUrl} target="_blank" rel="noreferrer" className="font-semibold text-mint hover:underline" data-page-public>
+            {published.version === page.version ? "Public" : `Public: version ${published.version}`}
+          </a>
+        )}
+        {mayPublish && (!published || published.version !== page.version) && (
+          <LinkButton
+            disabled={busy}
+            onClick={() => {
+              const said = published
+                ? `Publish version ${page.version} of “${page.title}” at its public address, in place of version ${published.version}?`
+                : `Publish version ${page.version} of “${page.title}” at a public address? Anyone with it sees this version, without signing in, until it's unpublished or another's published.`;
+              if (window.confirm(said)) act(() => chat.publishPage(pageId).then((answer) => setPublicUrl(answer.url)));
+            }}
+          >
+            {published ? `Publish version ${page.version}` : "Publish"}
+          </LinkButton>
+        )}
+        {mayUnpublish && published && (
+          <LinkButton disabled={busy} onClick={() => act(() => chat.unpublishPage(pageId).then(() => setPublicUrl(undefined)))}>
+            Unpublish
+          </LinkButton>
         )}
         <LinkButton onClick={showVersions}>{versions ? "Hide versions" : "Versions"}</LinkButton>
         {mayRemove && (

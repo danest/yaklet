@@ -61,6 +61,9 @@ const ALLOWED: [RegExp, string[], string[]?][] = [
   // versions, going back to one, renaming and removing it.
   [/^\/workspaces\/[A-Za-z0-9_-]+\/pages\/[A-Za-z0-9_-]+\/(open|versions)$/, ["GET"]],
   [/^\/workspaces\/[A-Za-z0-9_-]+\/pages\/[A-Za-z0-9_-]+\/restore$/, ["POST"]],
+  // Publishing one at a public address, and taking it away: owners and
+  // admins, as the API checks.
+  [/^\/workspaces\/[A-Za-z0-9_-]+\/pages\/[A-Za-z0-9_-]+\/publish$/, ["POST", "DELETE"]],
   // A page's values, and its channel's newest messages, which the page asks
   // for through its frame, as whoever's looking.
   [/^\/workspaces\/[A-Za-z0-9_-]+\/pages\/[A-Za-z0-9_-]+\/data$/, ["GET", "PUT"]],
@@ -175,7 +178,8 @@ async function passApp(request: Request, url: URL): Promise<Response> {
   return (env as { API: Fetcher }).API.fetch(`https://api${target}`, init);
 }
 
-/** A page's file, by the address the API signed (docs/pages.md). */
+/** A page's file, by the address the API signed (docs/pages.md). Not a
+ * published page's: those are only on pages' own site, never this one. */
 const PAGE = /^\/p\/[A-Za-z0-9._-]+(\/[A-Za-z0-9._\/-]*)?$/;
 
 /**
