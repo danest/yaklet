@@ -155,6 +155,9 @@ pub struct TextInput {
     cancellable: bool,
     /// Its hint, when it's empty, wraps rather than ending in "…".
     hint_wraps: bool,
+    /// Wraps, but is one line: Shift-Return submits, as Return does, and
+    /// what's pasted has its line breaks made spaces.
+    one_paragraph: bool,
     /// Whether holding Space with nothing typed emits [`Talk`].
     talks: bool,
     /// Space is down, with nothing typed, and whether it's been held long
@@ -191,6 +194,7 @@ impl TextInput {
             suggesting: false,
             cancellable: false,
             hint_wraps: false,
+            one_paragraph: false,
             talks: false,
             space_down: false,
             talking: false,
@@ -310,6 +314,18 @@ impl TextInput {
     pub fn hint_wraps(mut self) -> Self {
         self.hint_wraps = true;
         self
+    }
+
+    /// Wraps its text over lines (see [`Self::multiline`]) but takes no
+    /// line breaks: for a channel's topic, which is one line.
+    pub fn one_paragraph(mut self) -> Self {
+        self.one_paragraph = true;
+        self
+    }
+
+    /// Whether it takes line breaks, typed or pasted.
+    fn takes_line_breaks(&self) -> bool {
+        self.is_multiline() && !self.one_paragraph
     }
 
     /// Escape emits [`Cancelled`], as when editing a message.
@@ -505,7 +521,7 @@ impl TextInput {
     }
 
     fn newline(&mut self, _: &Newline, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_multiline() {
+        if self.takes_line_breaks() {
             self.replace_text_in_range(None, "\n", window, cx);
         } else {
             cx.emit(Submitted);
@@ -717,7 +733,7 @@ impl TextInput {
         }
         if let Some(text) = item.text() {
             let text = text.replace("\r\n", "\n").replace('\r', "\n");
-            let text = if self.is_multiline() {
+            let text = if self.takes_line_breaks() {
                 text
             } else {
                 text.replace('\n', " ")

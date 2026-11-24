@@ -100,7 +100,10 @@ desktop) and at 320 px wide in a browser, as well as at a normal size.
   a back arrow beside it, to the conversation (on desktop as on the web),
   and Esc does the same; from an integration, the vault or sites, Esc goes
   back to Integrations. Something open over a pane (a card, a picture, the
-  emoji picker) takes Esc first.
+  emoji picker) takes Esc first, then a question the pane is asking
+  (archive this? remove them?) or the pause menu; a token shown only once
+  isn't thrown away by Esc. On desktop the pane itself holds the focus when
+  nothing in it does, or Esc would go nowhere.
 - **A press shows at once.** Buttons and links change on the press, not
   only on release: `.active` on desktop, `.pressable` or `:active` on the
   web.

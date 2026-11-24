@@ -1048,6 +1048,11 @@ impl Chat {
         }
         self.integration_open = integration;
         self.integration_removing = false;
+        // Back at the list, whatever box had the cursor is gone: the page
+        // has it, for Esc.
+        if integration.is_none() {
+            window.focus(&self.pane_focus, cx);
+        }
         // A token or address shown once goes once it's been left.
         self.app_shown = None;
         self.app_removing = None;
@@ -1073,6 +1078,7 @@ impl Chat {
         cx: &mut Context<Self>,
     ) -> Div {
         div()
+            .track_focus(&self.pane_focus)
             .flex_1()
             .min_w_0()
             .px(px(20.))
@@ -1095,6 +1101,9 @@ impl Chat {
             None => self.render_integration_list(cx),
         };
         pane.children(self.problem_note())
+            // Esc goes back from an integration to the list, and from the
+            // list to the conversation.
+            .track_focus(&self.pane_focus)
             .id("integrations-pane")
             .min_h_0()
             .overflow_y_scroll()

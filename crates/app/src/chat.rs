@@ -752,6 +752,8 @@ pub struct Chat {
     /// Whose profile is showing over the window.
     profile_card: Option<String>,
     profile_focus: FocusHandle,
+    /// The open pane's, for Esc, when nothing in it has the cursor.
+    pane_focus: FocusHandle,
     /// Whether a new picture of you is on its way to the server.
     picture_busy: bool,
     /// Loaded when the invite pane opens.
@@ -1245,8 +1247,11 @@ impl Chat {
         }
         // A long topic wraps, all of it in sight as it's changed; Return
         // still saves it.
-        let topic_input =
-            cx.new(|cx| TextInput::new("What it’s for", input_colors(), cx).multiline(4));
+        let topic_input = cx.new(|cx| {
+            TextInput::new("What it’s for", input_colors(), cx)
+                .multiline(4)
+                .one_paragraph()
+        });
         let rename_input = cx.new(|cx| TextInput::new("sales", input_colors(), cx));
         for input in [&topic_input, &rename_input] {
             cx.subscribe_in(input, window, |chat, _, _: &Submitted, window, cx| {
@@ -1552,6 +1557,7 @@ impl Chat {
             large_picture: None,
             profile_card: None,
             profile_focus: cx.focus_handle(),
+            pane_focus: cx.focus_handle(),
             picture_busy: false,
             roster: None,
             roster_loads: 0,
@@ -9803,6 +9809,26 @@ impl Chat {
     }
 
     fn show(&mut self, pane: Pane, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_pane(pane, window, cx);
+        // Something in the pane hears Esc: the box that had the cursor is
+        // out of sight now, and a pane that puts it in a box of its own
+        // has done so by here.
+        if !matches!(pane, Pane::Messages | Pane::Search) {
+            let hidden = [
+                self.composer.focus_handle(cx),
+                self.reply_input.focus_handle(cx),
+                self.edit_input.focus_handle(cx),
+            ];
+            if window
+                .focused(cx)
+                .is_none_or(|focused| hidden.contains(&focused))
+            {
+                window.focus(&self.pane_focus, cx);
+            }
+        }
+    }
+
+    fn show_pane(&mut self, pane: Pane, window: &mut Window, cx: &mut Context<Self>) {
         if pane != Pane::Invite {
             self.removing = None;
             self.handing_over = None;
@@ -10396,6 +10422,10 @@ impl Chat {
     /// Where the cursor goes back to: the message being changed, if one is,
     /// or else the box for a new one.
     fn typing_focus(&self, cx: &gpui::App) -> FocusHandle {
+        // In a pane, the pane, so Esc still leaves it.
+        if !matches!(self.pane, Pane::Messages | Pane::Search) {
+            return self.pane_focus.clone();
+        }
         match self.editing {
             Some(_) => self.edit_input.focus_handle(cx),
             // In a narrow window an open thread hides the channel's box:
@@ -15471,6 +15501,7 @@ impl Chat {
     /// you are, and how to get out.
     fn pane(&self, title: impl Into<SharedString>, cx: &mut Context<Self>) -> Div {
         div()
+            .track_focus(&self.pane_focus)
             .flex_1()
             .min_w_0()
             .px(px(20.))
@@ -15484,25 +15515,30 @@ impl Chat {
                     .items_center()
                     .gap(px(4.))
                     .pb(px(6.))
-                    .ml(px(-6.))
-                    .child(
-                        div()
-                            .id("pane-back")
-                            .size(px(26.))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(6.))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgb(BLUE_TINT)))
-                            .active(|style| style.bg(rgb(BLUE_WASH)))
-                            .tooltip(|_, cx| Tip::view("Back to the conversation (Esc)".into(), cx))
-                            .on_click(cx.listener(|chat, _, window, cx| {
-                                chat.show(Pane::Messages, window, cx)
-                            }))
-                            .child(icon("chevron-left", 16.).text_color(rgb(INK_SOFT))),
-                    )
+                    // With no conversation open, there's nowhere to go back
+                    // to.
+                    .when(self.selected.is_some(), |heading| {
+                        heading.ml(px(-6.)).child(
+                            div()
+                                .id("pane-back")
+                                .size(px(26.))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .hover(|style| style.bg(rgb(BLUE_TINT)))
+                                .active(|style| style.bg(rgb(BLUE_WASH)))
+                                .tooltip(|_, cx| {
+                                    Tip::view("Back to the conversation (Esc)".into(), cx)
+                                })
+                                .on_click(cx.listener(|chat, _, window, cx| {
+                                    chat.back_to_messages(window, cx)
+                                }))
+                                .child(icon("chevron-left", 16.).text_color(rgb(INK_SOFT))),
+                        )
+                    })
                     .child(heading_text(18.).min_w_0().truncate().child(title.into())),
             )
     }
@@ -17499,6 +17535,30 @@ impl Chat {
             .on_click(cx.listener(|chat, _, window, cx| chat.back_to_messages(window, cx)))
     }
 
+    /// Puts away a question a pane is asking (archive this channel? remove
+    /// them? which integration to add?), if one is: whether one was.
+    fn close_question(&mut self) -> bool {
+        let asking = self.archiving
+            || self.removing.is_some()
+            || self.handing_over.is_some()
+            || self.removing_agent.is_some()
+            || self.integrations_picking
+            || self.integration_removing
+            || self.app_removing.is_some()
+            || self.webhook_picking.is_some()
+            || self.vault_removing.is_some();
+        self.archiving = false;
+        self.removing = None;
+        self.handing_over = None;
+        self.removing_agent = None;
+        self.integrations_picking = false;
+        self.integration_removing = false;
+        self.app_removing = None;
+        self.webhook_picking = None;
+        self.vault_removing = None;
+        asking
+    }
+
     fn back_to_messages(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show(Pane::Messages, window, cx);
         if let Some(id) = self.selected.clone() {
@@ -17908,10 +17968,28 @@ impl Render for Chat {
                     cx.stop_propagation();
                     return;
                 }
+                // What's open in a pane closes first: the pause menu, or a
+                // question (archive this? remove them?) waiting for an
+                // answer.
+                if chat.pause_menu {
+                    chat.pause_menu = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                if chat.pane != Pane::Messages && chat.close_question() {
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                // A token or secret shown only once, to copy, isn't thrown
+                // away by a key.
+                if chat.app_shown.is_some() {
+                    return;
+                }
                 // Otherwise it leaves a pane, as its back button does: an
                 // integration (or the vault, or sites) for the list of them,
-                // anything else for the conversation. (A card or list open
-                // over it took it first.)
+                // anything else for the conversation, if one's open.
                 match chat.pane {
                     Pane::Messages | Pane::Search => {}
                     Pane::Integrations if chat.integration_open.is_some() => {
@@ -17922,10 +18000,11 @@ impl Render for Chat {
                         chat.show(Pane::Integrations, window, cx);
                         cx.stop_propagation();
                     }
-                    _ => {
-                        chat.show(Pane::Messages, window, cx);
+                    _ if chat.selected.is_some() => {
+                        chat.back_to_messages(window, cx);
                         cx.stop_propagation();
                     }
+                    _ => {}
                 }
             }))
             .on_mouse_down(
