@@ -36,15 +36,17 @@ html {
 
 /* The chat is an app, not a page: pulling past its top doesn't reload it or
    bounce the whole window. Its lists bounce on their own
-   (overscroll-contain). */
-html:has([data-chat-shell]),
-body:has([data-chat-shell]) {
-  overscroll-behavior: none;
+   (overscroll-contain). Only up and down: a sideways swipe still goes back
+   and forward. */
+html:has([data-chat-shell]) {
+  overscroll-behavior-y: none;
 }
 
 body {
   margin: 0;
   min-height: 100vh;
+  /* What's in sight with the browser's bars showing, on a phone. */
+  min-height: 100dvh;
   font-family: var(--font-sans);
   /* Dense UI: 15px body with snug leading. Inputs stay 16px (see Field)
      so phones don't zoom in on focus. */
@@ -74,9 +76,10 @@ label,
 }
 
 /* Holding a finger on a control doesn't select its label, as it never
-   would in a native app. Text people read and copy stays selectable. */
-button,
-[role="button"],
+   would in a native app: the buttons that give when pressed, tabs and menu
+   items. Not every button: a name or an @mention in a message is one, and
+   copying the message must keep it. */
+.pressable,
 [role="tab"],
 [role="menuitem"] {
   -webkit-user-select: none;

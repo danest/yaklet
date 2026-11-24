@@ -83,7 +83,11 @@ export function ImageViewer({ images, start, workspaceId, close }: { images: Ima
   const button = "flex min-h-9 cursor-pointer items-center gap-1.5 rounded-md px-3 text-[14px] font-semibold text-white hover:bg-white/10";
   return createPortal(
     <div role="dialog" aria-label={image.name} className="fixed inset-0 z-50 flex flex-col bg-[#0b1220]/95" onClick={close}>
-      <div className="flex items-center gap-2 px-3 py-2 text-white" onClick={(event) => event.stopPropagation()}>
+      {/* Its bar and arrows clear of the notch and the rounded corners. */}
+      <div
+        className="flex items-center gap-2 pt-[max(0.5rem,env(safe-area-inset-top))] pr-[max(0.75rem,env(safe-area-inset-right))] pb-2 pl-[max(0.75rem,env(safe-area-inset-left))] text-white"
+        onClick={(event) => event.stopPropagation()}
+      >
         <span className="min-w-0 flex-1 truncate text-[14px]">
           {image.name}
           <span className="text-white/60">
@@ -109,7 +113,7 @@ export function ImageViewer({ images, start, workspaceId, close }: { images: Ima
               event.stopPropagation();
               setIndex(index - 1);
             }}
-            className="absolute left-3 flex size-10 cursor-pointer items-center justify-center rounded-full bg-white/10 text-[22px] text-white hover:bg-white/20"
+            className="absolute left-[max(0.75rem,env(safe-area-inset-left))] flex size-10 cursor-pointer items-center justify-center rounded-full bg-white/10 text-[22px] text-white hover:bg-white/20"
           >
             ‹
           </button>
@@ -122,7 +126,7 @@ export function ImageViewer({ images, start, workspaceId, close }: { images: Ima
               event.stopPropagation();
               setIndex(index + 1);
             }}
-            className="absolute right-3 flex size-10 cursor-pointer items-center justify-center rounded-full bg-white/10 text-[22px] text-white hover:bg-white/20"
+            className="absolute right-[max(0.75rem,env(safe-area-inset-right))] flex size-10 cursor-pointer items-center justify-center rounded-full bg-white/10 text-[22px] text-white hover:bg-white/20"
           >
             ›
           </button>

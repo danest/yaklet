@@ -103,11 +103,11 @@ function TopBar() {
 
   return (
     <header
-      className="pt-[env(safe-area-inset-top)] text-white"
+      className="pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pl-[env(safe-area-inset-left)] text-white"
       style={{ backgroundColor: bar }}
     >
       <div
-        className={`mx-auto flex h-11 w-full items-center justify-between pr-[max(1rem,env(safe-area-inset-right))] pl-[max(1rem,env(safe-area-inset-left))] ${chat ? "" : home ? "max-w-4xl" : "max-w-xl"}`}
+        className={`mx-auto flex h-11 w-full items-center justify-between px-4 ${chat ? "" : home ? "max-w-4xl" : "max-w-xl"}`}
       >
         <Link
           to="/"
