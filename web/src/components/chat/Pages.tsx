@@ -1,7 +1,8 @@
 // A channel's pages, as tabs beside its messages (docs/pages.md): each a
 // small web page the workspace keeps, shown in a sandboxed frame, so its
 // code runs on no site's origin and can't reach anyone's session.
-import { forwardRef, useEffect, useRef, useState } from "react";
+import { Component, forwardRef, useEffect, useRef, useState } from "react";
+import type { ReactNode } from "react";
 import type { RefObject } from "react";
 import type { Chat, ChatState } from "#/lib/chat";
 import { managesPeople } from "#/lib/protocol";
@@ -190,7 +191,7 @@ export function PageView({ chat, state, channel, page, close }: { chat: Chat; st
             {asks.asks.map((ask, n) => (
               <span key={n}>
                 {n > 0 && "; "}
-                <b>{ask.secret}</b> to <b>{new URL(ask.url).host}</b> {ask.url} ({ask.methods.join(", ")}), {ask.header ? `in its ${ask.header} header` : `as its ${ask.query} parameter`}
+                <b>{ask.secret}</b> to <b>{hostOf(ask.url)}</b> {ask.url} ({ask.methods.join(", ")}), {ask.header ? `in its ${ask.header} header` : `as its ${ask.query} parameter`}
               </span>
             ))}
             {asks.allowed
@@ -429,6 +430,36 @@ function usePageBridge(chat: Chat, state: ChatState, pageId: string, channel: Ch
       if (id >= oldest && !now.has(id) && listening.current) tell({ event: "message", change: { id, deleted: true } });
     }
   }, [messages]);
+}
+
+/** An address's host, or the address itself if it isn't one. */
+function hostOf(url: string): string {
+  return URL.canParse(url) ? new URL(url).host : url;
+}
+
+/**
+ * Keeps whatever goes wrong showing a page to the page: a page (or its
+ * yaklet.json) is anyone's, and nothing in it should take the chat around
+ * it down. Its tabs, and the way back to the messages, stay.
+ */
+export class PageBoundary extends Component<{ children: ReactNode; close: () => void }, { failed: boolean }> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  render() {
+    if (!this.state.failed) return this.props.children;
+    return (
+      <div className="flex min-h-0 flex-1 flex-col items-start gap-2 p-4 text-[14px] text-ink-soft" data-page-failed>
+        <p>This page couldn't be shown here.</p>
+        <button type="button" className="cursor-pointer font-semibold text-blue hover:underline" onClick={this.props.close}>
+          Back to the messages
+        </button>
+      </div>
+    );
+  }
 }
 
 /** The page's frame, sandboxed as its address is served. */

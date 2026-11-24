@@ -1133,6 +1133,7 @@ pub struct Workspace {
     /// are under way (see pages/requests.rs).
     page_fetch_passed: RefCell<HashMap<String, (i64, u32)>>,
     page_fetching: Cell<usize>,
+    page_fetching_each: RefCell<HashMap<String, usize>>,
 }
 
 impl DurableObject for Workspace {
@@ -1192,6 +1193,7 @@ impl DurableObject for Workspace {
             page_data_passed: RefCell::default(),
             page_fetch_passed: RefCell::default(),
             page_fetching: Cell::new(0),
+            page_fetching_each: RefCell::default(),
             previewing: Cell::new(0),
             ended_sessions: RefCell::default(),
             typing_passed: RefCell::default(),

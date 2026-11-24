@@ -12,7 +12,7 @@ import type { Channel, Message } from "#/lib/protocol";
 import { Composer, DropZone } from "./Composer";
 import { MessageList } from "./Messages";
 import type { Editing, RowContext } from "./Messages";
-import { PageTabs, PageView } from "./Pages";
+import { PageBoundary, PageTabs, PageView } from "./Pages";
 import { AddPeople, Browse, ChannelDetails, NewChannel, NewDirect, Pins, Saved, SearchResults, directWith, findShortcuts } from "./Panes";
 import type { Shortcut } from "./Panes";
 import { ProfileCard, ProfilePane } from "./Profile";
@@ -649,7 +649,9 @@ function ChannelMessages({
       </header>
       <PageTabs channel={channel} open={page?.id} choose={setPageTab} />
       {page ? (
-        <PageView key={page.id} chat={chat} state={state} channel={channel} page={page} close={() => setPageTab(undefined)} />
+        <PageBoundary key={page.id} close={() => setPageTab(undefined)}>
+          <PageView chat={chat} state={state} channel={channel} page={page} close={() => setPageTab(undefined)} />
+        </PageBoundary>
       ) : (
         <ChannelTalk
           chat={chat}

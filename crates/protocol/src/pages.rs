@@ -310,13 +310,29 @@ pub const MAX_PAGE_FETCH_HEADER_BYTES: usize = 4096;
 /// The methods a page may ask for.
 pub const PAGE_FETCH_METHODS: [&str; 5] = ["GET", "POST", "PUT", "PATCH", "DELETE"];
 
-/// Headers a page's request may not set: what asks for part of an answer
-/// (so one with a secret in it could be read a piece at a time), how it's
-/// encoded, what turns one method into another, and the connection's own.
-/// Nor any starting `cf-`, `proxy-` or `sec-`.
-pub const PAGE_FETCH_REFUSED_HEADERS: [&str; 22] = [
+/// Headers a page's request may set, besides those its ask names: what it
+/// accepts (but not in which charset), what it sends, and conditions.
+pub const PAGE_FETCH_HEADERS: [&str; 9] = [
+    "accept",
+    "accept-language",
+    "content-type",
+    "if-match",
+    "if-none-match",
+    "if-modified-since",
+    "if-unmodified-since",
+    "idempotency-key",
+    "prefer",
+];
+
+/// Headers no ask can name, for its secret or for a page to set: what asks
+/// for part of an answer or another charset or encoding of it (so one with
+/// a secret in it could be read some other way), what turns one method or
+/// path into another, and the connection's own. Nor any starting `cf-`,
+/// `proxy-`, `sec-` or `x-forwarded-`.
+pub const PAGE_FETCH_NEVER_HEADERS: [&str; 22] = [
     "range",
     "if-range",
+    "accept-charset",
     "accept-encoding",
     "te",
     "trailer",
@@ -330,13 +346,12 @@ pub const PAGE_FETCH_REFUSED_HEADERS: [&str; 22] = [
     "cookie",
     "forwarded",
     "via",
-    "x-forwarded-for",
-    "x-forwarded-host",
-    "x-forwarded-proto",
     "x-real-ip",
     "x-http-method",
     "x-http-method-override",
     "x-method-override",
+    "x-original-url",
+    "x-rewrite-url",
 ];
 
 /// One thing a page asks: to send one of the vault's secrets to addresses
@@ -344,6 +359,8 @@ pub const PAGE_FETCH_REFUSED_HEADERS: [&str; 22] = [
 /// methods (GET, if none are said), in the header named `header` (after
 /// `prefix`, as "Bearer "), or the query parameter named `query`. yaklet
 /// puts it there; the page never names it, and can't put it anywhere else.
+/// `allow_headers`: headers the page's requests may set besides
+/// [`PAGE_FETCH_HEADERS`], as an API needs ("Notion-Version", say).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageAsk {
     pub secret: String,
@@ -356,6 +373,8 @@ pub struct PageAsk {
     pub prefix: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_headers: Vec<String>,
 }
 
 /// What a page asks of the vault, as its current version's `yaklet.json`
@@ -510,7 +529,7 @@ pub fn page_ask_problem(ask: &PageAsk, local: bool) -> Option<String> {
     }
     match (&ask.header, &ask.query) {
         (Some(header), None) => {
-            if !header_name(header) || refused_header(header) {
+            if !header_name(header) || never_header(header) {
                 return Some(format!("{header} isn't a header its secret can go in."));
             }
             if ask.prefix.as_ref().is_some_and(|prefix| {
@@ -537,6 +556,13 @@ pub fn page_ask_problem(ask: &PageAsk, local: bool) -> Option<String> {
                     .to_string(),
             );
         }
+    }
+    if let Some(header) = ask
+        .allow_headers
+        .iter()
+        .find(|header| !header_name(header) || never_header(header))
+    {
+        return Some(format!("{header} isn't a header a page may set."));
     }
     None
 }
@@ -571,7 +597,10 @@ pub fn page_fetch_allowed(
     if let Some(problem) = path_problem(url.path()) {
         return Err(format!("That address {problem}"));
     }
-    if url.query_pairs().any(|(name, _)| name == "_method") {
+    if url
+        .query_pairs()
+        .any(|(name, _)| name.eq_ignore_ascii_case("_method"))
+    {
         return Err("A request can't say it's another method.".to_string());
     }
     if fetch.headers.len() > MAX_PAGE_FETCH_HEADERS {
@@ -579,23 +608,16 @@ pub fn page_fetch_allowed(
             "A request has up to {MAX_PAGE_FETCH_HEADERS} headers."
         ));
     }
-    for (name, value) in &fetch.headers {
-        let shown: String = name.chars().take(40).collect();
-        if !header_name(name) || refused_header(name) {
-            return Err(format!("A page's request can't set {shown}."));
+    if let Some(body) = &fetch.body {
+        if method == "GET" {
+            return Err("A GET has no body.".to_string());
         }
-        if value.len() > MAX_PAGE_FETCH_HEADER_BYTES
-            || value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
-        {
-            return Err(format!("The header {shown} isn't one a request can have."));
+        if body.len() > MAX_PAGE_FETCH_BODY_BYTES {
+            return Err("A request's body is up to 256 KB.".to_string());
         }
-    }
-    if fetch
-        .body
-        .as_ref()
-        .is_some_and(|body| body.len() > MAX_PAGE_FETCH_BODY_BYTES)
-    {
-        return Err("A request's body is up to 256 KB.".to_string());
+        if body.to_ascii_lowercase().contains("_method") {
+            return Err("A request can't say it's another method.".to_string());
+        }
     }
     let matches = |ask: &PageAsk| {
         let Ok(allowed) = url::Url::parse(&ask.url) else {
@@ -611,14 +633,38 @@ pub fn page_fetch_allowed(
                 .as_ref()
                 .is_none_or(|secret| *secret == ask.secret)
     };
-    match asks.iter().position(matches) {
-        Some(ask) => Ok((ask, url)),
-        None => Err(format!(
+    let Some(index) = asks.iter().position(matches) else {
+        return Err(format!(
             "This page wasn't allowed to {method} {}{}.",
             url.origin().ascii_serialization(),
             url.path()
-        )),
+        ));
+    };
+    let ask = &asks[index];
+    for (name, value) in &fetch.headers {
+        let shown: String = name.chars().take(40).collect();
+        let allowed = header_name(name)
+            && !never_header(name)
+            && (PAGE_FETCH_HEADERS.contains(&name.to_ascii_lowercase().as_str())
+                || ask
+                    .allow_headers
+                    .iter()
+                    .any(|allowed| allowed.eq_ignore_ascii_case(name)));
+        if !allowed {
+            return Err(format!("A page's request can't set {shown}."));
+        }
+        if value.len() > MAX_PAGE_FETCH_HEADER_BYTES
+            || value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+        {
+            return Err(format!("The header {shown} isn't one a request can have."));
+        }
+        // Not in another charset, which a secret said back in could pass
+        // for something else.
+        if name.eq_ignore_ascii_case("accept") && value.to_ascii_lowercase().contains("charset") {
+            return Err("A request accepts its answer in UTF-8.".to_string());
+        }
     }
+    Ok((index, url))
 }
 
 /// Whether `path` is `prefix`, or under it by whole segments: `/v1/files`
@@ -637,7 +683,7 @@ fn under(path: &str, prefix: &str) -> bool {
 /// what's allowed on the server it goes to.
 fn path_problem(path: &str) -> Option<&'static str> {
     let lower = path.to_ascii_lowercase();
-    ["%2f", "%5c", "%2e", "%00", ";", "\\"]
+    ["%2f", "%5c", "%2e", "%00", "%25", "%u", ";", "\\"]
         .iter()
         .any(|bad| lower.contains(bad))
         .then_some("has something encoded in its path, or a ;, that could lead elsewhere.")
@@ -652,35 +698,71 @@ fn header_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
 }
 
-/// Whether a page may not set the header `name` (see
-/// [`PAGE_FETCH_REFUSED_HEADERS`]).
-fn refused_header(name: &str) -> bool {
+/// Whether no ask can name the header `name` (see
+/// [`PAGE_FETCH_NEVER_HEADERS`]).
+fn never_header(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
-    PAGE_FETCH_REFUSED_HEADERS.contains(&name.as_str())
-        || ["cf-", "proxy-", "sec-"]
+    PAGE_FETCH_NEVER_HEADERS.contains(&name.as_str())
+        || ["cf-", "proxy-", "sec-", "x-forwarded-"]
             .iter()
             .any(|start| name.starts_with(start))
 }
 
 /// Whether a request may go to `url`: https, to a host on the internet (not
-/// a private network's address); or, on a development server (`local`),
-/// http to this computer, for trying a page out against a pretend service.
+/// a private network's address, however written); or, on a development
+/// server (`local`), http to this computer, for trying a page out against a
+/// pretend service. A name that leads to a private address can't be told
+/// from here: Cloudflare's network, which the server's requests go out
+/// through, doesn't reach those.
 fn secure_or_local(url: &url::Url, local: bool) -> bool {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    let private_v4 = |ip: Ipv4Addr| {
+        let [a, b, ..] = ip.octets();
+        ip.is_private()
+            || ip.is_loopback()
+            || ip.is_link_local()
+            || ip.is_unspecified()
+            || ip.is_broadcast()
+            || ip.is_documentation()
+            || a == 0
+            || (a == 100 && (64..128).contains(&b))
+            || (a == 198 && (b == 18 || b == 19))
+            || a >= 240
+    };
+    // An IPv4 address written inside an IPv6 one (mapped, NAT64, 6to4).
+    let inside = |ip: Ipv6Addr| -> Option<Ipv4Addr> {
+        let s = ip.segments();
+        let v4 = |hi: u16, lo: u16| Ipv4Addr::from(((hi as u32) << 16) | lo as u32);
+        if let Some(mapped) = ip.to_ipv4_mapped() {
+            return Some(mapped);
+        }
+        if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+            return Some(v4(s[6], s[7]));
+        }
+        if s[0] == 0x2002 {
+            return Some(v4(s[1], s[2]));
+        }
+        None
+    };
     let this_computer = matches!(
         url.host(),
-        Some(url::Host::Domain("localhost")) | Some(url::Host::Ipv4(std::net::Ipv4Addr::LOCALHOST))
+        Some(url::Host::Domain("localhost")) | Some(url::Host::Ipv4(Ipv4Addr::LOCALHOST))
     );
     let private = match url.host() {
-        Some(url::Host::Ipv4(ip)) => {
-            ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified()
-        }
+        Some(url::Host::Ipv4(ip)) => private_v4(ip),
         Some(url::Host::Ipv6(ip)) => {
-            ip.is_loopback()
-                || ip.is_unspecified()
-                || (ip.segments()[0] & 0xfe00) == 0xfc00
-                || (ip.segments()[0] & 0xffc0) == 0xfe80
+            inside(ip).is_none_or(private_v4)
+                && (ip.is_loopback()
+                    || ip.is_unspecified()
+                    || (ip.segments()[0] & 0xfe00) == 0xfc00
+                    || (ip.segments()[0] & 0xffc0) == 0xfe80
+                    || (ip.segments()[0] & 0xffc0) == 0xfec0
+                    || inside(ip).is_some())
         }
-        Some(url::Host::Domain(host)) => host == "localhost" || host.ends_with(".localhost"),
+        Some(url::Host::Domain(host)) => {
+            let host = host.trim_end_matches('.');
+            host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local")
+        }
         None => true,
     };
     match url.scheme() {
@@ -1006,6 +1088,118 @@ mod tests {
         let mut named = fetch("https://api.hubapi.com/crm/v3/x", "GET", None);
         named.secret = Some("STRIPE_KEY".to_string());
         assert!(ok(&named).is_err(), "another ask's secret, named");
+        for (fetched, why) in [
+            (
+                fetch(
+                    "https://api.hubapi.com/crm/v3/x",
+                    "GET",
+                    Some(("Accept-Charset", "utf-16")),
+                ),
+                "another charset",
+            ),
+            (
+                fetch(
+                    "https://api.hubapi.com/crm/v3/x",
+                    "GET",
+                    Some(("Accept", "application/json; charset=utf-16")),
+                ),
+                "another charset, in Accept",
+            ),
+            (
+                fetch(
+                    "https://api.hubapi.com/crm/v3/x",
+                    "GET",
+                    Some(("X-Original-URL", "/admin")),
+                ),
+                "another path, said",
+            ),
+            (
+                fetch(
+                    "https://api.hubapi.com/crm/v3/x",
+                    "GET",
+                    Some(("X-Rewrite-URL", "/admin")),
+                ),
+                "another path, said again",
+            ),
+            (
+                fetch(
+                    "https://api.hubapi.com/crm/v3/x",
+                    "GET",
+                    Some(("X-Forwarded-Prefix", "/admin")),
+                ),
+                "a forwarded prefix",
+            ),
+            (
+                fetch(
+                    "https://api.hubapi.com/crm/v3/x",
+                    "GET",
+                    Some(("Notion-Version", "1")),
+                ),
+                "a header no ask names",
+            ),
+            (
+                fetch("https://api.hubapi.com/crm/v3/%252e%252e/x", "GET", None),
+                "encoded twice",
+            ),
+            (
+                fetch("https://api.hubapi.com/crm/v3/%u002e%u002e/x", "GET", None),
+                "encoded IIS's way",
+            ),
+        ] {
+            assert!(ok(&fetched).is_err(), "{why}");
+        }
+        let mut posted = fetch("https://api.stripe.com/v1/charges", "POST", None);
+        posted.body = Some("amount=1&_method=DELETE".to_string());
+        assert!(ok(&posted).is_err(), "another method, in the body");
+        posted.body = Some(r#"{"_METHOD":"DELETE"}"#.to_string());
+        assert!(ok(&posted).is_err(), "another method, in JSON");
+        posted.body = Some("amount=1".to_string());
+        assert!(ok(&posted).is_ok(), "a body, as allowed");
+        let mut got = fetch("https://api.stripe.com/v1/charges", "GET", None);
+        got.body = Some("x".to_string());
+        assert!(ok(&got).is_err(), "a GET with a body");
+        // A header an ask names, for an API that needs it.
+        let (asks, _) = read_page_asks(
+            br#"{"requests":[{"secret":"NOTION_KEY","url":"https://api.notion.com/v1/","header":"Authorization","prefix":"Bearer ","allow_headers":["Notion-Version"]}]}"#,
+            false,
+        );
+        assert!(
+            page_fetch_allowed(
+                &asks,
+                &fetch(
+                    "https://api.notion.com/v1/pages",
+                    "GET",
+                    Some(("Notion-Version", "2022-06-28"))
+                ),
+                false
+            )
+            .is_ok()
+        );
+        let (_, problems) = read_page_asks(
+            br#"{"requests":[{"secret":"NOTION_KEY","url":"https://api.notion.com/v1/","header":"X","allow_headers":["Accept-Charset"]}]}"#,
+            false,
+        );
+        assert!(
+            !problems.is_empty(),
+            "an ask can't let a page set what no request may"
+        );
+        for url in [
+            "https://[::ffff:127.0.0.1]/",
+            "https://[64:ff9b::a9fe:a9fe]/",
+            "https://[2002:a9fe:a9fe::]/",
+            "https://[fec0::1]/",
+            "https://100.64.0.1/",
+            "https://0.1.2.3/",
+            "https://198.18.0.1/",
+            "https://localhost./",
+        ] {
+            let json =
+                format!(r#"{{"requests":[{{"secret":"A_KEY","url":"{url}","header":"X"}}]}}"#);
+            assert!(
+                !read_page_asks(json.as_bytes(), false).1.is_empty(),
+                "a private address: {url}"
+            );
+        }
     }
 
     #[test]
@@ -1118,7 +1312,7 @@ mod tests {
             query in "[a-z0-9=&_A-Z%]{0,30}",
             host in prop::sample::select(vec!["api.hubapi.com", "api.stripe.com", "evil.com", "api.hubapi.com.evil.com"]),
             method in prop::sample::select(vec!["GET", "POST", "DELETE", "get", "TRACE"]),
-            header in prop::sample::select(vec!["Accept", "Range", "X-HTTP-Method-Override", "Authorization", "cf-ray"]),
+            header in prop::sample::select(vec!["Accept", "Range", "X-HTTP-Method-Override", "Authorization", "cf-ray", "Accept-Charset", "X-Original-URL", "Notion-Version"]),
         ) {
             let asks = hubspot();
             let fetched = fetch(&format!("https://{host}/{path}?{query}"), method, Some((header, "1")));
@@ -1128,7 +1322,8 @@ mod tests {
                 prop_assert!(under(url.path(), allowed.path()), "{} under {}", url.path(), allowed.path());
                 prop_assert!(asks[ask].methods.contains(&method.to_ascii_uppercase()));
                 prop_assert!(path_problem(url.path()).is_none());
-                prop_assert!(!refused_header(header));
+                prop_assert!(!never_header(header));
+                prop_assert!(PAGE_FETCH_HEADERS.contains(&header.to_ascii_lowercase().as_str()));
             }
         }
 

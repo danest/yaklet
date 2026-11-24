@@ -183,6 +183,13 @@ ever seeing it:
      `prefix` of plain text, as `"Bearer "`), or a query parameter (`query`,
      a plain name). yaklet puts it there; the page never names it, and can't
      put it anywhere else.
+   - `allow_headers`: headers its requests may set besides the few any may
+     (`Accept`, `Accept-Language`, `Content-Type`, `If-Match`,
+     `If-None-Match`, `If-Modified-Since`, `If-Unmodified-Since`,
+     `Idempotency-Key`, `Prefer`), as an API needs (`"Notion-Version"`).
+   - **Its secret:** 20 characters or more, at least 10 of them different,
+     on one line of plain characters: anything that says back what a page
+     sends could otherwise tell it whether it guessed the secret.
    - Up to 10.
 2. **An owner or admin allows it**, in one step: the page's bar says what it
    asks, and **Allow**, which allows **the version they saw** (refused if it
@@ -199,37 +206,47 @@ ever seeing it:
 
    yaklet checks it's one the page was allowed, puts the secret where the
    ask says (in place of any such header or parameter the page set), and
-   makes it, giving back the status, kind and body (up to 1 MB), with the
-   secret taken out. `secret` in `fetch`'s options picks which ask's, if
-   more than one match. A redirect isn't followed; its address comes back.
-   Each gets 15 seconds.
+   makes it, giving back the status, kind and body (up to 1 MB). `secret`
+   in `fetch`'s options picks which ask's, if more than one match. A
+   redirect isn't followed; its address comes back. Each gets 15 seconds;
+   the page waits 25. A body is text (a string, or `URLSearchParams`).
 
 - **What a page's request can't have:** a path with anything encoded that
-  could climb out on some servers (an encoded slash, dot or backslash, or a
-  `;`); headers that ask for part of an answer (`Range`, so one with a
-  secret in it can't be read a piece at a time), its encoding, another
-  method (`X-HTTP-Method-Override` and the like, or `_method` in the query),
-  or the connection's own (`Host`, `Content-Length`, `Cookie`, `cf-…`,
-  `proxy-…`, `sec-…` and so on).
+  could climb out on some servers (an encoded slash, dot, backslash or `%`,
+  `%u…`, or a `;`); any header but those above; an `Accept` that asks for a
+  charset; `_method` in its query or body, which some frameworks read as
+  another method; a body on a GET. No ask can name a header that asks for
+  part of an answer (`Range`), another charset or encoding of it, another
+  method or path (`X-HTTP-Method-Override`, `X-Original-URL` and the like),
+  or the connection's own (`Host`, `Cookie`, `cf-…`, `x-forwarded-…` and so
+  on).
 - **Who:** anyone who sees the page, but a guest; anything but a GET, only
   whoever can say something in its channel (not an archived one). **Allowing
   a page lets everyone who sees it make those requests**, through the page or
   not: allow only what everyone in the channel may do and see, with a key
   that can do only that.
-- **The secret taken out of what comes back is best-effort:** as it is
-  (whatever its letters' case), encoded for an address (each common way),
-  as JSON writes it, in base64, and each of its lines; bytes with it in
-  aren't given at all. An API can say a secret back some other way, or a
-  piece of it: allow only APIs that don't say credentials back.
-- **Not too often:** 30 requests in ten seconds per person and page, then
-  120 a minute per page, for everyone looking at it, so a page open on many
-  screens doesn't run up the account the key is for; and a few at once in
-  the workspace. Better, an agent keeps what's slow or costly in the page's
-  values.
+- **An answer with the secret in it isn't given at all**, nor one in a
+  charset other than UTF-8 (in which it could pass unseen): yaklet looks for
+  it whatever its letters' case, with NULs between its characters (as
+  UTF-16 writes it), as addresses, JSON and HTML escape it (each alone and
+  all together, twice), in base64 however it lines up, across lines, and,
+  for a secret of several lines, any of them; in the body, its kind and a
+  redirect's address. That's as well as it can tell: an API can say a
+  secret back some other way, or a piece of it. Allow only APIs that don't
+  say credentials back.
+- **Not too often:** 30 requests in ten seconds and 40 a minute per person
+  and page, then 120 a minute per page, for everyone looking at it, so a page
+  open on many screens doesn't run up the account the key is for; two at
+  once per person, and a few at once in the workspace. Kept in memory, they
+  start again when a workspace that's been idle is woken. Better, an agent
+  keeps what's slow or costly in the page's values.
 - **Kept as allowed:** the approval stays if the secret's value is replaced,
   or whoever allowed it stops being an admin; take it back if that matters.
 - On a development server, `http://localhost` and `http://127.0.0.1` are
-  allowed too, for trying a page out against a pretend service.
+  allowed too, for trying a page out against a pretend service. Private
+  networks' addresses (however written) are refused; a name that leads to
+  one can't be told from here, and Cloudflare's network, which the server's
+  requests go out through, doesn't reach them.
 
 ## Published
 

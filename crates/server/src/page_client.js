@@ -104,6 +104,15 @@
     });
   };
 
+  // A request's body, as text: a string, or a form's fields; nothing else
+  // (files, bytes), which yaklet doesn't send for a page.
+  const textBody = (body) => {
+    if (body == null) return undefined;
+    if (typeof body === "string") return body;
+    if (body instanceof URLSearchParams) return body.toString();
+    throw new TypeError("A request's body is text: a string, or URLSearchParams.");
+  };
+
   window.yaklet = Object.freeze({
     /**
      * A request this page was allowed (in its yaklet.json, by an owner or
@@ -125,7 +134,7 @@
             url: String(url),
             method: options.method,
             headers,
-            body: options.body == null ? undefined : String(options.body),
+            body: textBody(options.body),
             secret: options.secret,
           },
           25000,
