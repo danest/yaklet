@@ -432,7 +432,7 @@ function SidebarMenu({
       }
       onKeyDown={arrows}
       style={{ left: place.left, top: place.top }}
-      className="fixed z-40 w-56 rounded-lg border border-line bg-paper py-1 shadow-lg"
+      className="floating fixed z-40 w-56 rounded-lg bg-paper py-1"
     >
       {body}
     </div>
@@ -591,7 +591,7 @@ function PauseMenu({ chat, paused, close }: { chat: Chat; paused: boolean; close
   ];
   if (paused) choices.push(["Resume notifications", () => undefined]);
   return (
-    <div ref={menu} role="menu" className="absolute right-2 bottom-full left-2 z-30 mb-1 rounded-lg border border-line bg-paper py-1 shadow-lg">
+    <div ref={menu} role="menu" className="floating absolute right-2 bottom-full left-2 z-30 mb-1 rounded-lg bg-paper py-1">
       <p className="px-3 py-1 text-[12px] font-semibold text-ink-soft">Pause notifications</p>
       {choices.map(([label, until]) => (
         <button

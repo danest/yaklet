@@ -299,7 +299,7 @@ export function Composer({
         <ul
           role="listbox"
           aria-label="Suggestions"
-          className="absolute right-3 bottom-full left-3 z-20 mb-1 max-h-72 overflow-y-auto rounded-lg border border-line bg-paper py-1 shadow-lg md:right-4 md:left-4"
+          className="floating absolute right-3 bottom-full left-3 z-20 mb-1 max-h-72 overflow-y-auto rounded-lg bg-paper py-1 md:right-4 md:left-4"
         >
           {suggesting.items.map((item, index) => (
             <li key={item.kind === "emoji" ? item.emoji.glyph : item.id} role="option" aria-selected={index === chosen}>
@@ -460,7 +460,7 @@ export function Composer({
           type="button"
           onClick={submit}
           disabled={!recorder && !sendable}
-          className="min-h-8 cursor-pointer rounded-md bg-blue px-3 py-1 text-[14px] font-semibold text-white disabled:cursor-default disabled:opacity-40"
+          className="pressable min-h-8 cursor-pointer rounded-md bg-blue px-3 py-1 text-[14px] font-semibold text-white disabled:cursor-default disabled:opacity-40"
         >
           Send
         </button>
@@ -530,7 +530,7 @@ export function AttachmentTile({ attachment, remove }: { attachment: Attachment;
       )}
       <span className="min-w-0 flex-1">
         <MiddleCut text={attachment.name} className="text-[13px] font-semibold" />
-        <span className={`block truncate text-[11px] ${attachment.failed ? "text-coral" : "text-ink-soft"}`} title={attachment.failed}>
+        <span className={`block truncate text-[11px] tabular-nums ${attachment.failed ? "text-coral" : "text-ink-soft"}`} title={attachment.failed}>
           {attachment.failed ?? (uploaded ? humanSize(attachment.size) : `Uploading… ${Math.round(attachment.progress * 100)}%`)}
         </span>
         {!uploaded && !attachment.failed && (

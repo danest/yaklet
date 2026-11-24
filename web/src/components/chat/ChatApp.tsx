@@ -575,7 +575,7 @@ function ChannelMessages({
       title={label}
       aria-label={label}
       onClick={onClick}
-      className={`flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-md hover:bg-blue-tint ${on ? "text-blue" : "text-ink-soft"}`}
+      className={`pressable flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-md hover:bg-blue-tint ${on ? "text-blue" : "text-ink-soft"}`}
     >
       <Icon name={icon} />
     </button>
@@ -788,7 +788,7 @@ function PeopleList({
     </li>
   ));
   return (
-    <div ref={list} className="absolute top-full left-2 z-30 mt-1 w-72 max-w-[calc(100vw-1rem)] rounded-lg border border-line bg-paper p-1 shadow-lg">
+    <div ref={list} className="floating absolute top-full left-2 z-30 mt-1 w-72 max-w-[calc(100vw-1rem)] rounded-lg bg-paper p-1">
       <ul className="max-h-80 overflow-y-auto">{rows}</ul>
       {add && (
         <button type="button" onClick={add} className="mt-1 w-full cursor-pointer rounded-md px-2 py-1.5 text-left text-[14px] font-semibold text-blue hover:bg-blue-tint">

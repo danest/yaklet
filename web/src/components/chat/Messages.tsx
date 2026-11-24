@@ -188,7 +188,7 @@ export function MessageList({ context, state, editing, messages, pending }: { co
           <button
             type="button"
             onClick={() => chat.jumpToPresent(channel.id)}
-            className="pointer-events-auto cursor-pointer rounded-full bg-blue px-4 py-1.5 text-[13px] font-semibold text-white shadow-md"
+            className="floating appear pressable pointer-events-auto origin-bottom cursor-pointer rounded-full bg-blue px-4 py-1.5 text-[13px] font-semibold text-white"
           >
             Jump to recent messages
           </button>
@@ -314,8 +314,12 @@ export const MessageItem = memo(function MessageItem({
         if (!showBar || !isTouch() || (event.target as HTMLElement).closest("a, button, textarea, input")) return;
         setChosen((was) => !was);
       }}
-      className={`group relative flex gap-2.5 px-4 transition-colors duration-700 hover:bg-[#f7f9fc] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-blue ${grouped ? "py-0.5" : "pt-2 pb-0.5"} ${lit ? "bg-[#fff3c4]" : freshMention ? "bg-[#fffaeb]" : ""} ${chosen ? "bg-[#f7f9fc]" : ""}`}
+      className={`group relative isolate flex gap-2.5 px-4 hover:bg-[#f7f9fc] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-blue ${grouped ? "py-0.5" : "pt-2 pb-0.5"} ${freshMention ? "bg-[#fffaeb]" : ""} ${chosen ? "bg-[#f7f9fc]" : ""}`}
     >
+      {/* Where a jump landed, fading after a moment. Under the row's text
+          rather than its own colour, so hovering a row changes it at once
+          instead of taking the fade's 700 ms. */}
+      <span aria-hidden="true" className={`pointer-events-none absolute inset-0 -z-10 bg-[#fff3c4] transition-opacity duration-700 ${lit ? "opacity-100" : "opacity-0"}`} />
       <div className="w-9 shrink-0">
         {!grouped && <PersonPicture person={author} workspaceId={workspaceId} size={36} onClick={() => showProfile(message.author_id)} />}
       </div>
@@ -402,7 +406,7 @@ export const MessageItem = memo(function MessageItem({
                   title={reactedWith(me, peopleById, r.user_ids, r.emoji)}
                   disabled={channel.archived}
                   onClick={() => chat.react(message.channel_id, message.id, r.emoji, !yours)}
-                  className={`flex h-6 cursor-pointer items-center gap-1 rounded-full border px-2 text-[14px] disabled:cursor-default ${yours ? "border-blue bg-blue-wash" : "border-line bg-paper hover:border-field"}`}
+                  className={`pressable flex h-6 cursor-pointer items-center gap-1 rounded-full border px-2 text-[14px] disabled:cursor-default ${yours ? "border-blue bg-blue-wash" : "border-line bg-paper hover:border-field"}`}
                 >
                   {r.emoji}
                   <span className={`text-[12px] font-semibold tabular-nums ${yours ? "text-blue" : "text-ink-soft"}`}>{r.user_ids.length}</span>
@@ -439,7 +443,7 @@ export const MessageItem = memo(function MessageItem({
       </div>
       {showBar && (
         <div
-          className={`absolute top-0 right-4 z-10 -translate-y-1/3 gap-0.5 rounded-lg border border-line bg-paper p-0.5 shadow-sm group-focus-visible:flex group-has-[:focus-visible]:flex group-hover:flex ${chosen || picker ? "flex" : "hidden"}`}
+          className={`floating-low absolute top-0 right-4 z-10 -translate-y-1/3 gap-0.5 rounded-lg bg-paper p-0.5 group-focus-visible:flex group-has-[:focus-visible]:flex group-hover:flex ${chosen || picker ? "flex" : "hidden"}`}
         >
           {!channel.archived && threadable && button("Reply in thread", "thread", () => openThread(message.id))}
           {!channel.archived &&

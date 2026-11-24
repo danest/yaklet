@@ -61,3 +61,35 @@ desktop) and at 320 px wide in a browser, as well as at a normal size.
   takes the messages' place rather than squeezing in beside them.
 - **On a phone, a row's controls go under it.** In the members list the
   name and email get the whole width; the role and Remove sit below.
+
+## Motion
+
+- **Decide first whether it moves at all, by how often it's seen.** Menus
+  opened all day (often from the keyboard), the suggestions while typing,
+  switching channels and tabs: no motion, they appear at once. A card, the
+  emoji picker, "Jump to recent messages": a quick entrance. Nothing is
+  animated after a keyboard shortcut.
+- **One curve, ease-out, short.** `--ease-snappy` (`cubic-bezier(0.23, 1,
+  0.32, 1)`) moves at once and settles: entrances take 150 ms (200 ms for
+  a sheet rising from a phone's bottom edge). Never `ease-in`, which waits
+  just when someone's looking. The desktop's motion uses the same kind of
+  curve (`ease_out_quint`), at 160 ms.
+- **Things appear from a little smaller, never from nothing.** `.appear`
+  starts at `scale(0.97)` and clear, grown from where it was opened (its
+  `transform-origin`: the emoji picker from the button's corner), with
+  `@starting-style`, so there's no mounting state to keep.
+- **Hover changes at once.** A highlight that fades (where a jump landed)
+  sits under the row's text with its own transition, so it doesn't slow the
+  row's hover colour.
+- **Presses give a little.** Buttons people press often (Send, a reaction,
+  the header's buttons) have `.pressable`: `scale(0.97)` while pressed.
+- **Less motion, when asked:** with `prefers-reduced-motion`, entrances only
+  fade, and nothing scales or moves.
+
+## Surfaces
+
+- **What floats casts a shadow, not a line.** Menus, the emoji picker and
+  cards are `.floating`: a faint ring and two soft shadows, rather than a
+  solid border under a heavy shadow. The bar of actions over a message is
+  `.floating-low`. Cards on the page are `.raised`.
+- **A picture that won't load shows the figure**, not a broken image.

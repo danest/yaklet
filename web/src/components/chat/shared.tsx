@@ -109,10 +109,13 @@ export function PersonPicture({
   const id = person?.user_id ?? "someone";
   const [background, figure] = avatarColors(id);
   const src = picturePath(workspaceId, person);
+  // A picture that won't load (gone, or offline) shows the figure, not a
+  // broken image.
+  const [broken, setBroken] = useState<string | undefined>();
   const inner = (
     <>
-      {src ? (
-        <img src={src} alt="" width={size} height={size} className="rounded-[26%] object-cover" style={{ width: size, height: size }} />
+      {src && broken !== src ? (
+        <img src={src} alt="" width={size} height={size} onError={() => setBroken(src)} className="rounded-[26%] object-cover" style={{ width: size, height: size }} />
       ) : (
         <svg aria-hidden="true" width={size} height={size} viewBox="0 0 100 100">
           <rect width="100" height="100" rx="26" fill={background} />

@@ -22,7 +22,7 @@ export function EmojiPicker({ anchor, onPick, onClose }: { anchor: HTMLElement |
   const [data, setData] = useState<EmojiData | undefined>();
   const [query, setQuery] = useState("");
   const [hovered, setHovered] = useState<Emoji | undefined>();
-  const [place, setPlace] = useState<{ left: number; top: number } | undefined>();
+  const [place, setPlace] = useState<{ left: number; top: number; origin: string } | undefined>();
   const panel = useRef<HTMLDivElement>(null);
   const grid = useRef<HTMLDivElement>(null);
   const search = useRef<HTMLInputElement>(null);
@@ -43,8 +43,11 @@ export function EmojiPicker({ anchor, onPick, onClose }: { anchor: HTMLElement |
     const height = panel.current.offsetHeight;
     const left = Math.min(Math.max(8, at.right - WIDTH), window.innerWidth - WIDTH - 8);
     const below = at.bottom + 6;
-    const top = below + height <= window.innerHeight - 8 ? below : Math.max(8, at.top - height - 6);
-    setPlace({ left, top });
+    const fits = below + height <= window.innerHeight - 8;
+    const top = fits ? below : Math.max(8, at.top - height - 6);
+    // It grows out of the button's corner: its top right below it, its
+    // bottom right above.
+    setPlace({ left, top, origin: fits ? "top right" : "bottom right" });
   }, [anchor, sheet, data]);
 
   // A press outside it, or Esc, closes it.
@@ -98,8 +101,8 @@ export function EmojiPicker({ anchor, onPick, onClose }: { anchor: HTMLElement |
       ref={panel}
       role="dialog"
       aria-label="Emoji"
-      className={`z-50 flex flex-col rounded-xl border border-line bg-paper shadow-lg ${sheet ? "fixed inset-x-2 bottom-2" : "fixed"}`}
-      style={sheet ? undefined : { width: WIDTH, left: place?.left ?? -9999, top: place?.top ?? -9999 }}
+      className={`floating z-50 flex flex-col rounded-xl bg-paper ${sheet ? "appear-up fixed inset-x-2 bottom-2" : "appear fixed"}`}
+      style={sheet ? undefined : { width: WIDTH, left: place?.left ?? -9999, top: place?.top ?? -9999, transformOrigin: place?.origin }}
     >
       <div className="p-2 pb-1">
         <input
