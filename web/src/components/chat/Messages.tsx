@@ -165,7 +165,7 @@ export function MessageList({ context, state, editing, messages, pending }: { co
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
-      <div ref={box} onScroll={scrolled} className="min-h-0 flex-1 overflow-y-auto py-2 [overflow-anchor:none]">
+      <div ref={box} onScroll={scrolled} className="min-h-0 flex-1 overflow-y-auto overscroll-contain py-2 [overflow-anchor:none]">
         <div ref={content} data-list>
         <StopFollowing.Provider value={stopFollowing}>
         {!messages && <p className="px-4 py-6 text-center text-[14px] text-ink-soft">Loading…</p>}

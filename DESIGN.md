@@ -61,6 +61,15 @@ desktop) and at 320 px wide in a browser, as well as at a normal size.
   takes the messages' place rather than squeezing in beside them.
 - **On a phone, a row's controls go under it.** In the members list the
   name and email get the whole width; the role and Remove sit below.
+- **On a phone, the web app behaves like an app** (`styles.css`,
+  `__root.tsx`): edge to edge with each part padded clear of the notch and
+  the home bar (`env(safe-area-inset-*)`); the keyboard shrinks the page
+  rather than covering the box; no grey flash on tap and no wait for a
+  double-tap; holding a button doesn't select its label; pulling past the
+  chat's top doesn't reload it, while its lists still bounce; the status
+  bar takes the top bar's colour.
+- **On a touch screen, every field's text is 16px**, or the phone zooms
+  into it and stays zoomed. Never by turning zoom off.
 
 ## Motion
 

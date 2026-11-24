@@ -325,7 +325,9 @@ export function ChatApp({ userId, workspaceId, workspaceName, guest }: { userId:
   const searchBox = state.searches && searchField();
 
   return (
-    <div className="flex h-[calc(100dvh-2.75rem)] min-h-0 bg-paper">
+    // The whole window, under the bar: in landscape on a phone, clear of the
+    // notch and the rounded corners.
+    <div data-chat-shell className="flex h-[calc(100dvh-2.75rem-env(safe-area-inset-top))] min-h-0 bg-paper pr-[env(safe-area-inset-right)] pl-[env(safe-area-inset-left)]">
       <aside className={`${pane.kind === "none" ? "flex" : "hidden"} w-full shrink-0 flex-col border-r border-line bg-[#f5f7fb] md:flex md:w-60`}>
         <Sidebar
           chat={chat}

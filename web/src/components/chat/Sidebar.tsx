@@ -76,7 +76,7 @@ export function Sidebar({
       </div>
       {searchBox}
       <NotificationsPrompt />
-      <nav className="min-h-0 flex-1 overflow-y-auto pb-3">
+      <nav className="min-h-0 flex-1 overflow-y-auto overscroll-contain pb-3">
         <div className="pt-1">
           <PlainRow chosen={pane.kind === "saved"} onClick={() => show({ kind: "saved" })} icon={<Icon name="bookmark" size={14} />}>
             Saved for later
@@ -532,7 +532,7 @@ function You({ chat, state, workspaceId, chosen, onClick }: { chat: Chat; state:
   if (!me) return null;
   const note = paused ? pauseNote(state.pausedUntil!) : status ? `${status.emoji} ${status.text ?? ""}`.trim() : undefined;
   return (
-    <div className="relative border-t border-line">
+    <div className="relative border-t border-line pb-[env(safe-area-inset-bottom)]">
       {menu && <PauseMenu chat={chat} paused={paused} close={() => setMenu(false)} />}
       <div className={`flex items-center gap-2 px-2 py-1.5 ${chosen ? "bg-blue-wash" : ""}`}>
         <button type="button" onClick={onClick} className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-left hover:bg-[#e9eef6]">
