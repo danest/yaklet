@@ -24,10 +24,11 @@ use base64::Engine;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use yaklet_protocol::pages::{
-    MAX_PAGE_BYTES, MAX_PAGE_FILE_BYTES, MAX_PAGE_FILES, MAX_PAGE_NOTE_CHARS,
-    MAX_PAGES_PER_CHANNEL, NewPage, PAGE_INDEX, PAGE_VERSIONS_KEPT, PageFile, PageFileInfo,
-    PageInfo, PageVersion, RestorePage, UpdatePage, page_content_type, page_path_problem,
-    page_title_problem,
+    MAX_PAGE_BYTES, MAX_PAGE_DATA_BYTES, MAX_PAGE_DATA_KEYS, MAX_PAGE_DATA_VALUE_BYTES,
+    MAX_PAGE_FILE_BYTES, MAX_PAGE_FILES, MAX_PAGE_MESSAGES, MAX_PAGE_NOTE_CHARS,
+    MAX_PAGES_PER_CHANNEL, NewPage, PAGE_INDEX, PAGE_VERSIONS_KEPT, PageChannel, PageDatum,
+    PageFile, PageFileInfo, PageInfo, PageMessage, PageVersion, RestorePage, SetPageDatum,
+    UpdatePage, page_content_type, page_data_key_problem, page_path_problem, page_title_problem,
 };
 
 use super::*;
@@ -67,6 +68,17 @@ pub(crate) fn page_file_key(workspace: &str, page_id: &str, hash: &str) -> Strin
 pub(crate) fn page_manifest_key(workspace: &str, page_id: &str, version: u32) -> String {
     format!("{workspace}/pages/{page_id}/v{version}.json")
 }
+
+/// What a page asks of its channel: up to how many of its newest messages.
+#[derive(Deserialize)]
+pub(super) struct ReadPageChannel {
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+/// How many times someone may set a page's values in ten seconds: plenty
+/// for a person clicking, or a page saving as they type, and no flood.
+const PAGE_DATA_SETS_PER_10S: u32 = 40;
 
 /// How long a page's change waits for another's in the workspace to finish.
 const PAGE_WRITE_WAIT_MS: i64 = 90_000;
@@ -222,6 +234,203 @@ impl Workspace {
     pub(super) fn may_open_page(&self, caller: &Identity, page_id: &str) -> Api<u32> {
         let (row, _) = self.seen_page(caller, page_id)?;
         Ok(row.version as u32)
+    }
+
+    // --- Live data ---
+
+    /// A page's values, by key, for whoever sees it.
+    pub(super) fn page_data(&self, caller: &Identity, page_id: &str) -> Api<Vec<PageDatum>> {
+        let (row, _) = self.seen_page(caller, page_id)?;
+        #[derive(Deserialize)]
+        struct DatumRow {
+            key: String,
+            value: String,
+            updated_by: String,
+            updated_at_ms: i64,
+        }
+        let rows: Vec<DatumRow> = self
+            .sql
+            .exec(
+                "SELECT key, value, updated_by, updated_at_ms FROM page_data
+                 WHERE page_id = ? ORDER BY key",
+                vec![row.id.into()],
+            )?
+            .to_array()?;
+        Ok(rows
+            .into_iter()
+            .map(|row| PageDatum {
+                value: serde_json::from_str(&row.value).unwrap_or_default(),
+                key: row.key,
+                updated_by: row.updated_by,
+                updated_at_ms: row.updated_at_ms,
+            })
+            .collect())
+    }
+
+    /// Sets one of a page's values (or with `null`, removes it), as whoever
+    /// can say something in its channel (through the page they're looking
+    /// at), or an agent of theirs in it, and tells everyone there.
+    pub(super) fn set_page_datum(
+        &self,
+        caller: &Identity,
+        page_id: &str,
+        set: SetPageDatum,
+    ) -> Api<PageDatum> {
+        let (row, channel) = self.seen_page(caller, page_id)?;
+        let channel = self.writable_channel(&channel.id, &caller.user_id)?;
+        let who = match set.agent_id.as_deref() {
+            Some(agent_id) => self.page_author(caller, Some(agent_id), &channel)?,
+            None => caller.user_id.clone(),
+        };
+        if let Some(problem) = page_data_key_problem(&set.key) {
+            return fail(400, problem);
+        }
+        let value =
+            serde_json::to_string(&set.value).map_err(|error| Failure(400, error.to_string()))?;
+        if value.len() > MAX_PAGE_DATA_VALUE_BYTES {
+            return fail(413, "A value is up to 16 KB, written as JSON.");
+        }
+        self.page_data_allowance(&who, &row.id)?;
+        let now = now_ms();
+        if set.value.is_null() {
+            self.sql.exec(
+                "DELETE FROM page_data WHERE page_id = ? AND key = ?",
+                vec![row.id.clone().into(), set.key.clone().into()],
+            )?;
+        } else {
+            #[derive(Deserialize)]
+            struct Room {
+                keys: i64,
+                bytes: Option<i64>,
+                had: Option<i64>,
+            }
+            let room: Room = self
+                .sql
+                .exec(
+                    "SELECT COUNT(*) AS keys, SUM(LENGTH(value)) AS bytes,
+                        SUM(CASE WHEN key = ? THEN LENGTH(value) END) AS had
+                     FROM page_data WHERE page_id = ?",
+                    vec![set.key.clone().into(), row.id.clone().into()],
+                )?
+                .one()?;
+            let new_key = room.had.is_none();
+            if new_key && room.keys >= MAX_PAGE_DATA_KEYS as i64 {
+                return fail(
+                    409,
+                    &format!("A page has up to {MAX_PAGE_DATA_KEYS} values. Remove one first."),
+                );
+            }
+            let bytes = room.bytes.unwrap_or(0) - room.had.unwrap_or(0) + value.len() as i64;
+            if bytes > MAX_PAGE_DATA_BYTES as i64 {
+                return fail(413, "A page's values come to 1 MB at most.");
+            }
+            self.sql.exec(
+                "INSERT INTO page_data (page_id, key, value, updated_by, updated_at_ms)
+                 VALUES (?, ?, ?, ?, ?)
+                 ON CONFLICT (page_id, key) DO UPDATE SET value = excluded.value,
+                    updated_by = excluded.updated_by, updated_at_ms = excluded.updated_at_ms",
+                vec![
+                    row.id.clone().into(),
+                    set.key.clone().into(),
+                    value.into(),
+                    who.clone().into(),
+                    now.into(),
+                ],
+            )?;
+        }
+        self.send_to_channel(
+            &channel,
+            &ServerMsg::PageData {
+                channel_id: channel.id.clone(),
+                page_id: row.id.clone(),
+                key: set.key.clone(),
+                value: set.value.clone(),
+                updated_by: who.clone(),
+                updated_at_ms: now,
+            }
+            .to_json(),
+        );
+        Ok(PageDatum {
+            key: set.key,
+            value: set.value,
+            updated_by: who,
+            updated_at_ms: now,
+        })
+    }
+
+    /// That `who` hasn't set this page's values too often lately.
+    fn page_data_allowance(&self, who: &str, page_id: &str) -> Api<()> {
+        let now = now_ms();
+        let mut passed = self.page_data_passed.borrow_mut();
+        if passed.len() > 1000 {
+            passed.retain(|_, (began, _)| now - *began < 10_000);
+        }
+        let (began, count) = passed.entry(format!("{who}:{page_id}")).or_insert((now, 0));
+        if now - *began >= 10_000 {
+            *began = now;
+            *count = 0;
+        }
+        *count += 1;
+        if *count > PAGE_DATA_SETS_PER_10S {
+            return fail(429, "That page is setting its values too often. Slow down.");
+        }
+        Ok(())
+    }
+
+    /// What a page reads of its channel: its newest messages (up to
+    /// [`MAX_PAGE_MESSAGES`]), for whoever sees it, while whoever made its
+    /// current version can see the channel still.
+    pub(super) fn page_channel(
+        &self,
+        caller: &Identity,
+        page_id: &str,
+        read: ReadPageChannel,
+    ) -> Api<PageChannel> {
+        let (row, channel) = self.seen_page(caller, page_id)?;
+        if let Some(why_not) = self.page_reading_problem(&row, &channel)? {
+            return Ok(PageChannel {
+                readable: false,
+                why_not: Some(why_not),
+                messages: Vec::new(),
+            });
+        }
+        let limit = read.limit.unwrap_or(50).clamp(1, MAX_PAGE_MESSAGES);
+        let messages = self
+            .messages_before(&channel.id, i64::MAX, limit as i64)?
+            .into_iter()
+            .map(|message| PageMessage {
+                id: message.id,
+                author_id: message.author_id,
+                author: message.author,
+                text: message.body,
+                sent_at_ms: message.sent_at_ms,
+                thread_of: message.parent_id,
+            })
+            .collect();
+        Ok(PageChannel {
+            readable: true,
+            why_not: None,
+            messages,
+        })
+    }
+
+    /// Why a page may not read its channel, if it may not: whoever made its
+    /// current version (or the owner of the agent that did) is gone, or
+    /// can't see the channel any more.
+    fn page_reading_problem(&self, row: &PageRow, channel: &Channel) -> Api<Option<String>> {
+        let made_by = row.updated_by.as_str();
+        let person = self
+            .owner_of(made_by)?
+            .unwrap_or_else(|| made_by.to_string());
+        let gone = self.person(&person)?.is_none_or(|person| person.removed);
+        if gone || self.visible_channel(&channel.id, &person).is_err() {
+            return Ok(Some(
+                "Whoever changed this page last can't see this channel any more, so it doesn't \
+                 read the channel until someone here changes it."
+                    .to_string(),
+            ));
+        }
+        Ok(None)
     }
 
     // --- Making and changing ---
@@ -447,6 +656,10 @@ impl Workspace {
         )?;
         self.sql.exec(
             "DELETE FROM page_versions WHERE page_id = ?",
+            vec![row.id.clone().into()],
+        )?;
+        self.sql.exec(
+            "DELETE FROM page_data WHERE page_id = ?",
             vec![row.id.clone().into()],
         )?;
         self.pages_changed(&row.channel_id)?;

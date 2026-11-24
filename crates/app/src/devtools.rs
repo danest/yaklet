@@ -329,6 +329,9 @@ impl Logger {
                 }
             ),
             Ok(ServerMsg::ChannelGone { channel_id }) => format!("channel gone · {channel_id}"),
+            Ok(ServerMsg::PageData { page_id, key, .. }) => {
+                format!("page data · {page_id} · {key}")
+            }
             Ok(ServerMsg::Channel(channel)) if channel.name.is_empty() => {
                 "channel · direct message".to_string()
             }

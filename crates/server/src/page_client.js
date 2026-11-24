@@ -1,0 +1,101 @@
+// yaklet's client for a channel's page (docs/pages.md), served beside its
+// files as `.yaklet/page.js`. A page loads it with
+//
+//   <script src=".yaklet/page.js"></script>
+//
+// and has `yaklet`: its data (values by key, any JSON, which everyone who
+// sees the page sees and can set) and its channel's newest messages, each
+// heard as they change. It asks the app showing it (the web app's frame's
+// window, or the desktop app's view), which asks yaklet as whoever's
+// looking: the page itself holds no key to anything.
+(() => {
+  if (window.yaklet) return;
+  const waiting = new Map();
+  const listeners = { data: new Set(), message: new Set() };
+  let next = 0;
+
+  // A question for the app: answered, or refused, within 15 seconds.
+  const ask = (op, args) =>
+    new Promise((resolve, reject) => {
+      const id = ++next;
+      const asked = { yaklet: 1, id, op, args };
+      if (window.ipc && typeof window.ipc.postMessage === "function") {
+        window.ipc.postMessage(JSON.stringify(asked));
+      } else if (window.parent !== window) {
+        window.parent.postMessage(asked, "*");
+      } else {
+        reject(new Error("This page isn't open in yaklet, so it has no data or channel."));
+        return;
+      }
+      waiting.set(id, { resolve, reject });
+      setTimeout(() => {
+        if (waiting.delete(id)) reject(new Error("yaklet didn't answer."));
+      }, 15000);
+    });
+
+  // What the app says: an answer, or news of a change.
+  const hear = (said) => {
+    if (!said || said.yaklet !== 1) return;
+    if (said.id !== undefined) {
+      const asked = waiting.get(said.id);
+      if (!asked) return;
+      waiting.delete(said.id);
+      if (said.error) asked.reject(new Error(String(said.error)));
+      else asked.resolve(said.result);
+      return;
+    }
+    const heard = listeners[said.event];
+    if (!heard) return;
+    for (const listener of heard) {
+      try {
+        listener(said.change);
+      } catch (error) {
+        console.error(error);
+      }
+    }
+  };
+  window.addEventListener("message", (event) => {
+    if (event.source === window.parent && window.parent !== window) hear(event.data);
+  });
+  try {
+    Object.defineProperty(window, "__yakletHear", { value: hear });
+  } catch {}
+
+  const listen = (kind, listener) => {
+    if (typeof listener !== "function") throw new TypeError("A listener is a function.");
+    listeners[kind].add(listener);
+    return () => listeners[kind].delete(listener);
+  };
+  const valuesOf = (data) => Object.fromEntries((data ?? []).map((datum) => [datum.key, datum.value]));
+
+  window.yaklet = Object.freeze({
+    data: Object.freeze({
+      /** Every value, as `{key: value}`; or with a key, that one's value (or null). */
+      async get(key) {
+        const values = valuesOf(await ask("data.get", {}));
+        return key === undefined ? values : (values[key] ?? null);
+      },
+      /** Sets a value (any JSON), for everyone; `null` removes it. */
+      set: (key, value) => ask("data.set", { key: String(key), value: value === undefined ? null : value }),
+      /** Removes a value, for everyone. */
+      remove: (key) => ask("data.set", { key: String(key), value: null }),
+      /** Calls `listener({key, value, updated_by, updated_at_ms})` as any value changes. */
+      onChange: (listener) => listen("data", listener),
+    }),
+    channel: Object.freeze({
+      /** The channel's newest messages, oldest first: `[{id, author, text, sent_at_ms}]`. */
+      async messages(options) {
+        const read = await ask("channel.messages", { limit: options && options.limit });
+        if (!read.readable) throw new Error(read.why_not || "This page can't read its channel.");
+        return read.messages;
+      },
+      /** Calls `listener({id, author, text, sent_at_ms})` as each message is said. */
+      onMessage(listener) {
+        const stop = listen("message", listener);
+        // The app tells of new messages once it knows the page may read them.
+        if (listeners.message.size === 1) ask("channel.listen", {}).catch((error) => console.warn(error.message));
+        return stop;
+      },
+    }),
+  });
+})();

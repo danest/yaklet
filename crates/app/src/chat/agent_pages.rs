@@ -13,7 +13,7 @@
 //!   everyone in the channel sees a page.
 
 use base64::Engine;
-use yaklet_protocol::pages::{NewPage, PageFile, PageInfo, UpdatePage};
+use yaklet_protocol::pages::{NewPage, PageFile, PageInfo, SetPageDatum, UpdatePage};
 
 use super::*;
 
@@ -228,6 +228,52 @@ impl Chat {
                         );
                     }
                     Ok(serde_json::to_string_pretty(&said).unwrap_or_default())
+                });
+            }
+            "page_data" => {
+                let page = args["page_id"].as_str().unwrap_or_default().to_string();
+                if !readable_page(&page) {
+                    return refuse(
+                        "No page you can see from here has that id. list_pages lists them."
+                            .to_string(),
+                    );
+                }
+                self.page_work(reply, cx, move || {
+                    let data = api.page_data(&workspace, &page)?;
+                    Ok(serde_json::to_string_pretty(&data).unwrap_or_default())
+                });
+            }
+            "set_page_data" => {
+                let page = args["page_id"].as_str().unwrap_or_default().to_string();
+                if !own_page(&page) {
+                    return refuse(
+                        "You set only this conversation's channel's pages' values. list_pages \
+                         lists them."
+                            .to_string(),
+                    );
+                }
+                let key = args["key"].as_str().unwrap_or_default().to_string();
+                let value = args.get("value").cloned().unwrap_or_default();
+                // Nothing of the vault's goes on a page.
+                let hidden = self.agent_host.read(cx).hidden();
+                self.page_work(reply, cx, move || {
+                    if hidden.found_in(&key) || hidden.found_in(&value.to_string()) {
+                        return Err(
+                            "That has one of the vault's secrets in it, and everyone who sees \
+                             the page sees its values. Leave it out."
+                                .to_string(),
+                        );
+                    }
+                    let set = api.set_page_datum(
+                        &workspace,
+                        &page,
+                        &SetPageDatum {
+                            key,
+                            value,
+                            agent_id: Some(agent_id),
+                        },
+                    )?;
+                    Ok(serde_json::to_string_pretty(&set).unwrap_or_default())
                 });
             }
             _ => refuse(format!("No tool called {}.", call.tool)),

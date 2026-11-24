@@ -2162,6 +2162,7 @@ impl Chat {
             NetEvent::Server(ServerMsg::Message(message)) => {
                 self.stopped_typing(&message);
                 self.consider_agents(&message, cx);
+                self.page_heard_message(&message);
                 let showing = self.selected.as_deref() == Some(message.channel_id.as_str());
                 let mine = self.me.as_deref() == Some(message.author_id.as_str());
                 let seen = self.looking_at(&message.channel_id);
@@ -2423,6 +2424,16 @@ impl Chat {
                     self.search.more = more;
                     self.search.loading = false;
                 }
+            }
+            NetEvent::Server(ServerMsg::PageData {
+                page_id,
+                key,
+                value,
+                updated_by,
+                updated_at_ms,
+                ..
+            }) => {
+                self.page_data_changed(&page_id, key, value, updated_by, updated_at_ms);
             }
             NetEvent::Server(ServerMsg::ChannelGone { channel_id }) => {
                 self.channels.retain(|channel| channel.id != channel_id);
@@ -6957,9 +6968,8 @@ impl Chat {
                 reply,
                 cx,
             ),
-            "list_pages" | "make_page" | "update_page" | "read_page" => {
-                self.page_tool(&call, &conversation, &readable, cx)
-            }
+            "list_pages" | "make_page" | "update_page" | "read_page" | "page_data"
+            | "set_page_data" => self.page_tool(&call, &conversation, &readable, cx),
             "web_search" | "read_web_page" => {
                 let on = self.web_tools.get();
                 if !on.any() {

@@ -900,6 +900,14 @@ waking the workspace. Up to 10 a channel, 100 files and 5 MB each; the newest
 20 versions are kept. An agent changes only its own conversation's channel's
 pages. See [docs/pages.md](docs/pages.md).
 
+Pages are **live**: each keeps values (any JSON, by key) that everyone in
+the channel can set and the page hears of at once, so an agent keeps a
+dashboard's numbers current with `set_page_data` rather than new files, and a
+vote or checklist is the same for everyone. A page can also read its channel's
+newest messages, and hear each new one, while whoever changed it last can see
+the channel. It loads `.yaklet/page.js` and uses `yaklet.data` and
+`yaklet.channel`, through the app showing it, as whoever's looking.
+
 **On a server people use**, give pages a site of their own: add a second
 domain to the API's Worker (say `pages.example.com`, in the Cloudflare
 dashboard under the Worker's Domains & Routes) and set

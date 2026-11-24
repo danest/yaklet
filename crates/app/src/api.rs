@@ -18,7 +18,9 @@ use yaklet_protocol::api::{
     UpdateAgent, UpdateApp, UpdateChannel, UpdateMe, UpdateMember, UpdateProfile, UpdateWorkspace,
     UseLink, User, VerifyCode, WebFound, WebSearch, WebTools, Webhook, Workspace,
 };
-use yaklet_protocol::pages::{NewPage, PageInfo, PageOpen, PageVersion, UpdatePage};
+use yaklet_protocol::pages::{
+    NewPage, PageChannel, PageDatum, PageInfo, PageOpen, PageVersion, SetPageDatum, UpdatePage,
+};
 use yaklet_protocol::{Channel, FileInfo, ImageInfo, MAX_FILE_BYTES, MAX_IMAGE_BYTES, Person};
 
 use crate::devtools::Logger;
@@ -433,6 +435,35 @@ impl Api {
     pub fn read_page(&self, workspace: &str, page: &str, file: &str) -> Result<serde_json::Value> {
         let path = format!("/workspaces/{workspace}/pages/{page}/read");
         json(self.send("POST", &path, Some(&json!({ "path": file })))?)
+    }
+
+    /// A page's values (docs/pages.md, live data).
+    pub fn page_data(&self, workspace: &str, page: &str) -> Result<Vec<PageDatum>> {
+        let path = format!("/workspaces/{workspace}/pages/{page}/data");
+        json(self.send("GET", &path, None::<&()>)?)
+    }
+
+    /// Sets one of a page's values, as you or an agent of yours; `null`
+    /// removes it.
+    pub fn set_page_datum(
+        &self,
+        workspace: &str,
+        page: &str,
+        set: &SetPageDatum,
+    ) -> Result<PageDatum> {
+        let path = format!("/workspaces/{workspace}/pages/{page}/data");
+        json(self.send("PUT", &path, Some(set))?)
+    }
+
+    /// A page's channel's newest messages, if the page may read them.
+    pub fn page_channel(
+        &self,
+        workspace: &str,
+        page: &str,
+        limit: Option<usize>,
+    ) -> Result<PageChannel> {
+        let path = format!("/workspaces/{workspace}/pages/{page}/channel");
+        json(self.send("POST", &path, Some(&json!({ "limit": limit })))?)
     }
 
     /// Where to see a page now: an address on this server, for a while.

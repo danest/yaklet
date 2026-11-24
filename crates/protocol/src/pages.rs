@@ -135,8 +135,8 @@ pub struct PageVersion {
 
 /// Where to see a page now: an address that works for a while, without
 /// signing in, as a frame or a window loads it, and its files relative to
-/// it. A path: on the web, the web app's own address serves it; in the
-/// desktop app, the server's.
+/// it. A path on the server's address (on the web, the web app's, which
+/// passes it on), or with `PAGES_URL`, a whole address on pages' own site.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageOpen {
     pub url: String,
@@ -209,6 +209,92 @@ pub fn page_content_type(path: &str) -> Option<&'static str> {
     })
 }
 
+// --- Live data (step 3) ---
+
+/// The most keys a page's data has.
+pub const MAX_PAGE_DATA_KEYS: usize = 500;
+/// The longest key, in bytes.
+pub const MAX_PAGE_DATA_KEY_BYTES: usize = 100;
+/// The most one value can be, written as JSON.
+pub const MAX_PAGE_DATA_VALUE_BYTES: usize = 16 * 1024;
+/// The most a page's data comes to, its values written as JSON.
+pub const MAX_PAGE_DATA_BYTES: usize = 1024 * 1024;
+/// The most of its channel's newest messages a page reads at once.
+pub const MAX_PAGE_MESSAGES: usize = 100;
+/// The client a page loads to reach its data and channel, beside its own
+/// files: never one of them, as their paths don't start with a dot.
+pub const PAGE_CLIENT_PATH: &str = ".yaklet/page.js";
+
+/// One of a page's values: its key, the value (any JSON), and who set it,
+/// when. Everyone who sees the page sees them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PageDatum {
+    pub key: String,
+    pub value: serde_json::Value,
+    pub updated_by: String,
+    pub updated_at_ms: i64,
+}
+
+/// Setting one of a page's values, as whoever's looking at it (through the
+/// page), or an agent of theirs. `null` (or nothing) removes it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetPageDatum {
+    pub key: String,
+    #[serde(default)]
+    pub value: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+}
+
+/// A message of a page's channel, as a page reads it: who said what, when,
+/// and the thread it's in, if it's a reply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageMessage {
+    pub id: i64,
+    pub author_id: String,
+    pub author: String,
+    pub text: String,
+    pub sent_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_of: Option<i64>,
+}
+
+/// What a page reads of its channel: its newest messages, oldest first, if
+/// it may. It may while whoever made its current version (or the owner of
+/// the agent that did) can still see the channel, so nobody leaves a page
+/// behind that goes on reading a channel they're out of.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageChannel {
+    pub readable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why_not: Option<String>,
+    #[serde(default)]
+    pub messages: Vec<PageMessage>,
+}
+
+/// What's wrong with `key` as a page's data's, if anything: one line of
+/// what's seen, not too long.
+pub fn page_data_key_problem(key: &str) -> Option<&'static str> {
+    if key.is_empty() {
+        Some("A value needs a key.")
+    } else if key.len() > MAX_PAGE_DATA_KEY_BYTES {
+        Some("A key is up to 100 bytes.")
+    } else if key.chars().any(|c| c.is_control() || is_unseen(c)) {
+        Some("A key is one line of what's seen.")
+    } else {
+        None
+    }
+}
+
+/// Characters that aren't seen, or turn the text around them: kept out of
+/// keys, so two that look the same are the same.
+fn is_unseen(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}'
+    )
+}
+
 /// What's wrong with `title` as a page's, if anything.
 pub fn page_title_problem(title: &str) -> Option<&'static str> {
     let title = title.trim();
@@ -227,6 +313,26 @@ pub fn page_title_problem(title: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn data_keys_are_one_line_of_what_s_seen() {
+        assert_eq!(page_data_key_problem("deals.won"), None);
+        assert_eq!(page_data_key_problem("Q4 pipeline 🚀"), None);
+        assert!(page_data_key_problem("").is_some());
+        assert!(page_data_key_problem("a\nb").is_some());
+        assert!(page_data_key_problem("a\u{200b}b").is_some());
+        assert!(page_data_key_problem("evil\u{202e}gnp").is_some());
+        assert!(page_data_key_problem(&"k".repeat(101)).is_some());
+        assert_eq!(page_data_key_problem(&"k".repeat(100)), None);
+    }
+
+    #[test]
+    fn a_value_set_to_nothing_removes_it() {
+        let set: SetPageDatum = serde_json::from_str(r#"{"key":"a"}"#).unwrap();
+        assert!(set.value.is_null());
+        assert_eq!(PAGE_CLIENT_PATH.chars().next(), Some('.'));
+        assert!(page_path_problem(PAGE_CLIENT_PATH).is_some());
+    }
 
     #[test]
     fn plain_paths_of_kinds_a_page_serves() {
@@ -272,6 +378,15 @@ mod tests {
     }
 
     proptest! {
+        // A key taken is never empty, long, or hiding anything.
+        #[test]
+        fn fuzzed_data_keys(key in "\\PC{0,120}") {
+            if page_data_key_problem(&key).is_none() {
+                prop_assert!(!key.is_empty() && key.len() <= MAX_PAGE_DATA_KEY_BYTES);
+                prop_assert!(!key.chars().any(|c| c.is_control() || is_unseen(c)));
+            }
+        }
+
         // Whatever's sent, an allowed path never climbs out, starts at the
         // root, hides, or holds anything but plain characters.
         #[test]

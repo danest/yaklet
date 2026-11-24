@@ -26,6 +26,8 @@ import type {
   Label,
   LabelChange,
   Message,
+  PageChannel,
+  PageDatum,
   PageOpen,
   PageVersion,
   Person,
@@ -205,6 +207,8 @@ export class Chat {
   readonly workspaceId: string;
   private state: ChatState = EMPTY;
   private listeners = new Set<() => void>();
+  /** Those told as any page's values change (docs/pages.md). */
+  private pageDataListeners = new Set<(change: Extract<ServerMsg, { type: "page_data" }>) => void>();
   private socket?: WebSocket;
   private retryMs = RETRY_FIRST_MS;
   private retryTimer?: ReturnType<typeof setTimeout>;
@@ -544,6 +548,9 @@ export class Chat {
         this.heardMessage(message);
         return;
       }
+      case "page_data":
+        for (const listener of this.pageDataListeners) listener(msg);
+        return;
       case "edited": {
         const { type: _, ...message } = msg;
         this.changeMessage(message.channel_id, message.id, () => message);
@@ -1622,6 +1629,29 @@ export class Chat {
   /** Removes a page, for everyone. */
   async removePage(pageId: string) {
     await this.call<null>("DELETE", `/pages/${pageId}`);
+  }
+
+  /** A page's values. */
+  async pageData(pageId: string): Promise<PageDatum[]> {
+    return this.call<PageDatum[]>("GET", `/pages/${pageId}/data`);
+  }
+
+  /** Sets one of a page's values, as you, for everyone; `null` removes it. */
+  async setPageDatum(pageId: string, key: string, value: unknown): Promise<PageDatum> {
+    return this.call<PageDatum>("PUT", `/pages/${pageId}/data`, { key, value });
+  }
+
+  /** A page's channel's newest messages, if the page may read them. */
+  async pageChannel(pageId: string, limit?: number): Promise<PageChannel> {
+    return this.call<PageChannel>("POST", `/pages/${pageId}/channel`, { limit });
+  }
+
+  /** Tells `listener` as any page's values change; stops when called. */
+  onPageData(listener: (change: Extract<ServerMsg, { type: "page_data" }>) => void) {
+    this.pageDataListeners.add(listener);
+    return () => {
+      this.pageDataListeners.delete(listener);
+    };
   }
 
   // --- Channels shared with other organizations ---

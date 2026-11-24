@@ -388,6 +388,33 @@ fn page_tools() -> Value {
                 "required": ["page_id", "path"],
             },
         },
+        {
+            "name": "page_data",
+            "description": "A page's values: data it keeps by key, any JSON, which the page \
+                reads and shows (with yaklet.data in its .yaklet/page.js), and which everyone \
+                who sees it can set. Each with who set it, when.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "page_id": { "type": "string" } },
+                "required": ["page_id"],
+            },
+        },
+        {
+            "name": "set_page_data",
+            "description": "Sets one of the values of one of this conversation's channel's pages, \
+                for everyone, and the page draws again wherever it's open, without changing its \
+                files: how to keep a dashboard's numbers current. `value` is any JSON; null \
+                removes it. Up to 500 values, 16 KB each.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "page_id": { "type": "string" },
+                    "key": { "type": "string", "description": "One line, up to 100 bytes." },
+                    "value": { "description": "Any JSON; null removes it." },
+                },
+                "required": ["page_id", "key"],
+            },
+        },
     ])
 }
 

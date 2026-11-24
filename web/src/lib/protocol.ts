@@ -74,12 +74,38 @@ export interface PageTab {
   updated_at_ms: number;
 }
 
-/** Where to see a page now: a path on this site, which works for an hour
- * without signing in, so a frame can load it. */
+/** Where to see a page now: a path on this site (or with PAGES_URL, an
+ * address on pages' own site), which works for an hour without signing in,
+ * so a frame can load it. */
 export interface PageOpen {
   url: string;
   version: number;
   expires_at_ms: number;
+}
+
+/** One of a page's values (docs/pages.md, live data). */
+export interface PageDatum {
+  key: string;
+  value: unknown;
+  updated_by: string;
+  updated_at_ms: number;
+}
+
+/** A message of a page's channel, as a page reads it. */
+export interface PageMessage {
+  id: number;
+  author_id: string;
+  author: string;
+  text: string;
+  sent_at_ms: number;
+  thread_of?: number;
+}
+
+/** What a page reads of its channel, if it may. */
+export interface PageChannel {
+  readable: boolean;
+  why_not?: string;
+  messages: PageMessage[];
 }
 
 /** One of a page's versions that's kept. */
@@ -284,6 +310,7 @@ export interface WebToolSet {
 }
 
 export type ServerMsg =
+  | { type: "page_data"; channel_id: string; page_id: string; key: string; value: unknown; updated_by: string; updated_at_ms: number }
   | {
       type: "hello";
       user_id: string;
