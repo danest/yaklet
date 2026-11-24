@@ -1668,8 +1668,9 @@ fn failure_note(name: &str, failure: &acp::Failure) -> String {
         "top up",
     ]) {
         return format!(
-            "{name}’s model needs credits that aren’t there. Choose a free model, or one a \
-             plan covers, or add credits, then ask again."
+            "{name} couldn’t answer: its model is pay as you go, and that account is out of \
+             credits. Choose a model your plan covers, or a free one, or add credits, then \
+             ask again."
         );
     }
     if says(&[
@@ -1932,7 +1933,7 @@ mod tests {
                 "Internal error: Insufficient balance. This request is pay-as-you-go, billed \
                  to OpenCode Models credits. Top up at https://opencode.ai/console/org_1/billing"
             )
-            .contains("needs credits")
+            .contains("out of credits")
         );
         assert!(
             !said("Insufficient balance at https://opencode.ai/console/org_1").contains("org_1")
