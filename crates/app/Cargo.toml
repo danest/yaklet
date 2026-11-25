@@ -44,7 +44,7 @@ rodio = { version = "0.23.0", default-features = false, features = ["playback", 
 # Motion setting. gpui already builds these, so they add nothing to compile.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSDockTile", "NSImage", "NSResponder", "NSScreen", "NSView", "NSWindow", "NSWorkspace"] }
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSDockTile", "NSEvent", "NSImage", "NSResponder", "NSScreen", "NSView", "NSWindow", "NSWorkspace"] }
 objc2-foundation = { version = "0.3", features = ["NSArray", "NSBundle", "NSData", "NSError", "NSGeometry", "NSString"] }
 raw-window-handle = "0.6"
 # Drawing a shared PDF's pages, to read it in the app.

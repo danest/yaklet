@@ -79,6 +79,8 @@ pub(super) struct PageWeb {
     /// What had the window's keyboard focus last frame: when it moves, the
     /// keyboard comes back from the page to the window.
     focus_seen: RefCell<Option<FocusHandle>>,
+    /// The window its view is in, whose keys may be the page's.
+    window: Cell<Option<gpui::AnyWindowHandle>>,
     /// Where a page's questions go, from its view, each with the address
     /// it was asked from, to be answered on the window's thread.
     asks: RefCell<Option<async_channel::Sender<(String, String)>>>,
@@ -92,6 +94,110 @@ impl PageWeb {
         if let Some((_, view)) = self.view.borrow().as_ref() {
             let _ = view.focus_parent();
         }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(super) fn page_key(&self, _: &gpui::KeystrokeEvent, _: &Window, _: &gpui::App) -> bool {
+        false
+    }
+
+    /// Takes a key pressed while the page has the keyboard to the page,
+    /// rather than let the window act on it, and whether it did. AppKit
+    /// offers ⌘- and Control-keys to the window's view before the page's
+    /// (which is inside it), and the window would act on its own: select
+    /// the messages behind the page, paste into the reply box, bold its
+    /// draft. Taken are Select All, Copy, Cut and Paste, and any other key
+    /// the window has bound for what has its focus, but not the app's own
+    /// shortcuts (⌘K, ⌘Q). Keys nothing in the window is bound to (⌘Z, ⌘`)
+    /// are left alone: AppKit gives them to the menu, then the page.
+    ///
+    /// Select All, Copy, Cut and Paste are done in the page as the Edit menu
+    /// does them (its scripts hear of copying, cutting and pasting as they
+    /// would in a browser). Any other is the page's as a key, as a browser
+    /// gives it: its scripts see it, and WebKit does what it's bound to
+    /// there (⌘← to the line's start); one nothing takes, WebKit sends
+    /// again, and the window drops it.
+    #[cfg(target_os = "macos")]
+    pub(super) fn page_key(
+        &self,
+        event: &gpui::KeystrokeEvent,
+        window: &Window,
+        cx: &gpui::App,
+    ) -> bool {
+        use objc2::runtime::AnyObject;
+        use objc2::{class, msg_send, sel};
+        // Keys reach only the window in front, so only that one's page,
+        // while there is one.
+        if self.window.get() != Some(window.window_handle()) || self.view.borrow().is_none() {
+            return false;
+        }
+        let keystroke = &event.keystroke;
+        let modifiers = keystroke.modifiers;
+        let only_command =
+            modifiers.platform && !modifiers.control && !modifiers.alt && !modifiers.function;
+        let edit = match (keystroke.key.as_str(), only_command && !modifiers.shift) {
+            ("a", true) => Some(sel!(selectAll:)),
+            ("c", true) => Some(sel!(copy:)),
+            ("x", true) => Some(sel!(cut:)),
+            ("v", true) => Some(sel!(paste:)),
+            _ => None,
+        };
+        if edit.is_none() {
+            let keymap = cx.key_bindings();
+            let keymap = keymap.borrow();
+            let input = [keystroke.clone()];
+            let bound_here = !keymap
+                .bindings_for_input(&input, &event.context_stack)
+                .0
+                .is_empty();
+            let app_wide = !keymap.bindings_for_input(&input, &[]).0.is_empty();
+            if !bound_here || app_wide {
+                return false;
+            }
+        }
+        let view = self.view.borrow();
+        let Some((_, view)) = view.as_ref() else {
+            return false;
+        };
+        use wry::WebViewExtMacOS;
+        let webview = view.webview();
+        let webview: &AnyObject = &webview;
+        unsafe {
+            // Only while the page is what AppKit sends keys on to.
+            let window: *mut AnyObject = msg_send![webview, window];
+            if window.is_null() {
+                return false;
+            }
+            let first: *mut AnyObject = msg_send![window, firstResponder];
+            if first.is_null() {
+                return false;
+            }
+            let is_page = std::ptr::eq(first, webview);
+            if !is_page
+                && !(msg_send![first, isKindOfClass: class!(NSView)]
+                    && msg_send![first, isDescendantOf: webview])
+            {
+                return false;
+            }
+            if let Some(action) = edit {
+                // Sent as the Edit menu sends it, to what has the keys and
+                // on up. Taken whether or not anything there does it: the
+                // window still mustn't.
+                let nothing: *const AnyObject = std::ptr::null();
+                let _: bool = msg_send![first, tryToPerform: action, with: nothing];
+            } else if is_page
+                && let Some(main_thread) = objc2::MainThreadMarker::new()
+                && let Some(now) = objc2_app_kit::NSApplication::sharedApplication(main_thread)
+                    .currentEvent()
+                    .filter(|now| now.r#type() == objc2_app_kit::NSEventType::KeyDown)
+            {
+                // The key as AppKit has it (not one the app sent itself), as
+                // AppKit would have offered it the page. Sent again by
+                // WebKit, not taken, it says no, and the key's dropped.
+                let _: bool = msg_send![webview, performKeyEquivalent: &*now];
+            }
+        }
+        true
     }
 }
 
@@ -1103,6 +1209,7 @@ impl Chat {
                     None => match page_webview(&url, rect, !covered, window, asks.clone()) {
                         Ok(webview) => {
                             web.placed.set(Some(placed));
+                            web.window.set(Some(window.window_handle()));
                             *view = Some((url, webview));
                         }
                         Err(problem) => eprintln!("a page's view: {problem}"),
