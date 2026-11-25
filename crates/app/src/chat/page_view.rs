@@ -289,6 +289,17 @@ impl Chat {
         cx.notify();
     }
 
+    /// Back to the open channel's messages, from a site or the list of
+    /// them, with the keys in its box if the list had them.
+    pub(super) fn show_messages(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let list_had_keys = self.sites_filter.focus_handle(cx).is_focused(window)
+            || self.pane_focus.is_focused(window);
+        self.show_page(None, cx);
+        if list_had_keys {
+            window.focus(&self.typing_focus(cx), cx);
+        }
+    }
+
     /// Whether one of the channel's sites, or the list of them, is shown
     /// in place of its messages.
     pub(super) fn messages_covered(&self, channel_id: &str) -> bool {
@@ -319,17 +330,7 @@ impl Chat {
         } else {
             String::new()
         };
-        let words: Vec<&str> = wanted.split_whitespace().collect();
-        let mut sites: Vec<&PageTab> = channel
-            .pages
-            .iter()
-            .filter(|site| {
-                let title = site.title.to_lowercase();
-                words.iter().all(|word| title.contains(word))
-            })
-            .collect();
-        sites.sort_by_key(|site| std::cmp::Reverse(site.updated_at_ms));
-        sites
+        sites_in_order(&channel.pages, &wanted)
     }
 
     /// Answers pages' questions, as they come from their view, for as long
@@ -558,7 +559,12 @@ impl Chat {
 
     /// A channel changed: the page shown of it, if any, is opened again at
     /// its new version, or goes back to the messages if it's gone.
-    pub(super) fn page_channel_changed(&mut self, channel: &Channel, cx: &mut Context<Self>) {
+    pub(super) fn page_channel_changed(
+        &mut self,
+        channel: &Channel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // Someone left it, say: whether the page may still read it.
         if self
             .page_shown
@@ -574,11 +580,14 @@ impl Chat {
             return;
         }
         match channel.pages.iter().find(|page| page.id == shown.page_id) {
-            // Removed: back to the list of those left, if any are.
+            // Removed: back to the list of those left, if any are, found
+            // by nothing typed before.
             None => {
                 self.page_shown = None;
                 if !channel.pages.is_empty() {
                     self.sites_shown = Some(channel.id.clone());
+                    self.sites_filter
+                        .update(cx, |input, cx| input.take_text(window, cx));
                 }
                 cx.notify();
             }
@@ -842,7 +851,7 @@ impl Chat {
             .child(
                 tab("page-tab-messages", open.is_none() && !listing)
                     .flex_none()
-                    .on_click(cx.listener(|chat, _, _, cx| chat.show_page(None, cx)))
+                    .on_click(cx.listener(|chat, _, window, cx| chat.show_messages(window, cx)))
                     .child("Messages"),
             )
             .child(
@@ -1004,6 +1013,17 @@ impl Chat {
                             )
                         }),
                 )
+                // The window's problem, shown in the message box's place
+                // otherwise, which the list takes.
+                .children(self.problem.clone().map(|problem| {
+                    div()
+                        .flex_none()
+                        .px(px(16.))
+                        .py(px(8.))
+                        .bg(rgb(CORAL_WASH))
+                        .text_color(rgb(CORAL))
+                        .child(problem)
+                }))
                 .into_any_element(),
         )
     }
@@ -1592,6 +1612,22 @@ impl Chat {
 }
 
 /// A WebKit view for a page at `url`, in the window, at `rect`: keeping
+/// A channel's sites the list shows: those whose name has every word of
+/// `wanted` in it, the newest (the one changed last) first.
+fn sites_in_order<'a>(pages: &'a [PageTab], wanted: &str) -> Vec<&'a PageTab> {
+    let wanted = wanted.trim().to_lowercase();
+    let words: Vec<&str> = wanted.split_whitespace().collect();
+    let mut sites: Vec<&PageTab> = pages
+        .iter()
+        .filter(|site| {
+            let title = site.title.to_lowercase();
+            words.iter().all(|word| title.contains(word))
+        })
+        .collect();
+    sites.sort_by_key(|site| std::cmp::Reverse(site.updated_at_ms));
+    sites
+}
+
 /// nothing, never given the camera, microphone or the like, moving only
 /// within pages' addresses where it is, and opening in the browser only
 /// what a click on a link asks to.
@@ -1787,6 +1823,40 @@ mod tests {
 
     fn pages() -> url::Url {
         pages_root("http://localhost:8788/p/ws.page.1.2.sig/").unwrap()
+    }
+
+    fn site(id: &str, title: &str, updated_at_ms: i64) -> PageTab {
+        PageTab {
+            id: id.to_string(),
+            title: title.to_string(),
+            version: 1,
+            created_by: "u".to_string(),
+            updated_by: "u".to_string(),
+            updated_at_ms,
+            published: None,
+        }
+    }
+
+    #[test]
+    fn sites_are_listed_newest_first_and_found_by_every_word() {
+        let all = [
+            site("a", "Q3 revenue dashboard", 10),
+            site("b", "Bug triage board", 30),
+            site("c", "Lunch poll", 20),
+            site("d", "لوحة المبيعات", 40),
+        ];
+        let ids = |wanted: &str| -> Vec<String> {
+            sites_in_order(&all, wanted)
+                .iter()
+                .map(|site| site.id.clone())
+                .collect()
+        };
+        assert_eq!(ids(""), ["d", "b", "c", "a"]);
+        assert_eq!(ids("  "), ["d", "b", "c", "a"]);
+        assert_eq!(ids("BOARD"), ["b", "a"]);
+        assert_eq!(ids("board q3"), ["a"]);
+        assert_eq!(ids("المبيعات"), ["d"]);
+        assert!(ids("nothing").is_empty());
     }
 
     #[test]

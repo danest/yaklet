@@ -30,8 +30,11 @@ Under a channel's name are three tabs at most, however many sites it has:
   between it and the messages in one click. Opening another from the list
   puts that one here instead.
 
-A site removed while it's shown, here or by someone else, leaves its list
-showing, or the messages if it was the last.
+A channel opens at its messages, as does going to one of its messages (from
+search or a notification); the site last opened there keeps its tab. A site
+removed while it's shown, here or by someone else, leaves its list showing,
+or the messages if it was the last; a site made after the last was removed
+doesn't bring the list back over them.
 
 ## What a page is
 
@@ -369,7 +372,7 @@ The view is a browser of its own, and kept to the page:
 | `GET /p/{token}/{path}` | A page's file, sandboxed (and `HEAD`, `Range`, `If-None-Match`) |
 
 A request making or changing a page can be up to about 7 MB, its files in
-base64. A channel's tabs come with it, as `pages` (each's id, title, version,
+base64. A channel's sites come with it, as `pages` (each's id, title, version,
 who made it, and who changed it last, when), so everyone in it hears of a
 change at once.
 

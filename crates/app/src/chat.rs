@@ -1951,7 +1951,7 @@ impl Chat {
                     .and_then(|shown| self.channel(&shown.channel_id))
                     .cloned()
                 {
-                    self.page_channel_changed(&channel, cx);
+                    self.page_channel_changed(&channel, window, cx);
                 }
                 // Whoever was typing will say so again.
                 self.typing.clear();
@@ -2536,7 +2536,7 @@ impl Chat {
                     self.sharing_changed(cx);
                 }
                 if let Some(channel) = page_changed {
-                    self.page_channel_changed(&channel, cx);
+                    self.page_channel_changed(&channel, window, cx);
                 }
                 self.let_go_of_channels(window, cx);
                 // Renamed while open: its box says so.
@@ -3184,6 +3184,12 @@ impl Chat {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Another channel opens at its messages, not a site or the list of
+        // them, as it does on the web; the one open last keeps its tab.
+        if self.selected.as_ref() != Some(&channel_id) {
+            self.page_shown = None;
+            self.sites_shown = None;
+        }
         // Opened at a search result, or else at the newest: the messages
         // around an earlier search result go.
         let around = self
@@ -4932,6 +4938,17 @@ impl Chat {
         if loaded.is_none() {
             self.messages.remove(&channel_id);
             self.history.remove(&channel_id);
+        }
+        // The message is shown, not a site or the list over it.
+        if self
+            .page_shown
+            .as_ref()
+            .is_some_and(|shown| shown.channel_id == channel_id)
+        {
+            self.page_shown = None;
+        }
+        if self.sites_shown.as_ref() == Some(&channel_id) {
+            self.sites_shown = None;
         }
         // Keeps what's loaded around an earlier result, if it has this one.
         self.jump = Some((channel_id.clone(), message_id));
@@ -17943,6 +17960,14 @@ impl Render for Chat {
         self.thread_painted.borrow_mut().clear();
         self.frame += 1;
         self.side_by_side = window.viewport_size().width >= px(SIDE_BY_SIDE_FROM);
+        // A channel with no sites left (or gone) shows its messages: one
+        // made later doesn't bring the list back over them.
+        if self.sites_shown.as_ref().is_some_and(|id| {
+            self.channel(id)
+                .is_none_or(|channel| channel.pages.is_empty())
+        }) {
+            self.sites_shown = None;
+        }
         self.let_go_of_images(window);
         // An agent setting's dropdown whose button wasn't drawn last frame
         // closes: its page left, or its agent's gone.
@@ -18042,9 +18067,13 @@ impl Render for Chat {
                 // integration (or the vault, or sites) for the list of them,
                 // anything else for the conversation, if one's open.
                 match chat.pane {
-                    // The list of a channel's sites, for its messages.
-                    Pane::Messages if chat.sites_list_shown() => {
-                        chat.show_page(None, cx);
+                    // The list of a channel's sites, for its messages, while
+                    // it's in sight (not with a thread in its place).
+                    Pane::Messages
+                        if chat.sites_list_shown()
+                            && (chat.side_by_side || chat.thread.is_none()) =>
+                    {
+                        chat.show_messages(window, cx);
                         cx.stop_propagation();
                     }
                     Pane::Messages | Pane::Search => {}

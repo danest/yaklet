@@ -1,4 +1,4 @@
-//! Pages: a channel's tabs beside its messages, each a small web page of
+//! Pages: a channel's sites beside its messages, each a small web page of
 //! its own that the workspace keeps (see `docs/pages.md` and
 //! `yaklet_protocol::pages`).
 //!

@@ -71,8 +71,11 @@ impl Chat {
                     None => conversation.id.clone(),
                 };
                 self.page_work(reply, cx, move || {
-                    let pages = api.list_pages(&workspace, &channel)?;
-                    Ok(serde_json::to_string_pretty(&pages).unwrap_or_default())
+                    // The newest first, as people see them, and compact: a
+                    // channel can have a hundred.
+                    let mut pages = api.list_pages(&workspace, &channel)?;
+                    pages.sort_by_key(|page| std::cmp::Reverse(page.updated_at_ms));
+                    Ok(serde_json::to_string(&pages).unwrap_or_default())
                 });
             }
             "read_page" => {

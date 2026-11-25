@@ -7,7 +7,7 @@ import type { RefObject } from "react";
 import type { Chat, ChatState } from "#/lib/chat";
 import { managesPeople } from "#/lib/protocol";
 import type { Channel, PageAsks, PageOpen, PageTab, PageVersion } from "#/lib/protocol";
-import { Icon, LinkButton, Pill, fileSize, titleIfCut, whenSaid } from "./shared";
+import { Icon, LinkButton, Pill, composing, fileSize, isTouch, titleIfCut, whenSaid } from "./shared";
 
 /** What a page's frame may do: run its code, show forms, open windows that
  * aren't sandboxed (links out), dialogs and downloads; never be its site. */
@@ -15,7 +15,7 @@ export const PAGE_SANDBOX = "allow-scripts allow-forms allow-popups allow-popups
 
 /** What's shown under a channel's header, by its tab: its messages, the
  * list of its sites, or one of them. */
-export type SiteTab = { kind: "messages" } | { kind: "sites" } | { kind: "site"; id: string };
+export type SiteTab = { kind: "messages" } | { kind: "sites"; chosen?: boolean } | { kind: "site"; id: string };
 
 /** With more sites than this in a channel, their list has a box to find
  * one by name. */
@@ -28,12 +28,13 @@ const SITES_SEARCHED_PAST = 8;
 export function PageTabs({ channel, showing, recent, choose }: { channel: Channel; showing: SiteTab; recent?: PageTab; choose: (tab: SiteTab) => void }) {
   const pages = channel.pages ?? [];
   if (pages.length === 0) return null;
+  // Buttons that say which is shown, rather than tabs: what each shows
+  // replaces the messages, with no panel of its own to point to.
   const tab = (key: string, chosen: boolean, onClick: () => void, children: ReactNode, grows = false) => (
     <button
       key={key}
       type="button"
-      role="tab"
-      aria-selected={chosen}
+      aria-current={chosen ? "page" : undefined}
       onClick={onClick}
       className={`flex cursor-pointer items-center gap-1.5 border-b-2 px-3 py-2 text-[14px] whitespace-nowrap ${grows ? "min-w-0 max-w-60" : "shrink-0"} ${chosen ? "border-blue font-semibold text-ink" : "border-transparent text-ink-soft hover:text-ink"}`}
     >
@@ -41,12 +42,12 @@ export function PageTabs({ channel, showing, recent, choose }: { channel: Channe
     </button>
   );
   return (
-    <div role="tablist" aria-label="Messages and sites" data-page-tabs className="flex shrink-0 border-b border-line px-2 md:px-3">
+    <nav aria-label="Messages and sites" data-page-tabs className="flex shrink-0 border-b border-line px-2 md:px-3">
       {tab("messages", showing.kind === "messages", () => choose({ kind: "messages" }), "Messages")}
       {tab(
         "sites",
         showing.kind === "sites",
-        () => choose({ kind: "sites" }),
+        () => choose({ kind: "sites", chosen: true }),
         <>
           Sites <span className="text-[12px] font-normal text-ink-soft">{pages.length}</span>
         </>,
@@ -67,33 +68,45 @@ export function PageTabs({ channel, showing, recent, choose }: { channel: Channe
           </>,
           true,
         )}
-    </div>
+    </nav>
   );
+}
+
+/** A channel's sites the list shows: those whose name has every word of
+ * `query` in it, the newest (the one changed last) first. */
+export function sitesInOrder(pages: PageTab[], query: string): PageTab[] {
+  const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  return pages.filter((site) => words.every((word) => site.title.toLowerCase().includes(word))).sort((a, b) => b.updated_at_ms - a.updated_at_ms);
 }
 
 /** A channel's sites, the newest first, in place of its messages while
  * "Sites" is chosen: each with who changed it last and when, and whether
  * it's published. With many, a box finds one by name. Escape goes back to
- * the messages. */
-export function SiteList({ state, channel, open, back }: { state: ChatState; channel: Channel; open: (pageId: string) => void; back: () => void }) {
+ * the messages. `takeKeys` when it was asked for, rather than shown because
+ * the site that was shown went: the keys come to it (its box, or the list,
+ * so Escape works at once), but on a touch screen, where the keyboard
+ * would cover half of it. */
+export function SiteList({ state, channel, takeKeys, open, back }: { state: ChatState; channel: Channel; takeKeys: boolean; open: (pageId: string) => void; back: () => void }) {
   const pages = channel.pages ?? [];
   const searched = pages.length > SITES_SEARCHED_PAST;
   const [query, setQuery] = useState("");
   const list = useRef<HTMLDivElement>(null);
-  // The keys on the list, when there's no box to type in: Escape works at
-  // once.
+  const box = useRef<HTMLInputElement>(null);
   useEffect(() => {
-    if (!searched) list.current?.focus({ preventScroll: true });
-  }, [searched]);
-  const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-  const sites = pages.filter((site) => words.every((word) => site.title.toLowerCase().includes(word))).sort((a, b) => b.updated_at_ms - a.updated_at_ms);
+    if (!takeKeys) return;
+    if (searched && !isTouch()) box.current?.focus({ preventScroll: true });
+    else list.current?.focus({ preventScroll: true });
+    // Once, as it opens.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  const sites = sitesInOrder(pages, searched ? query : "");
   return (
     <div
       ref={list}
       tabIndex={-1}
       data-site-list
       onKeyDown={(event) => {
-        if (event.key !== "Escape") return;
+        if (event.key !== "Escape" || composing(event)) return;
         event.preventDefault();
         back();
       }}
@@ -102,12 +115,12 @@ export function SiteList({ state, channel, open, back }: { state: ChatState; cha
       <div className="flex shrink-0 flex-col gap-2.5 px-3 pt-3 pb-1.5 md:px-4">
         {searched && (
           <input
-            autoFocus
+            ref={box}
             type="search"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             onKeyDown={(event) => {
-              if (event.key === "Enter" && sites[0]) open(sites[0].id);
+              if (event.key === "Enter" && !composing(event) && sites[0]) open(sites[0].id);
             }}
             placeholder="Find a site"
             aria-label="Find a site"
