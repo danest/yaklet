@@ -811,8 +811,8 @@ pub struct Chat {
     /// its WebKit view (`page_view.rs`).
     page_shown: Option<page_view::PageShown>,
     page_web: Rc<page_view::PageWeb>,
-    /// Sends editing keys (Select All, Copy, Paste…) to the page while it
-    /// has the keyboard, before the window acts on them.
+    /// Takes keys to the page while it has the keyboard, before the window
+    /// acts on them (Select All, Paste, ⌘B…).
     _page_keys: Subscription,
     /// How far the open channel's tabs are scrolled, when there are more
     /// than fit.
@@ -1533,14 +1533,14 @@ impl Chat {
         })
         .detach();
 
-        // Editing keys pressed in a page are the page's: the window hears
-        // them first, as its view holds the page's.
+        // Keys pressed in a page are the page's: the window hears them
+        // first, as its view holds the page's.
         let page_web: Rc<page_view::PageWeb> = Rc::default();
         let page = Rc::downgrade(&page_web);
         let page_keys = cx.intercept_keystrokes(move |event, window, cx| {
             if page
                 .upgrade()
-                .is_some_and(|page| page.editing_key(&event.keystroke, window))
+                .is_some_and(|page| page.page_key(event, window, cx))
             {
                 cx.stop_propagation();
             }
