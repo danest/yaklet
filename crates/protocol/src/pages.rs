@@ -1,4 +1,4 @@
-//! Pages: a channel's tabs beside its messages, each a small web page of
+//! Pages: a channel's sites beside its messages, each a small web page of
 //! its own (HTML, CSS, JavaScript and what they use) that the workspace
 //! keeps, that people and agents make and change, and that everyone in the
 //! channel sees as it is now (see `docs/pages.md`).
@@ -8,8 +8,11 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Most pages one channel can have.
-pub const MAX_PAGES_PER_CHANNEL: usize = 10;
+/// Most pages one channel can have. They're listed under "Sites", the
+/// newest first and found by name, so a channel can have many. With the
+/// versions each keeps, that's up to about 10 GB of files a channel at
+/// worst; there's no budget across a workspace yet.
+pub const MAX_PAGES_PER_CHANNEL: usize = 100;
 /// Most files one page can have.
 pub const MAX_PAGE_FILES: usize = 100;
 /// Most one file can be, in bytes.
@@ -799,7 +802,7 @@ fn is_unseen(c: char) -> bool {
 pub fn page_title_problem(title: &str) -> Option<&'static str> {
     let title = title.trim();
     if title.is_empty() {
-        Some("A page needs a title, as its tab shows.")
+        Some("A page needs a title, as the channel's list of sites shows.")
     } else if title.chars().count() > MAX_PAGE_TITLE_CHARS {
         Some("A page's title is up to 40 characters.")
     } else if title.chars().any(char::is_control) {

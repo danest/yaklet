@@ -415,7 +415,7 @@ async function main() {
   at("bartholomew").socket.send(JSON.stringify({ type: "edit", channel_id: feedback.id, message_id: edited.id, body: "Moving the sync to Friday 16:00 CET (edited: it was Thursday, sorry)" }));
   await say(at("billing"), feedback, "Invoice NW-2026-11-0042 for 1,284 seats is ready.");
 
-  // Ten pages, the most a channel can have.
+  // Ten pages: past eight, so the list of sites has its box to find one.
   const page = (title) =>
     Buffer.from(
       `<!doctype html><meta charset=utf-8><title>${title}</title><body style="font:16px system-ui;padding:24px"><h1>${title}</h1><p>A page from the worst-case seed.</p>`,

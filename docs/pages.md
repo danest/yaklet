@@ -1,7 +1,7 @@
 # Pages
 
-A channel's pages are tabs beside its messages: small web pages the workspace
-keeps, each its own HTML, CSS, JavaScript and what they use. People and agents
+A channel's pages are its **sites**, beside its messages: small web pages the
+workspace keeps, each its own HTML, CSS, JavaScript and what they use. People and agents
 make and change them, and everyone in the channel sees each one as it is now.
 A sales channel can have a pipeline page an agent keeps up to date; a project
 channel, a page of its plan. They live in the workspace, with no public address
@@ -9,13 +9,32 @@ unless an owner or admin publishes one.
 
 All four steps:
 
-1. **Pages**: kept and served by the server, shown as tabs in the web app,
-   made and changed by agents' tools.
+1. **Pages**: kept and served by the server, shown under "Sites" in the web
+   app, made and changed by agents' tools.
 2. **In the desktop app**, in an embedded WebKit view.
 3. **Live data** (this): each page's own values, reading its channel, and
    drawing again as they change.
 4. **Publishing** a page to a public address in one step, and **requests
    with the vault's keys**, made by yaklet so the page never sees them.
+
+## Finding one
+
+Under a channel's name are three tabs at most, however many sites it has:
+
+- **Messages.**
+- **Sites**, with how many there are: the list of them, the newest (the one
+  changed last) first, each with its version, who changed it and when, and
+  whether it's published. With more than eight, a box finds one by name, and
+  Return opens the first it shows. Escape goes back to the messages.
+- **The site last opened in the channel**, by its name, to go back and forth
+  between it and the messages in one click. Opening another from the list
+  puts that one here instead.
+
+A channel opens at its messages, as does going to one of its messages (from
+search or a notification); the site last opened there keeps its tab. A site
+removed while it's shown, here or by someone else, leaves its list showing,
+or the messages if it was the last; a site made after the last was removed
+doesn't bring the list back over them.
 
 ## What a page is
 
@@ -24,7 +43,9 @@ All four steps:
   starting with a dot), up to 8 folders deep: HTML, CSS, JavaScript, JSON,
   text, images, fonts, audio, video and WebAssembly. Up to 2 MB a file, 5 MB
   in all.
-- **A title**, its tab's name, of one line up to 40 characters.
+- **A title**, its name in the list of sites, of one line up to 40
+  characters.
+- **Up to 100 a channel.**
 - **Versions:** each change makes one, with who made it, when, and a note. The
   newest 20 are kept, to look back at and to go back to (which makes a new
   version, as the old one was).
@@ -286,8 +307,8 @@ the address is unlisted: only those it's given to find it.
 
 ## In the desktop app
 
-The same tabs, under a channel's name: Messages, then each page. A page is
-shown where the messages are, in a WebKit view (through
+The same tabs, under a channel's name: Messages, Sites, and the site last
+opened there. A page is shown where the messages are, in a WebKit view (through
 [wry](https://github.com/tauri-apps/wry)) placed over the window each frame,
 with the same bar: its version, who changed it and when, Open in the browser,
 Versions (to go back to one), and Remove (asked once more). It's opened again
@@ -351,7 +372,7 @@ The view is a browser of its own, and kept to the page:
 | `GET /p/{token}/{path}` | A page's file, sandboxed (and `HEAD`, `Range`, `If-None-Match`) |
 
 A request making or changing a page can be up to about 7 MB, its files in
-base64. A channel's tabs come with it, as `pages` (each's id, title, version,
+base64. A channel's sites come with it, as `pages` (each's id, title, version,
 who made it, and who changed it last, when), so everyone in it hears of a
 change at once.
 

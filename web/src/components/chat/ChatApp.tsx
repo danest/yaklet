@@ -12,7 +12,8 @@ import type { Channel, Message } from "#/lib/protocol";
 import { Composer, DropZone } from "./Composer";
 import { MessageList } from "./Messages";
 import type { Editing, RowContext } from "./Messages";
-import { PageBoundary, PageTabs, PageView } from "./Pages";
+import { PageBoundary, PageTabs, PageView, SiteList } from "./Pages";
+import type { SiteTab } from "./Pages";
 import { AddPeople, Browse, ChannelDetails, NewChannel, NewDirect, Pins, Saved, SearchResults, directWith, findShortcuts } from "./Panes";
 import type { Shortcut } from "./Panes";
 import { ProfileCard, ProfilePane } from "./Profile";
@@ -42,6 +43,10 @@ export function ChatApp({ userId, workspaceId, workspaceName, guest }: { userId:
   const router = useRouter();
   const state = useChat(chat);
   const [pane, setPane] = useState<Pane>({ kind: "none" });
+  // The site last opened in each channel, which keeps a tab of its own
+  // there: kept here, as a channel's pane comes and goes.
+  const [recentSites, setRecentSites] = useState<Record<string, string>>({});
+  const rememberSite = (channelId: string, pageId: string) => setRecentSites((was) => (was[channelId] === pageId ? was : { ...was, [channelId]: pageId }));
   const [card, setCard] = useState<string | undefined>();
   /** The channel last open, to go back to from other panes. */
   const lastChannel = useRef<string | undefined>(undefined);
@@ -370,6 +375,8 @@ export function ChatApp({ userId, workspaceId, workspaceName, guest }: { userId:
             guest={guest}
             showProfile={setCard}
             goTo={goTo}
+            recentSite={recentSites[channel.id]}
+            rememberSite={(pageId) => rememberSite(channel.id, pageId)}
           />
         )}
         {pane.kind === "channel" && !channel && state.connection === "open" && (
@@ -453,10 +460,14 @@ function ChannelPane({
   guest,
   showProfile,
   goTo,
+  recentSite,
+  rememberSite,
 }: {
   chat: Chat;
   state: ChatState;
   channel: Channel;
+  recentSite?: string;
+  rememberSite: (pageId: string) => void;
   view?: "details" | "pins" | "add-people";
   show: (pane: Pane) => void;
   setPane: (pane: Pane) => void;
@@ -512,7 +523,21 @@ function ChannelPane({
         label={`Drop to add to ${place}`}
         onFiles={writable ? (files) => chat.attach(channel.id, files) : undefined}
       >
-        <ChannelMessages chat={chat} state={state} editing={editing} channel={channel} context={context} show={show} toList={toList} guest={guest} showProfile={showProfile} gone={gone} goneName={goneName} />
+        <ChannelMessages
+          chat={chat}
+          state={state}
+          editing={editing}
+          channel={channel}
+          context={context}
+          show={show}
+          toList={toList}
+          guest={guest}
+          showProfile={showProfile}
+          gone={gone}
+          goneName={goneName}
+          recentSite={recentSite}
+          rememberSite={rememberSite}
+        />
       </DropZone>
       {thread && (
         <DropZone
@@ -539,12 +564,16 @@ function ChannelMessages({
   showProfile,
   gone,
   goneName,
+  recentSite,
+  rememberSite,
 }: {
   chat: Chat;
   state: ChatState;
   editing?: Editing;
   channel: Channel;
   context: RowContext;
+  recentSite?: string;
+  rememberSite: (pageId: string) => void;
   show: (pane: Pane) => void;
   toList: () => void;
   guest: boolean;
@@ -553,10 +582,24 @@ function ChannelMessages({
   goneName?: string;
 }) {
   const [peopleOpen, setPeopleOpen] = useState(false);
-  // Its messages, or one of its pages, by its tab.
-  const [pageTab, setPageTab] = useState<string | undefined>();
-  useEffect(() => setPageTab(undefined), [channel.id]);
-  const page = channel.pages?.find((p) => p.id === pageTab);
+  // Its messages, its sites, or one of them, by its tab.
+  const [showing, setShowing] = useState<SiteTab>({ kind: "messages" });
+  useEffect(() => setShowing({ kind: "messages" }), [channel.id]);
+  const sites = channel.pages ?? [];
+  // With none left, the messages: a site made later doesn't bring the list
+  // back over them.
+  useEffect(() => {
+    if (sites.length === 0) setShowing((was) => (was.kind === "messages" ? was : { kind: "messages" }));
+  }, [sites.length]);
+  const page = showing.kind === "site" ? sites.find((p) => p.id === showing.id) : undefined;
+  // A site that's gone, removed here or by someone else: the list of those
+  // left, if any are.
+  const listing = !page && showing.kind !== "messages" && sites.length > 0;
+  const lastSite = sites.find((p) => p.id === recentSite);
+  const showTab = (tab: SiteTab) => {
+    if (tab.kind === "site") rememberSite(tab.id);
+    setShowing(tab);
+  };
   const messages = state.messages[channel.id];
   const pending = state.pending.filter((p) => p.channel_id === channel.id && p.parent_id === undefined);
   const typing = typingIn(state, channel.id);
@@ -655,11 +698,20 @@ function ChannelMessages({
           />
         )}
       </header>
-      <PageTabs channel={channel} open={page?.id} choose={setPageTab} />
+      <PageTabs channel={channel} showing={page ? showing : listing ? { kind: "sites" } : { kind: "messages" }} recent={lastSite} choose={showTab} />
       {page ? (
-        <PageBoundary key={page.id} close={() => setPageTab(undefined)}>
-          <PageView chat={chat} state={state} channel={channel} page={page} close={() => setPageTab(undefined)} />
+        <PageBoundary key={page.id} close={() => setShowing({ kind: "messages" })}>
+          <PageView chat={chat} state={state} channel={channel} page={page} close={() => setShowing({ kind: "sites" })} />
         </PageBoundary>
+      ) : listing ? (
+        <SiteList
+          key={channel.id}
+          state={state}
+          channel={channel}
+          takeKeys={showing.kind === "sites" && !!showing.chosen}
+          open={(id) => showTab({ kind: "site", id })}
+          back={() => setShowing({ kind: "messages" })}
+        />
       ) : (
         <ChannelTalk
           chat={chat}

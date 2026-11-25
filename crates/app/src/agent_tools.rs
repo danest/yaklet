@@ -21,8 +21,9 @@ use yaklet_protocol::{Channel, ChannelKind, Message, WebToolSet, find_links, lin
 /// What the tools are for, as the MCP server introduces them.
 pub const INSTRUCTIONS: &str = "Tools for the yaklet workspace you're in: read its channels and \
 threads, search what's been said, see who's here, get files people attached, share files \
-from your folder into the conversation you're in, and make pages: tabs of HTML, CSS and \
-JavaScript on this conversation's channel, which everyone there sees as they are now. You see \
+from your folder into the conversation you're in, and make pages: small pages of HTML, \
+CSS and JavaScript on this conversation's channel, listed under its \"Sites\" (kept by \
+yaklet, not deployed anywhere), which everyone there sees as they are now. You see \
 only what everyone in your conversation can see.";
 
 /// The same, with the web tools the workspace lets agents use.
@@ -309,7 +310,7 @@ fn workspace_tools() -> Value {
     ])
 }
 
-/// The tools for pages: a channel's tabs, each a small web page.
+/// The tools for pages: a channel's sites, each a small web page.
 fn page_tools() -> Value {
     let files = json!({
         "type": "array",
@@ -326,7 +327,7 @@ fn page_tools() -> Value {
     json!([
         {
             "name": "list_pages",
-            "description": "A channel's pages, its tabs beside its messages: each's id, title, \
+            "description": "A channel's pages, its sites beside its messages, the newest first: each's id, title, \
                 version and files. Without a channel, this conversation's.",
             "inputSchema": {
                 "type": "object",
@@ -337,8 +338,9 @@ fn page_tools() -> Value {
         },
         {
             "name": "make_page",
-            "description": "Makes a page: a small web page shown as a tab on this conversation's \
-                channel, beside its messages, which everyone there sees. Its files are an \
+            "description": "Makes a page: a small web page on this conversation's channel, \
+                listed under \"Sites\" beside its messages (the newest first), which everyone \
+                there sees. It's kept by yaklet, not deployed to Cloudflare or anywhere else. Its files are an \
                 index.html and what it uses (CSS, JavaScript, images, fonts, JSON), up to 100 \
                 files and 5 MB, by relative paths. It runs sandboxed: it can fetch public \
                 addresses, but nothing of yaklet's itself, and nobody's sign-in. With \
@@ -355,7 +357,7 @@ fn page_tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "title": { "type": "string", "description": "Its tab's name, up to 40 characters." },
+                    "title": { "type": "string", "description": "Its name in the channel's list of sites, up to 40 characters." },
                     "folder": { "type": "string", "description": "In your folder, or relative to it." },
                     "files": files,
                     "note": { "type": "string", "description": "What this version is, briefly." },

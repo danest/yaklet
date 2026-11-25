@@ -882,11 +882,13 @@ slash commands and buttons will follow; see
 
 ### Pages
 
-A channel can have **pages**: tabs beside its messages, each a small web page
-the workspace keeps (HTML, CSS, JavaScript and what they use). An agent makes
+A channel can have **pages**, its "Sites": each a small web page the workspace
+keeps (HTML, CSS, JavaScript and what they use), up to 100 a channel. An agent makes
 one when asked ("make a pipeline dashboard for this channel") and changes it
 when asked again, and everyone in the channel sees it as it is now. In the web
-app and the desktop app they're tabs under the channel's name; a page's bar
+app and the desktop app, "Sites" under the channel's name lists them, the
+newest first and found by name, and the one opened last keeps a tab of its
+own beside the messages; a page's bar
 says which version it's at and who made it, opens it in a browser tab of its
 own, lists its versions to go back to, and removes it (whoever made it, or an
 owner or admin). The desktop app shows it in a WebKit view that keeps nothing,

@@ -71,8 +71,11 @@ impl Chat {
                     None => conversation.id.clone(),
                 };
                 self.page_work(reply, cx, move || {
-                    let pages = api.list_pages(&workspace, &channel)?;
-                    Ok(serde_json::to_string_pretty(&pages).unwrap_or_default())
+                    // The newest first, as people see them, and compact: a
+                    // channel can have a hundred.
+                    let mut pages = api.list_pages(&workspace, &channel)?;
+                    pages.sort_by_key(|page| std::cmp::Reverse(page.updated_at_ms));
+                    Ok(serde_json::to_string(&pages).unwrap_or_default())
                 });
             }
             "read_page" => {
@@ -121,7 +124,9 @@ impl Chat {
                 }
                 let title = args["title"].as_str().map(str::to_string);
                 if making && title.as_deref().is_none_or(|title| title.trim().is_empty()) {
-                    return refuse("A page needs a title, as its tab shows.".to_string());
+                    return refuse(
+                        "A page needs a title, as the channel's list of sites shows.".to_string(),
+                    );
                 }
                 let note = args["note"].as_str().map(str::to_string);
                 let remove: Vec<String> = args["remove"]
@@ -219,7 +224,7 @@ impl Chat {
                         "title": page.title,
                         "version": page.version,
                         "files": page.files.iter().map(|file| &file.path).collect::<Vec<_>>(),
-                        "seen": "As a tab on the channel, beside its messages, by everyone there, as it is now.",
+                        "seen": "Under \"Sites\" on the channel, beside its messages, by everyone there, as it is now.",
                     });
                     if !left_out.is_empty() {
                         said["left_out"] = serde_json::json!(left_out);

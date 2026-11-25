@@ -1,4 +1,4 @@
-// A channel's pages, as tabs beside its messages (docs/pages.md): each a
+// A channel's pages, its "Sites" beside its messages (docs/pages.md): each a
 // small web page the workspace keeps, shown in a sandboxed frame, so its
 // code runs on no site's origin and can't reach anyone's session.
 import { Component, forwardRef, useEffect, useRef, useState } from "react";
@@ -7,69 +7,149 @@ import type { RefObject } from "react";
 import type { Chat, ChatState } from "#/lib/chat";
 import { managesPeople } from "#/lib/protocol";
 import type { Channel, PageAsks, PageOpen, PageTab, PageVersion } from "#/lib/protocol";
-import { LinkButton, fileSize, whenSaid } from "./shared";
+import { Icon, LinkButton, Pill, composing, fileSize, isTouch, titleIfCut, whenSaid } from "./shared";
 
 /** What a page's frame may do: run its code, show forms, open windows that
  * aren't sandboxed (links out), dialogs and downloads; never be its site. */
 export const PAGE_SANDBOX = "allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals allow-downloads";
 
-/** The tabs under a channel's header: its messages, then each page. With
- * more than fit, they scroll sideways, fading at the edge that has more,
- * and the chosen one scrolls into view. */
-export function PageTabs({ channel, open, choose }: { channel: Channel; open?: string; choose: (pageId?: string) => void }) {
+/** What's shown under a channel's header, by its tab: its messages, the
+ * list of its sites, or one of them. */
+export type SiteTab = { kind: "messages" } | { kind: "sites"; chosen?: boolean } | { kind: "site"; id: string };
+
+/** With more sites than this in a channel, their list has a box to find
+ * one by name. */
+const SITES_SEARCHED_PAST = 8;
+
+/** The tabs under a channel's header: its messages, its sites, and the site
+ * last opened there, to go back to in one click. However many sites a
+ * channel has, that's three tabs at most: the rest are in the list "Sites"
+ * opens. */
+export function PageTabs({ channel, showing, recent, choose }: { channel: Channel; showing: SiteTab; recent?: PageTab; choose: (tab: SiteTab) => void }) {
   const pages = channel.pages ?? [];
-  const list = useRef<HTMLDivElement>(null);
-  // Whether there's more to the left, and to the right.
-  const [more, setMore] = useState<[boolean, boolean]>([false, false]);
-  const measure = () => {
-    const el = list.current;
-    if (!el) return;
-    const left = el.scrollLeft > 1;
-    const right = el.scrollLeft + el.clientWidth < el.scrollWidth - 1;
-    setMore((was) => (was[0] === left && was[1] === right ? was : [left, right]));
-  };
-  useEffect(() => {
-    const el = list.current;
-    if (!el) return;
-    el.querySelector<HTMLElement>("[aria-selected=true]")?.scrollIntoView({ block: "nearest", inline: "nearest" });
-    measure();
-    const watch = new ResizeObserver(measure);
-    watch.observe(el);
-    return () => watch.disconnect();
-  }, [open, pages.length]);
   if (pages.length === 0) return null;
-  const tab = (key: string, label: string, chosen: boolean, onClick: () => void) => (
+  // Buttons that say which is shown, rather than tabs: what each shows
+  // replaces the messages, with no panel of its own to point to.
+  const tab = (key: string, chosen: boolean, onClick: () => void, children: ReactNode, grows = false) => (
     <button
       key={key}
       type="button"
-      role="tab"
-      aria-selected={chosen}
+      aria-current={chosen ? "page" : undefined}
       onClick={onClick}
-      className={`shrink-0 cursor-pointer border-b-2 px-3 py-2 text-[14px] ${chosen ? "border-blue font-semibold text-ink" : "border-transparent text-ink-soft hover:text-ink"}`}
+      className={`flex cursor-pointer items-center gap-1.5 border-b-2 px-3 py-2 text-[14px] whitespace-nowrap ${grows ? "min-w-0 max-w-60" : "shrink-0"} ${chosen ? "border-blue font-semibold text-ink" : "border-transparent text-ink-soft hover:text-ink"}`}
     >
-      <bdi>{label}</bdi>
+      {children}
     </button>
   );
-  const fade = (side: "left" | "right") => `${side === "left" ? "transparent, black 32px" : "black calc(100% - 32px), transparent"}`;
   return (
-    // The line under the tabs stays whole; only the tabs fade.
-    <div className="shrink-0 border-b border-line">
-      <div
-        ref={list}
-        role="tablist"
-        aria-label="Messages and pages"
-        data-page-tabs
-        onScroll={measure}
-        className="flex overflow-x-auto px-2 md:px-3"
-        style={
-          more[0] || more[1]
-            ? { maskImage: `linear-gradient(to right, ${more[0] ? fade("left") : "black, black"}, ${more[1] ? fade("right") : "black, black"})` }
-            : undefined
-        }
-      >
-        {tab("messages", "Messages", !open, () => choose(undefined))}
-        {pages.map((page) => tab(page.id, page.title, open === page.id, () => choose(page.id)))}
+    <nav aria-label="Messages and sites" data-page-tabs className="flex shrink-0 border-b border-line px-2 md:px-3">
+      {tab("messages", showing.kind === "messages", () => choose({ kind: "messages" }), "Messages")}
+      {tab(
+        "sites",
+        showing.kind === "sites",
+        () => choose({ kind: "sites", chosen: true }),
+        <>
+          Sites <span className="text-[12px] font-normal text-ink-soft">{pages.length}</span>
+        </>,
+      )}
+      {recent &&
+        tab(
+          "recent",
+          showing.kind === "site" && showing.id === recent.id,
+          () => choose({ kind: "site", id: recent.id }),
+          <>
+            <span className="shrink-0 text-ink-soft">
+              <Icon name="globe" size={14} />
+            </span>
+            {/* A long name gives way: it's in full in the list. */}
+            <bdi className="min-w-0 truncate" onMouseEnter={titleIfCut}>
+              {recent.title}
+            </bdi>
+          </>,
+          true,
+        )}
+    </nav>
+  );
+}
+
+/** A channel's sites the list shows: those whose name has every word of
+ * `query` in it, the newest (the one changed last) first. */
+export function sitesInOrder(pages: PageTab[], query: string): PageTab[] {
+  const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  return pages.filter((site) => words.every((word) => site.title.toLowerCase().includes(word))).sort((a, b) => b.updated_at_ms - a.updated_at_ms);
+}
+
+/** A channel's sites, the newest first, in place of its messages while
+ * "Sites" is chosen: each with who changed it last and when, and whether
+ * it's published. With many, a box finds one by name. Escape goes back to
+ * the messages. `takeKeys` when it was asked for, rather than shown because
+ * the site that was shown went: the keys come to it (its box, or the list,
+ * so Escape works at once), but on a touch screen, where the keyboard
+ * would cover half of it. */
+export function SiteList({ state, channel, takeKeys, open, back }: { state: ChatState; channel: Channel; takeKeys: boolean; open: (pageId: string) => void; back: () => void }) {
+  const pages = channel.pages ?? [];
+  const searched = pages.length > SITES_SEARCHED_PAST;
+  const [query, setQuery] = useState("");
+  const list = useRef<HTMLDivElement>(null);
+  const box = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (!takeKeys) return;
+    if (searched && !isTouch()) box.current?.focus({ preventScroll: true });
+    else list.current?.focus({ preventScroll: true });
+    // Once, as it opens.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  const sites = sitesInOrder(pages, searched ? query : "");
+  return (
+    <div
+      ref={list}
+      tabIndex={-1}
+      data-site-list
+      onKeyDown={(event) => {
+        if (event.key !== "Escape" || composing(event)) return;
+        event.preventDefault();
+        back();
+      }}
+      className="flex min-h-0 flex-1 flex-col outline-none"
+    >
+      <div className="flex shrink-0 flex-col gap-2.5 px-3 pt-3 pb-1.5 md:px-4">
+        {searched && (
+          <input
+            ref={box}
+            type="search"
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !composing(event) && sites[0]) open(sites[0].id);
+            }}
+            placeholder="Find a site"
+            aria-label="Find a site"
+            enterKeyHint="go"
+            className="min-h-10 w-full rounded-lg border border-field bg-paper px-3 text-base"
+          />
+        )}
+        <p className="text-[13px] text-ink-soft">{pages.length === 1 ? "1 site" : `${pages.length} sites, the newest first`}</p>
       </div>
+      <ul className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-1.5 pb-3 md:px-2.5">
+        {sites.map((site) => (
+          <li key={site.id}>
+            <button type="button" onClick={() => open(site.id)} className="flex w-full cursor-pointer items-center gap-3 rounded-lg px-3 py-2.5 text-left hover:bg-blue-tint active:bg-blue-wash">
+              <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-blue-wash text-blue">
+                <Icon name="globe" />
+              </span>
+              <span className="flex min-w-0 flex-1 flex-col">
+                {/* The name in full: it's how one's told from another. */}
+                <bdi className="font-semibold break-words text-ink">{site.title}</bdi>
+                <span className="truncate text-[13px] text-ink-soft">
+                  Version {site.version}, by {state.people[site.updated_by]?.name ?? "Someone"}, {whenSaid(site.updated_at_ms)}
+                </span>
+              </span>
+              {site.published && <Pill tone="blue">Published</Pill>}
+            </button>
+          </li>
+        ))}
+        {sites.length === 0 && <li className="px-3 py-2 text-ink-soft">No site’s name has that in it.</li>}
+      </ul>
     </div>
   );
 }
@@ -177,7 +257,8 @@ export function PageView({ chat, state, channel, page, close }: { chat: Chat; st
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-page-view={pageId}>
       <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-line px-3 py-1.5 text-[13px] text-ink-soft">
-        <span className="min-w-0 flex-1 truncate">
+        {/* On a phone the links go under it, rather than squeezing it. */}
+        <span className="min-w-48 flex-1 truncate">
           Version {page.version}, by {who}, {whenSaid(page.updated_at_ms)}
         </span>
         {opened && (
