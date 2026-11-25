@@ -190,9 +190,16 @@ type IconName =
   | "more"
   | "moon"
   | "paperclip"
-  | "mic";
+  | "mic"
+  | "globe";
 
 const PATHS: Record<IconName, ReactNode> = {
+  globe: (
+    <>
+      <circle cx="8" cy="8" r="6" />
+      <path d="M2 8h12M8 2c1.7 1.8 2.5 3.8 2.5 6s-.8 4.2-2.5 6c-1.7-1.8-2.5-3.8-2.5-6S6.3 3.8 8 2Z" />
+    </>
+  ),
   plug: (
     <>
       <path d="M6 1.5v3.5M10 1.5v3.5" />

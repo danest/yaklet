@@ -8,8 +8,10 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Most pages one channel can have.
-pub const MAX_PAGES_PER_CHANNEL: usize = 10;
+/// Most pages one channel can have. They're listed under "Sites", the
+/// newest first and found by name, so a channel can have many; this keeps
+/// one from holding files without end.
+pub const MAX_PAGES_PER_CHANNEL: usize = 100;
 /// Most files one page can have.
 pub const MAX_PAGE_FILES: usize = 100;
 /// Most one file can be, in bytes.

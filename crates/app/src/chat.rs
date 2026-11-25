@@ -814,9 +814,15 @@ pub struct Chat {
     /// Takes keys to the page while it has the keyboard, before the window
     /// acts on them (Select All, Paste, ⌘B…).
     _page_keys: Subscription,
-    /// How far the open channel's tabs are scrolled, when there are more
-    /// than fit.
-    page_tabs_scroll: ScrollHandle,
+    /// The channel whose sites are listed in place of its messages, if
+    /// one's are.
+    sites_shown: Option<String>,
+    /// The site last opened in each channel, which keeps a tab of its own
+    /// beside "Sites", to go back to in one click.
+    recent_sites: HashMap<String, String>,
+    /// Finds a site by name, in a long list of them.
+    sites_filter: Entity<TextInput>,
+    sites_scroll: ScrollHandle,
     /// Long messages opened in full with "Show more".
     unfolded: HashSet<i64>,
     unconfirmed: Vec<Unconfirmed>,
@@ -1494,6 +1500,25 @@ impl Chat {
         let vault_note_input =
             cx.new(|cx| TextInput::new("Opens pull requests on our GitHub", input_colors(), cx));
         let model_filter_input = cx.new(|cx| TextInput::new("Find a model", input_colors(), cx));
+        let sites_filter = cx.new(|cx| TextInput::new("Find a site", input_colors(), cx));
+        // The list narrows as it's typed in, and Return opens the first
+        // site it shows.
+        cx.subscribe(&sites_filter, |chat, _, _: &Typed, cx| {
+            chat.sites_scroll.scroll_to_item(0);
+            cx.notify();
+        })
+        .detach();
+        cx.subscribe(&sites_filter, |chat, _, _: &Submitted, cx| {
+            let first = chat.selected_channel().and_then(|channel| {
+                chat.sites_listed(channel, cx)
+                    .first()
+                    .map(|site| site.id.clone())
+            });
+            if first.is_some() {
+                chat.show_page(first, cx);
+            }
+        })
+        .detach();
         // Typing in a dropdown's box starts its choices over, at the top.
         cx.subscribe(&model_filter_input, |chat, _, _: &Typed, cx| {
             chat.dropdown_typed(cx)
@@ -1603,7 +1628,10 @@ impl Chat {
             page_shown: None,
             page_web,
             _page_keys: page_keys,
-            page_tabs_scroll: ScrollHandle::new(),
+            sites_shown: None,
+            recent_sites: HashMap::new(),
+            sites_filter,
+            sites_scroll: ScrollHandle::new(),
             unfolded: HashSet::new(),
             unconfirmed: Vec::new(),
             put_back: Vec::new(),
@@ -3156,10 +3184,6 @@ impl Chat {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Another channel's tabs start at their start.
-        if self.selected.as_ref() != Some(&channel_id) {
-            self.page_tabs_scroll.set_offset(point(px(0.), px(0.)));
-        }
         // Opened at a search result, or else at the newest: the messages
         // around an earlier search result go.
         let around = self
@@ -3251,11 +3275,9 @@ impl Chat {
             // or on its way there.
             && !self.short_of_newest(channel_id)
             && !self.jump.as_ref().is_some_and(|(id, _)| id == channel_id)
-            // Not with one of its pages shown in their place.
-            && self
-                .page_shown
-                .as_ref()
-                .is_none_or(|shown| shown.channel_id != channel_id)
+            // Not with one of its sites, or the list of them, in their
+            // place.
+            && !self.messages_covered(channel_id)
             // Nor with a thread in its place, in a narrow window.
             && (self.side_by_side || self.thread.is_none())
     }
@@ -6207,6 +6229,16 @@ impl Chat {
         }
         let in_thread =
             self.thread.is_some() && self.reply_input.focus_handle(cx).is_focused(window);
+        // Not the channel's messages while a site, or the list of them, is
+        // in their place.
+        if !in_thread
+            && self
+                .selected
+                .as_deref()
+                .is_some_and(|id| self.messages_covered(id))
+        {
+            return cx.propagate();
+        }
         let messages = self.shown_messages(in_thread);
         let (Some(first), Some(last)) = (messages.first(), messages.last()) else {
             return cx.propagate();
@@ -13016,10 +13048,12 @@ impl Chat {
                 )
             });
         let people = (listed && self.people_open).then(|| self.render_people(channel, cx));
-        // A page, shown instead of the messages and their box.
-        let page = self
-            .page_for_channel(channel)
-            .map(|page| self.render_page(channel, page, cx));
+        // A site, or the list of them, shown instead of the messages and
+        // their box.
+        let page = match self.page_for_channel(channel) {
+            Some(page) => Some(self.render_page(channel, page, cx)),
+            None => self.render_site_list(channel, cx),
+        };
         let showing_page = page.is_some();
 
         let messages = match self.messages.get(&channel.id) {
@@ -18008,6 +18042,11 @@ impl Render for Chat {
                 // integration (or the vault, or sites) for the list of them,
                 // anything else for the conversation, if one's open.
                 match chat.pane {
+                    // The list of a channel's sites, for its messages.
+                    Pane::Messages if chat.sites_list_shown() => {
+                        chat.show_page(None, cx);
+                        cx.stop_propagation();
+                    }
                     Pane::Messages | Pane::Search => {}
                     Pane::Integrations if chat.integration_open.is_some() => {
                         chat.open_integration(None, window, cx);

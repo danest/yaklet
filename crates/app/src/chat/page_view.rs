@@ -62,6 +62,9 @@ const PAGE_ASK_MOST: usize = 512 * 1024;
 /// How often whether a listening page may still read its channel is asked
 /// again, besides whenever the channel changes.
 const PAGE_LISTEN_CHECK: Duration = Duration::from_secs(120);
+/// With more sites than this in a channel, their list has a box to find
+/// one by name.
+const SITES_SEARCHED_PAST: usize = 8;
 
 /// Where a page's view was placed: left, top, width, height, and whether
 /// it was shown.
@@ -220,11 +223,12 @@ impl Chat {
             .flatten()
     }
 
-    /// Shows a page of the open channel, or with `None`, its messages.
+    /// Shows a site of the open channel, or with `None`, its messages.
     pub(super) fn show_page(&mut self, page_id: Option<String>, cx: &mut Context<Self>) {
         let Some(channel) = self.selected_channel() else {
             return;
         };
+        let channel_id = channel.id.clone();
         self.page_shown = page_id.and_then(|page_id| {
             let tab = channel.pages.iter().find(|page| page.id == page_id)?;
             Some(PageShown {
@@ -248,15 +252,11 @@ impl Chat {
                 asked: (0, 0),
             })
         });
-        // Its tab in sight, when there are more than fit.
-        let tab = self.page_shown.as_ref().and_then(|shown| {
-            self.selected_channel()?
-                .pages
-                .iter()
-                .position(|page| page.id == shown.page_id)
-        });
-        self.page_tabs_scroll
-            .scroll_to_item(tab.map_or(0, |at| at + 1));
+        self.sites_shown = None;
+        // Its tab stays, to come back to in one click.
+        if let Some(shown) = self.page_shown.as_ref() {
+            self.recent_sites.insert(channel_id, shown.page_id.clone());
+        }
         if self.page_shown.is_some() {
             self.hear_pages(cx);
             self.open_shown_page(cx);
@@ -266,6 +266,70 @@ impl Chat {
             self.mark_read();
         }
         cx.notify();
+    }
+
+    /// Lists the open channel's sites in place of its messages, newest
+    /// first, with the keys in the box to find one by name when there are
+    /// many, or else on the list.
+    pub(super) fn show_sites(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(channel) = self.selected_channel() else {
+            return;
+        };
+        let many = channel.pages.len() > SITES_SEARCHED_PAST;
+        self.sites_shown = Some(channel.id.clone());
+        self.page_shown = None;
+        self.sites_scroll.set_offset(point(px(0.), px(0.)));
+        self.sites_filter
+            .update(cx, |input, cx| input.take_text(window, cx));
+        if many {
+            window.focus(&self.sites_filter.focus_handle(cx), cx);
+        } else {
+            window.focus(&self.pane_focus, cx);
+        }
+        cx.notify();
+    }
+
+    /// Whether one of the channel's sites, or the list of them, is shown
+    /// in place of its messages.
+    pub(super) fn messages_covered(&self, channel_id: &str) -> bool {
+        self.channel(channel_id).is_some_and(|channel| {
+            self.page_for_channel(channel).is_some()
+                || (self.sites_shown.as_deref() == Some(channel_id) && !channel.pages.is_empty())
+        })
+    }
+
+    /// Whether the open channel's list of sites is what's shown.
+    pub(super) fn sites_list_shown(&self) -> bool {
+        self.selected_channel().is_some_and(|channel| {
+            self.sites_shown.as_deref() == Some(channel.id.as_str())
+                && self.page_for_channel(channel).is_none()
+                && !channel.pages.is_empty()
+        })
+    }
+
+    /// The channel's sites the list shows, newest first: those whose name
+    /// has every word typed in its box.
+    pub(super) fn sites_listed<'a>(
+        &self,
+        channel: &'a Channel,
+        cx: &gpui::App,
+    ) -> Vec<&'a PageTab> {
+        let wanted = if channel.pages.len() > SITES_SEARCHED_PAST {
+            self.sites_filter.read(cx).text().trim().to_lowercase()
+        } else {
+            String::new()
+        };
+        let words: Vec<&str> = wanted.split_whitespace().collect();
+        let mut sites: Vec<&PageTab> = channel
+            .pages
+            .iter()
+            .filter(|site| {
+                let title = site.title.to_lowercase();
+                words.iter().all(|word| title.contains(word))
+            })
+            .collect();
+        sites.sort_by_key(|site| std::cmp::Reverse(site.updated_at_ms));
+        sites
     }
 
     /// Answers pages' questions, as they come from their view, for as long
@@ -510,8 +574,12 @@ impl Chat {
             return;
         }
         match channel.pages.iter().find(|page| page.id == shown.page_id) {
+            // Removed: back to the list of those left, if any are.
             None => {
                 self.page_shown = None;
+                if !channel.pages.is_empty() {
+                    self.sites_shown = Some(channel.id.clone());
+                }
                 cx.notify();
             }
             Some(tab) if tab.version != shown.version => {
@@ -730,9 +798,10 @@ impl Chat {
         }
     }
 
-    /// The tabs under a channel's name: its messages, then each page. With
-    /// more than fit, they scroll sideways, fading at the edge that has
-    /// more.
+    /// The tabs under a channel's name: its messages, its sites, and the
+    /// site last opened there, to go back to in one click. However many
+    /// sites a channel has, that's three tabs at most: the rest are in the
+    /// list "Sites" opens.
     pub(super) fn render_page_tabs(
         &self,
         channel: &Channel,
@@ -742,10 +811,17 @@ impl Chat {
             return None;
         }
         let open = self.page_for_channel(channel).map(|page| page.id.clone());
-        let tab = |id: ElementId, label: String, chosen: bool| {
+        let listing = open.is_none() && self.sites_shown.as_deref() == Some(channel.id.as_str());
+        let recent = self
+            .recent_sites
+            .get(&channel.id)
+            .and_then(|id| channel.pages.iter().find(|page| &page.id == id));
+        let tab = |id: &'static str, chosen: bool| {
             div()
                 .id(id)
-                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(6.))
                 .whitespace_nowrap()
                 .px(px(12.))
                 .py(px(7.))
@@ -755,61 +831,179 @@ impl Chat {
                 .when(chosen, |tab| tab.font_weight(FontWeight::SEMIBOLD))
                 .cursor_pointer()
                 .hover(|style| style.text_color(rgb(INK)))
-                .child(label)
         };
-        let mut row = div()
-            .id("page-tabs")
+        let count = channel.pages.len();
+        let row = div()
+            .flex_none()
             .flex()
             .px(px(12.))
-            .overflow_x_scroll()
-            .track_scroll(&self.page_tabs_scroll)
+            .border_b_1()
+            .border_color(rgb(LINE))
             .child(
-                tab(
-                    "page-tab-messages".into(),
-                    "Messages".to_string(),
-                    open.is_none(),
-                )
-                .on_click(cx.listener(|chat, _, _, cx| chat.show_page(None, cx))),
-            );
-        for page in &channel.pages {
-            let id = page.id.clone();
-            row = row.child(
-                tab(
-                    ElementId::Name(format!("page-tab-{}", page.id).into()),
-                    page.title.clone(),
-                    open.as_deref() == Some(page.id.as_str()),
-                )
-                .on_click(cx.listener(move |chat, _, _, cx| chat.show_page(Some(id.clone()), cx))),
-            );
+                tab("page-tab-messages", open.is_none() && !listing)
+                    .flex_none()
+                    .on_click(cx.listener(|chat, _, _, cx| chat.show_page(None, cx)))
+                    .child("Messages"),
+            )
+            .child(
+                tab("page-tab-sites", listing)
+                    .flex_none()
+                    .on_click(cx.listener(|chat, _, window, cx| chat.show_sites(window, cx)))
+                    .child("Sites")
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(rgb(INK_SOFT))
+                            .child(count.to_string()),
+                    ),
+            )
+            .children(recent.map(|site| {
+                let id = site.id.clone();
+                // A long name gives way: it's in full in the list.
+                tab("page-tab-recent", open.as_deref() == Some(site.id.as_str()))
+                    .min_w_0()
+                    .max_w(px(280.))
+                    .on_click(
+                        cx.listener(move |chat, _, _, cx| chat.show_page(Some(id.clone()), cx)),
+                    )
+                    .child(icon("globe", 14.).text_color(rgb(INK_SOFT)))
+                    .child(div().min_w_0().truncate().child(site.title.clone()))
+            }));
+        Some(row.into_any_element())
+    }
+
+    /// The channel's sites, newest first, in place of its messages, while
+    /// "Sites" is chosen: each with who changed it last and when, and
+    /// whether it's published. With many, a box finds one by name.
+    pub(super) fn render_site_list(
+        &self,
+        channel: &Channel,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.sites_shown.as_deref() != Some(channel.id.as_str()) || channel.pages.is_empty() {
+            return None;
         }
-        // How far it's scrolled, as last drawn: more to the left once it's
-        // moved, more to the right until it's at its end.
-        let at = -self.page_tabs_scroll.offset().x;
-        let most = self.page_tabs_scroll.max_offset().x;
-        let fade = |left: bool| {
-            let mut clear: gpui::Hsla = rgb(PAPER).into();
-            clear.a = 0.;
-            div()
-                .absolute()
-                .top_0()
-                .bottom(px(1.))
-                .w(px(32.))
-                .map(|fade| if left { fade.left_0() } else { fade.right_0() })
-                .bg(gpui::linear_gradient(
-                    if left { 270. } else { 90. },
-                    gpui::linear_color_stop(clear, 0.),
-                    gpui::linear_color_stop(rgb(PAPER), 1.),
-                ))
-        };
+        let searched = channel.pages.len() > SITES_SEARCHED_PAST;
+        let sites = self.sites_listed(channel, cx);
+        let rows: Vec<_> = sites
+            .iter()
+            .map(|site| {
+                let id = site.id.clone();
+                let said = format!(
+                    "Version {}, by {}, {}",
+                    site.version,
+                    self.name(&site.updated_by),
+                    local(site.updated_at_ms).format("%b %-d, %-I:%M %p")
+                );
+                div()
+                    .id(ElementId::Name(format!("site-{}", site.id).into()))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .px(px(12.))
+                    .py(px(9.))
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .hover(|row| row.bg(rgb(BLUE_TINT)))
+                    .active(|row| row.bg(rgb(BLUE_WASH)))
+                    .on_click(
+                        cx.listener(move |chat, _, _, cx| chat.show_page(Some(id.clone()), cx)),
+                    )
+                    .child(
+                        div()
+                            .size(px(32.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(8.))
+                            .bg(rgb(BLUE_WASH))
+                            .child(icon("globe", 16.).text_color(rgb(BLUE))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            // The name in full: it's how one's told from
+                            // another.
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(INK))
+                                    .child(site.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(13.))
+                                    .text_color(rgb(INK_SOFT))
+                                    .child(said),
+                            ),
+                    )
+                    .when(site.published.is_some(), |row| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .bg(rgb(BLUE_WASH))
+                                .text_size(px(12.))
+                                .text_color(rgb(BLUE_DEEP))
+                                .child("Published"),
+                        )
+                    })
+            })
+            .collect();
+        let count = channel.pages.len();
         Some(
             div()
-                .flex_none()
-                .relative()
-                .border_b_1()
-                .border_color(rgb(LINE))
-                .child(row)
-                .when(at > px(1.), |tabs| tabs.child(fade(true)))
-                .when(most - at > px(1.), |tabs| tabs.child(fade(false)))
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .track_focus(&self.pane_focus)
+                .child(
+                    div()
+                        .flex_none()
+                        .px(px(16.))
+                        .pt(px(12.))
+                        .pb(px(6.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .when(searched, |top| top.child(field(&self.sites_filter)))
+                        .child(div().text_size(px(13.)).text_color(rgb(INK_SOFT)).child(
+                            if count == 1 {
+                                "1 site".to_string()
+                            } else {
+                                format!("{count} sites, the newest first")
+                            },
+                        )),
+                )
+                .child(
+                    div()
+                        .id("sites-list")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.sites_scroll)
+                        .px(px(8.))
+                        .pb(px(12.))
+                        .children(rows)
+                        .when(sites.is_empty(), |list| {
+                            list.child(
+                                div()
+                                    .px(px(12.))
+                                    .py(px(8.))
+                                    .text_color(rgb(INK_SOFT))
+                                    .child("No site’s name has that in it."),
+                            )
+                        }),
+                )
                 .into_any_element(),
         )
     }

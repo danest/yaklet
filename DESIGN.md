@@ -47,9 +47,14 @@ desktop) and at 320 px wide in a browser, as well as at a normal size.
 
 ## Too many to fit
 
-- **A row that scrolls sideways says so.** The page tabs fade at the edge
-  that has more, and the chosen tab scrolls into view. A cut-off tab with
-  nothing to say there are more looks like the end of the row.
+- **Many of a kind go in a list, not a row of tabs.** A channel's sites are
+  one "Sites" tab opening a list, the newest first, with a box to find one
+  by name once there are more than eight; the one opened last keeps a tab of
+  its own, to go back to in one click. A row of sixty tabs can't be read,
+  and three tabs never need to scroll.
+- **A row that scrolls sideways says so**, fading at the edge that has more.
+  A cut-off item with nothing to say there are more looks like the end of
+  the row.
 - **Something taller than the screen scrolls.** A profile card with a long
   bio scrolls inside its backdrop, rather than putting its button out of
   reach on a phone.

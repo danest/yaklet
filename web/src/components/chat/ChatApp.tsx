@@ -12,7 +12,8 @@ import type { Channel, Message } from "#/lib/protocol";
 import { Composer, DropZone } from "./Composer";
 import { MessageList } from "./Messages";
 import type { Editing, RowContext } from "./Messages";
-import { PageBoundary, PageTabs, PageView } from "./Pages";
+import { PageBoundary, PageTabs, PageView, SiteList } from "./Pages";
+import type { SiteTab } from "./Pages";
 import { AddPeople, Browse, ChannelDetails, NewChannel, NewDirect, Pins, Saved, SearchResults, directWith, findShortcuts } from "./Panes";
 import type { Shortcut } from "./Panes";
 import { ProfileCard, ProfilePane } from "./Profile";
@@ -553,10 +554,21 @@ function ChannelMessages({
   goneName?: string;
 }) {
   const [peopleOpen, setPeopleOpen] = useState(false);
-  // Its messages, or one of its pages, by its tab.
-  const [pageTab, setPageTab] = useState<string | undefined>();
-  useEffect(() => setPageTab(undefined), [channel.id]);
-  const page = channel.pages?.find((p) => p.id === pageTab);
+  // Its messages, its sites, or one of them, by its tab; and the site last
+  // opened in each channel, which keeps a tab of its own.
+  const [showing, setShowing] = useState<SiteTab>({ kind: "messages" });
+  const [recentSites, setRecentSites] = useState<Record<string, string>>({});
+  useEffect(() => setShowing({ kind: "messages" }), [channel.id]);
+  const sites = channel.pages ?? [];
+  const page = showing.kind === "site" ? sites.find((p) => p.id === showing.id) : undefined;
+  // A site that's gone, removed here or by someone else: the list of those
+  // left, if any are.
+  const listing = !page && showing.kind !== "messages" && sites.length > 0;
+  const recentSite = sites.find((p) => p.id === recentSites[channel.id]);
+  const showTab = (tab: SiteTab) => {
+    if (tab.kind === "site") setRecentSites((was) => ({ ...was, [channel.id]: tab.id }));
+    setShowing(tab);
+  };
   const messages = state.messages[channel.id];
   const pending = state.pending.filter((p) => p.channel_id === channel.id && p.parent_id === undefined);
   const typing = typingIn(state, channel.id);
@@ -655,11 +667,13 @@ function ChannelMessages({
           />
         )}
       </header>
-      <PageTabs channel={channel} open={page?.id} choose={setPageTab} />
+      <PageTabs channel={channel} showing={page ? showing : listing ? { kind: "sites" } : { kind: "messages" }} recent={recentSite} choose={showTab} />
       {page ? (
-        <PageBoundary key={page.id} close={() => setPageTab(undefined)}>
-          <PageView chat={chat} state={state} channel={channel} page={page} close={() => setPageTab(undefined)} />
+        <PageBoundary key={page.id} close={() => setShowing({ kind: "messages" })}>
+          <PageView chat={chat} state={state} channel={channel} page={page} close={() => setShowing({ kind: "sites" })} />
         </PageBoundary>
+      ) : listing ? (
+        <SiteList key={channel.id} state={state} channel={channel} open={(id) => showTab({ kind: "site", id })} back={() => setShowing({ kind: "messages" })} />
       ) : (
         <ChannelTalk
           chat={chat}
