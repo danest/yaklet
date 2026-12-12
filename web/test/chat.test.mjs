@@ -1,0 +1,199 @@
+// Use the app's own TS/JSX compiler, without running either Worker.
+import assert from "node:assert/strict";
+import { after, test } from "node:test";
+import { createServer } from "vite";
+import { renderToStaticMarkup } from "react-dom/server";
+
+const vite = await createServer({
+  configFile: false,
+  resolve: { tsconfigPaths: true },
+  server: { middlewareMode: true, watch: null, hmr: false },
+});
+after(() => vite.close());
+const { formatBody, formattedText, findLinks } = await vite.ssrLoadModule("/src/lib/format.tsx");
+const { parseSearch, searchMatches } = await vite.ssrLoadModule("/src/lib/protocol.ts");
+const { mergeMessages, changeLabels, Chat } = await vite.ssrLoadModule("/src/lib/chat.ts");
+const { chatsForUser, forgetChats } = await vite.ssrLoadModule("/src/lib/chat-session.ts");
+const { sessionToken, COOKIE } = await vite.ssrLoadModule("/src/server/session.ts");
+
+const cases = Number(process.env.FUZZ_CASES ?? 512);
+const seed = Number(process.env.FUZZ_SEED ?? 42137);
+assert.ok(Number.isSafeInteger(cases) && cases > 0 && Number.isSafeInteger(seed));
+
+// Each property can be replayed independently, even with --test-name-pattern.
+function property(name, check) {
+  test(name, () => {
+    let state = seed;
+    const random = (n) => {
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+      return Math.floor((state / 2 ** 32) * n);
+    };
+    for (let i = 0; i < cases; i++) {
+      try {
+        check(random);
+      } catch (error) {
+        throw new Error(`FUZZ_SEED=${seed} FUZZ_CASES=${i + 1} (${name})`, { cause: error });
+      }
+    }
+  });
+}
+
+const pieces = [
+  " ",
+  "\n",
+  "\r\n",
+  "😀",
+  "中",
+  "é",
+  "א",
+  "\u0000",
+  "\u202e",
+  "@Ana",
+  "x",
+  "*",
+  "_",
+  "~",
+  "`",
+  "```",
+  ">",
+  "-",
+  '"',
+  "in:",
+  "www.",
+  "https://",
+  "HTTP://",
+  "(",
+  ")",
+  "]]",
+  "!",
+  "#",
+  "&",
+  "%",
+  "a/b",
+  "from:",
+];
+function text(random) {
+  return Array.from({ length: random(50) }, () => pieces[random(pieces.length)]).join("");
+}
+
+property("Unicode links and search hits stay ordered and on character boundaries", (random) => {
+  const body = text(random);
+  const links = findLinks(body);
+  const hits = searchMatches(body, parseSearch(text(random)));
+  for (const ranges of [links, hits]) {
+    let last = 0;
+    for (const [start, end] of ranges) {
+      assert.ok(last <= start && start < end && end <= body.length);
+      assert.ok(!/[\ud800-\udfff]/u.test(body.slice(start, end)));
+      last = end;
+    }
+  }
+  for (const [start, end] of links)
+    assert.match(body.slice(start, end), /^(https?:\/\/|www\.)[\p{Alphabetic}\p{N}]/iu);
+  assert.equal(typeof formattedText(body), "string");
+});
+
+test("formatting keeps links, code, nested styles and balanced punctuation", () => {
+  const markup = renderToStaticMarkup(formatBody("*Hi _Ana_* `~x~` https://a.test/(b)).", { people: [] }));
+  assert.match(markup, /<strong>Hi <\/strong><strong><em>Ana<\/em><\/strong>/);
+  assert.match(markup, /<code [^>]*>~x~<\/code>/);
+  assert.match(markup, /href="https:\/\/a.test\/\(b\)"/);
+  assert.deepEqual(findLinks("www.x" + ")".repeat(19000)), [[0, 5]]);
+  assert.equal(formattedText("*x ".repeat(6000)), "*x ".repeat(6000));
+});
+
+property("merging pages and replays keeps the latest copy in ID order", (random) => {
+  const list = (body) =>
+    [...new Set(Array.from({ length: random(60) }, () => random(150)))]
+      .sort((a, b) => a - b)
+      .map((id) => ({ id, body }));
+  const known = Object.freeze(list("before"));
+  const incoming = Object.freeze(list("after"));
+  const expected = new Map([...known, ...incoming].map((m) => [m.id, m]));
+  const merged = mergeMessages(known, incoming);
+  assert.deepEqual(
+    merged,
+    [...expected.values()].sort((a, b) => a.id - b.id),
+  );
+  assert.deepEqual(mergeMessages(merged, incoming), merged);
+  const newest = mergeMessages(known.toReversed(), incoming.toReversed(), "newest");
+  assert.deepEqual(newest, merged.toReversed());
+  assert.deepEqual(mergeMessages(newest, incoming.toReversed(), "newest"), newest);
+});
+
+property("label changes can be replayed without duplicating a channel", (random) => {
+  let labels = [];
+  for (let i = 0; i < 20; i++) {
+    const op = ["create", "rename", "move", "delete", "fold"][random(5)];
+    const change = {
+      op,
+      label_id: "l" + random(5),
+      name: "Group",
+      channel_id: "c" + random(6),
+      collapsed: !!random(2),
+    };
+    labels = changeLabels(labels, change);
+    assert.deepEqual(changeLabels(labels, change), labels);
+    const ids = labels.flatMap((l) => l.channel_ids ?? []);
+    assert.equal(new Set(ids).size, ids.length);
+  }
+});
+
+test("account changes close old chats and clear the registry", () => {
+  let closed = 0;
+  const chat = new Chat("team", "ana");
+  chat.close = () => {
+    closed++;
+  };
+  chat.set({ messages: { room: [{ id: 7 }] }, attachments: { room: [{ key: 1 }] } });
+  chatsForUser("ana").set("team", chat);
+  assert.equal(chatsForUser("ana").size, 1);
+  assert.equal(chatsForUser("bob").size, 0);
+  assert.equal(closed, 1);
+  assert.deepEqual(chat.get().messages, {});
+  assert.equal(chat.findAttachment(1), undefined);
+  assert.equal(chat.get().connection, "signed-out");
+  forgetChats();
+});
+
+test("an old reconnect check cannot sign out a replacement connection", async (t) => {
+  const chat = new Chat("team", "ana");
+  const pending = Promise.withResolvers();
+  t.mock.method(globalThis, "fetch", () => pending.promise);
+  const retry = chat.retry();
+  chat.socket = {};
+  pending.resolve(new Response(null, { status: 401 }));
+  await retry;
+  assert.equal(chat.get().connection, "connecting");
+});
+
+test("only the latest reconnect check can end the session after two drops", async (t) => {
+  const chat = new Chat("team", "ana");
+  chat.close = () => { chat.closed = true; };
+  const first = Promise.withResolvers();
+  const second = Promise.withResolvers();
+  const checks = [first, second];
+  t.mock.method(globalThis, "fetch", () => checks.shift().promise);
+  const oldCheck = chat.retry();
+  const currentCheck = chat.retry();
+  first.resolve(new Response(null, { status: 401 }));
+  await oldCheck;
+  assert.equal(chat.closed, false);
+  second.resolve(new Response(null, { status: 404 }));
+  await currentCheck;
+  assert.equal(chat.get().connection, "removed");
+});
+
+test("ambiguous or malformed sign-in cookies are ignored", () => {
+  const token = "0a".repeat(32);
+  const cookie = COOKIE + "=" + token;
+  assert.equal(sessionToken(`other=abc; ${cookie}; theme=dark`), token);
+  for (const bad of [null, "", cookie + "abc", cookie.slice(1), cookie + ";" + cookie, COOKIE + "=%XX"]) {
+    assert.equal(sessionToken(bad), undefined);
+  }
+});
+
+property("cookie parsing only returns a complete session token", (random) => {
+  const token = sessionToken(COOKIE + "=" + text(random));
+  if (token !== undefined) assert.match(token, /^[a-f0-9]{64}$/);
+});

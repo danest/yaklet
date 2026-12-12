@@ -250,13 +250,14 @@ async fn fetch(url: &str) -> Option<Fetched> {
         let mut stream = response.stream().ok()?;
         let mut bytes = Vec::new();
         while let Some(chunk) = stream.next().await {
-            bytes.extend_from_slice(&chunk.ok()?);
-            if bytes.len() > limit {
-                // A page's head is enough; half a picture is no use.
-                if picture {
-                    return None;
-                }
-                bytes.truncate(limit);
+            let chunk = chunk.ok()?;
+            let room = limit - bytes.len();
+            if chunk.len() > room && picture {
+                return None;
+            }
+            bytes.extend_from_slice(&chunk[..room.min(chunk.len())]);
+            // For HTML only the head is needed. A picture must fit whole.
+            if !picture && bytes.len() == limit {
                 break;
             }
         }
@@ -478,26 +479,33 @@ fn decode_entities(text: &str) -> String {
     while let Some(at) = rest.find('&') {
         out.push_str(&rest[..at]);
         rest = &rest[at..];
-        let decoded = rest.find(';').filter(|&end| end <= 10).and_then(|end| {
-            let entity = &rest[1..end];
-            let c = match entity {
-                "amp" => '&',
-                "lt" => '<',
-                "gt" => '>',
-                "quot" => '"',
-                "apos" => '\'',
-                "nbsp" => ' ',
-                _ => {
-                    let number = entity.strip_prefix('#')?;
-                    let code = match number.strip_prefix(['x', 'X']) {
-                        Some(hex) => u32::from_str_radix(hex, 16).ok()?,
-                        None => number.parse().ok()?,
-                    };
-                    char::from_u32(code)?
-                }
-            };
-            Some((c, end))
-        });
+        // Only the next ten bytes can finish an entity. Searching the
+        // entire suffix for each bare ampersand is quadratic.
+        let decoded = rest
+            .as_bytes()
+            .iter()
+            .take(11)
+            .position(|&b| b == b';')
+            .and_then(|end| {
+                let entity = &rest[1..end];
+                let c = match entity {
+                    "amp" => '&',
+                    "lt" => '<',
+                    "gt" => '>',
+                    "quot" => '"',
+                    "apos" => '\'',
+                    "nbsp" => ' ',
+                    _ => {
+                        let number = entity.strip_prefix('#')?;
+                        let code = match number.strip_prefix(['x', 'X']) {
+                            Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+                            None => number.parse().ok()?,
+                        };
+                        char::from_u32(code)?
+                    }
+                };
+                Some((c, end))
+            });
         match decoded {
             Some((c, end)) => {
                 out.push(c);
@@ -527,6 +535,25 @@ fn tidy(text: &str, limit: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    proptest::proptest! {
+        #[test]
+        fn fuzzed_preview_fields_are_bounded(
+            parts in proptest::collection::vec(
+                "(?s).{0,16}|</?title>|<meta |og:title|description|content=|&amp;|&#x[a-f0-9]+;|[\"'=/>]+", 0..30
+            )
+        ) {
+            let html = parts.concat();
+            let page = Page::parse(&html);
+            for (field, max) in [(page.site, 60), (page.title, 200), (page.description, 300)] {
+                if let Some(text) = field {
+                    proptest::prop_assert!(text.chars().count() <= max);
+                    proptest::prop_assert!(!text.contains(['\r', '\n']));
+                }
+            }
+            proptest::prop_assert!(decode_entities(&html).len() <= html.len());
+        }
+    }
 
     #[test]
     fn pages_describe_themselves() {

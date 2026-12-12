@@ -9,11 +9,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_channel::{Receiver, Sender};
-use chrono::{DateTime, Local};
 use gpui::{
     AnyElement, Context, FontWeight, ListAlignment, ListState, SharedString, Window, div, list,
     prelude::*, px, relative, rgb,
 };
+use jiff::ZonedDateTime;
 use serde_json::Value;
 use yaklet_protocol::{ClientMsg, LabelChange, Person, ServerMsg};
 
@@ -52,7 +52,7 @@ impl Kind {
 }
 
 pub struct Entry {
-    at: DateTime<Local>,
+    at: ZonedDateTime,
     kind: Kind,
     summary: String,
     /// The HTTP status, or "failed" when there was no response.
@@ -118,18 +118,29 @@ impl Logger {
         request: Option<&Value>,
         response: &str,
     ) {
-        let failed = status.is_none_or(|status| status >= 400);
+        let failed = status.is_none_or(|status| !(200..300).contains(&status));
+        // Page requests can carry arbitrary headers, query parameters and
+        // bodies. No set of field names can safely redact those.
+        let page_fetch = path.contains("/pages/") && path.ends_with("/fetch");
         self.record(Entry {
-            at: Local::now(),
+            at: ZonedDateTime::now(),
             kind: Kind::Http,
             summary: format!("{method} {path}"),
             status: Some(status.map_or("failed".to_string(), |status| status.to_string())),
             failed,
             took: Some(took),
-            request: request.map(|body| pretty(body.clone())),
-            response: (!response.is_empty()).then(|| match serde_json::from_str(response) {
-                Ok(body) => pretty(body),
-                Err(_) => response.to_string(),
+            request: request
+                .filter(|_| !page_fetch)
+                .map(|body| pretty(body.clone())),
+            response: (!page_fetch && !response.is_empty()).then(|| {
+                match serde_json::from_str(response) {
+                    Ok(body) => pretty(body),
+                    // An incomplete JSON response can still contain credentials.
+                    Err(_) if response.trim_start().starts_with(['{', '[']) => {
+                        "(invalid JSON)".into()
+                    }
+                    Err(_) => response.to_string(),
+                }
             }),
         });
     }
@@ -234,7 +245,7 @@ impl Logger {
             ClientMsg::Host { agent_ids } => format!("run {} agent(s)", agent_ids.len()),
         };
         self.record(Entry {
-            at: Local::now(),
+            at: ZonedDateTime::now(),
             kind: Kind::Sent,
             summary,
             status: None,
@@ -440,7 +451,7 @@ impl Logger {
             Err(_) => "a message this app doesn't understand".to_string(),
         };
         self.record(Entry {
-            at: Local::now(),
+            at: ZonedDateTime::now(),
             kind: Kind::Received,
             summary,
             status: None,
@@ -457,7 +468,7 @@ impl Logger {
     /// The socket connected, or dropped (`failed`).
     pub fn link(&self, summary: impl Into<String>, failed: bool) {
         self.record(Entry {
-            at: Local::now(),
+            at: ZonedDateTime::now(),
             kind: Kind::Link,
             summary: summary.into(),
             status: None,
@@ -468,13 +479,16 @@ impl Logger {
         });
     }
 
-    fn record(&self, entry: Entry) {
+    fn record(&self, mut entry: Entry) {
         let who = self.who.lock().map(|who| who.clone()).unwrap_or_default();
+        // Names and summaries can contain text supplied by another person.
+        let who = who.replace(char::is_control, " ");
+        entry.summary = entry.summary.replace(char::is_control, " ");
         let status = entry.status.as_deref().unwrap_or("");
         let took = entry.took.map(milliseconds).unwrap_or_default();
         eprintln!(
             "{} {who:<6} {} {:<44} {status:>6} {took:>6}",
-            entry.at.format("%H:%M:%S%.3f"),
+            entry.at.strftime("%H:%M:%S%.3f"),
             entry.kind.glyph(),
             entry.summary,
         );
@@ -489,14 +503,34 @@ fn pretty(mut body: Value) -> String {
     serde_json::to_string_pretty(&body).unwrap_or_default()
 }
 
-/// Hides session tokens, sign-in codes, the vault's values and keys (a
-/// model gateway's, TinyFish's), so the log is safe to share.
+/// Hide credentials in structured fields. Messages can still contain
+/// private text, so treat the network panel as private.
 fn redact(value: &mut Value) {
     match value {
         Value::Object(fields) => {
             for (key, field) in fields.iter_mut() {
-                // A sign-in link, or a shared channel's, signs someone in.
-                if matches!(key.as_str(), "token" | "code" | "value" | "key" | "link") {
+                // A webhook's path and a page's signed URL both grant access.
+                let credential = matches!(
+                    key.to_ascii_lowercase().as_str(),
+                    "token"
+                        | "code"
+                        | "value"
+                        | "key"
+                        | "link"
+                        | "secret"
+                        | "authorization"
+                        | "cookie"
+                        | "set-cookie"
+                        | "x-api-key"
+                        | "password"
+                        | "access_token"
+                        | "refresh_token"
+                        | "api_key"
+                );
+                if credential
+                    || (key == "path" && field.as_str().is_some_and(|p| p.starts_with("/hooks/")))
+                    || (key == "url" && field.as_str().is_some_and(|url| url.contains("/p/")))
+                {
                     *field = Value::String("•••".to_string());
                 } else {
                     redact(field);
@@ -685,7 +719,7 @@ impl NetworkPanel {
                 panel.selected = (panel.selected != Some(entry_ix)).then_some(entry_ix);
                 cx.notify();
             }))
-            .child(soft(entry.at.format("%H:%M:%S%.3f").to_string()))
+            .child(soft(entry.at.strftime("%H:%M:%S%.3f").to_string()))
             .child(
                 div()
                     .w(px(12.))
@@ -724,7 +758,7 @@ impl NetworkPanel {
     }
 
     fn render_detail(&self, entry: &Entry) -> impl IntoElement {
-        let mut facts = vec![entry.at.format("%H:%M:%S%.3f").to_string()];
+        let mut facts = vec![entry.at.strftime("%H:%M:%S%.3f").to_string()];
         facts.extend(entry.status.clone());
         facts.extend(entry.took.map(milliseconds));
         let (first, second) = match entry.kind {
@@ -869,5 +903,60 @@ impl Render for NetworkPanel {
                     .child(rows)
                     .children(detail),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn the_network_panel_hides_credentials_and_private_page_traffic() {
+        let (logger, entries) = Logger::new();
+        let body = json!({
+            "auth": [{"Authorization":"private", "token":"private", "key":"private"}],
+            "path":"/hooks/workspace/app/private",
+            "url":"https://pages.example/p/private/index.html",
+            "id":"kept"
+        });
+        let text = pretty(body.clone());
+        assert!(text.contains("kept"));
+        assert!(!text.contains("private"));
+
+        logger.http(
+            "POST",
+            "/workspaces/workspace/pages/page/fetch",
+            Some(200),
+            Duration::ZERO,
+            Some(&json!({"body":"private"})),
+            r#"{"body":"private"}"#,
+        );
+        let entry = entries.try_recv().unwrap();
+        assert!(entry.request.is_none() && entry.response.is_none());
+        logger.http(
+            "POST",
+            "/auth/verify",
+            Some(200),
+            Duration::ZERO,
+            None,
+            r#"{"token":"private"#,
+        );
+        assert!(
+            !entries
+                .try_recv()
+                .unwrap()
+                .response
+                .unwrap()
+                .contains("private")
+        );
+        logger.link("one\n\x1b[2Jtwo", false);
+        assert!(
+            !entries
+                .try_recv()
+                .unwrap()
+                .summary
+                .contains(char::is_control)
+        );
     }
 }

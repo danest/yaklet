@@ -6,6 +6,7 @@ import { cloudflare } from '@cloudflare/vite-plugin'
 
 export default defineConfig({
   resolve: { tsconfigPaths: true },
+  environments: { ssr: { build: { sourcemap: true } } },
   plugins: [
     cloudflare({ viteEnvironment: { name: 'ssr' } }),
     tailwindcss(),

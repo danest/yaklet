@@ -103,6 +103,7 @@ const SCHEMA: &str = "
         user_id TEXT NOT NULL,
         PRIMARY KEY (channel_id, user_id)
     );
+    CREATE INDEX IF NOT EXISTS memberships_by_person ON channel_members (user_id, channel_id);
     -- Direct messages and mentions to email someone about, if they're
     -- still unread then, and yaklet is closed.
     CREATE TABLE IF NOT EXISTS email_due (
@@ -349,6 +350,7 @@ const SCHEMA: &str = "
         channel_id TEXT NOT NULL REFERENCES channels (id),
         PRIMARY KEY (user_id, channel_id)
     );
+    CREATE INDEX IF NOT EXISTS guests_by_channel ON guest_channels (channel_id, user_id);
     CREATE TABLE IF NOT EXISTS messages (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         channel_id TEXT NOT NULL REFERENCES channels (id),
@@ -1073,6 +1075,8 @@ struct AuthorRow {
 /// there are none), and how many mention the reader.
 #[derive(Deserialize)]
 struct UnreadRow {
+    channel_id: String,
+    after: i64,
     n: i64,
     newest: Option<i64>,
     mentions: i64,
@@ -1083,12 +1087,6 @@ struct UnreadRow {
 struct ReadPosition {
     newest: Option<i64>,
     read: Option<i64>,
-}
-
-#[derive(Deserialize)]
-struct ReadRow {
-    channel_id: String,
-    message_id: i64,
 }
 
 #[durable_object]
@@ -1252,6 +1250,12 @@ impl DurableObject for Workspace {
             .is_some_and(|expires| expires <= now_ms())
         {
             let _ = ws.close(Some(4001), Some("session ended"));
+            return Ok(());
+        }
+        // Even a fully escaped agent message with 50 steps fits easily.
+        // Limit the frame before parsing JSON or copying it into a trace.
+        if text.len() > 512 * 1024 {
+            ws.close(Some(1009), Some("message too big"))?;
             return Ok(());
         }
         if self.trace {
@@ -1872,11 +1876,13 @@ impl Workspace {
         let left = self.left_channels(&caller.user_id)?;
         // Nothing counts as unread where nobody can say anything, nor where
         // you've left.
-        let followed: Vec<Channel> = channels
+        let left_ids: HashSet<_> = left.iter().collect();
+        let followed: Vec<&str> = channels
             .iter()
-            .filter(|channel| !channel.archived && !left.contains(&channel.id))
-            .cloned()
+            .filter(|channel| !channel.archived && !left_ids.contains(&channel.id))
+            .map(|channel| channel.id.as_str())
             .collect();
+        let unread = self.unread(&caller.user_id, &followed)?;
         let saved = self.saved_ids(&caller.user_id, &channels)?;
         // A guest meets only the people in their channels.
         let people = self.people_for(&caller.user_id)?;
@@ -1890,7 +1896,7 @@ impl Workspace {
         let mut closed = self.closed_channels(&caller.user_id)?;
         closed.retain(|id| channels.iter().any(|channel| channel.id == *id));
         let hello = ServerMsg::Hello {
-            unread: self.unread(&caller.user_id, &followed)?,
+            unread,
             channels,
             left,
             muted: self.muted_channels(&caller.user_id)?,
@@ -2253,7 +2259,7 @@ impl Workspace {
             .to_array()?;
         let more = messages.len() > EXPORT_PAGE;
         messages.truncate(EXPORT_PAGE);
-        self.attach_extras(&channel.id, &mut messages)?;
+        self.attach_extras(&mut messages)?;
         for message in &mut messages {
             // Who sent what from where is nobody else's business.
             message.client_id = None;
@@ -2329,8 +2335,7 @@ impl Workspace {
     }
 
     /// Sends `ws` a channel's pinned messages, the most recently pinned
-    /// first. Each is filled in on its own, as search does, so a channel's
-    /// whole history isn't read for a hundred pins.
+    /// first. Only those messages are filled in, however far apart.
     fn send_pins(&self, ws: &WebSocket, user_id: &str, channel_id: &str) -> Api<()> {
         let channel = self.visible_channel(channel_id, user_id)?;
         let mut messages: Vec<Message> = self
@@ -2344,8 +2349,8 @@ impl Workspace {
                 vec![channel.id.clone().into()],
             )?
             .to_array()?;
+        self.attach_extras(&mut messages)?;
         for message in &mut messages {
-            self.attach_extras(&channel.id, std::slice::from_mut(message))?;
             // Only its sender's own apps learn how they sent it.
             if message.author_id != user_id {
                 message.client_id = None;
@@ -2991,7 +2996,7 @@ impl Workspace {
                 )?
                 .to_array()?;
             if !posted.is_empty() {
-                self.attach_extras(&channel.id, &mut posted)?;
+                self.attach_extras(&mut posted)?;
                 for message in posted {
                     if let Some(ws) = ws {
                         ws.send_with_str(ServerMsg::Message(message).to_json())?;
@@ -3266,7 +3271,8 @@ impl Workspace {
             Page::Before(id) => self.messages_before(&channel.id, id, HISTORY_LIMIT)?,
             Page::After(id) => self.messages_after(&channel.id, id, HISTORY_LIMIT)?,
             Page::Around(id) => {
-                let mut messages = self.messages_before(&channel.id, id + 1, HISTORY_LIMIT / 2)?;
+                let mut messages =
+                    self.messages_before(&channel.id, id.saturating_add(1), HISTORY_LIMIT / 2)?;
                 messages.extend(self.messages_after(&channel.id, id, HISTORY_LIMIT / 2)?);
                 messages
             }
@@ -3299,7 +3305,7 @@ impl Workspace {
             Page::Newest | Page::Before(_) => false,
             Page::After(_) | Page::Around(_) => exists(">", newest)?,
         };
-        self.attach_extras(&channel.id, &mut messages)?;
+        self.attach_extras(&mut messages)?;
         for message in &mut messages {
             if message.author_id != user_id {
                 message.client_id = None;
@@ -3398,9 +3404,8 @@ impl Workspace {
         };
         let more = messages.len() > SEARCH_PAGE;
         messages.truncate(SEARCH_PAGE);
+        self.attach_extras(&mut messages)?;
         for message in &mut messages {
-            let channel_id = message.channel_id.clone();
-            self.attach_extras(&channel_id, std::slice::from_mut(message))?;
             if message.author_id != user_id {
                 message.client_id = None;
             }
@@ -3502,24 +3507,25 @@ impl Workspace {
         Ok(self.sql.exec(&sql, bindings)?.to_array()?)
     }
 
-    /// Fills in the images, files, link previews, reactions and mentions of
-    /// `messages`, which are in order and all from `channel_id`.
-    fn attach_extras(&self, channel_id: &str, messages: &mut [Message]) -> Api<()> {
-        let (Some(oldest), Some(newest)) = (
-            messages.first().map(|message| message.id),
-            messages.last().map(|message| message.id),
-        ) else {
+    /// Fills in only the messages the caller has already selected and
+    /// authorized. IDs are unique across the workspace. Bind one JSON array
+    /// so a sparse thread, pins or a search across channels costs one query
+    /// per kind of extra, even for more than 100 IDs. Keep the original order.
+    fn attach_extras(&self, messages: &mut [Message]) -> Api<()> {
+        if messages.is_empty() {
             return Ok(());
-        };
+        }
+        let ids = serde_json::to_string(&messages.iter().map(|m| m.id).collect::<Vec<_>>())
+            .map_err(|error| Failure(500, error.to_string()))?;
         let rows: Vec<ImageRow> = self
             .sql
             .exec(
                 &format!(
                     "SELECT {IMAGE_COLUMNS} FROM images
-                         WHERE channel_id = ? AND message_id BETWEEN ? AND ?
+                         WHERE message_id IN (SELECT value FROM json_each(?))
                          ORDER BY message_id, position"
                 ),
-                vec![channel_id.into(), oldest.into(), newest.into()],
+                vec![ids.as_str().into()],
             )?
             .to_array()?;
         attach_files(rows, messages);
@@ -3534,8 +3540,8 @@ impl Workspace {
             .sql
             .exec(
                 "SELECT id, agent_work FROM messages
-                     WHERE channel_id = ? AND id BETWEEN ? AND ? AND agent_work IS NOT NULL",
-                vec![channel_id.into(), oldest.into(), newest.into()],
+                     WHERE id IN (SELECT value FROM json_each(?)) AND agent_work IS NOT NULL",
+                vec![ids.as_str().into()],
             )?
             .to_array()?;
         let mut works: HashMap<i64, Work> = rows
@@ -3552,10 +3558,10 @@ impl Workspace {
                 &format!(
                     "SELECT {PREVIEW_COLUMNS} FROM link_previews p
                          JOIN messages m ON m.id = p.message_id
-                         WHERE m.channel_id = ? AND p.message_id BETWEEN ? AND ?
+                         WHERE p.message_id IN (SELECT value FROM json_each(?))
                          ORDER BY p.message_id, p.position"
                 ),
-                vec![channel_id.into(), oldest.into(), newest.into()],
+                vec![ids.as_str().into()],
             )?
             .to_array()?;
         let mut by_message: HashMap<i64, Vec<LinkPreview>> = HashMap::new();
@@ -3572,11 +3578,10 @@ impl Workspace {
         let rows: Vec<ReactionRow> = self
             .sql
             .exec(
-                "SELECT r.message_id, r.emoji, r.user_id FROM reactions r
-                     JOIN messages m ON m.id = r.message_id
-                     WHERE m.channel_id = ? AND r.message_id BETWEEN ? AND ?
-                     ORDER BY r.reacted_at_ms",
-                vec![channel_id.into(), oldest.into(), newest.into()],
+                "SELECT message_id, emoji, user_id FROM reactions
+                     WHERE message_id IN (SELECT value FROM json_each(?))
+                     ORDER BY reacted_at_ms",
+                vec![ids.as_str().into()],
             )?
             .to_array()?;
         let mut by_message = group_reactions(rows);
@@ -3593,8 +3598,8 @@ impl Workspace {
             .sql
             .exec(
                 "SELECT message_id, pinned_by FROM pins
-                     WHERE channel_id = ? AND message_id BETWEEN ? AND ?",
-                vec![channel_id.into(), oldest.into(), newest.into()],
+                     WHERE message_id IN (SELECT value FROM json_each(?))",
+                vec![ids.as_str().into()],
             )?
             .to_array()?;
         let mut pinned: HashMap<i64, String> = pins
@@ -3609,8 +3614,8 @@ impl Workspace {
             .sql
             .exec(
                 "SELECT message_id, user_id FROM mentions
-                     WHERE channel_id = ? AND message_id BETWEEN ? AND ?",
-                vec![channel_id.into(), oldest.into(), newest.into()],
+                     WHERE message_id IN (SELECT value FROM json_each(?))",
+                vec![ids.as_str().into()],
             )?
             .to_array()?;
         let mut by_message: HashMap<i64, Vec<String>> = HashMap::new();
@@ -3625,7 +3630,7 @@ impl Workspace {
         }
 
         if messages.iter().any(|message| message.parent_id.is_none()) {
-            let mut summaries = self.reply_summaries(channel_id, oldest, newest)?;
+            let mut summaries = self.reply_summaries(&ids)?;
             for message in messages.iter_mut().filter(|m| m.parent_id.is_none()) {
                 message.replies = summaries.remove(&message.id);
             }
@@ -3633,23 +3638,18 @@ impl Workspace {
         Ok(())
     }
 
-    /// The replies to each message in `channel_id` from `oldest` to
-    /// `newest` that has any. Looked up by parent: `+channel_id` keeps
-    /// SQLite from scanning the whole channel instead.
-    fn reply_summaries(
-        &self,
-        channel_id: &str,
-        oldest: i64,
-        newest: i64,
-    ) -> Api<HashMap<i64, Replies>> {
+    /// Replies to the selected parents, by the indexed parent ID. Keep
+    /// the channel check even though a reply must be in its parent's channel.
+    fn reply_summaries(&self, ids: &str) -> Api<HashMap<i64, Replies>> {
         let counts: Vec<ReplyCountRow> = self
             .sql
             .exec(
                 "SELECT parent_id, COUNT(*) AS n, MAX(id) AS newest_id,
                      MAX(sent_at_ms) AS newest_at_ms
-                 FROM messages WHERE +channel_id = ? AND parent_id BETWEEN ? AND ?
+                 FROM messages r WHERE parent_id IN (SELECT value FROM json_each(?))
+                     AND channel_id = (SELECT p.channel_id FROM messages p WHERE p.id = r.parent_id)
                  GROUP BY parent_id",
-                vec![channel_id.into(), oldest.into(), newest.into()],
+                vec![ids.into()],
             )?
             .to_array()?;
         if counts.is_empty() {
@@ -3672,9 +3672,10 @@ impl Workspace {
             .sql
             .exec(
                 "SELECT parent_id, author_id, MAX(id) AS latest
-                 FROM messages WHERE +channel_id = ? AND parent_id BETWEEN ? AND ?
+                 FROM messages r WHERE parent_id IN (SELECT value FROM json_each(?))
+                     AND channel_id = (SELECT p.channel_id FROM messages p WHERE p.id = r.parent_id)
                  GROUP BY parent_id, author_id ORDER BY latest DESC",
-                vec![channel_id.into(), oldest.into(), newest.into()],
+                vec![ids.into()],
             )?
             .to_array()?;
         for row in repliers {
@@ -3691,7 +3692,7 @@ impl Workspace {
     /// has now. It's gone out by the time this is called, so a failure is
     /// only logged.
     fn tell_replies(&self, channel: &Channel, parent_id: i64) {
-        match self.reply_summaries(&channel.id, parent_id, parent_id) {
+        match self.reply_summaries(&format!("[{parent_id}]")) {
             Ok(mut summaries) => {
                 let frame = ServerMsg::Replies {
                     channel_id: channel.id.clone(),
@@ -3771,8 +3772,8 @@ impl Workspace {
             )?
             .to_array()?;
         replies.reverse();
-        self.attach_extras(&channel.id, std::slice::from_mut(&mut parent))?;
-        self.attach_extras(&channel.id, &mut replies)?;
+        self.attach_extras(std::slice::from_mut(&mut parent))?;
+        self.attach_extras(&mut replies)?;
         for message in std::iter::once(&mut parent).chain(replies.iter_mut()) {
             if message.author_id != user_id {
                 message.client_id = None;
@@ -3982,12 +3983,16 @@ impl Workspace {
         }
     }
 
-    /// What `user_id` hasn't read of `channel_id` after message `read`:
-    /// other people's messages and those that mention them, each counted
-    /// up to [`MAX_UNREAD_COUNTED`]. Replies count only for those in their
-    /// thread or mentioned. One statement, as the hello asks this of every
-    /// channel.
     fn unread_after(&self, user_id: &str, channel_id: &str, read: i64) -> Api<Option<Unread>> {
+        Ok(self.unread_counts(user_id, &[channel_id], read)?.pop())
+    }
+
+    /// One round trip to storage for the whole hello. Only look at the
+    /// channels already selected for this reader. Keep the indexed, capped
+    /// counts per channel even when a workspace has a long history.
+    fn unread_counts(&self, user_id: &str, channels: &[&str], since: i64) -> Api<Vec<Unread>> {
+        let ids =
+            serde_json::to_string(channels).map_err(|error| Failure(500, error.to_string()))?;
         let limit = i64::from(MAX_UNREAD_COUNTED);
         // A reply counts only if it mentions them, or is in a thread they
         // started or had replied in by then.
@@ -3996,35 +4001,46 @@ impl Workspace {
             OR EXISTS (SELECT 1 FROM messages t WHERE t.id = m.parent_id AND t.author_id = ?3)
             OR EXISTS (SELECT 1 FROM messages t
                 WHERE t.parent_id = m.parent_id AND t.author_id = ?3 AND t.id < m.id))";
-        let row: UnreadRow = self
+        let rows: Vec<UnreadRow> = self
             .sql
             .exec(
                 &format!(
-                    "SELECT
+                    "WITH positions AS (
+                         SELECT c.value AS room, COALESCE(r.message_id, ?2) AS seen
+                         FROM json_each(?1) c LEFT JOIN reads r
+                             ON r.user_id = ?3 AND r.channel_id = c.value
+                     )
+                     SELECT room AS channel_id, seen AS after,
                          (SELECT COUNT(*) FROM (
                              SELECT 1 FROM messages m
-                             WHERE m.channel_id = ?1 AND m.id > ?2 AND m.author_id != ?3
+                             WHERE m.channel_id = room AND m.id > seen AND m.author_id != ?3
                                  AND {theirs}
                              LIMIT ?4
                          )) AS n,
                          (SELECT MAX(m.id) FROM messages m
-                             WHERE m.channel_id = ?1 AND m.id > ?2 AND m.author_id != ?3
+                             WHERE m.channel_id = room AND m.id > seen AND m.author_id != ?3
                                  AND {theirs}) AS newest,
                          (SELECT COUNT(*) FROM (
                              SELECT 1 FROM mentions
-                             WHERE user_id = ?3 AND channel_id = ?1 AND message_id > ?2 LIMIT ?4
-                         )) AS mentions"
+                             WHERE user_id = ?3 AND channel_id = room AND message_id > seen LIMIT ?4
+                         )) AS mentions
+                     FROM positions"
                 ),
-                vec![channel_id.into(), read.into(), user_id.into(), limit.into()],
+                vec![ids.into(), since.into(), user_id.into(), limit.into()],
             )?
-            .one()?;
-        Ok(row.newest.map(|newest| Unread {
-            channel_id: channel_id.to_string(),
-            messages: row.n as u32,
-            mentions: row.mentions as u32,
-            newest,
-            after: read,
-        }))
+            .to_array()?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| {
+                Some(Unread {
+                    channel_id: row.channel_id,
+                    messages: row.n as u32,
+                    mentions: row.mentions as u32,
+                    newest: row.newest?,
+                    after: row.after,
+                })
+            })
+            .collect())
     }
 
     /// The last message `user_id` has read in `channel_id`.
@@ -4071,7 +4087,7 @@ impl Workspace {
     /// What `user_id` hasn't read of `channels`, for their hello. Someone
     /// connecting for the first time since unread counts came in starts
     /// with everything read.
-    fn unread(&self, user_id: &str, channels: &[Channel]) -> Api<Vec<Unread>> {
+    fn unread(&self, user_id: &str, channels: &[&str]) -> Api<Vec<Unread>> {
         let since = self
             .sql
             .exec(
@@ -4093,22 +4109,7 @@ impl Workspace {
                 newest
             }
         };
-        let reads: HashMap<String, i64> = self
-            .sql
-            .exec(
-                "SELECT channel_id, message_id FROM reads WHERE user_id = ?",
-                vec![user_id.into()],
-            )?
-            .to_array::<ReadRow>()?
-            .into_iter()
-            .map(|row| (row.channel_id, row.message_id))
-            .collect();
-        let mut unread = Vec::new();
-        for channel in channels {
-            let read = reads.get(&channel.id).copied().unwrap_or(since);
-            unread.extend(self.unread_after(user_id, &channel.id, read)?);
-        }
-        Ok(unread)
+        self.unread_counts(user_id, channels, since)
     }
 
     // --- Editing and deleting ---
@@ -4221,7 +4222,7 @@ impl Workspace {
         message.body = body;
         message.edited_at_ms = Some(edited_at_ms);
         message.client_id = None;
-        self.attach_extras(&channel.id, std::slice::from_mut(&mut message))?;
+        self.attach_extras(std::slice::from_mut(&mut message))?;
         self.send_to_channel(&channel, &ServerMsg::Edited(message.clone()).to_json());
         let shared = connect::shared_body(&message);
         if let Err(Failure(_, error)) = self.relay_change(&channel, message_id, user_id, |of| {
@@ -6178,7 +6179,7 @@ impl Workspace {
         }
         message.body = body;
         message.client_id = None;
-        self.attach_extras(&channel.id, std::slice::from_mut(&mut message))?;
+        self.attach_extras(std::slice::from_mut(&mut message))?;
         // Written: the sites it links to remember it.
         if work.state != yaklet_protocol::WorkState::Working
             && let Err(Failure(_, error)) = self.remember_site_links(&message)
@@ -6258,7 +6259,7 @@ impl Workspace {
             };
             let mut message = self.message_in(&channel, row.id)?;
             message.client_id = None;
-            self.attach_extras(&channel.id, std::slice::from_mut(&mut message))?;
+            self.attach_extras(std::slice::from_mut(&mut message))?;
             self.send_to_channel(&channel, &ServerMsg::Edited(message).to_json());
         }
         Ok(())

@@ -65,10 +65,11 @@ pub async fn read_body_up_to(req: &mut Request, most: usize) -> Api<Vec<u8>> {
     let mut bytes = Vec::new();
     if let Ok(mut stream) = req.stream() {
         while let Some(chunk) = stream.next().await {
-            bytes.extend_from_slice(&chunk?);
-            if bytes.len() > most {
+            let chunk = chunk?;
+            if chunk.len() > most - bytes.len() {
                 return too_big();
             }
+            bytes.extend_from_slice(&chunk);
         }
     }
     Ok(bytes)
@@ -88,7 +89,7 @@ pub fn now_ms() -> i64 {
 
 fn random_bytes<const N: usize>() -> Result<[u8; N]> {
     let mut bytes = [0u8; N];
-    getrandom::getrandom(&mut bytes).map_err(|error| Error::RustError(error.to_string()))?;
+    getrandom::fill(&mut bytes).map_err(|error| Error::RustError(error.to_string()))?;
     Ok(bytes)
 }
 

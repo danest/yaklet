@@ -68,7 +68,9 @@ pub async fn handle(
     };
     match (req.method(), rest) {
         (Method::Post, []) => upload(req, env, workspace, &caller, kind).await,
-        (Method::Get, [id]) => download(env, workspace, &caller, id, kind).await,
+        (Method::Get | Method::Head, [id]) => {
+            download(&req, env, workspace, &caller, id, kind).await
+        }
         // Back to the default figure. The workspace deletes the bytes.
         (Method::Delete, []) if kind == Kind::Picture => {
             let Ok(whose) = req.query::<Whose>() else {
@@ -310,6 +312,7 @@ enum Record {
 }
 
 async fn download(
+    req: &Request,
     env: &Env,
     workspace: &str,
     caller: &Identity,
@@ -333,19 +336,14 @@ async fn download(
         }
     };
 
-    let object = env
-        .bucket("FILES")?
-        .get(format!("{workspace}/{id}"))
-        .execute()
-        .await?;
-    let Some(body) = object.as_ref().and_then(Object::body) else {
-        return refuse(404, "That file is missing.");
-    };
-
     let headers = Headers::new();
     headers.set("Content-Type", &content_type)?;
-    // Nothing shared ever changes.
-    headers.set("Cache-Control", "private, max-age=31536000, immutable")?;
+    // Files are immutable, but access can change. Recheck membership before
+    // a cache hit, without fetching the bytes from R2 again.
+    let etag = format!("\"{id}\"");
+    headers.set("Cache-Control", "private, no-cache")?;
+    headers.set("ETag", &etag)?;
+    headers.set("Vary", "Authorization, Cookie")?;
     // A browser must never treat it as a page.
     headers.set("X-Content-Type-Options", "nosniff")?;
     headers.set("Content-Security-Policy", "default-src 'none'; sandbox")?;
@@ -353,6 +351,28 @@ async fn download(
         "Content-Disposition",
         &format!("{disposition}; filename*=UTF-8''{}", percent_encode(&name)),
     )?;
+    if req.headers().get("If-None-Match")?.is_some_and(|asked| {
+        asked.trim() == "*"
+            || asked.split(',').any(|tag| {
+                let tag = tag.trim();
+                tag.strip_prefix("W/").unwrap_or(tag) == etag
+            })
+    }) {
+        return Ok(Response::empty()?.with_status(304).with_headers(headers));
+    }
+    let files = env.bucket("FILES")?;
+    let key = format!("{workspace}/{id}");
+    if req.method() == Method::Head {
+        let Some(metadata) = files.head(key).await? else {
+            return refuse(404, "That file is missing.");
+        };
+        headers.set("Content-Length", &metadata.size().to_string())?;
+        return Ok(Response::empty()?.with_headers(headers));
+    }
+    let object = files.get(key).execute().await?;
+    let Some(body) = object.as_ref().and_then(Object::body) else {
+        return refuse(404, "That file is missing.");
+    };
     Ok(Response::from_body(body.response_body()?)?.with_headers(headers))
 }
 

@@ -356,6 +356,15 @@ class Player {
     if (this.state.fileId) this.set({ fileId: undefined, paused: true, at: 0, fetching: false });
   }
 
+  /** Drop playback and the previous account's object URLs on sign-out. */
+  forget() {
+    this.stop();
+    this.element?.removeAttribute("src");
+    for (const url of this.kept.values()) URL.revokeObjectURL(url);
+    this.kept.clear();
+    this.set({ broken: new Set(), length: undefined });
+  }
+
   /** 1×, 1.5×, 2×, and round again, for every sound. */
   nextSpeed() {
     const speed = this.get().speed < 1.25 ? 1.5 : this.state.speed < 1.75 ? 2 : 1;

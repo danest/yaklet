@@ -7,11 +7,11 @@
 import { createServerFn } from "@tanstack/react-start";
 import {
   deleteCookie,
-  getCookie,
   getRequestHeader,
   setCookie,
 } from "@tanstack/react-start/server";
 import { env } from "cloudflare:workers";
+import { COOKIE, sessionToken } from "./session";
 import { SOMETHING_WRONG, UNREACHABLE } from "#/lib/messages";
 import type {
   AiSettings,
@@ -38,7 +38,6 @@ import type {
   Workspace,
 } from "#/lib/types";
 
-const COOKIE = "yaklet_session";
 const NINETY_DAYS = 60 * 60 * 24 * 90;
 
 /**
@@ -62,7 +61,7 @@ async function send(
   body?: unknown,
 ): Promise<Response> {
   const headers = new Headers();
-  const token = getCookie(COOKIE);
+  const token = sessionToken(getRequestHeader("Cookie"));
   if (token) headers.set("Authorization", `Bearer ${token}`);
   if (body !== undefined) headers.set("Content-Type", "application/json");
   // The API limits sign-in attempts per visitor address. A request over the
@@ -73,6 +72,7 @@ async function send(
 
   return callApi(path, {
     method,
+    redirect: "manual",
     headers,
     body: body === undefined ? undefined : JSON.stringify(body),
   });
@@ -136,7 +136,7 @@ export const getServerInfo = createServerFn({ method: "GET" }).handler(
  */
 export const getMe = createServerFn({ method: "GET" }).handler(
   async (): Promise<Me | null> => {
-    if (!getCookie(COOKIE)) return null;
+    if (!sessionToken(getRequestHeader("Cookie"))) return null;
     const me = await read<Me>("/me");
     if (me.ok) return me.value;
     // Only a 401 means the session is over.

@@ -17,7 +17,7 @@ without the desktop app (see [Chat in the browser](#chat-in-the-browser)).
 | ----------------- | ------------------------------------------------------------------------ |
 | `crates/server`   | The API: a Cloudflare Worker with two Durable Objects: one directory (accounts, workspaces, invites) and one object per workspace (channels, direct messages, messages) |
 | `web`             | Web app (TanStack Start on Cloudflare): sign in, the chat, workspaces' settings |
-| `crates/app`      | Desktop chat app (gpui, pinned to a Zed commit)                          |
+| `crates/app`      | Desktop chat app using [standalone GPUI](https://github.com/zed-industries/gpui) and its [platform backend](https://gpui.rs/docs/) |
 | `crates/protocol` | Message and API types shared by the Rust crates                          |
 
 ## Self-hosted or hosted
@@ -32,7 +32,8 @@ decides who may sign up:
 
 ## Run it locally
 
-You need [rustup](https://rustup.rs), Node.js and a recent
+You need [rustup](https://rustup.rs), Node.js (22.23+, 24.22+ or 26.12+)
+and a recent
 [wrangler](https://developers.cloudflare.com/workers/wrangler/)
 (`npm install -g wrangler@latest`; 4.160 works, 4.129 is too old). The Rust
 version is pinned in `rust-toolchain.toml` and installs itself on first build.
@@ -1416,8 +1417,9 @@ say -o /tmp/said.wav --data-format=LEI16@48000 "Deploy the stats dashboard"
 YAKLET_FAKE_MIC=/tmp/said.wav script/app
 ```
 
-`cargo test -p yaklet whisper_hears -- --ignored` checks Whisper on words
-`say` speaks, once the model's downloaded. `YAKLET_SILENT_PLAYBACK=1` plays
+`cargo test -p yaklet whisper_hears -- --ignored` checks transcription
+and shutdown with audio from `say` once the model is downloaded.
+`YAKLET_SILENT_PLAYBACK=1` plays
 voice messages at no volume, so trying them makes no sound.
 
 ### Sites without a Cloudflare account
@@ -1595,8 +1597,9 @@ see.
 ### Seeing what is sent
 
 - **In the terminal.** `cargo run` prints every request and socket message,
-  with the time and who the window is signed in as. Session tokens and
-  sign-in codes are hidden, so the log is safe to paste.
+  with the time and who the window is signed in as. The app hides session
+  tokens, sign-in codes, webhook paths and signed page URLs. Logs can still
+  include private messages and names. Review them before sharing.
 
   ```
   23:02:28.081 -      → POST /dev/sign-in              200    9ms
@@ -1718,16 +1721,50 @@ server never offers it, even if the setting were copied there by mistake.
 `GET /info` reports `"dev": true` when it is on, which is how the app knows to
 show the three people.
 
+## Checking changes locally
+
+Run `cargo test --workspace --locked` from the repository root. In `web`,
+run `npm ci` once, then `npm test` for the chat and session checks.
+`npm run typecheck` generates the Worker types under `.cloudflare/types`
+and checks the web app. Vite also generates these types on startup.
+For a longer run with more generated inputs, start at the repository root.
+
+```sh
+PROPTEST_CASES=4096 cargo test --workspace --locked
+cd web
+FUZZ_CASES=20000 FUZZ_SEED=42137 npm test
+```
+
+The web tests print the seed and case count needed to reproduce a failure.
+Change the seed to explore another set of inputs.
+
+To test the API end to end, install `worker-build` with
+`cargo install "worker-build@^0.9"` and run `npm run test:worker` in `web`.
+It builds the Rust Worker and runs it with disposable SQLite and file
+storage in Miniflare. It checks two users' views of public and private
+conversations, then reports local timings for pins, search, history and
+threads. You don't need a running server or Cloudflare account.
+
+On a Mac, run `npm run test:desktop` in `web` with the same prerequisites.
+Add `-- --release` to check the optimized build. The check builds the
+desktop app and Worker, opens a real window with a temporary home folder
+and signs in to a disposable workspace. Leave that window in front until
+it closes. The check times startup through the first read receipt, verifies
+a second message arrives live and asks macOS to quit the app.
+
 ## Deploy to Cloudflare
 
-Deploy the API first, then the web app, which reaches the API through a
-service binding:
+Deploy the API with Wrangler first. The web app reaches it through a
+service binding. Its deploy script builds with Vite and uses the local
+Cloudflare CLI (`cf`) to deploy that build. To verify the target and
+bindings without uploading the web app, run `npm run deploy -- --dry-run`
+in `web` after installing its dependencies.
 
 ```sh
 cd crates/server && wrangler r2 bucket create yaklet-files   # once, for shared images
 openssl rand -hex 32 | wrangler secret put VAULT_KEY         # once, for the vault
 wrangler deploy
-cd ../../web && npm install && npm run deploy
+cd ../../web && npm ci && npm run deploy
 ```
 
 R2's free tier stores 10 GB, and downloads are never charged for. Keep
@@ -1787,7 +1824,7 @@ links for yourself and for people below you still work alongside.
 
 ### A test deployment
 
-Besides production, `crates/server/wrangler.toml` and `web/wrangler.jsonc`
+Besides production, `crates/server/wrangler.toml` and `web/cloudflare.config.ts`
 describe **Active Test**, a deployment of its own to try things out as the
 team would: its own API Worker (`yaklet-active-test`), web app
 (`yaklet-active-test-web`), file bucket and Durable Objects, so nothing in it
@@ -1814,14 +1851,13 @@ To set one up on your account:
 
    `APP_URL` is a whole address, such as `https://active-test.yaklet.app`:
    without `https://`, invitations lose their Join button.
-3. Deploy the web app. In `web/`, the environment is chosen when it's built,
-   so don't pass `--env` there; `wrangler deploy --env active-test` after a
-   plain build deploys production instead. This builds and deploys it, and
-   checks the two match:
+3. Deploy the web app. Set `CLOUDFLARE_ENV` when building so the web
+   Worker uses the active-test API. Check the binding in the dry run.
 
    ```sh
    cd ../../web
-   npm install                                            # once
+   npm ci
+   CLOUDFLARE_ENV=active-test npm run deploy -- --dry-run
    CLOUDFLARE_ENV=active-test npm run deploy
    ```
 
@@ -1842,8 +1878,8 @@ sign-in codes and invitations from `no-reply@yaklet.app`, the only sender its
 email binding allows. Those need yaklet.app on the account and onboarded for
 Email Sending (`wrangler email sending enable yaklet.app`). Elsewhere, change
 both addresses, the API's route and `EMAIL_FROM` under `[env.active-test]` in
-`crates/server/wrangler.toml` and the web app's route under
-`env.active-test` in `web/wrangler.jsonc`, or drop the routes and read the
+`crates/server/wrangler.toml` and the web app's `domains` in
+`web/cloudflare.config.ts`, or drop the routes and read the
 codes with `wrangler tail --env active-test`. A Mac app that reaches it:
 `YAKLET_SERVER=https://active-test-api.yaklet.app crates/app/bundle-macos.sh`.
 

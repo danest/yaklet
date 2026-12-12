@@ -235,10 +235,8 @@ impl Chat {
         link: &SignInLink,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let until = Local
-            .timestamp_millis_opt(link.expires_at_ms)
-            .single()
-            .map(|when| when.format("%a %-I:%M %p").to_string())
+        let until = try_local(link.expires_at_ms)
+            .map(|when| when.strftime("%a %-I:%M %p").to_string())
             .unwrap_or_default();
         let copied = self.links.copied.as_deref() == Some(key);
         let key_copied = key.to_string();

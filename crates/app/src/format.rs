@@ -39,6 +39,7 @@ pub struct Formatted {
     pub marks: Vec<(Range<usize>, Mark)>,
     /// For each byte offset into the message as typed, and its end, where
     /// that is in `text`. A hidden mark goes where what follows it does.
+    /// An empty map means the offsets are unchanged.
     map: Vec<usize>,
 }
 
@@ -48,13 +49,16 @@ impl Formatted {
         Formatted {
             text: body.to_string(),
             marks: Vec::new(),
-            map: (0..=body.len()).collect(),
+            map: Vec::new(),
         }
     }
 
     /// Where `range` of the message as typed is in what's shown, if any of
     /// it is.
     pub fn shown(&self, range: Range<usize>) -> Option<Range<usize>> {
+        if self.map.is_empty() {
+            return (!range.is_empty() && range.end <= self.text.len()).then_some(range);
+        }
         let start = *self.map.get(range.start)?;
         let end = *self.map.get(range.end)?;
         (start < end).then_some(start..end)
@@ -240,6 +244,7 @@ fn within(body: &str, range: Range<usize>, links: &[Range<usize>], out: &mut For
     // Each pair of marks: where they are in the line and what they make.
     let mut pairs: Vec<(Range<usize>, Range<usize>, Mark)> = Vec::new();
     for (mark, style) in [('*', Mark::Bold), ('_', Mark::Italic), ('~', Mark::Strike)] {
+        let mut exhausted = [false; 3];
         let mut from = 0;
         while let Some(open) = find_opening(line, from, mark, &in_code, &in_link) {
             // Doubled, as other apps write them.
@@ -249,8 +254,15 @@ fn within(body: &str, range: Range<usize>, links: &[Range<usize>], out: &mut For
                 1
             };
             let inner = open + width;
+            // Once a width has no closer, later openings of that width
+            // can't have one either. Avoid rescanning the same suffix.
+            if exhausted[width] {
+                from = inner;
+                continue;
+            }
             let Some(close) = find_closing(line, inner, mark, width, &in_code, &in_link) else {
-                from = open + width;
+                exhausted[width] = true;
+                from = inner;
                 continue;
             };
             pairs.push((open..inner, close..close + width, style));
@@ -326,7 +338,8 @@ fn find_opening(
     let mut at = from;
     while let Some(found) = line.get(at..)?.find(mark).map(|offset| at + offset) {
         let before = line[..found].chars().next_back();
-        let after = line[found..].trim_start_matches(mark).chars().next();
+        let past = line[found..].trim_start_matches(mark);
+        let after = past.chars().next();
         let opens = before.is_none_or(|c| c != mark && (c.is_whitespace() || is_punctuation(c)))
             && after.is_some_and(|c| !c.is_whitespace())
             && !in_code(found)
@@ -334,7 +347,8 @@ fn find_opening(
         if opens {
             return Some(found);
         }
-        at = found + mark.len_utf8();
+        // Only the first of a run can open.
+        at = line.len() - past.len();
     }
     None
 }
@@ -400,6 +414,35 @@ pub fn toggle(text: &str, range: Range<usize>, mark: &str) -> (String, Range<usi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    proptest::proptest! {
+        #[test]
+        fn fuzzed_formatting_preserves_character_boundaries(
+            parts in proptest::collection::vec(
+                "(?s).{0,6}|[*_`~]{1,6}|> |- |\\r?\\n|https://x|@Ana|🎉", 0..45
+            ),
+            mark in "[*_~`]{1,2}",
+            a: usize, b: usize,
+        ) {
+            let body = parts.concat();
+            let formatted = shown(&body);
+            for (range, _) in &formatted.marks {
+                proptest::prop_assert!(formatted.text.get(range.clone()).is_some());
+            }
+            let mut previous = 0;
+            let boundaries: Vec<_> = body.char_indices().map(|(at, _)| at)
+                .chain(std::iter::once(body.len())).collect();
+            for &at in &boundaries {
+                let pos = formatted.map.get(at).copied().unwrap_or(at);
+                proptest::prop_assert!(pos >= previous && formatted.text.is_char_boundary(pos));
+                previous = pos;
+            }
+            let (a, b) = (boundaries[a % boundaries.len()], boundaries[b % boundaries.len()]);
+            let range = a.min(b)..a.max(b);
+            let (changed, selection) = toggle(&body, range.clone(), &mark);
+            proptest::prop_assert_eq!(&changed[selection], body[range].trim());
+        }
+    }
 
     fn styled(body: &str) -> (String, Vec<(String, Mark)>) {
         let formatted = format(body);

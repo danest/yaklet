@@ -2,7 +2,7 @@
 // open one's messages, its thread beside it, and a box to write in. The
 // same workspace as the desktop app, over the same live connection.
 import { useRouter } from "@tanstack/react-router";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { attentionCount, channelTitle, chatFor, isGroup, landing, statusOf, typingIn, useChat } from "#/lib/chat";
 import type { Chat } from "#/lib/chat";
@@ -10,16 +10,30 @@ import type { ChatState } from "#/lib/chat";
 import { managesPeople } from "#/lib/protocol";
 import type { Channel, Message } from "#/lib/protocol";
 import { Composer, DropZone } from "./Composer";
-import { MessageList } from "./Messages";
+import { lastEditable, MessageList } from "./Messages";
 import type { Editing, RowContext } from "./Messages";
-import { PageBoundary, PageTabs, PageView, SiteList } from "./Pages";
 import type { SiteTab } from "./Pages";
-import { AddPeople, Browse, ChannelDetails, NewChannel, NewDirect, Pins, Saved, SearchResults, directWith, findShortcuts } from "./Panes";
-import type { Shortcut } from "./Panes";
-import { ProfileCard, ProfilePane } from "./Profile";
+import { directWith, findShortcuts } from "./shortcuts";
+import type { Shortcut } from "./shortcuts";
 import { Sidebar } from "./Sidebar";
 import { ThreadPanel } from "./Thread";
 import { Empty, Gone, Icon, LockMark, PersonPicture, Pill, StatusMark, composing, isTouch, titleIfCut } from "./shared";
+
+// Open the live connection without first downloading every secondary view.
+const AddPeople = lazy(() => import("./Panes").then((m) => ({ default: m.AddPeople })));
+const Browse = lazy(() => import("./Panes").then((m) => ({ default: m.Browse })));
+const ChannelDetails = lazy(() => import("./Panes").then((m) => ({ default: m.ChannelDetails })));
+const NewChannel = lazy(() => import("./Panes").then((m) => ({ default: m.NewChannel })));
+const NewDirect = lazy(() => import("./Panes").then((m) => ({ default: m.NewDirect })));
+const Pins = lazy(() => import("./Panes").then((m) => ({ default: m.Pins })));
+const Saved = lazy(() => import("./Panes").then((m) => ({ default: m.Saved })));
+const SearchResults = lazy(() => import("./Panes").then((m) => ({ default: m.SearchResults })));
+const ProfileCard = lazy(() => import("./Profile").then((m) => ({ default: m.ProfileCard })));
+const ProfilePane = lazy(() => import("./Profile").then((m) => ({ default: m.ProfilePane })));
+const PageBoundary = lazy(() => import("./Pages").then((m) => ({ default: m.PageBoundary })));
+const PageTabs = lazy(() => import("./Pages").then((m) => ({ default: m.PageTabs })));
+const PageView = lazy(() => import("./Pages").then((m) => ({ default: m.PageView })));
+const SiteList = lazy(() => import("./Pages").then((m) => ({ default: m.SiteList })));
 
 export type Pane =
   | { kind: "channel"; id: string; view?: "details" | "pins" | "add-people" }
@@ -64,14 +78,12 @@ export function ChatApp({ userId, workspaceId, workspaceName, guest }: { userId:
   const searchTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   /** The search box over the results, on a phone, where the sidebar's is
    * hidden once the results show: typing goes on there. */
-  const phoneSearch = useRef<HTMLInputElement>(null);
-  useEffect(() => {
-    if (pane.kind !== "search" || wide()) return;
-    const box = phoneSearch.current;
-    if (!box || document.activeElement === box) return;
+  const phoneSearch = useCallback((box: HTMLInputElement | null) => {
+    // Focus on mount, including when the results have just finished loading.
+    if (!box || wide() || document.activeElement === box) return;
     box.focus();
     box.setSelectionRange(box.value.length, box.value.length);
-  }, [pane.kind]);
+  }, []);
 
   useEffect(() => {
     chat.start();
@@ -265,7 +277,7 @@ export function ChatApp({ userId, workspaceId, workspaceName, guest }: { userId:
       });
   }
 
-  const searchField = (ref?: React.RefObject<HTMLInputElement | null>) => (
+  const searchField = (ref?: React.Ref<HTMLInputElement>) => (
     <div className="px-3 pb-2">
       <label className="flex min-h-9 items-center gap-2 rounded-lg border border-field bg-paper px-2.5 text-ink-soft focus-within:border-blue focus-within:ring-1 focus-within:ring-blue">
         <Icon name="search" size={14} />
@@ -360,69 +372,73 @@ export function ChatApp({ userId, workspaceId, workspaceName, guest }: { userId:
             </button>
           </p>
         )}
-        {pane.kind === "channel" && channel && (
-          <ChannelPane
-            key={channel.id}
-            chat={chat}
-            state={state}
-            channel={channel}
-            view={pane.view}
-            show={show}
-            setPane={setPane}
-            toList={() => setPane({ kind: "none" })}
-            workspaceId={workspaceId}
-            workspaceName={workspaceName}
-            guest={guest}
-            showProfile={setCard}
-            goTo={goTo}
-            recentSite={recentSites[channel.id]}
-            rememberSite={(pageId) => rememberSite(channel.id, pageId)}
-          />
-        )}
-        {pane.kind === "channel" && !channel && state.connection === "open" && (
-          <Empty back={() => setPane({ kind: "none" })}>That channel is gone, or you're no longer in it.</Empty>
-        )}
-        {pane.kind === "none" && <p className="flex flex-1 items-center justify-center p-6 text-ink-soft">Pick a channel, or someone to talk to.</p>}
-        {pane.kind === "browse" && <Browse chat={chat} state={state} show={show} back={back} />}
-        {pane.kind === "new-channel" && <NewChannel chat={chat} state={state} show={show} back={back} workspaceName={workspaceName} />}
-        {pane.kind === "new-direct" && <NewDirect chat={chat} state={state} show={show} back={back} />}
-        {pane.kind === "saved" && <Saved chat={chat} state={state} back={back} open={goTo} />}
-        {pane.kind === "profile" && <ProfilePane chat={chat} state={state} workspaceName={workspaceName} back={back} />}
-        {pane.kind === "search" && (
-          <SearchResults
-            chat={chat}
-            state={state}
-            chosen={resultAt}
-            setChosen={setChosenResult}
-            open={goTo}
-            back={leaveSearch}
-            box={<div className="pt-2 md:hidden">{searchField(phoneSearch)}</div>}
-            shortcuts={shortcuts}
-            chosenShortcut={shortcutAt}
-            setChosenShortcut={(index) => setChosenShortcut(index === undefined ? undefined : shortcuts[index])}
-            openShortcut={openShortcut}
-          />
-        )}
+        <Suspense fallback={<p className="p-6 text-ink-soft">Opening…</p>}>
+          {pane.kind === "channel" && channel && (
+            <ChannelPane
+              key={channel.id}
+              chat={chat}
+              state={state}
+              channel={channel}
+              view={pane.view}
+              show={show}
+              setPane={setPane}
+              toList={() => setPane({ kind: "none" })}
+              workspaceId={workspaceId}
+              workspaceName={workspaceName}
+              guest={guest}
+              showProfile={setCard}
+              goTo={goTo}
+              recentSite={recentSites[channel.id]}
+              rememberSite={(pageId) => rememberSite(channel.id, pageId)}
+            />
+          )}
+          {pane.kind === "channel" && !channel && state.connection === "open" && (
+            <Empty back={() => setPane({ kind: "none" })}>That channel is gone, or you're no longer in it.</Empty>
+          )}
+          {pane.kind === "none" && <p className="flex flex-1 items-center justify-center p-6 text-ink-soft">Pick a channel, or someone to talk to.</p>}
+          {pane.kind === "browse" && <Browse chat={chat} state={state} show={show} back={back} />}
+          {pane.kind === "new-channel" && <NewChannel chat={chat} state={state} show={show} back={back} workspaceName={workspaceName} />}
+          {pane.kind === "new-direct" && <NewDirect chat={chat} state={state} show={show} back={back} />}
+          {pane.kind === "saved" && <Saved chat={chat} state={state} back={back} open={goTo} />}
+          {pane.kind === "profile" && <ProfilePane chat={chat} state={state} workspaceName={workspaceName} back={back} />}
+          {pane.kind === "search" && (
+            <SearchResults
+              chat={chat}
+              state={state}
+              chosen={resultAt}
+              setChosen={setChosenResult}
+              open={goTo}
+              back={leaveSearch}
+              box={<div className="pt-2 md:hidden">{searchField(phoneSearch)}</div>}
+              shortcuts={shortcuts}
+              chosenShortcut={shortcutAt}
+              setChosenShortcut={(index) => setChosenShortcut(index === undefined ? undefined : shortcuts[index])}
+              openShortcut={openShortcut}
+            />
+          )}
+        </Suspense>
       </section>
       {card && (
-        <ProfileCard
-          chat={chat}
-          state={state}
-          userId={card}
-          workspaceName={workspaceName}
-          close={() => setCard(undefined)}
-          editProfile={() => {
-            setCard(undefined);
-            show({ kind: "profile" });
-          }}
-          message={(userId) => {
-            setCard(undefined);
-            void chat
-              .openDirect([userId])
-              .then((direct) => show({ kind: "channel", id: direct.id }))
-              .catch((error: Error) => chat.showNotice(error.message));
-          }}
-        />
+        <Suspense fallback={null}>
+          <ProfileCard
+            chat={chat}
+            state={state}
+            userId={card}
+            workspaceName={workspaceName}
+            close={() => setCard(undefined)}
+            editProfile={() => {
+              setCard(undefined);
+              show({ kind: "profile" });
+            }}
+            message={(userId) => {
+              setCard(undefined);
+              void chat
+                .openDirect([userId])
+                .then((direct) => show({ kind: "channel", id: direct.id }))
+                .catch((error: Error) => chat.showNotice(error.message));
+            }}
+          />
+        </Suspense>
       )}
     </div>
   );
@@ -605,7 +621,6 @@ function ChannelMessages({
   const typing = typingIn(state, channel.id);
   const left = channel.kind === "public" && state.left.has(channel.id);
   const title = channelTitle(state, channel);
-  const lastMine = [...(messages ?? [])].reverse().find((m) => m.author_id === state.me && !m.work);
   const group = isGroup(channel);
   // A private channel's or group's name opens the list of who's in it; a
   // direct message's, the other person's card.
@@ -698,7 +713,11 @@ function ChannelMessages({
           />
         )}
       </header>
-      <PageTabs channel={channel} showing={page ? showing : listing ? { kind: "sites" } : { kind: "messages" }} recent={lastSite} choose={showTab} />
+      {sites.length > 0 && (
+        <Suspense fallback={null}>
+          <PageTabs channel={channel} showing={page ? showing : listing ? { kind: "sites" } : { kind: "messages" }} recent={lastSite} choose={showTab} />
+        </Suspense>
+      )}
       {page ? (
         <PageBoundary key={page.id} close={() => setShowing({ kind: "messages" })}>
           <PageView chat={chat} state={state} channel={channel} page={page} close={() => setShowing({ kind: "sites" })} />
@@ -726,7 +745,6 @@ function ChannelMessages({
           goneName={goneName}
           left={left}
           title={title}
-          lastMine={lastMine}
         />
       )}
     </>
@@ -747,7 +765,6 @@ function ChannelTalk({
   goneName,
   left,
   title,
-  lastMine,
 }: {
   chat: Chat;
   state: ChatState;
@@ -761,7 +778,6 @@ function ChannelTalk({
   goneName?: string;
   left: boolean;
   title: string;
-  lastMine?: Message;
 }) {
   return (
     <>
@@ -787,7 +803,10 @@ function ChannelTalk({
           state={state}
           channel={channel}
           placeholder={channel.kind === "direct" ? `Message ${title}` : `Message #${channel.name}`}
-          editLast={() => lastMine && context.setEditing({ id: lastMine.id, place: "channel" })}
+          editLast={() => {
+            const last = lastEditable(messages, state.me);
+            if (last) context.setEditing({ id: last.id, place: "channel" });
+          }}
         />
       )}
     </>

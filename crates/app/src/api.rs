@@ -91,6 +91,9 @@ impl Progress {
 
 #[derive(Clone)]
 pub struct Api {
+    // Clones share idle connections, including between picture downloads.
+    // The bearer token belongs to each request, never to the pool.
+    client: ureq::Agent,
     base: String,
     token: Option<String>,
     /// Development builds: where each request is reported.
@@ -100,6 +103,14 @@ pub struct Api {
 impl Api {
     pub fn new(base: &str, token: Option<String>, log: Option<Logger>) -> Self {
         Self {
+            // The API has no redirects. Never repeat a signed request at
+            // another address, even one the server returns.
+            client: ureq::Agent::config_builder()
+                .max_redirects(0)
+                .http_status_as_error(false)
+                .proxy(None)
+                .build()
+                .into(),
             base: base.trim_end_matches('/').to_string(),
             token,
             log,
@@ -226,16 +237,16 @@ impl Api {
         let path = format!("/workspaces/{workspace}/pictures");
         let started = Instant::now();
         let mut request = self
-            .request("POST", &path, IMAGE_TIMEOUT)
-            .query("width", &upload.width.to_string())
-            .query("height", &upload.height.to_string());
+            .post(&path, IMAGE_TIMEOUT)
+            .query("width", upload.width.to_string())
+            .query("height", upload.height.to_string());
         if let Some(agent_id) = agent_id {
             request = request.query("agent_id", agent_id);
         }
         let result = request
-            .set("Content-Type", upload.content_type)
-            .set("Content-Length", &upload.bytes.len().to_string())
-            .send_bytes(&upload.bytes);
+            .header("Content-Type", upload.content_type)
+            .header("Content-Length", &upload.bytes.len().to_string())
+            .send(upload.bytes.as_slice());
         let note = json!({
             "picture": upload.content_type,
             "size": human_size(upload.bytes.len() as u64),
@@ -289,17 +300,21 @@ impl Api {
     fn export_page(&self, workspace: &str, channel_id: &str, after: i64) -> Result<ExportPage> {
         let path = format!("/workspaces/{workspace}/export/channels/{channel_id}/{after}");
         let started = Instant::now();
-        match self.request("GET", &path, FILE_TIMEOUT).call() {
-            Ok(response) => {
-                let status = response.status();
-                let mut text = String::new();
-                let read = response.into_reader().read_to_string(&mut text);
+        match self.get(&path, FILE_TIMEOUT).call() {
+            Ok(response) if response.status().is_success() => {
+                let status = response.status().as_u16();
+                // Even a malformed export page has a finite memory budget.
+                let text = response
+                    .into_body()
+                    .with_config()
+                    .limit(128 * 1024 * 1024)
+                    .read_to_string()
+                    .map_err(|_| UNREACHABLE.to_string())?;
                 // Its size, not its text, which could be megabytes.
                 if let Some(log) = &self.log {
                     let note = format!("({} of export)", human_size(text.len() as u64));
                     log.http("GET", &path, Some(status), started.elapsed(), None, &note);
                 }
-                read.map_err(|_| UNREACHABLE.to_string())?;
                 json(text)
             }
             failed => self
@@ -797,19 +812,19 @@ impl Api {
         let path = format!("/workspaces/{workspace}/images");
         let started = Instant::now();
         let request = self
-            .request("POST", &path, IMAGE_TIMEOUT)
+            .post(&path, IMAGE_TIMEOUT)
             .query("channel_id", channel_id)
             .query("name", &upload.name)
-            .query("width", &upload.width.to_string())
-            .query("height", &upload.height.to_string())
-            .set("Content-Type", upload.content_type)
+            .query("width", upload.width.to_string())
+            .query("height", upload.height.to_string())
+            .header("Content-Type", upload.content_type)
             // Without a length ureq would send the body in chunks, and the
             // server needs the length to store it.
-            .set("Content-Length", &upload.bytes.len().to_string());
-        let result = request.send(Counting {
+            .header("Content-Length", &upload.bytes.len().to_string());
+        let result = request.send(ureq::SendBody::from_reader(&mut Counting {
             inner: Cursor::new(&upload.bytes),
             progress,
-        });
+        }));
         let note = json!({
             "image": upload.name,
             "type": upload.content_type,
@@ -833,11 +848,12 @@ impl Api {
     fn download_picture_at(&self, path: &str) -> Result<Vec<u8>> {
         let path = path.to_string();
         let started = Instant::now();
-        match self.request("GET", &path, IMAGE_TIMEOUT).call() {
-            Ok(response) => {
-                let status = response.status();
+        match self.get(&path, IMAGE_TIMEOUT).call() {
+            Ok(response) if response.status().is_success() => {
+                let status = response.status().as_u16();
                 let mut bytes = Vec::new();
                 let read = response
+                    .into_body()
                     .into_reader()
                     .take(MAX_IMAGE_BYTES + 1)
                     .read_to_end(&mut bytes);
@@ -883,20 +899,20 @@ impl Api {
         let path = format!("/workspaces/{workspace}/files");
         let started = Instant::now();
         let request = self
-            .request("POST", &path, FILE_TIMEOUT)
+            .post(&path, FILE_TIMEOUT)
             .query("channel_id", channel_id)
             .query("name", name)
-            .set("Content-Type", content_type)
-            .set("Content-Length", &size.to_string());
+            .header("Content-Type", content_type)
+            .header("Content-Length", &size.to_string());
         let request = match preview_id {
             Some(preview_id) => request.query("preview_id", preview_id),
             None => request,
         };
         // Exactly the length announced, even if the file grows meanwhile.
-        let result = request.send(Counting {
+        let result = request.send(ureq::SendBody::from_reader(&mut Counting {
             inner: opened.take(size),
             progress,
-        });
+        }));
         let note = json!({ "file": name, "type": content_type, "size": human_size(size) });
         json(self.finish("POST", &path, started, Some(&note), result)?)
     }
@@ -905,11 +921,13 @@ impl Api {
     pub fn download_file(&self, workspace: &str, id: &str, to: &mut impl Write) -> Result<u64> {
         let path = format!("/workspaces/{workspace}/files/{id}");
         let started = Instant::now();
-        match self.request("GET", &path, FILE_TIMEOUT).call() {
-            Ok(response) => {
-                let status = response.status();
-                let copied =
-                    std::io::copy(&mut response.into_reader().take(MAX_FILE_BYTES + 1), to);
+        match self.get(&path, FILE_TIMEOUT).call() {
+            Ok(response) if response.status().is_success() => {
+                let status = response.status().as_u16();
+                let copied = std::io::copy(
+                    &mut response.into_body().into_reader().take(MAX_FILE_BYTES + 1),
+                    to,
+                );
                 if let Some(log) = &self.log {
                     let size = copied.as_ref().map_or(0, |size| *size);
                     let note = format!("({} of file)", human_size(size));
@@ -927,12 +945,32 @@ impl Api {
         }
     }
 
-    fn request(&self, method: &str, path: &str, timeout: Duration) -> ureq::Request {
-        let request = ureq::request(method, &format!("{}{path}", self.base)).timeout(timeout);
+    fn prepare<T>(
+        &self,
+        request: ureq::RequestBuilder<T>,
+        timeout: Duration,
+    ) -> ureq::RequestBuilder<T> {
+        let request = request.config().timeout_global(Some(timeout)).build();
         match &self.token {
-            Some(token) => request.set("Authorization", &format!("Bearer {token}")),
+            Some(token) => request.header("Authorization", format!("Bearer {token}")),
             None => request,
         }
+    }
+
+    fn get(
+        &self,
+        path: &str,
+        timeout: Duration,
+    ) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
+        self.prepare(self.client.get(format!("{}{path}", self.base)), timeout)
+    }
+
+    fn post(
+        &self,
+        path: &str,
+        timeout: Duration,
+    ) -> ureq::RequestBuilder<ureq::typestate::WithBody> {
+        self.prepare(self.client.post(format!("{}{path}", self.base)), timeout)
     }
 
     /// Makes a request and returns the response body.
@@ -950,11 +988,27 @@ impl Api {
         timeout: Duration,
     ) -> Result<String> {
         let started = Instant::now();
-        let body = body.and_then(|body| serde_json::to_value(body).ok());
-        let request = self.request(method, path, timeout);
-        let result = match &body {
-            Some(body) => request.send_json(body),
-            None => request.call(),
+        let body = body
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|_| "Couldn't encode the request.".to_string())?;
+        let url = || format!("{}{path}", self.base);
+        let result = match (method, body.as_ref()) {
+            ("GET", None) => self.get(path, timeout).call(),
+            ("DELETE", None) => self.prepare(self.client.delete(url()), timeout).call(),
+            ("POST", None) => self.post(path, timeout).send_empty(),
+            (method, Some(body)) => {
+                let request = match method {
+                    "POST" => self.post(path, timeout),
+                    "PUT" => self.prepare(self.client.put(url()), timeout),
+                    "PATCH" => self.prepare(self.client.patch(url()), timeout),
+                    _ => return Err("Unexpected request method.".into()),
+                };
+                request
+                    .header("Content-Type", "application/json")
+                    .send(body.to_string())
+            }
+            _ => return Err("Unexpected request method.".into()),
         };
         self.finish(method, path, started, body.as_ref(), result)
     }
@@ -967,16 +1021,35 @@ impl Api {
         path: &str,
         started: Instant,
         body: Option<&serde_json::Value>,
-        result: std::result::Result<ureq::Response, ureq::Error>,
+        result: std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error>,
     ) -> Result<String> {
         let (status, text, outcome) = match result {
-            Ok(response) => {
-                let status = response.status();
-                let text = response.into_string().unwrap_or_default();
-                (Some(status), text.clone(), Ok(text))
+            Ok(response) if response.status().is_success() => {
+                let status = response.status().as_u16();
+                let text = response
+                    .into_body()
+                    .with_config()
+                    .limit(16 * 1024 * 1024)
+                    .read_to_string()
+                    .map_err(|_| UNREACHABLE.to_string())?;
+                if let Some(log) = &self.log {
+                    log.http(method, path, Some(status), started.elapsed(), body, &text);
+                }
+                return Ok(text);
             }
-            Err(ureq::Error::Status(status, response)) => {
-                let text = response.into_string().unwrap_or_default();
+            Ok(response) if response.status().is_redirection() => (
+                Some(response.status().as_u16()),
+                String::new(),
+                Err(UNREACHABLE.to_string()),
+            ),
+            Ok(response) => {
+                let status = response.status().as_u16();
+                let text = response
+                    .into_body()
+                    .with_config()
+                    .limit(64 * 1024)
+                    .read_to_string()
+                    .unwrap_or_default();
                 // A wrong sign-in code is a 401 too, but only a request made
                 // with a session can find the session over.
                 let problem = if status == 401 && self.token.is_some() {
@@ -1052,10 +1125,13 @@ fn write_export(
                 first = false;
                 write!(to, "{comma}{}", text(message)).map_err(full)?;
             }
-            match messages.last() {
-                Some(last) if more => after = last.id,
-                _ => break,
+            if !more {
+                break;
             }
+            let Some(last) = messages.last().filter(|last| last.id > after) else {
+                return Err("The server sent an incomplete export.".to_string());
+            };
+            after = last.id;
         }
         write!(to, "]}}").map_err(full)?;
     }
@@ -1075,6 +1151,185 @@ mod tests {
     use super::*;
 
     #[test]
+    fn clones_reuse_the_connection_but_not_the_credentials() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = Api::new(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            None,
+            None,
+        );
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(stream);
+            for token in [None, Some("one"), Some("two")] {
+                let mut auth = None;
+                for line in reader.by_ref().lines() {
+                    let line = line.unwrap();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("Authorization")
+                    {
+                        auth = Some(value.trim().to_owned());
+                    }
+                }
+                assert_eq!(auth, token.map(|t| format!("Bearer {t}")));
+                reader
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                    .unwrap();
+            }
+        });
+        for client in [
+            api.clone(),
+            api.with_token("one".into()),
+            api.with_token("two".into()),
+        ] {
+            assert_eq!(client.send("GET", "/info", None::<&()>).unwrap(), "{}");
+        }
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn session_errors_and_redirects_stay_local() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let signed_out = Api::new(&url, None, None);
+        let signed_in = signed_out.with_token("one".into());
+        let server = std::thread::spawn(move || {
+            for status in [
+                "401 Unauthorized",
+                "401 Unauthorized",
+                "307 Temporary Redirect",
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut input = BufReader::new(&mut stream);
+                let mut size = 0;
+                for line in input.by_ref().lines() {
+                    let line = line.unwrap();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some((key, value)) = line.split_once(':')
+                        && key.eq_ignore_ascii_case("Content-Length")
+                    {
+                        size = value.trim().parse::<usize>().unwrap();
+                    }
+                }
+                let mut body = vec![0; size];
+                input.read_exact(&mut body).unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                    json!({"a":"b"})
+                );
+                let body = r#"{"error":"Wrong code."}"#;
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\nLocation: {url}/elsewhere\r\n\r\n{body}",body.len()).unwrap();
+            }
+            listener.set_nonblocking(true).unwrap();
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        });
+        let post = |api: &Api| {
+            api.send_within(
+                "POST",
+                "/verify",
+                Some(&json!({"a":"b"})),
+                Duration::from_secs(3),
+            )
+        };
+        assert_eq!(post(&signed_out).unwrap_err(), "Wrong code.");
+        assert_eq!(post(&signed_in).unwrap_err(), SIGNED_OUT);
+        assert_eq!(post(&signed_in).unwrap_err(), UNREACHABLE);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn streamed_uploads_keep_the_size_and_filename() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = Api::new(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            None,
+            None,
+        );
+        let name = "a + b & c.txt";
+        const DATA: &[u8; 12] = b"upload bytes";
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut input = BufReader::new(stream);
+            let mut line = String::new();
+            input.read_line(&mut line).unwrap();
+            let url = url::Url::parse(&format!(
+                "http://localhost{}",
+                line.split_whitespace().nth(1).unwrap()
+            ))
+            .unwrap();
+            assert!(
+                url.query_pairs()
+                    .any(|(key, value)| key == "name" && value == name)
+            );
+            let mut length = None;
+            for line in input.by_ref().lines() {
+                let line = line.unwrap().to_ascii_lowercase();
+                if line.is_empty() {
+                    break;
+                }
+                assert!(!line.starts_with("transfer-encoding:"));
+                if let Some(value) = line.strip_prefix("content-length:") {
+                    length = Some(value.trim().parse::<usize>().unwrap());
+                }
+            }
+            assert_eq!(length, Some(DATA.len()));
+            let mut body = [0; DATA.len()];
+            input.read_exact(&mut body).unwrap();
+            assert_eq!(&body, DATA);
+            let reply =
+                json!({"id":"id","name":name,"content_type":"text/plain","size":DATA.len()})
+                    .to_string();
+            write!(
+                input.get_mut(),
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{reply}",
+                reply.len()
+            )
+            .unwrap();
+        });
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(DATA).unwrap();
+        let progress = Progress::default();
+        let upload = FileUpload {
+            path: file.path(),
+            name,
+            content_type: "text/plain",
+            preview_id: None,
+        };
+        let result = api
+            .upload_file("team", "room", upload, progress.clone())
+            .unwrap();
+        assert_eq!(result.name, name);
+        assert_eq!(progress.sent(), DATA.len() as u64);
+        server.join().unwrap();
+    }
+
+    #[test]
     fn an_export_is_written_a_page_at_a_time() {
         let channel = |id: &str| Channel {
             id: id.to_string(),
@@ -1087,6 +1342,18 @@ mod tests {
             people: Vec::new(),
             channels: vec![channel("a"), channel("b")],
         };
+        assert!(
+            write_export(
+                &start,
+                "Test",
+                |_, _| Ok(ExportPage {
+                    messages: Vec::new(),
+                    more: true
+                }),
+                &mut Vec::new()
+            )
+            .is_err()
+        );
         // Channel a has messages 1 to 5, two to a page; b has none.
         let mut asked = Vec::new();
         let mut out = Vec::new();

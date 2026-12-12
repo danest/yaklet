@@ -19,7 +19,7 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -326,33 +326,28 @@ pub fn download_model(progress: impl Fn(u64)) -> Result<(), String> {
         return Err("The speech model is downloading already.".to_string());
     }
     let path = model_path().ok_or_else(|| "There’s nowhere to keep it.".to_string());
-    let result = path.and_then(|path| {
-        // A name of its own, so nothing else writes to it.
-        let partial = path.with_extension(format!("{}.part", std::process::id()));
-        let downloaded = fetch_model(&path, &partial, &progress);
-        if downloaded.is_err() {
-            let _ = std::fs::remove_file(&partial);
-        }
-        downloaded
-    });
+    let result = path.and_then(|path| fetch_model(&path, &progress));
     DOWNLOADING.store(false, Ordering::SeqCst);
     result
 }
 
-fn fetch_model(path: &Path, partial: &Path, progress: &impl Fn(u64)) -> Result<(), String> {
+fn fetch_model(path: &Path, progress: &impl Fn(u64)) -> Result<(), String> {
     let folder = path.parent().ok_or("There’s nowhere to keep it.")?;
     std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
     // However slow, it takes as long as it takes, unless it stalls.
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(30))
-        .timeout_read(Duration::from_secs(60))
-        .build();
+    let agent = ureq::Agent::config_builder()
+        .https_only(true)
+        .timeout_connect(Some(Duration::from_secs(30)))
+        .timeout_per_read(Some(Duration::from_secs(60)))
+        .build()
+        .new_agent();
     let response = agent
         .get(MODEL_URL)
         .call()
         .map_err(|error| format!("It couldn’t be downloaded: {error}"))?;
-    let mut body = response.into_reader();
-    let mut file = std::fs::File::create(partial).map_err(|error| error.to_string())?;
+    let mut body = response.into_body().into_reader().take(MODEL_BYTES + 1);
+    // Only publish a verified file. Separate processes never share a partial file.
+    let mut file = tempfile::NamedTempFile::new_in(folder).map_err(|error| error.to_string())?;
     let mut hash = Sha256::new();
     let mut got: u64 = 0;
     let mut buffer = vec![0u8; 1 << 16];
@@ -372,12 +367,14 @@ fn fetch_model(path: &Path, partial: &Path, progress: &impl Fn(u64)) -> Result<(
         }
         progress(got);
     }
-    file.sync_all().map_err(|error| error.to_string())?;
-    drop(file);
     if got != MODEL_BYTES || hex(&hash.finalize()) != MODEL_SHA256 {
         return Err("What was downloaded isn’t the model expected, so it wasn’t kept.".to_string());
     }
-    std::fs::rename(partial, path).map_err(|error| error.to_string())
+    file.as_file()
+        .sync_all()
+        .map_err(|error| error.to_string())?;
+    file.persist(path).map_err(|error| error.to_string())?;
+    Ok(())
 }
 
 /// Whether the model at `path` is the one expected, byte for byte.
@@ -600,25 +597,48 @@ pub fn to_whisper_rate(samples: &[f32], rate: u32) -> Vec<f32> {
 
 /// Whisper, with its model loaded: loading takes a moment, so it's kept
 /// while it's being used, one for the whole app.
-pub struct Transcriber {
+struct Transcriber {
     context: WhisperContext,
 }
 
 /// The Whisper every window uses, once loaded.
-static LOADED: Mutex<Option<Arc<Transcriber>>> = Mutex::new(None);
+static LOADED: RwLock<Option<Transcriber>> = RwLock::new(None);
+static STOPPING: AtomicBool = AtomicBool::new(false);
 /// Counts uses, so it's let go only after none for a while.
 static USES: AtomicU64 = AtomicU64::new(0);
 
-/// Whisper, loaded now if it isn't already: by whichever asks first, while
-/// any others wait for it.
-pub fn transcriber() -> Result<Arc<Transcriber>, String> {
-    let mut loaded = LOADED.lock().map_err(|_| "Whisper stopped.".to_string())?;
-    if let Some(transcriber) = loaded.as_ref() {
-        return Ok(transcriber.clone());
+/// Hold a read lock for the whole job. Windows can share the model, and
+/// shutdown can wait for all the Whisper states to be dropped.
+fn with_transcriber<T>(run: impl FnOnce(&Transcriber) -> Result<T, String>) -> Result<T, String> {
+    const STOPPED: &str = "Whisper stopped.";
+    let mut loaded = LOADED.read().map_err(|_| STOPPED)?;
+    if loaded.is_none() {
+        drop(loaded);
+        let mut cache = LOADED.write().map_err(|_| STOPPED)?;
+        if cache.is_none() && !STOPPING.load(Ordering::Acquire) {
+            *cache = Some(Transcriber::load()?);
+        }
+        loaded = RwLockWriteGuard::downgrade(cache);
     }
-    let transcriber = Arc::new(Transcriber::load()?);
-    *loaded = Some(transcriber.clone());
-    Ok(transcriber)
+    if STOPPING.load(Ordering::Acquire) {
+        return Err(STOPPED.into());
+    }
+    run(loaded.as_ref().ok_or(STOPPED)?)
+}
+
+pub fn preload() {
+    let _ = with_transcriber(|_| Ok(()));
+}
+
+pub fn transcribe(samples: &[f32]) -> Result<String, String> {
+    with_transcriber(|whisper| whisper.transcribe(samples))
+}
+
+/// Rust statics aren't dropped on exit. Release our GPU buffers before
+/// ggml tears down its Metal device, including if we quit mid-dictation.
+pub fn shutdown() {
+    STOPPING.store(true, Ordering::Release);
+    *LOADED.write().unwrap_or_else(|error| error.into_inner()) = None;
 }
 
 /// Notes a use: what [`let_go_unless_used`] is given, to know if there's
@@ -630,8 +650,8 @@ pub fn used() -> u64 {
 /// Lets Whisper go, and the memory it holds, unless it's been used since
 /// `use_`, or is being loaded just now.
 pub fn let_go_unless_used(use_: u64) {
-    if USES.load(Ordering::SeqCst) == use_
-        && let Ok(mut loaded) = LOADED.try_lock()
+    if let Ok(mut loaded) = LOADED.try_write()
+        && USES.load(Ordering::SeqCst) == use_
     {
         *loaded = None;
     }
@@ -686,7 +706,7 @@ impl Transcriber {
 
     /// What was said in `samples` (one channel, 16,000 a second), in
     /// whatever language it was said in. Empty if nothing was.
-    pub fn transcribe(&self, samples: &[f32]) -> Result<String, String> {
+    fn transcribe(&self, samples: &[f32]) -> Result<String, String> {
         // Not the click of letting go of the key.
         let heard = &samples[..samples.len().saturating_sub(KEY_CLICK)];
         if !has_speech(heard) {
@@ -700,6 +720,11 @@ impl Transcriber {
             .create_state()
             .map_err(|error| error.to_string())?;
         let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+        extern "C" fn stopping(_: *mut std::ffi::c_void) -> bool {
+            STOPPING.load(Ordering::Acquire)
+        }
+        // SAFETY: the callback only reads an atomic with static lifetime.
+        unsafe { params.set_abort_callback(Some(stopping)) };
         params.set_language(Some("auto"));
         params.set_n_threads(
             std::thread::available_parallelism()
@@ -914,7 +939,11 @@ mod tests {
         assert!(made.success());
         let heard = Recording::pretend(wav.to_str().unwrap()).unwrap().finish();
         let started = Instant::now();
-        let text = transcriber().unwrap().transcribe(&heard).unwrap();
+        let text = transcribe(&heard);
+        shutdown();
+        assert!(LOADED.read().unwrap().is_none());
+        assert!(transcribe(&heard).is_err());
+        let text = text.unwrap();
         eprintln!("heard {text:?} in {:?}", started.elapsed());
         let text = text.to_lowercase();
         assert!(

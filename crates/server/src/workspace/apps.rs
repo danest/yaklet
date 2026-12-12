@@ -858,10 +858,7 @@ impl Workspace {
             .to_array()?;
         let more = messages.len() > limit;
         messages.truncate(limit);
-        // Its extras are found oldest first; Slack lists newest first.
-        messages.reverse();
-        self.attach_extras(&channel.id, &mut messages)?;
-        messages.reverse();
+        self.attach_extras(&mut messages)?;
         let next = if more {
             messages
                 .last()
@@ -917,7 +914,7 @@ impl Workspace {
             .to_array()?;
         let more = messages.len() > limit;
         messages.truncate(limit);
-        self.attach_extras(&channel.id, &mut messages)?;
+        self.attach_extras(&mut messages)?;
         let next = match (more, messages.last()) {
             (true, Some(last)) => format!("after:{}", last.id),
             _ => String::new(),
@@ -1049,16 +1046,16 @@ impl Workspace {
 
     /// The message in a channel at Slack's `ts`, as [`ts_of`] makes them.
     fn message_at(&self, channel_id: &str, ts: &str) -> Api<Option<i64>> {
-        let Some((seconds, fraction)) = ts.split_once('.') else {
-            return Ok(None);
-        };
-        let (Ok(seconds), Ok(micros)) = (seconds.parse::<i64>(), fraction.parse::<i64>()) else {
-            return Ok(None);
-        };
-        if fraction.len() != 6 {
+        if !ts
+            .split_once('.')
+            .is_some_and(|(_, fraction)| fraction.len() == 6)
+        {
             return Ok(None);
         }
-        let sent_at_ms = seconds * 1000 + micros / 1000;
+        let Some(micros) = micros_of_ts(ts) else {
+            return Ok(None);
+        };
+        let sent_at_ms = micros.div_euclid(1000);
         #[derive(Deserialize)]
         struct IdOf {
             id: i64,
@@ -1068,7 +1065,11 @@ impl Workspace {
             .exec(
                 "SELECT id FROM messages
                  WHERE channel_id = ? AND sent_at_ms = ? AND id % 1000 = ?",
-                vec![channel_id.into(), sent_at_ms.into(), (micros % 1000).into()],
+                vec![
+                    channel_id.into(),
+                    sent_at_ms.into(),
+                    micros.rem_euclid(1000).into(),
+                ],
             )?
             .to_array::<IdOf>()?
             .pop()
@@ -1341,9 +1342,16 @@ fn ts_from(sent_at_ms: i64, id: i64) -> String {
 fn micros_of_ts(ts: &str) -> Option<i64> {
     let (seconds, fraction) = ts.split_once('.').unwrap_or((ts, "0"));
     let seconds: i64 = seconds.parse().ok()?;
-    let fraction: String = format!("{fraction:0<6}").chars().take(6).collect();
-    let micros: i64 = fraction.parse().ok()?;
-    Some(seconds * 1_000_000 + micros)
+    if !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut micros = 0;
+    for digit in fraction.bytes().chain(std::iter::repeat(b'0')).take(6) {
+        micros = micros * 10 + i64::from(digit - b'0');
+    }
+    (i128::from(seconds) * 1_000_000 + i128::from(micros))
+        .try_into()
+        .ok()
 }
 
 /// A call's or webhook's parameters: the query, then a JSON body, a form,
@@ -1439,8 +1447,9 @@ fn page_of<T>(items: Vec<T>, params: &Map<String, Value>) -> (Vec<T>, String) {
     let size = page_size(params);
     let total = items.len();
     let page: Vec<T> = items.into_iter().skip(from).take(size).collect();
-    let next = if from + size < total {
-        format!("at:{}", from + size)
+    let end = from.saturating_add(size);
+    let next = if end < total {
+        format!("at:{end}")
     } else {
         String::new()
     };
@@ -1722,6 +1731,32 @@ const SLACK_EMOJI: [(&str, &str); 40] = [
 mod tests {
     use super::*;
 
+    proptest::proptest! {
+        #[test]
+        fn fuzzed_timestamps_use_checked_microseconds(seconds: i64, part in 0i64..1_000_000, value: i64) {
+            let expected = i64::try_from(i128::from(seconds) * 1_000_000 + i128::from(part)).ok();
+            let ts = format!("{seconds}.{part:06}");
+            proptest::prop_assert_eq!(micros_of_ts(&ts), expected);
+            let rendered = ts_from(value.div_euclid(1000), value.rem_euclid(1000));
+            proptest::prop_assert_eq!(micros_of_ts(&rendered), Some(value));
+        }
+
+        #[test]
+        fn fuzzed_cursors_finish_or_advance(
+            offset in proptest::prop_oneof![0usize..500, 0usize..=usize::MAX, proptest::strategy::Just(usize::MAX)],
+            limit in 1usize..500,
+            total in 0usize..400,
+        ) {
+            let params = json!({"cursor": format!("at:{offset}"), "limit": limit});
+            let (page, next) = page_of((0..total).collect(), params.as_object().unwrap());
+            let count = limit.min(MOST_PER_PAGE).min(total.saturating_sub(offset));
+            proptest::prop_assert_eq!(page.len(), count);
+            let end = offset + count;
+            let expected = if end < total { format!("at:{end}") } else { String::new() };
+            proptest::prop_assert_eq!(next, expected);
+        }
+    }
+
     #[test]
     fn slacks_markup_becomes_yaklets() {
         let people = HashMap::from([("u1".to_string(), "Ana Lopez".to_string())]);
@@ -1766,6 +1801,10 @@ mod tests {
         );
         assert_eq!(micros_of_ts("1700000000"), Some(1_700_000_000_000_000));
         assert_eq!(micros_of_ts("nope"), None);
+        assert_eq!(micros_of_ts("1.2"), Some(1_200_000));
+        assert_eq!(micros_of_ts("1.1234567"), Some(1_123_456));
+        assert_eq!(micros_of_ts("1.123456x"), None);
+        assert_eq!(micros_of_ts("1.-00001"), None);
     }
 
     #[test]

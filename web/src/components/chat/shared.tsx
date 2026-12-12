@@ -363,7 +363,7 @@ export function dayOf(ms: number): string {
 export function dayLabel(ms: number): string {
   const d = new Date(ms);
   const today = new Date();
-  const yesterday = new Date(Date.now() - 86_400_000);
+  const yesterday = addDays(today, -1);
   if (dayOf(ms) === dayOf(today.getTime())) return "Today";
   if (dayOf(ms) === dayOf(yesterday.getTime())) return "Yesterday";
   return d.toLocaleDateString(undefined, {
@@ -374,8 +374,11 @@ export function dayLabel(ms: number): string {
   });
 }
 
+// Reuse the formatter across the whole history, including hover titles.
+const clock = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
+
 export function timeOf(ms: number): string {
-  return new Date(ms).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+  return clock.format(ms);
 }
 
 /** "Today at 3:04 PM", "Yesterday at…", or the date at the time. */

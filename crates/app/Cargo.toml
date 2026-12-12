@@ -8,18 +8,18 @@ license.workspace = true
 yaklet-protocol.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-# gpui is not published in a current form on crates.io, so it is pinned to a Zed commit.
-gpui = { git = "https://github.com/zed-industries/zed", rev = "78f5d7446c55f6c1aa9b66e8111f6b3f4625ebb0" }
+# Keep the UI and platform backend together on one revision of standalone GPUI.
+gpui = { git = "https://github.com/zed-industries/gpui", rev = "c357554399fd713224c7d63dc68bfce79c799cbf" }
 # `runtime_shaders` compiles the Metal shaders at startup, so building on macOS
 # needs only the Xcode command line tools, not the separate Metal Toolchain.
-gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "78f5d7446c55f6c1aa9b66e8111f6b3f4625ebb0", features = ["font-kit", "runtime_shaders"] }
+gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "c357554399fd713224c7d63dc68bfce79c799cbf", features = ["font-kit", "runtime_shaders"] }
 unicode-segmentation = "1.10"
 async-channel = "2"
-dirs = "6"
-ureq = { version = "2", features = ["json"] }
-# Comparing web addresses an agent may read. ureq already builds it.
+dirs = "7"
+ureq = "3.6"
+# Comparing web addresses an agent may read.
 url = "2"
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
+jiff = "1"
 futures-util = "0.3"
 tokio = { version = "1", features = ["rt", "net", "time", "macros"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
@@ -27,14 +27,14 @@ tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 # with these formats, so it adds nothing to compile.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "ico"] }
 emojis = "0.9"
-getrandom = "0.3"
+getrandom = "0.4"
 cpal = "0.18.2"
 tempfile = "3.27"
 hound = "3.5.1"
 sha2 = "0.11.1"
-base64 = "0.22"
+base64 = "0.23"
 # Pages (docs/pages.md): a WebKit view in the window, for a channel's page.
-wry = { version = "0.57", default-features = false, features = ["os-webview"] }
+wry = { version = "0.58", default-features = false, features = ["os-webview"] }
 # Speech to text on this computer (see voice.rs): Metal on Macs.
 whisper-rs = "0.16.0"
 rodio = { version = "0.23.0", default-features = false, features = ["playback", "wav", "mp3", "symphonia-all"] }

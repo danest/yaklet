@@ -6,30 +6,35 @@
     "#/*": "./src/*"
   },
   "scripts": {
+    "test:desktop": "node test/desktop.mjs",
+    "test:worker": "cd ../crates/server && worker-build --release && cd ../../web && node test/worker.mjs",
+    "test": "node --test test/*.test.mjs",
     "dev": "vite dev --port 3000",
     "generate-routes": "vite build",
     "build": "vite build",
     "preview": "npm run build && vite preview",
-    "deploy": "npm run build && wrangler deploy",
-    "cf-typegen": "wrangler types"
+    "deploy": "npm run build && cf deploy --prebuilt",
+    "cf-typegen": "node --input-type=module -e \"import { resolveConfig } from 'vite'; await resolveConfig({}, 'build')\"",
+    "typecheck": "npm run cf-typegen && tsc --noEmit"
   },
   "dependencies": {
-    "@tailwindcss/vite": "^4.1.18",
-    "@tanstack/react-router": "1.170.46",
-    "@tanstack/react-start": "1.169.5",
-    "react": "^19.2.0",
-    "react-dom": "^19.2.0",
-    "tailwindcss": "^4.1.18"
+    "@tailwindcss/vite": "^4.3.5",
+    "@tanstack/react-router": "1.171.0",
+    "@tanstack/react-start": "1.170.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "tailwindcss": "^4.3.5"
   },
   "devDependencies": {
-    "@cloudflare/vite-plugin": "^1.26.0",
-    "@types/node": "^22.20.5",
-    "@types/react": "^19.2.0",
-    "@types/react-dom": "^19.2.0",
-    "@vitejs/plugin-react": "^6.0.1",
-    "typescript": "^6.0.2",
-    "vite": "^8.0.0",
-    "wrangler": "^4.160.1"
+    "@cloudflare/vite-plugin": "^2.0.3",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "cf": "^1.1.0",
+    "miniflare": "5.20261208.1",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.2"
   },
   "pnpm": {
     "onlyBuiltDependencies": [

@@ -2,11 +2,12 @@
 // through the web app's /api pass-through (src/worker.ts), and what the
 // server has said over it. React reads it with useChat.
 import { useSyncExternalStore } from "react";
+import { chatsForUser } from "./chat-session";
 import { formattedText } from "#/lib/format";
 import { forgetNotices, showNotice } from "#/lib/notify";
 import { MAX_FILES_PER_MESSAGE, MAX_IMAGES_PER_MESSAGE, prepare, upload } from "#/lib/uploads";
 import type { Prepared } from "#/lib/uploads";
-import { VOICE_FILE } from "#/lib/voice";
+import { player, VOICE_FILE } from "#/lib/voice";
 import {
   MAX_LABEL_CHARS,
   MAX_LABELS,
@@ -213,6 +214,7 @@ export class Chat {
   private socket?: WebSocket;
   private retryMs = RETRY_FIRST_MS;
   private retryTimer?: ReturnType<typeof setTimeout>;
+  private retryCheck?: AbortController;
   private checkTimer?: ReturnType<typeof setInterval>;
   private litTimer?: ReturnType<typeof setTimeout>;
   private closed = false;
@@ -316,6 +318,7 @@ export class Chat {
 
   private connect() {
     if (this.closed) return;
+    this.retryCheck?.abort();
     clearTimeout(this.retryTimer);
     // Never two at once: one already there (a wake and a retry both
     // connecting) is let go of first.
@@ -347,8 +350,12 @@ export class Chat {
         console.error("couldn't read what the server said", error);
       }
     };
-    socket.onclose = () => {
+    socket.onclose = (event) => {
       if (this.socket !== socket) return;
+      // Explicit revocation needs no retry. An expired guest also gets
+      // 4001 ("session ended"), so ask the API in that case as usual.
+      if (event.code === 4001 && event.reason === "signed out") return this.endSession("signed-out");
+      if (event.code === 4003) return this.endSession("removed");
       this.dropped();
     };
   }
@@ -408,6 +415,7 @@ export class Chat {
   /** Closes the connection for good, as the page is left. */
   close() {
     this.closed = true;
+    this.retryCheck?.abort();
     this.opened = undefined;
     for (const cancel of this.uploads.values()) cancel();
     this.uploads.clear();
@@ -425,21 +433,23 @@ export class Chat {
   /** Waits, then connects again, unless signed out or removed meanwhile. */
   private async retry() {
     // A refused connection doesn't say why in a browser: ask.
+    // A replacement socket can itself drop before the last check returns.
+    this.retryCheck?.abort();
+    const check = new AbortController();
+    this.retryCheck = check;
     try {
-      const answer = await fetch(`/api/workspaces/${encodeURIComponent(this.workspaceId)}/channels`);
-      if (this.closed) return;
+      const answer = await fetch(`/api/workspaces/${encodeURIComponent(this.workspaceId)}/channels`, {
+        signal: check.signal,
+      });
+      if (check.signal.aborted || this.closed || this.socket) return;
       // Signed out: closed for good, so signing in again starts afresh.
-      if (answer.status === 401) {
-        this.set({ connection: "signed-out" });
-        this.close();
-        return;
-      }
-      if (answer.status === 404) return this.set({ connection: "removed" });
+      if (answer.status === 401) return this.endSession("signed-out");
+      if (answer.status === 404) return this.endSession("removed");
     } catch {
       // Offline: try again later.
     }
     // Closed, or connected meanwhile (back online, or back to the tab).
-    if (this.closed || this.socket) return;
+    if (check.signal.aborted || this.closed || this.socket) return;
     clearTimeout(this.retryTimer);
     this.retryTimer = setTimeout(() => this.connect(), this.retryMs);
     this.retryMs = Math.min(this.retryMs * 2, RETRY_MOST_MS);
@@ -464,10 +474,7 @@ export class Chat {
         // was for the last person, and the page still shows their things
         // (what's typed, the top bar), so it ends here, asking for a reload.
         if ((this.userId && this.userId !== msg.user_id) || (s.me && s.me !== msg.user_id)) {
-          this.forgetPerson();
-          this.set({ connection: "switched" });
-          this.close();
-          return;
+          return this.endSession("switched");
         }
         const people: Record<string, Person> = {};
         for (const person of msg.people) people[person.user_id] = person;
@@ -616,7 +623,7 @@ export class Chat {
         this.set({
           search: {
             ...search,
-            results: msg.before !== undefined ? mergeNewestFirst(search.results, msg.messages) : msg.messages,
+            results: msg.before !== undefined ? mergeMessages(search.results, msg.messages, "newest") : msg.messages,
             more: msg.more,
             loading: false,
           },
@@ -957,7 +964,12 @@ export class Chat {
 
   /** Forgets everything of the person this chat was for: what they were
    * sending, did offline, added, opened and looked for. */
-  private forgetPerson() {
+  endSession(connection: "signed-out" | "removed" | "switched") {
+    this.close();
+    for (const channel of this.state.channels) forgetNotices(channel.id, Number.MAX_SAFE_INTEGER);
+    if (connection !== "removed") player.forget();
+    this.labelsHeard = [];
+    this.labelChanges = [];
     for (const pending of this.state.pending) for (const attachment of pending.attachments ?? []) this.letGoOf(attachment);
     for (const list of Object.values(this.state.attachments)) for (const attachment of list) this.letGoOf(attachment);
     this.outbox = [];
@@ -968,20 +980,9 @@ export class Chat {
     this.pinsFor = undefined;
     this.savedWanted = false;
     this.threadLight = undefined;
-    this.state = {
-      ...this.state,
-      pending: [],
-      attachments: {},
-      typing: {},
-      thread: undefined,
-      search: undefined,
-      pins: undefined,
-      savedMessages: undefined,
-      jump: undefined,
-      lit: undefined,
-      freshAfter: undefined,
-      notice: undefined,
-    };
+    // A file still being prepared will now find no attachment and stop.
+    this.state = EMPTY;
+    this.set({ connection });
   }
 
   /** Forgets what's open in a channel you've left, or, `gone`, can no
@@ -1787,17 +1788,26 @@ async function answerOf<T>(answer: Response): Promise<T> {
   return data as T;
 }
 
-/** Merges `incoming` into `known`, by id, oldest first. */
-function mergeMessages(known: Message[], incoming: Message[]): Message[] {
-  const byId = new Map<number, Message>();
-  for (const m of known) byId.set(m.id, m);
-  for (const m of incoming) byId.set(m.id, m);
-  return [...byId.values()].sort((a, b) => a.id - b.id);
-}
-
-/** Merges search results, newest first. */
-function mergeNewestFirst(known: Message[], incoming: Message[]): Message[] {
-  return mergeMessages(known, incoming).reverse();
+/** Each page has distinct IDs in order, oldest first for history and
+ * newest first for search. A replay replaces the old copy of a message. */
+export function mergeMessages(known: Message[], incoming: Message[], first: "oldest" | "newest" = "oldest"): Message[] {
+  if (!incoming.length) return known;
+  const before = (a: Message, b: Message) => first === "oldest" ? a.id < b.id : a.id > b.id;
+  if (!known.length || before(known[known.length - 1], incoming[0])) return known.concat(incoming);
+  if (before(incoming[incoming.length - 1], known[0])) return incoming.concat(known);
+  const merged: Message[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < known.length && j < incoming.length) {
+    if (before(known[i], incoming[j])) merged.push(known[i++]);
+    else {
+      if (known[i].id === incoming[j].id) i++;
+      merged.push(incoming[j++]);
+    }
+  }
+  while (i < known.length) merged.push(known[i++]);
+  while (j < incoming.length) merged.push(incoming[j++]);
+  return merged;
 }
 
 function mapChannel(
@@ -1838,57 +1848,24 @@ export function noticeText(message: Message): string {
   return chars.length > NOTICE_CHARS ? `${chars.slice(0, NOTICE_CHARS).join("")}…` : body;
 }
 
-/** The chats opened in this tab, by person and workspace. */
-const chats = new Map<string, Chat>();
-let chatsFor: string | undefined;
-
 /** A person's chat for a workspace: the same one while they're in it, so
  * coming back from Settings, or from another workspace, finds it as they
  * left it, with what was on its way sent meanwhile. Another person's are
  * closed and forgotten first. */
 export function chatFor(workspaceId: string, userId: string): Chat {
-  if (chatsFor !== userId) forgetChats();
-  chatsFor = userId;
+  const chats = chatsForUser(userId);
   let chat = chats.get(workspaceId);
   if (!chat) {
     chat = new Chat(workspaceId, userId);
     chats.set(workspaceId, chat);
   }
-  if (typeof window !== "undefined" && !askingBeforeLeaving) {
-    askingBeforeLeaving = true;
-    // Closing the tab with anything on its way, in any workspace's chat (one
-    // finishing in the background too), the browser asks first.
-    window.addEventListener("beforeunload", (event) => {
-      if (![...chats.values()].some((one) => one.busy())) return;
-      event.preventDefault();
-      event.returnValue = "";
-    });
-  }
   return chat;
-}
-
-let askingBeforeLeaving = false;
-
-/** Closes and forgets every chat in this tab, as signing out does. */
-export function forgetChats() {
-  for (const chat of chats.values()) chat.close();
-  chats.clear();
-  chatsFor = undefined;
 }
 
 /** Where a box's draft is kept in this browser: per person, so someone
  * signing in after you never sees yours, and per channel or thread. */
 export function draftKey(workspaceId: string, me: string, channelId: string, parentId?: number): string {
   return `yaklet:draft:${me}:${workspaceId}:${channelId}${parentId === undefined ? "" : `:${parentId}`}`;
-}
-
-/** Forgets every draft kept in this browser, as signing out does. */
-export function forgetDrafts() {
-  try {
-    for (const key of Object.keys(localStorage)) if (key.startsWith("yaklet:draft:")) localStorage.removeItem(key);
-  } catch {
-    // Storage isn't available here: nothing was kept.
-  }
 }
 
 /** The chat's state, re-rendering as it changes. */
@@ -2004,10 +1981,6 @@ export function inSidebar(state: ChatState, channel: Channel, openId: string | u
  * message unread, and in channels the mentions of you; muted, only those. */
 export function attentionCount(state: ChatState): number {
   let count = 0;
-  for (const [id, unread] of Object.entries(state.unread)) {
-    const channel = state.channels.find((c) => c.id === id);
-    if (!channel) continue;
-    count += state.muted.has(id) || channel.kind !== "direct" ? unread.mentions : unread.messages;
-  }
+  for (const channel of state.channels) count += rowCount(state, channel);
   return count;
 }

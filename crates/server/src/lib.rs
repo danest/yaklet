@@ -144,8 +144,27 @@ pub(crate) fn dev_tools(env: &Env) -> bool {
         .is_ok_and(|value| value.to_string() == "true")
 }
 
-#[event(fetch, respond_with_errors)]
+#[event(fetch)]
 async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
+    let response = match route(req, env).await {
+        Ok(response) => response,
+        Err(error) => {
+            console_error!("request failed: {error}");
+            Response::error("Internal server error", 500)?
+        }
+    };
+    // Account data, session replies, invitations and errors are private.
+    // Downloads and sandboxed pages set their own caching rules.
+    if response.status_code() == 101 || response.headers().has("Cache-Control")? {
+        return Ok(response);
+    }
+    let headers = response.headers().clone();
+    headers.set("Cache-Control", "private, no-store")?;
+    headers.set("X-Content-Type-Options", "nosniff")?;
+    Ok(response.with_headers(headers))
+}
+
+async fn route(req: Request, env: Env) -> Result<Response> {
     let path = req.path();
     let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
     let directory = env.durable_object("DIRECTORY")?.get_by_name("directory")?;
@@ -635,8 +654,8 @@ async fn serve_page(req: &Request, env: &Env, token: &str, rest: &[&str]) -> Res
             "That page's address has run out, or isn't one.",
         );
     };
-    // A version's files never change: kept a while.
-    headers.set("Cache-Control", "private, max-age=3600")?;
+    // Validate the signed address on every use, including near expiry.
+    headers.set("Cache-Control", "private, no-cache")?;
     let served = Served {
         workspace,
         page,

@@ -341,11 +341,11 @@ impl Workspace {
     /// fresh nonce and the ciphertext, bound to its name.
     pub(super) fn seal(&self, name: &str, value: &str) -> Api<String> {
         let mut nonce = [0u8; 12];
-        getrandom::getrandom(&mut nonce).map_err(|error| Failure(500, error.to_string()))?;
+        getrandom::fill(&mut nonce).map_err(|error| Failure(500, error.to_string()))?;
         let sealed = self
             .vault_cipher()?
             .encrypt(
-                Nonce::from_slice(&nonce),
+                &Nonce::from(nonce),
                 Payload {
                     msg: value.as_bytes(),
                     aad: name.as_bytes(),
@@ -372,7 +372,7 @@ pub(super) fn open(cipher: &Aes256Gcm, name: &str, sealed: &str) -> Api<String> 
     let (nonce, sealed) = bytes.split_at(12);
     let value = cipher
         .decrypt(
-            Nonce::from_slice(nonce),
+            nonce.try_into().map_err(|_| damaged())?,
             Payload {
                 msg: sealed,
                 aad: name.as_bytes(),
@@ -401,6 +401,26 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v1_secrets_open_only_with_the_right_key_and_name() {
+        // A fixed AES-256-GCM fixture generated independently with OpenSSL.
+        // v1 stores a 12-byte nonce, ciphertext and 16-byte tag, in hex.
+        let sealed =
+            "v1:0707070707070707070707074761d5977e0e86a962718367f72d01b4aeb3586f9551f49d8e345163";
+        let cipher = Aes256Gcm::new_from_slice(&[4; 32]).unwrap();
+        let other = Aes256Gcm::new_from_slice(&[5; 32]).unwrap();
+        assert_eq!(
+            open(&cipher, "SAMPLE", sealed).ok().as_deref(),
+            Some("sample value")
+        );
+        assert!(open(&other, "SAMPLE", sealed).is_err());
+        assert!(open(&cipher, "OTHER", sealed).is_err());
+        for end in 0..sealed.len() {
+            assert!(open(&cipher, "SAMPLE", &sealed[..end]).is_err());
+        }
+        assert!(open(&cipher, "SAMPLE", &sealed.replace("4761", "4762")).is_err());
+    }
 
     #[test]
     fn hex_comes_back() {

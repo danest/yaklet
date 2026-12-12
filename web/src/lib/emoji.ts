@@ -51,6 +51,9 @@ export function loadEmoji(): Promise<EmojiData> {
       byCode,
     };
     return loaded;
+  }).catch((error) => {
+    loading = undefined;
+    throw error;
   });
   return loading;
 }

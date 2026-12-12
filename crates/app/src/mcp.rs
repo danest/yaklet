@@ -27,6 +27,8 @@ use yaklet_protocol::WebToolSet;
 const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 /// How long a bridge may take to say which conversation it's for.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+/// A bridge that stops reading must not hold the writer indefinitely.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a tool may take to answer: a file can be big.
 const CALL_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -79,7 +81,24 @@ struct Route {
     /// that changes, and the tools it's offered follow.
     web: Arc<WebFlags>,
     /// Its agent's bridges connected now, to tell when its tools change.
-    bridges: Arc<Mutex<Vec<Arc<Mutex<UnixStream>>>>>,
+    bridges: Arc<Mutex<Vec<Arc<Bridge>>>>,
+}
+
+/// Keep writes in order, but allow revocation even when a peer stops reading.
+struct Bridge {
+    socket: UnixStream,
+    writing: Mutex<()>,
+}
+
+impl Bridge {
+    fn send(&self, bytes: &[u8]) {
+        let Ok(_guard) = self.writing.lock() else {
+            return;
+        };
+        if (&self.socket).write_all(bytes).is_err() {
+            let _ = self.socket.shutdown(std::net::Shutdown::Both);
+        }
+    }
 }
 
 /// Tells the agents of every conversation whose tools follow `web` that
@@ -96,14 +115,15 @@ pub fn tools_changed(web: &Arc<WebFlags>) {
     let mut line =
         json!({ "jsonrpc": "2.0", "method": "notifications/tools/list_changed" }).to_string();
     line.push('\n');
+    let mut targets = Vec::new();
     for route in routes.values().filter(|route| Arc::ptr_eq(&route.web, web)) {
         if let Ok(bridges) = route.bridges.lock() {
-            for bridge in bridges.iter() {
-                if let Ok(mut writer) = bridge.lock() {
-                    let _ = writer.write_all(line.as_bytes());
-                }
-            }
+            targets.extend(bridges.iter().cloned());
         }
+    }
+    drop(routes);
+    for bridge in targets {
+        bridge.send(line.as_bytes());
     }
 }
 
@@ -117,6 +137,7 @@ pub fn register(
     web: Arc<WebFlags>,
 ) -> Result<(String, Value), String> {
     let server = SERVER.get_or_init(start).as_ref().map_err(Clone::clone)?;
+    let program = std::env::current_exe().map_err(|error| error.to_string())?;
     let token = random_token()?;
     {
         let mut routes = server
@@ -135,7 +156,6 @@ pub fn register(
             },
         );
     }
-    let program = std::env::current_exe().map_err(|error| error.to_string())?;
     let entry = json!({
         "name": "yaklet",
         "command": program.to_string_lossy(),
@@ -150,10 +170,16 @@ pub fn register(
 
 /// Ends a conversation's way in.
 pub fn unregister(token: &str) {
-    if let Some(Ok(server)) = SERVER.get()
-        && let Ok(mut routes) = server.routes.lock()
+    let route = SERVER
+        .get()
+        .and_then(|s| s.as_ref().ok())
+        .and_then(|server| server.routes.lock().ok()?.remove(token));
+    if let Some(route) = route
+        && let Ok(mut bridges) = route.bridges.lock()
     {
-        routes.remove(token);
+        for bridge in bridges.drain(..) {
+            let _ = bridge.socket.shutdown(std::net::Shutdown::Both);
+        }
     }
 }
 
@@ -207,7 +233,13 @@ fn serve(stream: UnixStream) {
     let Ok(writer) = stream.try_clone() else {
         return;
     };
-    let writer = Arc::new(Mutex::new(writer));
+    if writer.set_write_timeout(Some(WRITE_TIMEOUT)).is_err() {
+        return;
+    }
+    let writer = Arc::new(Bridge {
+        socket: writer,
+        writing: Mutex::new(()),
+    });
     let _ = stream.set_read_timeout(Some(HELLO_TIMEOUT));
     let mut lines = BufReader::new(stream);
     let mut hello = String::new();
@@ -222,14 +254,18 @@ fn serve(stream: UnixStream) {
         .ok()
         .and_then(|hello| hello["token"].as_str().map(str::to_string))
         .unwrap_or_default();
+    // Register while checking the token. Otherwise unregister could miss
+    // a connection that had authenticated but hadn't joined the list yet.
     let route = SERVER
         .get()
         .and_then(|server| server.as_ref().ok())
-        .and_then(|server| server.routes.lock().ok()?.get(&token).cloned());
+        .and_then(|server| {
+            let routes = server.routes.lock().ok()?;
+            let route = routes.get(&token)?;
+            route.bridges.lock().ok()?.push(writer.clone());
+            Some(route.clone())
+        });
     let Some(route) = route else { return };
-    if let Ok(mut bridges) = route.bridges.lock() {
-        bridges.push(writer.clone());
-    }
     let _ = lines.get_ref().set_read_timeout(None);
     for line in lines.lines().map_while(Result::ok) {
         let Ok(message) = serde_json::from_str::<Value>(&line) else {
@@ -242,9 +278,7 @@ fn serve(stream: UnixStream) {
                 if let Some(answer) = answer(&message, &token, &route) {
                     let mut line = answer.to_string();
                     line.push('\n');
-                    if let Ok(mut writer) = writer.lock() {
-                        let _ = writer.write_all(line.as_bytes());
-                    }
+                    writer.send(line.as_bytes());
                 }
             });
     }
@@ -461,6 +495,45 @@ mod tests {
         assert!(on.iter().any(|name| name == "web_search"));
         assert!(on.iter().any(|name| name == "read_web_page"));
         unregister(&token);
+    }
+
+    #[test]
+    fn ending_a_conversation_disconnects_all_its_bridges() {
+        let (calls, _incoming) = async_channel::unbounded();
+        let (token, entry) = register(calls, Arc::default()).unwrap();
+        let connect = || {
+            let mut stream =
+                UnixStream::connect(entry["env"][0]["value"].as_str().unwrap()).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            writeln!(stream, "{}", json!({ "token": token })).unwrap();
+            writeln!(
+                stream,
+                "{}",
+                json!({"jsonrpc":"2.0","method":"ping","id":1})
+            )
+            .unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut reply = String::new();
+            stream.read_line(&mut reply).unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&reply).unwrap()["id"], 1);
+            stream
+        };
+        let bridges = [connect(), connect()];
+        // A writer may be waiting for an agent to read a previous reply.
+        // Revocation must still close both sockets without taking that lock.
+        let server = SERVER.get().unwrap().as_ref().unwrap();
+        let route = server.routes.lock().unwrap()[&token].clone();
+        let writer = route.bridges.lock().unwrap()[0].clone();
+        assert!(writer.socket.write_timeout().unwrap().is_some());
+        let writing = writer.writing.lock().unwrap();
+        let revoking = std::thread::spawn(move || unregister(&token));
+        for mut bridge in bridges {
+            assert_eq!(bridge.read_line(&mut String::new()).unwrap(), 0);
+        }
+        drop(writing);
+        revoking.join().unwrap();
     }
 
     /// Someone without a conversation's token gets nothing.

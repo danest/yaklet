@@ -13,7 +13,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Datelike, Local, TimeZone};
 use emojis::Emoji;
 use gpui::{
     Anchor, Animation, AnimationExt, AnyElement, Bounds, ClickEvent, ClipboardItem, Context,
@@ -25,6 +24,7 @@ use gpui::{
     anchored, canvas, deferred, div, ease_out_quint, img, list, point, prelude::*, px, relative,
     rgb, rgba,
 };
+use jiff::{Timestamp, ToSpan, ZonedDateTime, civil::Date, tz::AmbiguousOffset};
 use yaklet_protocol::api::{
     GuestAccess, GuestInvite, Invite, Member, ReadPages, Role, Secret, SecretFor, SetSecret,
     SetWebTools, SiteFrom, Sites, UpdateAgent, UpdateChannel, WebSearch, WebSource, WebTools,
@@ -1915,7 +1915,7 @@ impl Chat {
                 saved,
             }) => {
                 self.set_ai(ai, cx);
-                self.set_web_flag(web_tools);
+                self.set_web_flag(web_tools, cx);
                 self.muted = muted.into_iter().collect();
                 self.closed = closed.into_iter().collect();
                 // What was changed here and not answered goes again.
@@ -2614,7 +2614,7 @@ impl Chat {
                 }
             }
             NetEvent::Server(ServerMsg::WebTools { tools }) => {
-                self.set_web_flag(tools);
+                self.set_web_flag(tools, cx);
                 // What's left to spend is asked by whoever changed it.
                 if self.pane == Pane::Integrations {
                     self.load_web_settings(cx);
@@ -2842,7 +2842,7 @@ impl Chat {
         self.sends += 1;
         let request = format!(
             "label-{:x}-{:x}",
-            Local::now().timestamp_nanos_opt().unwrap_or_default(),
+            Timestamp::now().as_nanosecond(),
             self.sends
         );
         let _ = self.outgoing.try_send(ClientMsg::ChangeLabels {
@@ -2945,10 +2945,7 @@ impl Chat {
         let change = match menu.target.clone() {
             MenuFor::Label(label_id) => LabelChange::Rename { label_id, name },
             MenuFor::Channel(channel_id) => LabelChange::Create {
-                label_id: format!(
-                    "l{:x}",
-                    Local::now().timestamp_nanos_opt().unwrap_or_default()
-                ),
+                label_id: format!("l{:x}", Timestamp::now().as_nanosecond()),
                 name,
                 channel_id: Some(channel_id),
             },
@@ -3053,14 +3050,14 @@ impl Chat {
     /// notifications are.
     fn pause_note(&self) -> Option<String> {
         let until = self.paused_until.filter(|_| self.paused())?;
-        let until = chrono::DateTime::from_timestamp_millis(until)?.with_timezone(&chrono::Local);
-        let today = chrono::Local::now().date_naive();
-        let when = if until.date_naive() == today {
-            until.format("%-I:%M %p").to_string()
-        } else if Some(until.date_naive()) == today.succ_opt() {
-            until.format("tomorrow %-I:%M %p").to_string()
+        let until = try_local(until)?;
+        let today = ZonedDateTime::now().date();
+        let when = if until.date() == today {
+            until.strftime("%-I:%M %p").to_string()
+        } else if Some(until.date()) == today.tomorrow().ok() {
+            until.strftime("tomorrow %-I:%M %p").to_string()
         } else {
-            until.format("%a %-I:%M %p").to_string()
+            until.strftime("%a %-I:%M %p").to_string()
         };
         Some(format!("Paused until {when}"))
     }
@@ -3542,11 +3539,7 @@ impl Chat {
             .map(|ix| self.put_back.remove(ix).client_id);
         resent.unwrap_or_else(|| {
             self.sends += 1;
-            format!(
-                "{:x}-{:x}",
-                Local::now().timestamp_nanos_opt().unwrap_or_default(),
-                self.sends
-            )
+            format!("{:x}-{:x}", Timestamp::now().as_nanosecond(), self.sends)
         })
     }
 
@@ -7868,7 +7861,7 @@ impl Chat {
     /// What's deployed in the company's Cloudflare account, each with where
     /// it's served and the answer it came from.
     fn render_sites(&self, cx: &mut Context<Self>) -> AnyElement {
-        let when = |ms: i64| local(ms).format("%b %-d, %-I:%M %p").to_string();
+        let when = |ms: i64| local(ms).strftime("%b %-d, %-I:%M %p").to_string();
         let mut pane = self.pane_in_integrations("Sites", cx).child(
             div()
                 .flex()
@@ -8108,7 +8101,7 @@ impl Chat {
                 voice::used();
                 cx.background_executor()
                     .spawn(async move {
-                        let _ = voice::transcriber();
+                        voice::preload();
                     })
                     .detach();
                 // How loud and how long, as it goes; it stops at the most,
@@ -8166,7 +8159,7 @@ impl Chat {
             let zeros = voice::all_zeros(&heard);
             let written = cx
                 .background_executor()
-                .spawn(async move { voice::transcriber()?.transcribe(&heard) })
+                .spawn(async move { voice::transcribe(&heard) })
                 .await;
             this.update_in(cx, |chat, window, cx| {
                 chat.voice_writing = None;
@@ -8268,9 +8261,7 @@ impl Chat {
             let sent = cx
                 .background_executor()
                 .spawn(async move {
-                    let text = voice::transcriber()
-                        .and_then(|whisper| whisper.transcribe(&heard))
-                        .map_err(|problem| (None, problem))?;
+                    let text = voice::transcribe(&heard).map_err(|problem| (None, problem))?;
                     if text.is_empty() {
                         return Err((None, "Nothing was heard, so nothing was sent.".to_string()));
                     }
@@ -9021,9 +9012,14 @@ impl Chat {
         cx.notify();
     }
 
-    fn set_web_flag(&mut self, on: WebToolSet) {
+    fn set_web_flag(&mut self, on: WebToolSet, cx: &mut Context<Self>) {
         if self.web_tools.set(on) {
-            mcp::tools_changed(&self.web_tools);
+            // Apply permissions immediately. Notifying a slow bridge can
+            // wait for an earlier write, so keep it off the UI thread.
+            let web = self.web_tools.clone();
+            cx.background_executor()
+                .spawn(async move { mcp::tools_changed(&web) })
+                .detach();
         }
     }
 
@@ -9126,7 +9122,7 @@ impl Chat {
     /// and admins.
     fn render_vault(&self, cx: &mut Context<Self>) -> AnyElement {
         let manager = self.role.manages_people();
-        let when = |ms: i64| local(ms).format("%b %-d, %-I:%M %p").to_string();
+        let when = |ms: i64| local(ms).strftime("%b %-d, %-I:%M %p").to_string();
         let mut pane = self.pane_in_integrations("Vault", cx).child(
             div().max_w(px(560.)).text_color(rgb(INK_SOFT)).child(
                 "Other keys and tokens your agents’ tools use, given to them as environment \
@@ -9625,7 +9621,7 @@ impl Chat {
         let name = format!(
             "{}-export-{}.json",
             workspace_name.replace(['/', '\\'], "-"),
-            chrono::Local::now().format("%Y-%m-%d")
+            ZonedDateTime::now().strftime("%Y-%m-%d")
         );
         cx.spawn(async move |this, cx| {
             let saved = cx
@@ -10259,15 +10255,15 @@ impl Chat {
 
     /// When the status in the form would clear itself, as chosen.
     fn status_until(&self) -> Option<i64> {
-        let now = chrono::Local::now();
-        let ms = now.timestamp_millis();
+        let now = ZonedDateTime::now();
+        let ms = now.timestamp().as_millisecond();
         match self.status_clear {
             ClearAfter::AsSet(until) => Some(until),
             ClearAfter::Never => None,
             ClearAfter::Hour => Some(ms + 60 * 60 * 1000),
             ClearAfter::FourHours => Some(ms + 4 * 60 * 60 * 1000),
-            ClearAfter::Today => end_of_day(now),
-            ClearAfter::Week => end_of_week(now),
+            ClearAfter::Today => end_of_day(&now),
+            ClearAfter::Week => end_of_week(&now),
         }
     }
 
@@ -11132,8 +11128,8 @@ impl Chat {
             return None;
         }
         // Worked out when clicked, not when the menu opened.
-        let now = chrono::Local::now();
-        let morning = if now.format("%H").to_string().as_str() < "09" {
+        let now = ZonedDateTime::now();
+        let morning = if now.hour() < 9 {
             "Until 9 this morning"
         } else {
             "Until tomorrow morning"
@@ -11144,7 +11140,7 @@ impl Chat {
             ("pause-120", "For 2 hours", PauseFor::Minutes(120)),
         ];
         // Unless nine o'clock is skipped, as clocks going forward can.
-        if next_morning(now).is_some() {
+        if next_morning(&now).is_some() {
             choices.push(("pause-morning", morning, PauseFor::Morning));
         }
         if self.paused() {
@@ -11161,12 +11157,12 @@ impl Chat {
                 .cursor_pointer()
                 .hover(|style| style.bg(rgb(BLUE_TINT)))
                 .on_click(cx.listener(move |chat, _, _, cx| {
-                    let now = chrono::Local::now();
+                    let now = ZonedDateTime::now();
                     let until = match pause {
                         PauseFor::Minutes(minutes) => {
-                            Some((now + chrono::Duration::minutes(minutes)).timestamp_millis())
+                            Some(now.timestamp().as_millisecond() + minutes * 60_000)
                         }
-                        PauseFor::Morning => next_morning(now),
+                        PauseFor::Morning => next_morning(&now),
                         PauseFor::Resume => None,
                     };
                     chat.pause_until(until, cx)
@@ -12793,7 +12789,7 @@ impl Chat {
                                     .child(format!(
                                         "{place} · {} at {}",
                                         day_label(&sent),
-                                        sent.format("%-I:%M %p")
+                                        sent.strftime("%-I:%M %p")
                                     )),
                             ),
                     )
@@ -13413,7 +13409,10 @@ impl Chat {
                     .truncate()
                     .text_size(px(12.))
                     .text_color(rgb(INK_SOFT))
-                    .child(format!("Last reply {day} at {}", last.format("%-I:%M %p"))),
+                    .child(format!(
+                        "Last reply {day} at {}",
+                        last.strftime("%-I:%M %p")
+                    )),
             )
     }
 
@@ -14564,7 +14563,7 @@ impl Chat {
                                     .child(format!(
                                         "{} at {}",
                                         day_label(&sent),
-                                        sent.format("%-I:%M %p")
+                                        sent.strftime("%-I:%M %p")
                                     )),
                             ),
                     )
@@ -15141,7 +15140,7 @@ impl Chat {
                                         .font_features(tabular_digits())
                                         .text_color(rgb(INK_SOFT))
                                         .when(top_selected, selected)
-                                        .child(sent.format("%-I:%M %p").to_string()),
+                                        .child(sent.strftime("%-I:%M %p").to_string()),
                                 ),
                         )
                     })
@@ -16029,7 +16028,7 @@ impl Chat {
             shown.push('…');
         }
         let sent = local(message.sent_at_ms)
-            .format("%b %-d, %-I:%M %p")
+            .strftime("%b %-d, %-I:%M %p")
             .to_string();
         let when = match place {
             Some(place) if !place.is_empty() => format!("{place} · {sent}"),
@@ -17705,7 +17704,7 @@ impl Chat {
                                     .child(format!(
                                         "{} at {}",
                                         day_label(&sent),
-                                        sent.format("%-I:%M %p")
+                                        sent.strftime("%-I:%M %p")
                                     )),
                             ),
                     )
@@ -17901,10 +17900,7 @@ fn fitted(width: u32, height: u32, max_width: f32, max_height: f32) -> (f32, f32
 fn web_marker() -> String {
     let mut random = [0u8; 8];
     if getrandom::fill(&mut random).is_err() {
-        random = Local::now()
-            .timestamp_nanos_opt()
-            .unwrap_or_default()
-            .to_le_bytes();
+        random = (Timestamp::now().as_nanosecond() as i64).to_le_bytes();
     }
     let hex: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
     format!("web-{hex}")
@@ -18458,32 +18454,31 @@ fn status_line(status: &Status) -> String {
 /// tomorrow 9:00 AM", and for one that lasts to the end of a day, "today"
 /// or "until Sunday", not "until 12:00 AM".
 fn until_note(until_ms: i64) -> Option<String> {
-    // Further ahead than the server allows can't be shown as a local time
-    // everywhere: chrono gives up near the end of its range.
+    // Ignore times further ahead than the server allows.
     if until_ms > now_ms() + 2 * MAX_STATUS_MS {
         return None;
     }
-    let until = chrono::DateTime::from_timestamp_millis(until_ms)?.with_timezone(&chrono::Local);
-    let today = chrono::Local::now().date_naive();
-    if until.time() == chrono::NaiveTime::MIN {
-        let day = until.date_naive().pred_opt()?;
+    let until = try_local(until_ms)?;
+    let today = ZonedDateTime::now().date();
+    if until.time() == jiff::civil::Time::MIN {
+        let day = until.date().yesterday().ok()?;
         return Some(if day == today {
             "today".to_string()
-        } else if day < today + chrono::Days::new(7) {
-            format!("until {}", day.format("%A"))
+        } else if day < today + 7.days() {
+            format!("until {}", day.strftime("%A"))
         } else {
-            format!("until {}", day.format("%b %-d"))
+            format!("until {}", day.strftime("%b %-d"))
         });
     }
-    let day = until.date_naive();
+    let day = until.date();
     Some(if day == today {
-        until.format("until %-I:%M %p").to_string()
-    } else if Some(day) == today.succ_opt() {
-        until.format("until tomorrow %-I:%M %p").to_string()
-    } else if day < today + chrono::Days::new(7) {
-        until.format("until %a %-I:%M %p").to_string()
+        until.strftime("until %-I:%M %p").to_string()
+    } else if Some(day) == today.tomorrow().ok() {
+        until.strftime("until tomorrow %-I:%M %p").to_string()
+    } else if day < today + 7.days() {
+        until.strftime("until %a %-I:%M %p").to_string()
     } else {
-        until.format("until %b %-d").to_string()
+        until.strftime("until %b %-d").to_string()
     })
 }
 
@@ -18496,43 +18491,36 @@ fn capitalized(text: &str) -> String {
 }
 
 /// The end of `now`'s day: midnight, local time.
-fn end_of_day(now: chrono::DateTime<chrono::Local>) -> Option<i64> {
-    local_midnight(now.date_naive().succ_opt()?)
+fn end_of_day(now: &ZonedDateTime) -> Option<i64> {
+    local_hour(now, now.date().tomorrow().ok()?, 0)
 }
 
-/// The end of `now`'s week: midnight going into Monday, local time.
-fn end_of_week(now: chrono::DateTime<chrono::Local>) -> Option<i64> {
-    use chrono::Datelike;
-    let left = 7 - u64::from(now.weekday().num_days_from_monday());
-    local_midnight(now.date_naive() + chrono::Days::new(left))
+/// The end of `now`'s week at midnight going into Monday, local time.
+fn end_of_week(now: &ZonedDateTime) -> Option<i64> {
+    let left = 7 - now.weekday().to_monday_zero_offset();
+    local_hour(now, now.date().checked_add(left.days()).ok()?, 0)
 }
 
-fn local_midnight(day: chrono::NaiveDate) -> Option<i64> {
-    use chrono::TimeZone;
-    Some(
-        chrono::Local
-            .from_local_datetime(&day.and_hms_opt(0, 0, 0)?)
-            .earliest()?
-            .timestamp_millis(),
-    )
+/// Choose the first occurrence of a repeated hour. A skipped hour cannot
+/// be selected, so the menu leaves it out.
+fn local_hour(now: &ZonedDateTime, day: Date, hour: i8) -> Option<i64> {
+    let time = now
+        .time_zone()
+        .to_ambiguous_timestamp(day.at(hour, 0, 0, 0));
+    if matches!(time.offset(), AmbiguousOffset::Gap { .. }) {
+        return None;
+    }
+    Some(time.earlier().ok()?.as_millisecond())
 }
 
-/// The next nine in the morning, here: today's if it's still to come.
-fn next_morning(now: chrono::DateTime<chrono::Local>) -> Option<i64> {
-    use chrono::TimeZone;
-    let today = now.date_naive().and_hms_opt(9, 0, 0)?;
-    let day = if now.naive_local() < today {
-        now.date_naive()
+/// The next nine in the morning, here. Use today if it's still to come.
+fn next_morning(now: &ZonedDateTime) -> Option<i64> {
+    let day = if now.hour() < 9 {
+        now.date()
     } else {
-        now.date_naive().succ_opt()?
+        now.date().tomorrow().ok()?
     };
-    let morning = day.and_hms_opt(9, 0, 0)?;
-    Some(
-        chrono::Local
-            .from_local_datetime(&morning)
-            .earliest()?
-            .timestamp_millis(),
-    )
+    local_hour(now, day, 9)
 }
 
 /// What shows in place of a message box where nothing can be said, with
@@ -18741,10 +18729,7 @@ fn guest_badge(access: &GuestAccess) -> impl IntoElement {
         "Guest"
     };
     let until = access.until_ms.and_then(|until| {
-        Local
-            .timestamp_millis_opt(until)
-            .single()
-            .map(|day| format!(" · until {}", day.format("%b %-d")))
+        try_local(until).map(|day| format!(" · until {}", day.strftime("%b %-d")))
     });
     div()
         .flex_none()
@@ -18835,11 +18820,16 @@ fn field(input: &Entity<TextInput>) -> impl IntoElement {
         .child(input.clone())
 }
 
-fn local(sent_at_ms: i64) -> DateTime<Local> {
-    Local
-        .timestamp_millis_opt(sent_at_ms)
-        .single()
-        .unwrap_or_else(Local::now)
+fn try_local(ms: i64) -> Option<ZonedDateTime> {
+    Some(
+        Timestamp::from_millisecond(ms)
+            .ok()?
+            .to_zoned_datetime(jiff::tz::TimeZone::system()),
+    )
+}
+
+fn local(sent_at_ms: i64) -> ZonedDateTime {
+    try_local(sent_at_ms).unwrap_or_else(ZonedDateTime::now)
 }
 
 /// What the search box offers above the messages for what's typed (see
@@ -18943,17 +18933,17 @@ fn search_colors() -> TextInputColors {
 }
 
 /// "Today", "Yesterday", or the date.
-fn day_label(day: &DateTime<Local>) -> String {
-    let today = Local::now().date_naive();
-    let date = day.date_naive();
+fn day_label(day: &ZonedDateTime) -> String {
+    let today = ZonedDateTime::now().date();
+    let date = day.date();
     if date == today {
         "Today".to_string()
-    } else if Some(date) == today.pred_opt() {
+    } else if Some(date) == today.yesterday().ok() {
         "Yesterday".to_string()
     } else if date.year() == today.year() {
-        day.format("%A, %B %-d").to_string()
+        day.strftime("%A, %B %-d").to_string()
     } else {
-        day.format("%B %-d, %Y").to_string()
+        day.strftime("%B %-d, %Y").to_string()
     }
 }
 
@@ -18992,7 +18982,7 @@ fn copied_text(
             lines.push(format!(
                 "{}  {}",
                 author_of(message),
-                local(message.sent_at_ms).format("%-I:%M %p")
+                local(message.sent_at_ms).strftime("%-I:%M %p")
             ));
         }
         let shown = format(&message.body).text;
@@ -19021,8 +19011,8 @@ fn copied_text(
 /// Whether `message` starts a new day, and whether it's grouped under the
 /// name line of the one before (same person, a few minutes apart).
 fn starts(previous: Option<&Message>, message: &Message) -> (bool, bool) {
-    let sent = local(message.sent_at_ms).date_naive();
-    let new_day = previous.is_none_or(|previous| local(previous.sent_at_ms).date_naive() != sent);
+    let sent = local(message.sent_at_ms).date();
+    let new_day = previous.is_none_or(|previous| local(previous.sent_at_ms).date() != sent);
     let grouped = !new_day
         && previous.is_some_and(|previous| {
             previous.author_id == message.author_id
@@ -19120,7 +19110,7 @@ fn drag_tracker(chat: WeakEntity<Chat>) -> impl IntoElement {
     .size_0()
 }
 
-fn day_divider(day: &DateTime<Local>, selected_day: bool) -> impl IntoElement {
+fn day_divider(day: &ZonedDateTime, selected_day: bool) -> impl IntoElement {
     let line = || div().flex_1().h(px(1.)).bg(rgb(LINE));
     div()
         .w_full()
@@ -19162,28 +19152,42 @@ mod tests {
 
     #[test]
     fn statuses_clear_at_the_end_of_a_day_or_week() {
-        use chrono::{Datelike, TimeZone, Timelike};
-        // A Wednesday afternoon.
-        let now = chrono::Local
-            .with_ymd_and_hms(2026, 11, 18, 15, 30, 0)
+        use jiff::civil::{Weekday, date};
+        let tz = jiff::tz::TimeZone::system();
+        let now = date(2026, 11, 18)
+            .at(15, 30, 0, 0)
+            .to_zoned_datetime(tz.clone())
             .unwrap();
-        let at = |ms: i64| {
-            chrono::DateTime::from_timestamp_millis(ms)
-                .unwrap()
-                .with_timezone(&chrono::Local)
-        };
-        let day = at(end_of_day(now).unwrap());
+        let day = local(end_of_day(&now).unwrap());
         assert_eq!((day.day(), day.hour(), day.minute()), (19, 0, 0));
-        let week = at(end_of_week(now).unwrap());
+        let week = local(end_of_week(&now).unwrap());
         assert_eq!(
             (week.weekday(), week.day(), week.hour()),
-            (chrono::Weekday::Mon, 23, 0)
+            (Weekday::Monday, 23, 0)
         );
-        // On a Monday, it's the next Monday.
-        let monday = chrono::Local
-            .with_ymd_and_hms(2026, 11, 23, 8, 0, 0)
+        let monday = date(2026, 11, 23)
+            .at(8, 0, 0, 0)
+            .to_zoned_datetime(tz)
             .unwrap();
-        assert_eq!(at(end_of_week(monday).unwrap()).day(), 30);
+        assert_eq!(local(end_of_week(&monday).unwrap()).day(), 30);
+    }
+
+    #[test]
+    fn pauses_follow_the_local_clock_across_daylight_saving() {
+        for (date, hours) in [("2026-03-07", 22), ("2026-10-31", 24)] {
+            let start: ZonedDateTime = format!("{date}T10:00[America/New_York]").parse().unwrap();
+            assert_eq!(
+                next_morning(&start).unwrap() - start.timestamp().as_millisecond(),
+                hours * 3_600_000
+            );
+        }
+        let start: ZonedDateTime = "2026-03-08T00:00[America/New_York]".parse().unwrap();
+        assert!(local_hour(&start, start.date(), 2).is_none());
+        let fall: ZonedDateTime = "2026-11-01T00:00[America/New_York]".parse().unwrap();
+        assert_eq!(
+            local_hour(&fall, fall.date(), 1).unwrap(),
+            fall.timestamp().as_millisecond() + 3_600_000
+        );
     }
 
     #[test]
@@ -19198,14 +19202,13 @@ mod tests {
             "📅 In a meeting"
         );
         assert_eq!(status_line(&status("", None)), "📅");
-        let tonight = end_of_day(chrono::Local::now()).unwrap();
+        let tonight = end_of_day(&ZonedDateTime::now()).unwrap();
         assert_eq!(
             status_line(&status("Out sick", Some(tonight))),
             "📅 Out sick · today"
         );
         assert_eq!(capitalized("today"), "Today");
-        // chrono's last moment, which a server shouldn't send, isn't shown
-        // as a time: in some zones it can't be one.
+        // Ignore out-of-range timestamps from the server.
         assert_eq!(until_note(8_210_266_876_799_999), None);
         assert_eq!(status_line(&status("Away", Some(i64::MAX))), "📅 Away");
     }
@@ -19286,7 +19289,7 @@ mod tests {
 
     fn time(minutes: i64) -> String {
         local(NOON + minutes * 60_000)
-            .format("%-I:%M %p")
+            .strftime("%-I:%M %p")
             .to_string()
     }
 

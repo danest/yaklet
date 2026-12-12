@@ -133,7 +133,13 @@ export function Composer({
    * becomes it, and suggestions show for a name part-way typed. */
   function consider(value: string, cursor: number) {
     const data = emojiNow();
-    if (!data && value.includes(":")) void loadEmoji().then(() => box.current && consider(box.current.value, box.current.selectionStart));
+    if (!data && /(?:^|\s):[A-Za-z0-9_+-]*:?$/.test(value.slice(0, cursor))) {
+      // Recheck the current value, since typing can continue during the download.
+      void loadEmoji().then(() => {
+        const el = box.current;
+        if (el) consider(el.value, el.selectionStart);
+      }, () => { /* Offline. Leave what was typed alone. */ });
+    }
     const finished = data && typedShortcode(data, value, cursor);
     if (finished) {
       const next = value.slice(0, finished.start) + finished.emoji.glyph + value.slice(cursor);
@@ -419,7 +425,6 @@ export function Composer({
               const el = event.currentTarget;
               if (el.selectionStart === el.selectionEnd && suggesting && el.selectionStart !== suggesting.end) consider(el.value, el.selectionStart);
             }}
-            onFocus={() => void loadEmoji()}
             onBlur={() => setSuggesting(undefined)}
             onPaste={(event) => {
               const files = [...event.clipboardData.files];

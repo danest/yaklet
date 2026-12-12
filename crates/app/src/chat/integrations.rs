@@ -1854,7 +1854,7 @@ impl Chat {
     /// One app: who added it, what its token may do, its webhooks, and for
     /// owners and admins, changing them.
     fn render_app(&self, app: App, manager: bool, base: &str, cx: &mut Context<Self>) -> Div {
-        let when = |ms: i64| local(ms).format("%b %-d, %-I:%M %p").to_string();
+        let when = |ms: i64| local(ms).strftime("%b %-d, %-I:%M %p").to_string();
         let id = app.user_id.clone();
         let mut card = div()
             .w_full()

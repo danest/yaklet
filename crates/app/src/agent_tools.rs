@@ -10,7 +10,7 @@
 //! what it writes. Files it can get are those attached to what it's been
 //! shown, and those it can share are in its own folder.
 
-use chrono::{Local, TimeZone};
+use jiff::{Timestamp, tz::TimeZone};
 use serde_json::{Value, json};
 use yaklet_protocol::api::{MAX_WEB_PAGES, PagesRead, WebFound};
 use yaklet_protocol::pages::{
@@ -764,10 +764,9 @@ pub fn describe(
                 "channel_id": message.channel_id,
                 "channel": channel_of(&message.channel_id),
                 "author": name_of(&message.author_id),
-                "at": Local
-                    .timestamp_millis_opt(message.sent_at_ms)
-                    .single()
-                    .map(|at| at.format("%Y-%m-%d %H:%M").to_string())
+                "at": Timestamp::from_millisecond(message.sent_at_ms)
+                    .ok()
+                    .map(|at| at.to_zoned_datetime(TimeZone::system()).strftime("%Y-%m-%d %H:%M").to_string())
                     .unwrap_or_default(),
                 "text": text,
             });

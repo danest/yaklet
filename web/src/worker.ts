@@ -12,13 +12,12 @@ import {
   defaultStreamHandler,
 } from "@tanstack/react-start/server";
 import { env } from "cloudflare:workers";
+import { sessionToken } from "./server/session";
 
 // As TanStack Start's own entry: errors become its error page.
 const start = createServerEntry({
   fetch: createStartHandler(defaultStreamHandler),
 });
-
-const COOKIE = "yaklet_session";
 
 /**
  * What the chat may reach through `/api`, and how: only the routes it uses,
@@ -87,10 +86,18 @@ export default {
     if (APP_CALL.test(url.pathname) || HOOK.test(url.pathname)) return passApp(request, url);
     if (PAGE.test(url.pathname)) return passPage(request, url);
     if (url.pathname.startsWith("/api/")) return pass(request, url);
-    return (start.fetch as (request: Request, ...rest: unknown[]) => Promise<Response>)(
+    const result = await (start.fetch as (request: Request, ...rest: unknown[]) => Promise<Response>)(
       request,
       ...rest,
     );
+    // Documents and server functions can carry account details, invitations
+    // and one-time links. Static assets and sandboxed pages have separate rules.
+    const response = new Response(result.body, result);
+    response.headers.set("Cache-Control", "private, no-store");
+    response.headers.set("Referrer-Policy", "strict-origin");
+    response.headers.set("X-Content-Type-Options", "nosniff");
+    response.headers.append("Content-Security-Policy", "frame-ancestors 'none'; base-uri 'self'; object-src 'none'");
+    return response;
   },
 };
 
@@ -100,7 +107,7 @@ async function pass(request: Request, url: URL): Promise<Response> {
   const route = ALLOWED.find(([pattern]) => pattern.test(path));
   if (!route) return problem(404, "Not here.");
   if (!route[1].includes(request.method)) return problem(405, "Not that way.");
-  const token = cookie(request.headers.get("Cookie"), COOKIE);
+  const token = sessionToken(request.headers.get("Cookie"));
   if (!token) return problem(401, "Sign in first.");
   // Only this site's pages, not another's: the cookie is sent with any
   // request a browser makes here, so anything that changes something, or
@@ -115,14 +122,14 @@ async function pass(request: Request, url: URL): Promise<Response> {
 
   const headers = new Headers();
   headers.set("Authorization", `Bearer ${token}`);
-  for (const name of ["Content-Type", "Content-Length", "Upgrade", "Range"]) {
+  for (const name of ["Content-Type", "Content-Length", "Upgrade", "Range", "If-None-Match"]) {
     const value = request.headers.get(name);
     if (value) headers.set(name, value);
   }
   // The API limits some things per visitor address, so pass it on.
   const ip = request.headers.get("CF-Connecting-IP");
   if (ip) headers.set("CF-Connecting-IP", ip);
-  const init: RequestInit = { method: request.method, headers };
+  const init: RequestInit = { method: request.method, headers, redirect: "manual" };
   if (changes && !upgrade) {
     init.body = request.body;
     // A streamed body needs this to be sent on as it comes.
@@ -142,7 +149,7 @@ async function pass(request: Request, url: URL): Promise<Response> {
     const base = import.meta.env.VITE_YAKLET_API ?? "http://localhost:8787";
     return fetch(`${base}${target}`, init);
   }
-  return (env as { API: Fetcher }).API.fetch(`https://api${target}`, init);
+  return env.API.fetch(`https://api${target}`, init);
 }
 
 /** An app's call to yaklet's API, shaped as Slack's: `/api/chat.postMessage`. */
@@ -168,7 +175,7 @@ async function passApp(request: Request, url: URL): Promise<Response> {
   }
   const ip = request.headers.get("CF-Connecting-IP");
   if (ip) headers.set("CF-Connecting-IP", ip);
-  const init: RequestInit = { method: request.method, headers };
+  const init: RequestInit = { method: request.method, headers, redirect: "manual" };
   // Streamed on as it comes: the API reads at most 1 MB of it, whatever
   // it says its length is.
   if (request.method === "POST") {
@@ -180,7 +187,7 @@ async function passApp(request: Request, url: URL): Promise<Response> {
     const base = import.meta.env.VITE_YAKLET_API ?? "http://localhost:8787";
     return fetch(`${base}${target}`, init);
   }
-  return (env as { API: Fetcher }).API.fetch(`https://api${target}`, init);
+  return env.API.fetch(`https://api${target}`, init);
 }
 
 /** A page's file, by the address the API signed (docs/pages.md). Not a
@@ -229,18 +236,9 @@ async function fetchPage(request: Request, url: URL): Promise<Response> {
     const base = import.meta.env.VITE_YAKLET_API ?? "http://localhost:8787";
     return fetch(`${base}${target}`, init);
   }
-  return (env as { API: Fetcher }).API.fetch(`https://api${target}`, init);
-}
-
-/** A cookie's value, from a Cookie header. */
-function cookie(header: string | null, name: string): string | undefined {
-  for (const part of (header ?? "").split(";")) {
-    const [key, ...value] = part.trim().split("=");
-    if (key === name) return decodeURIComponent(value.join("="));
-  }
-  return undefined;
+  return env.API.fetch(`https://api${target}`, init);
 }
 
 function problem(status: number, error: string): Response {
-  return Response.json({ error }, { status });
+  return Response.json({ error }, { status, headers: { "Cache-Control": "private, no-store" } });
 }

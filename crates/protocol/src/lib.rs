@@ -1532,7 +1532,13 @@ fn tidy_name(raw: &str, unnamed: &str) -> String {
     };
     let keep = MAX_FILE_NAME_CHARS - extension.chars().count();
     let stem: String = stem.chars().take(keep).collect();
-    format!("{}{extension}", stem.trim_end())
+    // Truncation followed by trimming can itself leave "." or "..".
+    let name = format!("{}{extension}", stem.trim_end());
+    if matches!(name.as_str(), "." | "..") {
+        unnamed.to_string()
+    } else {
+        name
+    }
 }
 
 /// Where the web links are in a message: addresses starting `http://`,
@@ -1540,59 +1546,67 @@ fn tidy_name(raw: &str, unnamed: &str) -> String {
 /// them. The app shows these as links and the server previews them, so
 /// both agree on what counts.
 pub fn find_links(text: &str) -> Vec<std::ops::Range<usize>> {
-    let lower = text.to_ascii_lowercase();
     let mut links = Vec::new();
     let mut from = 0;
-    while from < text.len() {
-        let next = ["https://", "http://", "www."]
-            .iter()
-            .filter_map(|prefix| {
-                let at = lower[from..].find(prefix)? + from;
-                Some((at, prefix.len()))
-            })
-            .min();
-        let Some((start, prefix_len)) = next else {
-            break;
+    // Look for all three prefixes in one pass. A missing prefix shouldn't
+    // cause a scan to the end of the message for every other link.
+    while let Some(offset) = text[from..].find(['h', 'H', 'w', 'W']) {
+        let start = from + offset;
+        let Some(prefix) = ["https://", "http://", "www."]
+            .into_iter()
+            .find(|prefix| strip_prefix_ignoring_case(&text[start..], prefix).is_some())
+        else {
+            from = start + 1;
+            continue;
         };
+        from = start + prefix.len();
         // Not in the middle of a word, an email address or another link.
         let joined = text[..start]
             .chars()
             .next_back()
             .is_some_and(|c| c.is_alphanumeric() || matches!(c, '@' | '/' | '.' | '-' | '_'));
+        if joined
+            || !text[from..]
+                .chars()
+                .next()
+                .is_some_and(char::is_alphanumeric)
+        {
+            continue;
+        }
         let mut end = text[start..]
             .find(|c: char| {
                 c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '`')
             })
             .map_or(text.len(), |len| start + len);
-        // Sentence punctuation after a link isn't part of it; a closing
-        // bracket is only when the link opened one.
-        // Trimming never reaches into the prefix: "www." alone isn't a link.
-        while end > start + prefix_len
-            && let Some(last) = text[start..end].chars().next_back()
-        {
-            let unmatched = |open: char, close: char| {
-                last == close
-                    && text[start..end].matches(close).count()
-                        > text[start..end].matches(open).count()
+        // Count unmatched brackets at most once per kind, even for long
+        // runs of trailing punctuation. Never trim into the prefix.
+        let mut excess = [None; 3];
+        while end > from {
+            let (index, open, close) = match text.as_bytes()[end - 1] {
+                b'.' | b',' | b':' | b';' | b'!' | b'?' | b'\'' | b'*' | b'_' => {
+                    end -= 1;
+                    continue;
+                }
+                b')' => (0, '(', ')'),
+                b']' => (1, '[', ']'),
+                b'}' => (2, '{', '}'),
+                _ => break,
             };
-            if matches!(last, '.' | ',' | ':' | ';' | '!' | '?' | '\'' | '*' | '_')
-                || unmatched('(', ')')
-                || unmatched('[', ']')
-                || unmatched('{', '}')
-            {
-                end -= last.len_utf8();
-            } else {
+            let remaining = excess[index].get_or_insert_with(|| {
+                let piece = &text[start..end];
+                piece
+                    .matches(close)
+                    .count()
+                    .saturating_sub(piece.matches(open).count())
+            });
+            if *remaining == 0 {
                 break;
             }
+            *remaining -= 1;
+            end -= 1;
         }
-        // Something after the prefix that could be a site.
-        let host = text.get(start + prefix_len..end).unwrap_or_default();
-        if !joined && host.chars().next().is_some_and(|c| c.is_alphanumeric()) {
-            links.push(start..end);
-            from = end;
-        } else {
-            from = start + prefix_len;
-        }
+        links.push(start..end);
+        from = end;
     }
     links
 }
@@ -1609,6 +1623,9 @@ pub fn find_mentions<'a>(
     text: &str,
     people: &[(&'a str, &'a str)],
 ) -> Vec<(std::ops::Range<usize>, Vec<&'a str>)> {
+    if !text.contains('@') || people.is_empty() {
+        return Vec::new();
+    }
     let word = |c: char| c.is_alphanumeric() || c == '_';
     let links = find_links(text);
     let mut found = Vec::new();
@@ -1873,6 +1890,58 @@ pub fn channel_name(typed: &str) -> Result<String, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncation_cannot_make_a_folder_name() {
+        for dots in [".", ".."] {
+            let long = format!("{dots}{}tail", " ".repeat(MAX_FILE_NAME_CHARS));
+            assert_eq!(file_name(&long), "file");
+            assert_eq!(image_name(&long), "image");
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn fuzzed_attachment_names_are_single_components(raw in "(?s).{0,300}") {
+            for name in [file_name(&raw), image_name(&raw)] {
+                proptest::prop_assert!(!matches!(name.as_str(), "" | "." | ".."));
+                proptest::prop_assert!(!name.contains(['/', '\\']));
+                proptest::prop_assert!(!name.chars().any(|c| c.is_control() || is_invisible(c)));
+                proptest::prop_assert!(name.chars().count() <= MAX_FILE_NAME_CHARS);
+                proptest::prop_assert_eq!(file_name(&name), name);
+            }
+        }
+
+        #[test]
+        fn fuzzed_chat_ranges_are_valid(
+            pieces in proptest::collection::vec(
+                "(?s).{0,10}|www\\.|HTTP://|https://|[)]{1,8}|@Ana|@李|[:@#\\s]+|in:|from:", 0..35
+            ),
+            query in "(?s).{0,32}"
+        ) {
+            let text = pieces.concat();
+            let links = find_links(&text);
+            let mentions = find_mentions(&text, &[("u", "Ana"), ("v", "Ana Lee"), ("w", "李")]);
+            let highlights = search_matches(&text, &parse_search(&query));
+            let ranges: Vec<_> = mentions.iter().map(|(r, _)| r.clone()).collect();
+            for group in [&links, &ranges, &highlights] {
+                let mut after = 0;
+                for r in group {
+                    proptest::prop_assert!(r.start >= after && !r.is_empty());
+                    proptest::prop_assert!(text.get(r.clone()).is_some());
+                    after = r.end;
+                }
+            }
+            for r in &links {
+                let url = link_url(&text[r.clone()]).to_ascii_lowercase();
+                proptest::prop_assert!(url.starts_with("https://") || url.starts_with("http://"));
+            }
+            for (r, people) in mentions {
+                proptest::prop_assert!(text[r.clone()].starts_with('@') && !people.is_empty());
+                proptest::prop_assert!(!links.iter().any(|link| link.contains(&r.start)));
+            }
+        }
+    }
 
     #[test]
     fn names_that_would_mix_up_mentions_clash() {

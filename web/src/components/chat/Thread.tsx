@@ -5,7 +5,7 @@ import type { ReactNode } from "react";
 import { channelTitle, typingIn } from "#/lib/chat";
 import type { ChatState, Thread } from "#/lib/chat";
 import { Composer } from "./Composer";
-import { MessageItem, PendingRow, StopFollowing, groupedWith, rowState, useStayAtEnd } from "./Messages";
+import { lastEditable, MessageItem, PendingRow, StopFollowing, groupedWith, rowState, useStayAtEnd } from "./Messages";
 import type { Editing, RowContext } from "./Messages";
 import { Icon } from "./shared";
 
@@ -39,7 +39,6 @@ export function ThreadPanel({
   const typing = typingIn(state, thread.channel_id, thread.parent_id);
   const place = channel.kind === "direct" ? channelTitle(state, channel) : `#${channel.name}`;
   const count = thread.replies.length;
-  const lastMine = [...thread.replies].reverse().find((m) => m.author_id === state.me && !m.work);
 
   // Esc closes it, unless something in it is using Esc already, or it's
   // ending an input method's conversion.
@@ -138,7 +137,10 @@ export function ThreadPanel({
           channel={channel}
           parentId={thread.parent_id}
           placeholder="Reply…"
-          editLast={() => lastMine && context.setEditing({ id: lastMine.id, place: "thread" })}
+          editLast={() => {
+            const last = lastEditable(thread.replies, state.me);
+            if (last) context.setEditing({ id: last.id, place: "thread" });
+          }}
         />
       )}
       <div className="-mt-2 min-h-5 px-4 pb-1 text-[12px] text-ink-soft">

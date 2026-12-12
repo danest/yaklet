@@ -47,8 +47,22 @@ function charAt(text: string, index: number): string | undefined {
   return String.fromCodePoint(text.codePointAt(index) as number);
 }
 
-const within = (ranges: Range[], index: number) =>
-  ranges.some(([start, end]) => index >= start && index < end);
+/** First sorted range ending after this offset. */
+function nextRange(ranges: Range[], index: number): number {
+  let low = 0;
+  let high = ranges.length;
+  while (low < high) {
+    const middle = (low + high) >>> 1;
+    if (ranges[middle][1] <= index) low = middle + 1;
+    else high = middle;
+  }
+  return low;
+}
+
+function within(ranges: Range[], index: number): boolean {
+  const next = nextRange(ranges, index);
+  return next < ranges.length && ranges[next][0] <= index;
+}
 
 const count = (text: string, c: string) => text.split(c).length - 1;
 
@@ -58,26 +72,18 @@ const count = (text: string, c: string) => text.split(c).length - 1;
  * them, as find_links in crates/protocol decides.
  */
 export function findLinks(text: string): Range[] {
-  // ASCII only, so every index stays where it was.
-  const lower = text.replace(/[A-Z]/g, (c) => c.toLowerCase());
   const links: Range[] = [];
-  let from = 0;
-  while (from < text.length) {
-    let start = -1;
-    let prefix = 0;
-    for (const candidate of ["https://", "http://", "www."]) {
-      const found = lower.indexOf(candidate, from);
-      if (found >= 0 && (start < 0 || found < start || (found === start && candidate.length < prefix))) {
-        start = found;
-        prefix = candidate.length;
-      }
-    }
-    if (start < 0) break;
+  const prefix = /https?:\/\/|www\./gi;
+  let match: RegExpExecArray | null;
+  while ((match = prefix.exec(text))) {
+    const start = match.index;
     // Not in the middle of a word, an email address or another link.
     const previous = charBefore(text, start);
     const joined = previous !== undefined && (ALPHANUMERIC.test(previous) || "@/.-_".includes(previous));
+    const first = charAt(text, prefix.lastIndex);
+    if (joined || first === undefined || !ALPHANUMERIC.test(first)) continue;
     let end = text.length;
-    for (let i = start; i < text.length; i++) {
+    for (let i = prefix.lastIndex; i < text.length; i++) {
       const c = text[i];
       if (SPACE.test(c) || CONTROL.test(c) || '<>"`'.includes(c)) {
         end = i;
@@ -86,29 +92,26 @@ export function findLinks(text: string): Range[] {
     }
     // Sentence punctuation after a link isn't part of it; a closing bracket
     // is only when the link opened one. Never into the prefix.
-    while (end > start + prefix) {
-      const last = charBefore(text, end) as string;
-      const piece = text.slice(start, end);
-      const unmatched = (open: string, close: string) => last === close && count(piece, close) > count(piece, open);
-      if (
-        (last.length === 1 && ".,:;!?'*_".includes(last)) ||
-        unmatched("(", ")") ||
-        unmatched("[", "]") ||
-        unmatched("{", "}")
-      ) {
-        end -= last.length;
-      } else {
-        break;
+    const excess: number[] = [];
+    while (end > prefix.lastIndex) {
+      const last = text[end - 1];
+      if (".,:;!?'*_".includes(last)) {
+        end--;
+        continue;
       }
+      const kind = ")]}".indexOf(last);
+      if (kind < 0) break;
+      // Only count each kind once, even with many unmatched brackets.
+      if (excess[kind] === undefined) {
+        const piece = text.slice(start, end);
+        excess[kind] = count(piece, last) - count(piece, "([{"[kind]);
+      }
+      if (excess[kind] <= 0) break;
+      excess[kind]--;
+      end--;
     }
-    // Something after the prefix that could be a site.
-    const first = charAt(text.slice(start + prefix, end), 0);
-    if (!joined && first !== undefined && ALPHANUMERIC.test(first)) {
-      links.push([start, end]);
-      from = end;
-    } else {
-      from = start + prefix;
-    }
+    links.push([start, end]);
+    prefix.lastIndex = end;
   }
   return links;
 }
@@ -288,7 +291,7 @@ function findOpening(line: string, from: number, mark: string, skip: (i: number)
       !SPACE.test(after) &&
       !skip(found);
     if (opens) return found;
-    at = found + 1;
+    at = past;
   }
 }
 
@@ -320,27 +323,31 @@ type Style = { bold: boolean; italic: boolean; strike: boolean; code: boolean; l
  * formatted, then bold, italic and struck-through text, links and mentions. */
 function marks(body: string, start: number, end: number, links: Range[], options: Options): ReactNode[] {
   const line = body.slice(start, end);
+  if (!links.length && !/[*_`~]/.test(line)) return mentions(line, options, "0");
   const inLink = (i: number) => within(links, start + i);
   // Each piece of code: the whole, backticks and all, and what's inside.
-  const code: { whole: Range; inner: Range }[] = [];
+  const code: Range[] = [];
   let from = 0;
   for (;;) {
     const open = line.indexOf("`", from);
     if (open < 0) break;
     const close = line.indexOf("`", open + 1);
     if (close < 0) break;
-    if (close > open + 1 && !inLink(open)) code.push({ whole: [open, close + 1], inner: [open + 1, close] });
+    if (close > open + 1 && !inLink(open)) code.push([open, close + 1]);
     from = close + 1;
   }
-  const inCode = (i: number) => code.some(({ whole }) => i >= whole[0] && i < whole[1]);
-  const skip = (i: number) => inCode(i) || inLink(i);
+  const skip = (i: number) => within(code, i) || inLink(i);
 
-  const pairs: { open: Range; close: Range; style: "bold" | "italic" | "strike" }[] = [];
-  for (const [mark, style] of [
-    ["*", "bold"],
-    ["_", "italic"],
-    ["~", "strike"],
-  ] as const) {
+  // One byte per character position. Each style has disjoint spans,
+  // so applying all the spans takes at most one pass per style.
+  const BOLD = 1, ITALIC = 2, STRIKE = 4, CODE = 8, HIDDEN = 16;
+  const flags = new Uint8Array(line.length);
+  for (const [open, past] of code) {
+    flags[open] = flags[past - 1] = HIDDEN;
+    flags.fill(CODE, open + 1, past - 1);
+  }
+  for (const [mark, style] of [["*", BOLD], ["_", ITALIC], ["~", STRIKE]] as const) {
+    const exhausted = [false, false, false];
     let at = 0;
     for (;;) {
       const open = findOpening(line, at, mark, skip);
@@ -348,35 +355,38 @@ function marks(body: string, start: number, end: number, links: Range[], options
       // Doubled, as other apps write them.
       const width = line.startsWith(mark, open + 1) ? 2 : 1;
       const inner = open + width;
-      const close = findClosing(line, inner, mark, width, skip);
+      const close = exhausted[width] ? undefined : findClosing(line, inner, mark, width, skip);
       if (close === undefined) {
-        at = open + width;
+        exhausted[width] = true;
+        at = inner;
         continue;
       }
-      pairs.push({ open: [open, inner], close: [close, close + width], style });
+      flags.fill(HIDDEN, open, inner);
+      flags.fill(HIDDEN, close, close + width);
+      for (let i = inner; i < close; i++) flags[i] |= style;
       at = close + width;
     }
   }
 
-  const hidden: Range[] = [
-    ...code.flatMap(({ whole, inner }) => [[whole[0], inner[0]] as Range, [inner[1], whole[1]] as Range]),
-    ...pairs.flatMap(({ open, close }) => [open, close]),
-  ];
-
-  // Runs of what's shown, each in one style.
+  // Walk links in order. Slice whole runs instead of rescanning every
+  // style and every link for each character in the line.
   const runs: { text: string; style: Style }[] = [];
-  for (let i = 0; i < line.length; i++) {
-    if (within(hidden, i)) continue;
-    const style: Style = {
-      bold: pairs.some((p) => p.style === "bold" && i >= p.open[1] && i < p.close[0]),
-      italic: pairs.some((p) => p.style === "italic" && i >= p.open[1] && i < p.close[0]),
-      strike: pairs.some((p) => p.style === "strike" && i >= p.open[1] && i < p.close[0]),
-      code: code.some(({ inner }) => i >= inner[0] && i < inner[1]),
-      link: links.findIndex(([s, e]) => start + i >= s && start + i < e),
-    };
+  let next = nextRange(links, start);
+  for (let i = 0; i < line.length;) {
+    if (flags[i] & HIDDEN) {
+      i++;
+      continue;
+    }
+    while (next < links.length && links[next][1] <= start + i) next++;
+    const link = next < links.length && links[next][0] <= start + i ? next : -1;
+    const stop = next === links.length ? line.length : links[next][link < 0 ? 0 : 1] - start;
+    const bits = flags[i];
+    const first = i++;
+    while (i < stop && i < line.length && flags[i] === bits) i++;
+    const style = { bold: !!(bits & BOLD), italic: !!(bits & ITALIC), strike: !!(bits & STRIKE), code: !!(bits & CODE), link };
     const last = runs[runs.length - 1];
-    if (last && sameStyle(last.style, style)) last.text += line[i];
-    else runs.push({ text: line[i], style });
+    if (last && sameStyle(last.style, style)) last.text += line.slice(first, i);
+    else runs.push({ text: line.slice(first, i), style });
   }
 
   // Links round the runs in them; the marks round each run.
@@ -437,18 +447,18 @@ function styled(text: string, style: Style, key: string, options: Options): Reac
 function mentions(text: string, options: Options, key: string): ReactNode[] {
   const { people, me, onMention } = options;
   if (!text.includes("@")) return [text];
-  const names = [...people].sort((a, b) => b.name.length - a.name.length);
+  const names = people.map((p) => ({ ...p, folded: p.name.toLowerCase() })).sort((a, b) => b.name.length - a.name.length);
   const out: ReactNode[] = [];
   let plain = "";
   let i = 0;
   let n = 0;
   while (i < text.length) {
-    if (text[i] === "@" && (i === 0 || !/[\p{L}\p{N}_]/u.test(text[i - 1]))) {
+    if (text[i] === "@" && !/[\p{Alphabetic}\p{N}_]/u.test(charBefore(text, i) ?? "")) {
       const rest = text.slice(i + 1);
       const found = names.find((p) => {
-        if (!rest.toLowerCase().startsWith(p.name.toLowerCase())) return false;
-        const after = rest[p.name.length];
-        return after === undefined || !/[\p{L}\p{N}_]/u.test(after);
+        if (rest.slice(0, p.name.length).toLowerCase() !== p.folded) return false;
+        const after = charAt(rest, p.name.length);
+        return after === undefined || !/[\p{Alphabetic}\p{N}_]/u.test(after);
       });
       const broadcast = !found && /^(channel|here|everyone)\b/i.exec(rest);
       if (found || broadcast) {

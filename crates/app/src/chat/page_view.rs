@@ -903,7 +903,7 @@ impl Chat {
                     "Version {}, by {}, {}",
                     site.version,
                     self.name(&site.updated_by),
-                    local(site.updated_at_ms).format("%b %-d, %-I:%M %p")
+                    local(site.updated_at_ms).strftime("%b %-d, %-I:%M %p")
                 );
                 div()
                     .id(ElementId::Name(format!("site-{}", site.id).into()))
@@ -1060,7 +1060,7 @@ impl Chat {
             .child(div().flex_1().min_w_0().truncate().child(format!(
                 "Version {}, by {who}, {}",
                 page.version,
-                local(page.updated_at_ms).format("%b %-d, %-I:%M %p")
+                local(page.updated_at_ms).strftime("%b %-d, %-I:%M %p")
             )));
         if let Some(url) = shown.url.clone() {
             bar = bar.child(
@@ -1219,7 +1219,7 @@ impl Chat {
                             .child(format!(
                                 "{}, {}{}",
                                 self.name(&kept.made_by),
-                                local(kept.made_at_ms).format("%b %-d, %-I:%M %p"),
+                                local(kept.made_at_ms).strftime("%b %-d, %-I:%M %p"),
                                 if kept.note.is_empty() {
                                     String::new()
                                 } else {

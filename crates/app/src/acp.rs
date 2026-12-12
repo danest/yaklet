@@ -111,7 +111,7 @@ pub struct Agent {
     next_id: AtomicU64,
     pub events: Receiver<Event>,
     /// For [`Event::Heard`], which goes after whatever it's said.
-    events_in: Sender<Event>,
+    events_in: Arc<Mutex<Option<Sender<Event>>>>,
 }
 
 impl Agent {
@@ -173,7 +173,8 @@ impl Agent {
         let stdin = to_stdin;
         let pending: Pending = Arc::default();
         let (events_tx, events) = async_channel::unbounded();
-        let events_in = events_tx.clone();
+        let events_in = Arc::new(Mutex::new(Some(events_tx.clone())));
+        let last_event = events_in.clone();
 
         let said = Arc::new(Mutex::new(String::new()));
         let kept = said.clone();
@@ -214,6 +215,9 @@ impl Agent {
                 // its standard error.
                 let _ = all_heard.recv_timeout(Duration::from_millis(500));
                 let said = said.lock().map(|said| said.clone()).unwrap_or_default();
+                // The host stops listening at Exited. Don't queue a Heard
+                // behind it, where no one could acknowledge it.
+                last_event.lock().expect("events").take();
                 let _ = events_tx.try_send(Event::Exited(last_line(&said)));
             })
             .map_err(|error| error.to_string())?;
@@ -235,7 +239,9 @@ impl Agent {
     /// before saying it's done is heard before that's acted on.
     pub fn heard_all(&self) -> Receiver<()> {
         let (heard, all) = async_channel::bounded(1);
-        let _ = self.events_in.try_send(Event::Heard(heard));
+        if let Some(events) = self.events_in.lock().expect("events").as_ref() {
+            let _ = events.try_send(Event::Heard(heard));
+        }
         all
     }
 
@@ -1038,6 +1044,7 @@ mod tests {
             read prompt
             echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hello"}}}}'
             echo '{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}'
+            read close
             echo 'bye' >&2
         "#;
         let folder = std::env::temp_dir();
@@ -1071,11 +1078,16 @@ mod tests {
             };
             heard.try_send(()).unwrap();
             all.recv().await.unwrap();
+            agent.close("s1");
             let Ok(Event::Exited(said)) = agent.events.recv().await else {
                 panic!("didn't hear it stop");
             };
             assert_eq!(said, "bye");
             // Asked after it stopped, it doesn't hang.
+            assert_eq!(
+                agent.heard_all().try_recv(),
+                Err(async_channel::TryRecvError::Closed)
+            );
             assert!(agent.prompt("s1", "again").await.is_err());
         });
     }

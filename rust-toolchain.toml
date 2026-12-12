@@ -1,5 +1,4 @@
-# Newer than the Zed commit gpui is pinned to (1.98.1; see crates/app/Cargo.toml),
-# which builds fine. 1.100 is the first with dependency cooldowns (.cargo/config.toml).
+# Matches the pinned GPUI revision and supports the dependency cooldown in .cargo/config.toml.
 [toolchain]
 channel = "1.100.0"
 profile = "minimal"

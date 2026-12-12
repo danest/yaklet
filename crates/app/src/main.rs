@@ -930,6 +930,7 @@ fn main() {
                 KeyBinding::new("cmd-k", FocusSearch, None),
             ]);
             cx.on_action(|_: &Quit, cx| cx.quit());
+            cx.on_app_quit(|_| async { voice::shutdown() }).detach();
             // Closing the only window ends the app.
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
@@ -967,8 +968,7 @@ fn main() {
                 ]);
                 let for_new = server.clone();
                 cx.on_action(move |_: &NewWindow, cx| {
-                    open_window(&for_new, None, cx);
-                    tile_windows(cx);
+                    open_windows(&for_new, [None], cx);
                 });
                 cx.on_action(|_: &TileWindows, cx| tile_windows(cx));
                 menus.push(Menu {
@@ -1002,13 +1002,7 @@ fn main() {
                 saved.truncate(1);
                 saved.resize(1, None);
             }
-            let several = saved.len() > 1;
-            for token in saved {
-                open_window(&server, token, cx);
-            }
-            if several {
-                tile_windows(cx);
-            }
+            open_windows(&server, saved, cx);
             // With Reduce Motion on, GIFs show their first frame and stay put.
             #[cfg(target_os = "macos")]
             cx.set_reduce_motion(
@@ -1044,34 +1038,55 @@ fn open_thread(thread: &notify::Thread, cx: &mut App) {
     }
 }
 
-fn open_window(server: &str, token: Option<String>, cx: &mut App) {
-    let session_key = Sessions::add_window(token.clone(), cx);
-    let server = server.to_string();
-    let bounds = Bounds::centered(None, size(px(820.), px(600.)), cx);
-    cx.open_window(
-        WindowOptions {
-            focus: true,
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            // The sidebar and messages at a width they can be read at.
-            window_min_size: Some(size(px(600.), px(400.))),
-            // Our blue bar is the title bar: macOS draws only the window
-            // buttons, on top of it.
-            titlebar: Some(gpui::TitlebarOptions {
-                title: Some("yaklet".into()),
-                appears_transparent: true,
-                traffic_light_position: Some(traffic_lights()),
-            }),
-            // gpui draws a window that isn't the active one at 30 frames a
-            // second until input arrives quickly enough, so scrolling a chat
-            // you're reading but not typing in starts out choppy and GIFs
-            // stutter. Chat apps keep every window smooth; the Low Power
-            // Mode and overheating limits still apply.
-            inactive_frame_interval: None,
-            ..Default::default()
-        },
-        move |window, cx| cx.new(|cx| Shell::new(server, token, session_key, window, cx)),
-    )
-    .expect("open window");
+/// Window creation is asynchronous. Wait for every new window before
+/// asking AppKit to tile them, including when restoring multiple sessions.
+fn open_windows(server: &str, tokens: impl IntoIterator<Item = Option<String>>, cx: &mut App) {
+    let mut opening = Vec::new();
+    for token in tokens {
+        let server = server.to_string();
+        let bounds = Bounds::centered(None, size(px(820.), px(600.)), cx);
+        opening.push(cx.open_window(
+            WindowOptions {
+                focus: true,
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                // The sidebar and messages at a width they can be read at.
+                window_min_size: Some(size(px(600.), px(400.))),
+                // Our blue bar is the title bar: macOS draws only the window
+                // buttons, on top of it.
+                titlebar: Some(gpui::TitlebarOptions {
+                    title: Some("yaklet".into()),
+                    appears_transparent: true,
+                    traffic_light_position: Some(traffic_lights()),
+                }),
+                // gpui draws a window that isn't the active one at 30 frames a
+                // second until input arrives quickly enough, so scrolling a chat
+                // you're reading but not typing in starts out choppy and GIFs
+                // stutter. Chat apps keep every window smooth; the Low Power
+                // Mode and overheating limits still apply.
+                inactive_frame_interval: None,
+                ..Default::default()
+            },
+            move |window, cx| {
+                let session_key = Sessions::add_window(token.clone(), cx);
+                cx.new(|cx| Shell::new(server, token, session_key, window, cx))
+            },
+        ));
+    }
+    cx.spawn(async move |cx| {
+        for window in opening {
+            if let Err(error) = window.await {
+                eprintln!("Couldn't open a yaklet window: {error}");
+            }
+        }
+        cx.update(|cx| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            } else if devtools::ENABLED && cx.windows().len() > 1 {
+                tile_windows(cx);
+            }
+        });
+    })
+    .detach();
 }
 
 /// Development builds: lays the windows out side by side on the main screen,

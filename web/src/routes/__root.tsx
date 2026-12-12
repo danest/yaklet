@@ -11,7 +11,7 @@ import type { ReactNode } from "react";
 import { Logo } from "#/components/Logo";
 import { Page } from "#/components/ui";
 import { SOMETHING_WRONG } from "#/lib/messages";
-import { forgetChats, forgetDrafts } from "#/lib/chat";
+import { forgetChats, forgetDrafts } from "#/lib/chat-session";
 import { getMe, signOut } from "#/server/yaklet";
 import appCss from "../styles.css?url";
 

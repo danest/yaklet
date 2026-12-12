@@ -118,38 +118,35 @@ impl Sessions {
 /// all at once: a file beside it is written and then renamed over it, so a
 /// crash midway never leaves half a file.
 pub(crate) fn write_privately(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    let partial = path.with_extension("partial");
-    let written = write_then_rename(&partial, path, bytes);
-    if written.is_err() {
-        // It holds tokens: don't leave it lying about.
-        let _ = std::fs::remove_file(&partial);
-    }
-    written
+    use std::io::Write;
+    // A fresh, private file per write, in the same directory for an atomic
+    // rename. Never open a pre-existing partial file or follow its links.
+    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|error| error.error)?;
+    Ok(())
 }
 
-fn write_then_rename(
-    partial: &std::path::Path,
-    path: &std::path::Path,
-    bytes: &[u8],
-) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut options = std::fs::File::options();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(partial)?;
-    // An older file may have been made with looser permissions.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    std::fs::rename(partial, path)
+#[cfg(all(test, unix))]
+#[test]
+fn private_writes_replace_the_destination_and_leave_other_files_alone() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let other = dir.path().join("other");
+    let path = dir.path().join("session.json");
+    std::fs::write(&other, b"untouched").unwrap();
+    symlink(&other, path.with_extension("partial")).unwrap();
+    symlink(&other, &path).unwrap();
+    write_privately(&path, b"first").unwrap();
+    write_privately(&path, b"second").unwrap();
+    assert_eq!(std::fs::read(&other).unwrap(), b"untouched");
+    assert_eq!(std::fs::read(&path).unwrap(), b"second");
+    assert_eq!(
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
 }
 
 fn path() -> Option<PathBuf> {

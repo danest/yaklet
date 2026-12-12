@@ -19,6 +19,7 @@ interface Section {
 }
 
 export function EmojiPicker({ anchor, onPick, onClose }: { anchor: HTMLElement | null; onPick: (glyph: string) => void; onClose: () => void }) {
+  const [failed, setFailed] = useState(false);
   const [data, setData] = useState<EmojiData | undefined>();
   const [query, setQuery] = useState("");
   const [hovered, setHovered] = useState<Emoji | undefined>();
@@ -30,7 +31,7 @@ export function EmojiPicker({ anchor, onPick, onClose }: { anchor: HTMLElement |
 
   useEffect(() => {
     let live = true;
-    void loadEmoji().then((loaded) => live && setData(loaded));
+    void loadEmoji().then((loaded) => live && setData(loaded), () => live && setFailed(true));
     return () => {
       live = false;
     };
@@ -144,7 +145,7 @@ export function EmojiPicker({ anchor, onPick, onClose }: { anchor: HTMLElement |
         </div>
       )}
       <div ref={grid} className="relative overflow-y-auto overscroll-contain px-2" style={{ height: GRID_HEIGHT }}>
-        {!data && <p className="p-4 text-center text-[13px] text-ink-soft">Loading…</p>}
+        {!data && <p className="p-4 text-center text-[13px] text-ink-soft">{failed ? "Couldn’t load emoji. Reopen to try again." : "Loading…"}</p>}
         {data && searching && !first && <p className="p-4 text-center text-[13px] text-ink-soft">No emoji found.</p>}
         {sections.map((section) => (
           <div key={section.name || "found"}>

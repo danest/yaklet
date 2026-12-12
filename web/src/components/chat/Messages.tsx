@@ -65,6 +65,14 @@ export function useStayAtEnd(box: RefObject<HTMLDivElement | null>, content: Ref
   }, [box, content, atEnd, hold, moved]);
 }
 
+/** Look back only when the up-arrow shortcut is actually used. */
+export function lastEditable(messages: Message[] | undefined, me?: string): Message | undefined {
+  if (!messages || !me) return;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].author_id === me && !messages[i].work) return messages[i];
+  }
+}
+
 /** Whether `message` follows on from `previous`, under the same name. */
 export function groupedWith(previous: Message | undefined, message: Message): boolean {
   return (

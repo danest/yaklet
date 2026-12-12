@@ -2,7 +2,7 @@ import { createFileRoute, redirect, useRouter } from "@tanstack/react-router";
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { Button, Card, Field, Page, Problem } from "#/components/ui";
-import { forgetChats, forgetDrafts } from "#/lib/chat";
+import { forgetChats, forgetDrafts } from "#/lib/chat-session";
 import { SOMETHING_WRONG } from "#/lib/messages";
 import {
   getServerInfo,
