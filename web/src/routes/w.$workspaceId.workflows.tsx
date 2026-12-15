@@ -4,6 +4,7 @@ import { Problem } from "#/components/ui";
 import { flow, type Catalog } from "#/lib/workflows";
 import { Builder } from "#/components/workflows/Builder";
 import { Inbox } from "#/components/workflows/Inbox";
+import { Activity } from "#/components/workflows/Activity";
 import { Run } from "#/components/workflows/Run";
 export const Route = createFileRoute("/w/$workspaceId/workflows")({
   ssr: false,
@@ -57,7 +58,7 @@ function Desk({ workspace }: { workspace: string }) {
               "Run",
               "Inbox",
               ...(catalog.items.some((i) => i.permission === "manage")
-                ? ["Manage"]
+                ? ["Activity", "Manage"]
                 : []),
             ].map((t) => (
               <button
@@ -75,6 +76,7 @@ function Desk({ workspace }: { workspace: string }) {
             ))}
           </nav>
           {tab === "Inbox" && <Inbox workspace={workspace} />}
+          {tab === "Activity" && <Activity workspace={workspace} />}
           {tab === "Run" && <Run workspace={workspace} catalog={catalog} />}
           {tab === "Manage" && (
             <Builder workspace={workspace} catalog={catalog} saved={set} />

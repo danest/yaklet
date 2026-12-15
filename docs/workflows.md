@@ -92,3 +92,11 @@ The dialog shows the first answer immediately following each unique request.
 If the session is interrupted or another message intervenes, check the DM.
 Only the question and role go out. No replies get forwarded to the channel
 or passed to another agent automatically.
+
+## Activity
+
+Managers can see attempts, elapsed dispatch time, unknown outcomes and
+approval counts by action over a rolling 1, 7 or 30 days. Scope checks
+run on the server. Removed connectors and other data modes are excluded.
+An accepted request may still be processing at the provider. Dispatch time
+measures reservation through connector response, excluding human review.

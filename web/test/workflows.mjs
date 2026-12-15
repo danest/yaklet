@@ -101,6 +101,20 @@ try {
   console.log(
     "Private tasks, approval inbox, stale record and decline permissions passed",
   );
+  await flow("activity", { period: "365" }, 400);
+  assert.deepEqual(
+    (await flow("activity", { period: "7" }, 200, bob)).rows,
+    [],
+  );
+  const metrics = await flow("activity", { period: "7" });
+  assert.equal(metrics.rows.length, 1);
+  const stats = metrics.rows[0];
+  assert.deepEqual(
+    [stats.runs, stats.success, stats.unknown, stats.declined, stats.waiting],
+    [3, 2, 1, 1, 0],
+  );
+  assert(!JSON.stringify(metrics).includes("DEAL-104"));
+  console.log("Analytics match receipts without leaking private record IDs");
 } finally {
   await dispose();
 }

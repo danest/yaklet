@@ -42,6 +42,7 @@ pub(super) struct Query {
     request: Option<String>,
     task: Option<String>,
     days: Option<u8>,
+    period: Option<String>,
 }
 fn denied() -> Failure {
     Failure(403, "This workflow is unavailable for your account.".into())
@@ -233,6 +234,9 @@ impl Workspace {
     pub(super) async fn workflow(&self, caller: &Identity, q: Query) -> Api<Response> {
         let cat = self.catalog()?;
         let mode = cat.mode;
+        if q.action == "activity" {
+            return self.workflow_activity(caller, &cat, q.period.as_deref().unwrap_or("7"));
+        }
         if matches!(q.action.as_str(), "inbox" | "task" | "complete" | "decline") {
             return self.inbox(caller, &cat, &q);
         }
@@ -348,5 +352,50 @@ impl Workspace {
             return fail(502, "Outcome unknown. Check the provider.");
         }
         json(&json!({"state":state}))
+    }
+}
+impl Workspace {
+    fn workflow_activity(&self, caller: &Identity, cat: &Catalog, period: &str) -> Api<Response> {
+        let days = match period {
+            "1" => 1_i64,
+            "7" => 7,
+            "30" => 30,
+            _ => return fail(400, "Choose a day, week or month."),
+        };
+        let since = now_ms() - days * 86_400_000;
+        let grants = self.support_grants(caller, None)?;
+        let mut rows = Vec::new();
+        for c in &cat.items {
+            if !grants
+                .iter()
+                .any(|g| g.id == c.scope && g.permission == Permission::Manage)
+            {
+                continue;
+            }
+            let args = || {
+                vec![
+                    cat.mode.into(),
+                    c.scope.clone().into(),
+                    c.id.clone().into(),
+                    since.into(),
+                ]
+            };
+            #[derive(Deserialize)]
+            struct Counts {
+                runs: i64,
+                success: i64,
+                unknown: i64,
+                elapsed: i64,
+            }
+            let counts=self.sql.exec("SELECT COUNT(*) AS runs,COUNT(CASE WHEN state IN ('accepted','simulated') THEN 1 END) AS success,
+ COUNT(CASE WHEN state='unconfirmed' THEN 1 END) AS unknown,COALESCE(SUM(finished-started),0) AS elapsed
+ FROM workflow_runs WHERE mode=? AND scope=? AND connector=? AND started>=?",args())?.to_array::<Counts>()?.pop().ok_or_else(denied)?;
+            let waiting=self.count("SELECT COUNT(*) AS n FROM workflow_requests WHERE mode=? AND scope=? AND connector=? AND created>=? AND state='waiting'",args())?;
+            let declined=self.count("SELECT COUNT(*) AS n FROM workflow_requests WHERE mode=? AND scope=? AND connector=? AND created>=? AND state='declined'",args())?;
+            if counts.runs + waiting + declined > 0 {
+                rows.push(json!({"id":c.id,"name":c.name,"button":c.button,"runs":counts.runs,"success":counts.success,"unknown":counts.unknown,"elapsed":counts.elapsed,"waiting":waiting,"declined":declined}));
+            }
+        }
+        json(&json!({"rows":rows,"checked":now_ms(),"mode":cat.mode}))
     }
 }
