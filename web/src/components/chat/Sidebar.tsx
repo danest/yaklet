@@ -82,6 +82,15 @@ export function Sidebar({
             Saved for later
           </PlainRow>
         </div>
+        {!guest && (
+          <Link to="/w/$workspaceId/knowledge" params={{ workspaceId }}
+            className="mx-2 flex min-h-8 items-center gap-2 rounded-md px-2 text-[14px] text-ink-soft no-underline hover:bg-[#e9eef6]">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden>
+              <path d="M12 6Q8 3 2 5v14q6-2 10 1 4-3 10-1V5q-6-2-10 1v14" />
+            </svg>
+            Knowledge
+          </Link>
+        )}
         {state.labels.map((label) => {
           // Folded, only those open or with something new show.
           const rows = (label.channel_ids ?? [])

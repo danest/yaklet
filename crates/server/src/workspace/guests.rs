@@ -180,6 +180,9 @@ impl Workspace {
             vec![json.into(), user_id.into()],
         )?;
         if before.is_some() != after.is_some() {
+            if after.is_some() {
+                self.revoke_knowledge(user_id)?;
+            }
             if before.is_some() {
                 self.forget_guest_channels(user_id)?;
             }
@@ -226,6 +229,7 @@ impl Workspace {
             route,
             ["agents", ..]
                 | ["vault", ..]
+                | ["knowledge", ..]
                 | ["sites", ..]
                 | ["models", ..]
                 | ["web", ..]

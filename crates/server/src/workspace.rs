@@ -42,6 +42,7 @@ mod apps;
 mod balances;
 mod connect;
 mod guests;
+mod knowledge;
 use guests::Guestness;
 mod models;
 pub(crate) mod pages;
@@ -1182,6 +1183,7 @@ impl DurableObject for Workspace {
         )
         .expect("index agents by owner");
         create_search_index(&sql);
+        knowledge::init(&sql);
         let workspace = Self {
             state,
             sql,
@@ -1590,6 +1592,10 @@ impl Workspace {
                 let response = self.open_socket(&req, caller)?;
                 self.someone_connected();
                 Ok(response)
+            }
+            (Method::Post, ["knowledge"]) => {
+                let request = body(&mut req).await?;
+                self.knowledge(&caller, request)
             }
             (Method::Get, ["export"]) => self.export_start(&caller),
             (Method::Get, ["export", "channels", channel, after]) => {
@@ -5470,6 +5476,7 @@ impl Workspace {
         {
             return Ok(());
         }
+        self.revoke_knowledge(user_id)?;
         // What they saved goes with them; their sockets are about to close.
         self.sql
             .exec("DELETE FROM saved WHERE user_id = ?", vec![user_id.into()])?;
