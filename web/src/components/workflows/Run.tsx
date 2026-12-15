@@ -10,14 +10,17 @@ import {
 export function Run({
   workspace,
   catalog,
+  suggestion,
 }: {
+  suggestion?: { id: string; record: string };
   workspace: string;
   catalog: Catalog;
 }) {
-  const [id, choose] = useState("");
+  const [id, choose] = useState(suggestion?.id ?? "");
   const item =
-    catalog.items.find((i) => i.connector.id === id) ?? catalog.items[0];
-  if (!item)
+    catalog.items.find((i) => i.connector.id === id) ??
+    (suggestion ? undefined : catalog.items[0]);
+  if (!catalog.items.length)
     return (
       <Card>No connections available. Ask a workspace manager for access.</Card>
     );
@@ -33,9 +36,14 @@ export function Run({
         Action
         <select
           className={input + " mt-2 block w-full font-normal"}
-          value={item.connector.id}
+          value={item?.connector.id ?? ""}
           onChange={(e) => choose(e.target.value)}
         >
+          {suggestion && (
+            <option value="" disabled>
+              Choose an action
+            </option>
+          )}
           {catalog.items.map(({ connector: c }) => (
             <option key={c.id} value={c.id}>
               {c.name} · {c.button}
@@ -43,26 +51,31 @@ export function Run({
           ))}
         </select>
       </label>
-      <RecordAction
-        key={item.connector.id}
-        workspace={workspace}
-        item={item}
-        demo={catalog.mode === "demo"}
-      />
+      {item && (
+        <RecordAction
+          initial={suggestion?.record ?? item.connector.example}
+          key={item.connector.id}
+          workspace={workspace}
+          item={item}
+          demo={catalog.mode === "demo"}
+        />
+      )}
     </Card>
   );
 }
 function RecordAction({
+  initial,
   workspace,
   item,
   demo,
 }: {
   workspace: string;
   item: Item;
+  initial: string;
   demo: boolean;
 }) {
   const { connector: c } = item;
-  const [record, set] = useState(c.example);
+  const [record, set] = useState(initial);
   const [result, show] = useState<Result>();
   const [busy, wait] = useState(false);
   const [error, problem] = useState("");
