@@ -4,6 +4,7 @@ import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from "re
 import type { ReactNode } from "react";
 import { channelTitle, typingIn } from "#/lib/chat";
 import type { ChatState, Thread } from "#/lib/chat";
+import { Specialists } from "./Specialists";
 import { Reviewer } from "./Reviewer";
 import { Composer } from "./Composer";
 import { lastEditable, MessageItem, PendingRow, StopFollowing, groupedWith, rowState, useStayAtEnd } from "./Messages";
@@ -91,6 +92,9 @@ export function ThreadPanel({
       <header className="flex min-h-12 items-center gap-2 border-b border-line pr-2 pl-4">
         <h2 className="text-[15px] font-bold">Thread</h2>
         <span className="min-w-0 flex-1 truncate text-[13px] text-ink-soft">{place}</span>
+        {canCapture && thread.parent && !channel.archived && (
+          <div className="shrink-0 text-[13px]"><Specialists key={thread.parent_id} chat={chat} state={state} seed={thread.parent.body} /></div>
+        )}
         {canCapture && thread.parent && (
           <button type="button" className="cursor-pointer text-[13px] font-semibold text-blue hover:underline"
             onClick={() => setCapturing(thread.parent_id)}>Save to Knowledge</button>

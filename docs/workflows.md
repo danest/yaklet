@@ -77,3 +77,18 @@ to tracked sources' dependents. Keep declarations within the first 64 lines
 and 4,096 characters, with up to 220 bytes per line. Use plain text outside
 code fences. **Needs review** includes missing and conflicting facts.
 For ordinary prose use the existing review intervals and tracked sources.
+
+## Private second opinions
+
+Open an internal public thread, choose **Ask agents**, edit the question
+and select up to three of your online agents. Selection order determines
+who checks evidence, challenges assumptions and drafts a response. Review
+the question before clicking **Ask privately**. Each request runs through
+your existing one-to-one agent DM and model provider. Each agent keeps its
+own permissions and may have prior context in that DM. Avoid including
+private data unless the recipient and its provider are authorized.
+
+The dialog shows the first answer immediately following each unique request.
+If the session is interrupted or another message intervenes, check the DM.
+Only the question and role go out. No replies get forwarded to the channel
+or passed to another agent automatically.

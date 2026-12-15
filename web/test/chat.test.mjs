@@ -78,6 +78,16 @@ function text(random) {
   return Array.from({ length: random(50) }, () => pieces[random(pieces.length)]).join("");
 }
 
+const {eligibleAgents,answer}=await vite.ssrLoadModule("/src/lib/specialists.ts");
+test("only owned online agents qualify and old DM answers never fill a new review",()=>{
+ const agent={user_id:"a",agent:{owner_id:"me"}};
+ const people={a:agent,b:{...agent,user_id:"b",agent:{owner_id:"other"}},c:{...agent,user_id:"c"},d:{...agent,user_id:"d",removed:true}};
+ assert.deepEqual(eligibleAgents({me:"me",people,online:new Set(["a","b","d"])}),[agent]);
+ const q={author_id:"me",body:"unique review"},response={author_id:"a",body:"ok",work:{state:"done"}};
+ assert.equal(answer([response,q],"me","a",q.body),undefined);
+ assert.equal(answer([q,q,response],"me","a",q.body),undefined);
+ assert.equal(answer([q,response],"me","a",q.body),response);
+});
 test("thread guidance follows completed messages and withholds stale documents",()=>{
   const first={body:"Charged them twice!",id:1};
   const agent={body:"CHARGED them twice",id:2,work:{state:"working"}};
