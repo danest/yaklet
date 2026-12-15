@@ -226,7 +226,31 @@ try {
   assert.ok(!(await a("list", { collection })).grants[bob.hello.user_id]);
   await a("access", { agent_id, access: "off" });
   await a("read", { id: policy.id, agent }, 403);
-  console.log("Knowledge checks passed");
+  const declare = (path, body, scope = "company") =>
+    a("save", { collection: scope, draft: { ...draft, path, body } });
+  const first = await declare("returns.md", "Fact: window = 30 days");
+  await declare("customer-policy.md", "Fact: Window = 30 DAYS");
+  await declare("internal.md", "Fact: window = 90 days", collection);
+  const missing = await declare(
+    "required.md",
+    "Needs: window\nNeeds: cancellation",
+  );
+  assert.deepEqual((await a("read", { id: first.id })).warnings, []);
+  assert.match(
+    (await a("read", { id: missing.id })).warnings[0],
+    /Missing guidance for cancellation/,
+  );
+  const other = await declare("macros.md", "Fact: window = 14 days");
+  assert.match(
+    (await a("read", { id: first.id })).warnings[0],
+    /Conflicting values/,
+  );
+  assert.equal((await a("read", { id: missing.id })).warnings.length, 2);
+  await a("archive", { id: other.id, base: 1 });
+  assert.deepEqual((await a("read", { id: first.id })).warnings, []);
+  console.log(
+    "Knowledge checks, scoped facts, gaps and automatic resolution passed",
+  );
 } finally {
   await dispose();
 }

@@ -517,6 +517,68 @@ impl Workspace {
         for d in &mut docs {
             d.warnings = d.freshness(now, |id| states.get(id).copied());
         }
+        // Read only current, same-collection declarations. The length cap keeps
+        // scans bounded even for collections with large pasted documents.
+        #[derive(Deserialize)]
+        struct Claims {
+            doc: String,
+            body: String,
+        }
+        let claims=self.sql.exec("SELECT h.doc,substr(v.body,1,4097) AS body FROM knowledge_heads h JOIN knowledge_versions v ON v.seq=h.seq
+            WHERE h.scope=? AND NOT json_extract(v.meta,'$.archived') AND (instr(substr(v.body,1,4096),'Fact:') OR instr(substr(v.body,1,4096),'Needs:'))",vec![scope.into()])?.to_array::<Claims>()?;
+        let mut facts: BTreeMap<String, HashSet<String>> = BTreeMap::new();
+        let mut references: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
+        for row in claims {
+            let mut fenced = false;
+            let body = if row.body.chars().count() > 4096 {
+                row.body.rsplit_once('\n').map_or("", |(s, _)| s)
+            } else {
+                &row.body
+            };
+            for line in body.lines().take(64) {
+                let line = line.trim();
+                if line.starts_with("```") || line.starts_with("~~~") {
+                    fenced = !fenced;
+                    continue;
+                }
+                if fenced || line.len() > 220 {
+                    continue;
+                }
+                let key = if let Some((key, value)) =
+                    line.strip_prefix("Fact:").and_then(|s| s.split_once('='))
+                {
+                    let k = key.trim().to_lowercase();
+                    if k.is_empty() || value.trim().is_empty() {
+                        continue;
+                    }
+                    facts
+                        .entry(k.clone())
+                        .or_default()
+                        .insert(value.trim().to_lowercase());
+                    k
+                } else if let Some(k) = line
+                    .strip_prefix("Needs:")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    k.to_lowercase()
+                } else {
+                    continue;
+                };
+                references.entry(row.doc.clone()).or_default().insert(key);
+            }
+        }
+        for d in &mut docs {
+            if let Some(keys) = references.get(&d.id) {
+                for k in keys {
+                    match facts.get(k){
+                  None=>d.warnings.push(format!("Missing guidance for {k}.")),
+                  Some(values) if values.len()>1=>d.warnings.push(format!("Conflicting values for {k}. Compare documents before relying on this policy.")),
+                  _=>{}
+                }
+                }
+            }
+        }
         // Propagate warnings through source chains. Visit each edge at most once,
         // even for documents that reference one another.
         let mut dependents: HashMap<String, Vec<usize>> = HashMap::new();

@@ -193,6 +193,17 @@ export function Editor({ scope, doc, docs, cancel, save, seed }: EditorProps) {
           onChange={(e) => change({ body: e.target.value })}
         />
       )}
+      <details className="text-sm text-ink-soft">
+        <summary className="cursor-pointer font-semibold text-blue">
+          Check a policy across documents
+        </summary>
+        <p className="mt-2">
+          Add a line near the top, like{" "}
+          <code>Fact: return window = 30 days</code>. Use{" "}
+          <code>Needs: return window</code> in guides that depend on it. Yaklet
+          flags missing or conflicting values in this collection.
+        </p>
+      </details>
       <div className="grid gap-3 sm:grid-cols-[1fr_10rem]">
         <Field
           label="Change summary"
