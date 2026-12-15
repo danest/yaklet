@@ -163,13 +163,34 @@ try {
   console.log(
     "Ticket signatures, duplicate intake, transitions and concurrent edits passed",
   );
+  const report = { action: "report", query: "7" };
+  await request({ ...report, query: "365" }, 400);
+  const before = await request(report);
+  assert.deepEqual(before.tickets, { open: 2 });
+  assert.deepEqual(before.sources, { manual: 1, webhook: 1 });
+  assert.deepEqual(before.payment_events, { succeeded: 1 });
+  assert.equal((await request(report, 200, bob)).payment_events, null);
+  assert(!JSON.stringify(before).includes("cus_M"));
+  await deliver({
+    ...payment,
+    id: "evt_older",
+    created: now - 9 * 86400,
+    type: "payment_intent.payment_failed",
+  });
+  assert.deepEqual((await request(report)).payment_events, { succeeded: 1 });
+  assert.deepEqual(
+    (await request({ ...report, query: "all" })).payment_events,
+    { succeeded: 1, payment_failed: 1 },
+  );
+  await request({ ...resolve, base: 3 });
+  assert.deepEqual((await request(report)).tickets, { open: 1, resolved: 1 });
   const limited = await request({ action: "list" }, 200, bob);
   assert.equal(limited.customers.length, 1);
   assert.deepEqual(limited.payments, []);
   await change("support_billing", 1, { [bob.hello.user_id]: "read" });
   assert.equal(
     (await request({ action: "list" }, 200, bob)).payments.length,
-    1,
+    2,
   );
   await change("support_billing", 2);
   assert.equal((await request({ action: "list" }, 200, bob)).billing, false);
@@ -226,9 +247,24 @@ try {
   const find = { action: "customer", query: "cus_M", agent };
   await request({ action: "list", agent }, 403);
   assert.deepEqual((await request(find)).payment_events, []);
+  assert.equal((await request({ ...report, agent })).payment_events, null);
   await change("support_billing", 3, { [agent_id]: "agent" });
   assert.equal((await request(find)).payment_events[0].id, "pi_M");
+  assert.deepEqual((await request({ ...report, agent })).payment_events, {
+    succeeded: 1,
+  });
   await change("support_desk", 4);
+  await request({ ...report, agent }, 403);
+  for (let i = 0; i < 101; i++)
+    await request({
+      action: "create_ticket",
+      ticket: { ...ticket, id: "count-" + i },
+    });
+  assert.equal((await request({ action: "list" })).tickets.length, 100);
+  assert.deepEqual((await request(report)).tickets, { open: 102, resolved: 1 });
+  console.log(
+    "Report periods, complete counts and restricted agent aggregates passed",
+  );
   await request(lookup, 403);
   console.log("Order freshness, response filtering and DM permissions passed");
   await deliver({ ...profile, id: "evt_gone", type: "customer.deleted" });

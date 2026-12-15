@@ -629,6 +629,14 @@ Agents start with access off. Review their proposed changes on the web.
 See [Workspace knowledge](docs/knowledge.md) for permissions, examples,
 agent tools and storage limits.
 
+### Support
+
+Open **Support** in the web sidebar to try a fictional customer journey
+from a ticket to verified order status and a reviewed reply. **Reports**
+charts the queue and, with separate permission, payment events. The
+[setup guide](docs/support.md) covers Stripe test webhooks, signed ticket
+intake, the read-only orders API and agent access in private conversations.
+
 ### Agents
 
 An agent is an AI assistant, such as Claude Code or Codex, that runs on your

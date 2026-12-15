@@ -105,3 +105,24 @@ minutes. Retries with the same ID and content are idempotent. A conflicting
 ID returns 409. Only the five documented fields are allowed. Supply trusted
 customer and order IDs from your backend. Do not expose signing keys to
 customers or use a public browser to sign requests.
+
+## Reports and verification
+
+Select **Reports** to see ticket counts by current status or intake source
+and switch between donut and bar charts. Choose a rolling 24 hours, 7 days,
+30 days, or all time. Tickets use creation time and payments use the Stripe
+event time. **Refresh** runs the aggregate queries again across the whole
+period, even if a list only shows the latest 100. Identical Stripe event IDs
+count once. Each distinct event counts separately, even for the same payment.
+
+In the authorized private chat ask “Use support_report for the last seven days.
+Make a text chart of tickets by status. If allowed, show payment events
+separately.” The tool takes a period of "1", "7", "30" or "all". It returns
+counts and a check time. Payment counts require both grants for the person
+and the agent. The return value is null for a restricted series.
+
+Run `npm run test:worker` in web to build the Worker and run all integration
+suites. For just the three sample customer journeys and their dashboard,
+run `node test/support-demo.mjs` after building the Worker. For the signed
+receivers and a changing simulated HTTPS order service, use
+`node test/support.mjs`. Both use throwaway workspaces.
