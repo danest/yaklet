@@ -537,6 +537,15 @@ function Documents({
   const folder = (path: string) => path.slice(0, path.lastIndexOf("/") + 1);
   return (
     <>
+      {view === "Needs review" && docs.length > 0 && (
+        <div className="rounded-xl bg-blue-wash p-4 text-sm">
+          <strong>Check the source before updating a policy</strong>
+          <p>
+            Open the affected documents and compare their versions. Matching
+            facts clear the conflict automatically.
+          </p>
+        </div>
+      )}
       {view === "Documents" && (
         <div className="flex flex-wrap items-center gap-3 sm:flex-nowrap">
           <Field
@@ -566,7 +575,7 @@ function Documents({
             {query
               ? "No matches in this batch."
               : view === "Needs review"
-                ? "No documents are past due or affected by a source change."
+                ? "All current documents passed the review checks."
                 : view === "Archived"
                   ? "No archived documents."
                   : "Start with a policy, a runbook or a guide. Use a path like support/refunds.md to organize documents into folders."}

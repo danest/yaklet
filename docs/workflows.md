@@ -66,3 +66,14 @@ The reviewer reads the current document on a match and every minute while
 the match remains visible. Use a short opening paragraph after the title.
 Long, archived or stale content is withheld. Guidance can be copied with its
 source. The reviewer never posts, triggers agents or reads restricted docs.
+
+## Policy maintenance
+
+Keep one fact per line near the start of a Knowledge document, for example
+`Fact: return window = 30 days`. Declare dependencies with
+`Needs: return window`. Checks compare case-insensitive literal values in
+the same collection. They consider active versions and propagate warnings
+to tracked sources' dependents. Keep declarations within the first 64 lines
+and 4,096 characters, with up to 220 bytes per line. Use plain text outside
+code fences. **Needs review** includes missing and conflicting facts.
+For ordinary prose use the existing review intervals and tracked sources.
