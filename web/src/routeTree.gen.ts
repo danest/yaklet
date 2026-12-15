@@ -16,6 +16,7 @@ import { Route as WWorkspaceIdIndexRouteImport } from './routes/w.$workspaceId.i
 import { Route as WWorkspaceIdIntegrationsRouteImport } from './routes/w.$workspaceId.integrations'
 import { Route as WWorkspaceIdKnowledgeRouteImport } from './routes/w.$workspaceId.knowledge'
 import { Route as WWorkspaceIdSettingsRouteImport } from './routes/w.$workspaceId.settings'
+import { Route as WWorkspaceIdSupportRouteImport } from './routes/w.$workspaceId.support'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
@@ -53,6 +54,11 @@ const WWorkspaceIdSettingsRoute = WWorkspaceIdSettingsRouteImport.update({
   path: '/settings',
   getParentRoute: () => WWorkspaceIdRoute,
 } as any)
+const WWorkspaceIdSupportRoute = WWorkspaceIdSupportRouteImport.update({
+  id: '/support',
+  path: '/support',
+  getParentRoute: () => WWorkspaceIdRoute,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
@@ -61,6 +67,7 @@ export interface FileRoutesByFullPath {
   '/w/$workspaceId/integrations': typeof WWorkspaceIdIntegrationsRoute
   '/w/$workspaceId/knowledge': typeof WWorkspaceIdKnowledgeRoute
   '/w/$workspaceId/settings': typeof WWorkspaceIdSettingsRoute
+  '/w/$workspaceId/support': typeof WWorkspaceIdSupportRoute
   '/w/$workspaceId/': typeof WWorkspaceIdIndexRoute
 }
 export interface FileRoutesByTo {
@@ -69,6 +76,7 @@ export interface FileRoutesByTo {
   '/w/$workspaceId/integrations': typeof WWorkspaceIdIntegrationsRoute
   '/w/$workspaceId/knowledge': typeof WWorkspaceIdKnowledgeRoute
   '/w/$workspaceId/settings': typeof WWorkspaceIdSettingsRoute
+  '/w/$workspaceId/support': typeof WWorkspaceIdSupportRoute
   '/w/$workspaceId': typeof WWorkspaceIdIndexRoute
 }
 export interface FileRoutesById {
@@ -79,6 +87,7 @@ export interface FileRoutesById {
   '/w/$workspaceId/integrations': typeof WWorkspaceIdIntegrationsRoute
   '/w/$workspaceId/knowledge': typeof WWorkspaceIdKnowledgeRoute
   '/w/$workspaceId/settings': typeof WWorkspaceIdSettingsRoute
+  '/w/$workspaceId/support': typeof WWorkspaceIdSupportRoute
   '/w/$workspaceId/': typeof WWorkspaceIdIndexRoute
 }
 export interface FileRouteTypes {
@@ -90,6 +99,7 @@ export interface FileRouteTypes {
     | '/w/$workspaceId/integrations'
     | '/w/$workspaceId/knowledge'
     | '/w/$workspaceId/settings'
+    | '/w/$workspaceId/support'
     | '/w/$workspaceId/'
   fileRoutesByTo: FileRoutesByTo
   to:
@@ -98,6 +108,7 @@ export interface FileRouteTypes {
     | '/w/$workspaceId/integrations'
     | '/w/$workspaceId/knowledge'
     | '/w/$workspaceId/settings'
+    | '/w/$workspaceId/support'
     | '/w/$workspaceId'
   id:
     | '__root__'
@@ -107,6 +118,7 @@ export interface FileRouteTypes {
     | '/w/$workspaceId/integrations'
     | '/w/$workspaceId/knowledge'
     | '/w/$workspaceId/settings'
+    | '/w/$workspaceId/support'
     | '/w/$workspaceId/'
   fileRoutesById: FileRoutesById
 }
@@ -167,6 +179,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof WWorkspaceIdSettingsRouteImport
       parentRoute: typeof WWorkspaceIdRoute
     }
+    '/w/$workspaceId/support': {
+      id: '/w/$workspaceId/support'
+      path: '/support'
+      fullPath: '/w/$workspaceId/support'
+      preLoaderRoute: typeof WWorkspaceIdSupportRouteImport
+      parentRoute: typeof WWorkspaceIdRoute
+    }
   }
 }
 
@@ -174,6 +193,7 @@ interface WWorkspaceIdRouteChildren {
   WWorkspaceIdIntegrationsRoute: typeof WWorkspaceIdIntegrationsRoute
   WWorkspaceIdKnowledgeRoute: typeof WWorkspaceIdKnowledgeRoute
   WWorkspaceIdSettingsRoute: typeof WWorkspaceIdSettingsRoute
+  WWorkspaceIdSupportRoute: typeof WWorkspaceIdSupportRoute
   WWorkspaceIdIndexRoute: typeof WWorkspaceIdIndexRoute
 }
 
@@ -181,6 +201,7 @@ const WWorkspaceIdRouteChildren: WWorkspaceIdRouteChildren = {
   WWorkspaceIdIntegrationsRoute: WWorkspaceIdIntegrationsRoute,
   WWorkspaceIdKnowledgeRoute: WWorkspaceIdKnowledgeRoute,
   WWorkspaceIdSettingsRoute: WWorkspaceIdSettingsRoute,
+  WWorkspaceIdSupportRoute: WWorkspaceIdSupportRoute,
   WWorkspaceIdIndexRoute: WWorkspaceIdIndexRoute,
 }
 

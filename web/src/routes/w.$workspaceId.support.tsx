@@ -1,0 +1,254 @@
+import { createFileRoute, Link } from "@tanstack/react-router";
+import { useEffect, useRef, useState } from "react";
+import { Button, Card, Problem } from "#/components/ui";
+
+export const Route = createFileRoute("/w/$workspaceId/support")({
+  ssr: false,
+  head: () => ({ meta: [{ title: "Support · yaklet" }] }),
+  component: Support,
+});
+type Customer = { id: string; name: string | null; email: string | null };
+type Payment = {
+  id: string;
+  event: string;
+  customer: string;
+  amount: number;
+  currency: string;
+  status: string;
+  created: number;
+  order: string | null;
+};
+type Desk = {
+  mode: "demo" | "test";
+  setup?: boolean;
+  billing: boolean;
+  edit: boolean;
+  manage: boolean;
+  customers: Customer[];
+  payments: Payment[];
+};
+function money(p: Payment) {
+  if (!["usd", "gbp", "eur", "aud", "cad"].includes(p.currency))
+    return p.amount + " " + p.currency.toUpperCase() + " minor units";
+  return new Intl.NumberFormat("en-US", {
+    style: "currency",
+    currency: p.currency,
+    currencyDisplay: "code",
+  }).format(p.amount / 100);
+}
+function Support() {
+  const { workspace, me } = Route.useRouteContext();
+  return (
+    <DeskView
+      key={workspace.id + me.user.id}
+      workspace={workspace.id}
+      name={workspace.name}
+    />
+  );
+}
+async function request<T>(workspace: string, body: object) {
+  const response = await fetch(
+    "/api/workspaces/" + encodeURIComponent(workspace) + "/support",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    },
+  );
+  const data = await response.json().catch(() => null);
+  if (!response.ok || !data)
+    throw Error(
+      (data as { error?: string } | null)?.error ?? "Support is unavailable.",
+    );
+  return data as T;
+}
+function DeskView({ workspace, name }: { workspace: string; name: string }) {
+  const [desk, setDesk] = useState<Desk>();
+  const [error, setError] = useState("");
+  const [term, setTerm] = useState("");
+  const [busy, setBusy] = useState(false);
+  const generation = useRef(0);
+  async function load(query = "", action = "list") {
+    const n = ++generation.current;
+    setBusy(true);
+    setTerm(query);
+    setError("");
+    setDesk(undefined);
+    try {
+      const d = await request<Desk>(workspace, { action, query });
+      if (n === generation.current) setDesk(d);
+    } catch (e) {
+      if (n === generation.current) setError((e as Error).message);
+    } finally {
+      if (n === generation.current) setBusy(false);
+    }
+  }
+  useEffect(() => {
+    void load();
+    return () => {
+      generation.current++;
+    };
+  }, [workspace]);
+  const access = (collection: string, title: string) => (
+    <Link
+      className="text-sm font-medium text-blue"
+      to="/w/$workspaceId/knowledge"
+      params={{ workspaceId: workspace }}
+      search={{ collection }}
+    >
+      {title} ↗
+    </Link>
+  );
+  return (
+    <div className="mx-auto max-w-6xl px-4 pt-6 pb-14 text-ink md:px-8">
+      <Link
+        to="/w/$workspaceId"
+        params={{ workspaceId: workspace }}
+        className="text-sm font-medium text-blue"
+      >
+        ← {name} chat
+      </Link>
+      <header className="mt-4 mb-5 flex flex-wrap items-center gap-3">
+        <h1 className="text-3xl font-bold">Support</h1>
+        {desk && (
+          <span className="rounded-md bg-blue-tint px-2.5 py-1 text-xs font-semibold text-blue-deep">
+            {desk.mode === "demo" ? "Simulated data" : "Stripe test mode"}
+          </span>
+        )}
+        <div className="ml-auto flex flex-wrap gap-4">
+          {desk?.manage && access("support_desk", "Customer access")}
+          {desk?.billing && access("support_billing", "Payment access")}
+        </div>
+      </header>
+      {error && <Problem>{error}</Problem>}
+      {desk?.setup ? (
+        <Card className="max-w-xl space-y-4 md:p-7">
+          <h2 className="text-xl font-bold">Open a private support desk</h2>
+          <p>
+            Only you have access at first. Grant customer and payment access
+            separately in Knowledge.
+          </p>
+          <Button onClick={() => load("", "setup")}>
+            {desk.mode === "demo"
+              ? "Start sample workspace"
+              : "Enable test events"}
+          </Button>
+        </Card>
+      ) : (
+        <>
+          <form
+            className="mb-5 flex flex-wrap items-center gap-2"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void load(term);
+            }}
+          >
+            <input
+              type="search"
+              aria-label="Find a customer"
+              className="min-h-10 min-w-48 flex-1 rounded-lg border border-ink-faint/40 bg-paper px-3"
+              placeholder={
+                desk?.billing
+                  ? "Name, email, customer ID, payment ID or order ID"
+                  : "Name, email or customer ID"
+              }
+              value={term}
+              onChange={(e) => setTerm(e.target.value)}
+            />
+            <Button busy={busy}>Search</Button>
+            <Button type="button" variant="plain" onClick={() => load()}>
+              Show all
+            </Button>
+          </form>
+          {desk && (
+            <div className="space-y-5">
+              <div className="grid items-start gap-5 md:grid-cols-[minmax(225px,1fr)_2fr]">
+                <Card className="space-y-3">
+                  <h2 className="text-lg font-semibold">Customers</h2>
+                  {!desk.customers.length && <p>No matching customers.</p>}
+                  {desk.customers.map((c) => (
+                    <button
+                      type="button"
+                      key={c.id}
+                      onClick={() => load(c.id)}
+                      className="block w-full cursor-pointer rounded-lg border border-blue-tint p-3 text-left wrap-anywhere hover:bg-blue-wash"
+                    >
+                      <strong className="block text-sm">
+                        {c.name || c.id}
+                      </strong>
+                      <span className="block text-sm text-ink-soft">
+                        {c.email}
+                      </span>
+                      <span className="font-mono text-xs text-blue">
+                        {c.id}
+                      </span>
+                    </button>
+                  ))}
+                </Card>
+                {desk.billing ? (
+                  <Card>
+                    <h2 className="text-lg font-semibold">Payment events</h2>
+                    <p className="mt-1 mb-4 text-sm text-ink-soft">
+                      Latest 100 Stripe events · One payment can have multiple
+                      events.
+                    </p>
+                    {!desk.payments.length && <p>No matching events.</p>}
+                    {desk.payments.map((p) => (
+                      <div
+                        key={p.event}
+                        className="flex flex-wrap items-center gap-3 border-t border-blue-tint py-4"
+                      >
+                        <div className="min-w-28 flex-1">
+                          <div className="font-semibold">
+                            {p.order ?? "No order"}
+                          </div>
+                          <button
+                            className="cursor-pointer text-sm text-blue"
+                            onClick={() => load(p.customer)}
+                          >
+                            {p.customer}
+                          </button>
+                        </div>
+                        <div className="min-w-28 flex-1 text-sm">
+                          <div className="font-mono text-xs">{p.id}</div>
+                          <time className="text-xs text-ink-soft">
+                            {new Date(p.created * 1000).toLocaleString(
+                              undefined,
+                              {
+                                month: "short",
+                                day: "numeric",
+                                hour: "numeric",
+                                minute: "2-digit",
+                              },
+                            )}
+                          </time>
+                        </div>
+                        <span
+                          className={
+                            "rounded-full px-2.5 py-1 text-xs font-semibold " +
+                            (p.status === "succeeded"
+                              ? "bg-emerald-50 text-emerald-800"
+                              : p.status === "processing"
+                                ? "bg-amber-50 text-amber-800"
+                                : "bg-rose-50 text-rose-800")
+                          }
+                        >
+                          {p.status.replace("_", " ")}
+                        </span>
+                        <strong className="min-w-24 text-right text-sm tabular-nums">
+                          {money(p)}
+                        </strong>
+                      </div>
+                    ))}
+                  </Card>
+                ) : (
+                  <Card>Payment events require separate access.</Card>
+                )}
+              </div>
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  );
+}

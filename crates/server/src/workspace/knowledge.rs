@@ -100,6 +100,21 @@ impl Workspace {
         entry.map(|r| decode(&r.data)).unwrap_or(Ok(Access::Off))
     }
 
+    // Operations data lives in separate tables. Reuse the same grants, owner,
+    // agent opt-in and private-conversation checks as the linked collections.
+    pub(super) fn support_grants(
+        &self,
+        caller: &Identity,
+        agent: Option<kb::Context>,
+    ) -> Api<Vec<Collection>> {
+        let req = kb::Request {
+            agent,
+            collection: COMPANY.into(),
+            operation: Operation::Collections,
+        };
+        Ok(self.audience(caller, &req)?.collections)
+    }
+
     fn audience(&self, caller: &Identity, req: &kb::Request) -> Api<Audience> {
         let mut direct = None;
         let mut agent = None;

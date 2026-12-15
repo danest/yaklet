@@ -179,6 +179,25 @@ async fn route(req: Request, env: Env) -> Result<Response> {
         ["s", publish_id, rest @ ..] => serve_published(&req, &env, publish_id, rest).await,
         // An app's incoming webhook, as Slack's are: a secret address that
         // posts to one channel.
+        ["events", workspace, "stripe"] if plain(workspace) && req.method() == Method::Post => {
+            let mut req = req;
+            if !env
+                .var("SUPPORT_WORKSPACE")
+                .is_ok_and(|id| id.to_string() == *workspace)
+            {
+                return Response::error("not found", 404);
+            }
+            let signature = req.headers().get("Stripe-Signature")?.unwrap_or_default();
+            forward_app_call(
+                &mut req,
+                &env,
+                workspace,
+                "stripe",
+                None,
+                &[("Stripe-Signature", &signature)],
+            )
+            .await
+        }
         ["hooks", workspace, hook, secret] if plain(workspace) && plain(hook) => {
             hook_call(req, &env, workspace, hook, secret).await
         }
@@ -242,6 +261,7 @@ async fn route(req: Request, env: Env) -> Result<Response> {
                         | &"export"
                         | &"pages"
                         | &"knowledge"
+                        | &"support"
                 )
             ) =>
         {
