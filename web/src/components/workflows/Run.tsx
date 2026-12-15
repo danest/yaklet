@@ -136,7 +136,16 @@ function RecordAction({
           </div>
           <p className="font-bold text-base">{result.record.title}</p>
           <p>{result.record.status}</p>
-          {state ? (
+          {result.rule.note && (
+            <p className="font-semibold">{result.rule.note}</p>
+          )}
+          {!result.eligible ? (
+            <p>
+              {result.rule.paused
+                ? "This action is paused."
+                : "Requires status “" + result.rule.status + "”."}
+            </p>
+          ) : state ? (
             <strong role="status" className="block text-emerald-800">
               {c.button} · {state}
             </strong>
@@ -145,12 +154,20 @@ function RecordAction({
           ) : confirm ? (
             <div className="space-y-2">
               <p>
-                {demo ? "Simulate" : "Confirm"} “{c.button}” for{" "}
-                {result.record.id}?
+                {result.rule.approval
+                  ? "Ask a manager to approve"
+                  : demo
+                    ? "Simulate"
+                    : "Confirm"}{" "}
+                “{c.button}” for {result.record.id}?
               </p>
               <div className="flex gap-4">
                 <Button disabled={busy} onClick={() => check(true)}>
-                  {demo ? "Simulate action" : "Confirm action"}
+                  {result.rule.approval
+                    ? "Request approval"
+                    : demo
+                      ? "Simulate action"
+                      : "Confirm action"}
                 </Button>
                 <Button variant="quiet" onClick={() => ask(false)}>
                   Cancel

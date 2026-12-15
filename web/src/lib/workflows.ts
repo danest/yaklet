@@ -1,4 +1,12 @@
+export type Rule = {
+  version: number;
+  status: string;
+  approval: boolean;
+  paused: boolean;
+  note: string;
+};
 export type Item = {
+  rule: Rule;
   connector: {
     id: string;
     name: string;
@@ -15,6 +23,8 @@ export type Catalog = {
   manager: boolean;
 };
 export type Result = {
+  rule: Rule;
+  eligible: boolean;
   record: { id: string; title: string; status: string; version: string };
   checked: number;
   preview: string;

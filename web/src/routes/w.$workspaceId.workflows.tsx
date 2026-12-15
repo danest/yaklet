@@ -2,6 +2,7 @@ import { createFileRoute, Link } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import { Problem } from "#/components/ui";
 import { flow, type Catalog } from "#/lib/workflows";
+import { Builder } from "#/components/workflows/Builder";
 import { Run } from "#/components/workflows/Run";
 export const Route = createFileRoute("/w/$workspaceId/workflows")({
   ssr: false,
@@ -13,6 +14,7 @@ function Workflows() {
   return <Desk key={workspace.id + me.user.id} workspace={workspace.id} />;
 }
 function Desk({ workspace }: { workspace: string }) {
+  const [tab, select] = useState("Run");
   const [catalog, set] = useState<Catalog>();
   const [error, problem] = useState("");
   useEffect(() => {
@@ -47,8 +49,36 @@ function Desk({ workspace }: { workspace: string }) {
         )}
       </div>
       {error && <Problem>{error}</Problem>}
-      {catalog && <Run workspace={workspace} catalog={catalog} />}
-      {catalog?.manager && (
+      {catalog && (
+        <>
+          <nav className="flex gap-5 border-b border-blue-tint">
+            {[
+              "Run",
+              ...(catalog.items.some((i) => i.permission === "manage")
+                ? ["Manage"]
+                : []),
+            ].map((t) => (
+              <button
+                key={t}
+                className={
+                  "cursor-pointer border-b-2 pb-2 font-semibold " +
+                  (tab === t
+                    ? "border-blue text-blue"
+                    : "border-transparent text-ink-soft")
+                }
+                onClick={() => select(t)}
+              >
+                {t}
+              </button>
+            ))}
+          </nav>
+          {tab === "Run" && <Run workspace={workspace} catalog={catalog} />}
+          {tab === "Manage" && (
+            <Builder workspace={workspace} catalog={catalog} saved={set} />
+          )}
+        </>
+      )}
+      {catalog?.manager && tab === "Manage" && (
         <details className="text-ink-soft">
           <summary className="cursor-pointer font-semibold">
             Connection settings

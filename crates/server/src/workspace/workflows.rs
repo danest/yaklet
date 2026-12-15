@@ -7,9 +7,11 @@ use sha2::{Digest, Sha256};
 use yaklet_protocol::knowledge::Permission;
 
 mod gateway;
+mod rules;
 use gateway::Gateway;
 
 pub(super) fn init(sql: &SqlStorage) {
+    rules::init(sql);
     sql.exec("CREATE TABLE IF NOT EXISTS workflow_runs(
  key TEXT PRIMARY KEY,scope TEXT NOT NULL,mode TEXT NOT NULL,connector TEXT NOT NULL,
  record TEXT NOT NULL,actor TEXT NOT NULL,started INTEGER NOT NULL,finished INTEGER,state TEXT NOT NULL);
@@ -36,6 +38,8 @@ pub(super) struct Query {
     preview: String,
     #[serde(default)]
     confirmed: bool,
+    rule: Option<rules::Rule>,
+    request: Option<String>,
 }
 fn denied() -> Failure {
     Failure(403, "This workflow is unavailable for your account.".into())
@@ -238,6 +242,15 @@ impl Workspace {
                         )
                     })
                     .collect();
+            let mut items = items;
+            for item in &mut items {
+                let c = cat
+                    .items
+                    .iter()
+                    .find(|c| item["connector"]["id"] == c.id)
+                    .ok_or_else(denied)?;
+                item["rule"] = json!(self.workflow_rule(mode, c)?);
+            }
             return json(
                 &json!({"mode":mode,"items":items,"manager":caller.role.unwrap_or_default().manages_people()}),
             );
@@ -247,8 +260,14 @@ impl Workspace {
             .iter()
             .find(|c| c.id == q.connector)
             .ok_or_else(denied)?;
-        self.workflow_role(caller, &c.scope)?;
-        if !matches!(q.action.as_str(), "lookup" | "run") || !valid(&q.record) {
+        let role = self.workflow_role(caller, &c.scope)?;
+        if q.action == "configure" {
+            if role != Permission::Manage {
+                return Err(denied());
+            }
+            return self.change_rule(mode, c, q.rule);
+        }
+        if !matches!(q.action.as_str(), "lookup" | "run" | "approve") || !valid(&q.record) {
             return fail(400, "Enter a valid record ID.");
         }
         let payload = json!({"operation":"lookup","connector":c.id,"record":q.record});
@@ -264,16 +283,24 @@ impl Workspace {
             json!({"id":id,"title":title,"status":status,"version":"1"})
         };
         let permission = self.workflow_role(caller, &c.scope)?;
+        let rule = self.workflow_rule(mode, c)?;
+        let eligible = rule.eligible(&record["status"]);
         let preview = hash(json!([
             mode,
             c,
+            rule,
             record,
             cat.gateway.as_ref().map(|g| g.url.as_str())
         ]));
         if q.action == "lookup" {
-            return json(&json!({"record":record,"preview":preview,"checked":now_ms()}));
+            return json(
+                &json!({"record":record,"preview":preview,"checked":now_ms(),"eligible":eligible,"rule":rule}),
+            );
         }
         if !matches!(permission, Permission::Edit | Permission::Manage) {
+            return Err(denied());
+        }
+        if !eligible || (!rule.review() && q.action == "approve") {
             return Err(denied());
         }
         if !q.confirmed || q.preview != preview {
@@ -295,6 +322,11 @@ impl Workspace {
                 409,
                 "Already requested for this version. Check activity before repeating.",
             );
+        }
+        if rule.review()
+            && let Some(response) = self.require_review(caller, mode, c, &q, permission)?
+        {
+            return Ok(response);
         }
         self.sql.exec("INSERT INTO workflow_runs(key,scope,mode,connector,record,actor,started,state) VALUES(?,?,?,?,?,?,?,'pending')",vec![key.clone().into(),c.scope.clone().into(),mode.into(),c.id.clone().into(),q.record.clone().into(),caller.user_id.clone().into(),now_ms().into()])?;
         let state = if let Some(g) = &cat.gateway {

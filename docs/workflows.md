@@ -32,3 +32,15 @@ acceptance. Other responses and timeouts are ambiguous. Reconcile with
 your provider before proceeding. Yaklet reserves one attempt per workspace,
 mode, connector, record and version. Start with a sandbox adapter. This
 protocol does not install vendor credentials or native third-party adapters.
+
+## Rules and approval
+
+In **Manage**, choose a workflow. Leave the status empty for any record
+or require an exact match, including capitalization. Add a short instruction
+and optionally require approval from a different collection manager. Set
+up a second manager before enabling this for your own requests. Pause a
+workflow to allow lookups while blocking execution.
+
+Each save versions the rule and expires its pending requests. Approval
+checks the original requester's access, approver role, record and rule
+again. When the record changes, decline the old request and start again.
