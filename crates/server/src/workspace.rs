@@ -50,6 +50,7 @@ mod sites;
 mod support;
 mod vault;
 mod web;
+mod workflows;
 
 use crate::http::*;
 use crate::images::Kind;
@@ -1186,6 +1187,7 @@ impl DurableObject for Workspace {
         create_search_index(&sql);
         knowledge::init(&sql);
         support::init(&sql);
+        workflows::init(&sql);
         let workspace = Self {
             state,
             sql,
@@ -1597,6 +1599,7 @@ impl Workspace {
                 self.someone_connected();
                 Ok(response)
             }
+            (Method::Post, ["workflows"]) => self.workflow(&caller, body(&mut req).await?).await,
             (Method::Post, ["support"]) => self.support(&caller, body(&mut req).await?).await,
             (Method::Post, ["knowledge"]) => {
                 let request = body(&mut req).await?;

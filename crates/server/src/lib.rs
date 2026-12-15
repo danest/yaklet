@@ -268,6 +268,7 @@ async fn route(req: Request, env: Env) -> Result<Response> {
                         | &"pages"
                         | &"knowledge"
                         | &"support"
+                        | &"workflows"
                 )
             ) =>
         {
