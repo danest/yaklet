@@ -100,3 +100,16 @@ approval counts by action over a rolling 1, 7 or 30 days. Scope checks
 run on the server. Removed connectors and other data modes are excluded.
 An accepted request may still be processing at the provider. Dispatch time
 measures reservation through connector response, excluding human review.
+
+## Simulated company
+
+In development with no configured workflow gateway, choose **Next sample**
+in any department to check a different record. Each of ten departments has
+1,000 generated records plus its original example. Try SKU-1000 for a low
+stock case and SKU-1002 for an in-stock case. They are generated on demand,
+so an empty workspace does not acquire fake support cases or chat messages.
+The Finance sample requires the Support payments grant.
+
+After building the Worker, run `npm run test:company` in web for a full
+10,000-record sweep against a disposable Worker. The shorter smoke test runs
+in `npm run test:worker`. Neither suite contacts external services.

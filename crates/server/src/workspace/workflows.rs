@@ -8,6 +8,7 @@ use yaklet_protocol::knowledge::Permission;
 
 mod gateway;
 mod rules;
+mod simulation;
 use gateway::Gateway;
 
 pub(super) fn init(sql: &SqlStorage) {
@@ -283,13 +284,7 @@ impl Workspace {
         let record = if let Some(g) = &cat.gateway {
             g.call(payload, None).await?
         } else {
-            let Some([_, _, id, title, status, _]) = samples()
-                .into_iter()
-                .find(|s| s[0] == c.id && s[2] == q.record)
-            else {
-                return fail(404, "No matching sample. Use the suggested ID.");
-            };
-            json!({"id":id,"title":title,"status":status,"version":"1"})
+            simulation::example(c, &q.record)?
         };
         let permission = self.workflow_role(caller, &c.scope)?;
         let rule = self.workflow_rule(mode, c)?;
