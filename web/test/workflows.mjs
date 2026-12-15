@@ -46,6 +46,39 @@ try {
   assert.equal(gateway.calls.length, 2);
   gateway.status = 204;
   console.log("Connector access, freshness, redirect and replay checks passed");
+  const policy = {
+    connector: "sales",
+    rule: {
+      version: 0,
+      paused: false,
+      approval: true,
+      note: "Verify owner",
+      status: "Won",
+    },
+  };
+  await flow("configure", policy, 403, bob);
+  const updated = await flow("configure", policy);
+  await flow("configure", policy, 409);
+  gateway.version = "4";
+  const blocked = await flow("lookup", id);
+  assert.equal(blocked.eligible, false);
+  await flow("run", { ...run, preview: blocked.preview }, 403);
+  await flow("configure", {
+    ...policy,
+    rule: { ...updated, status: "Active" },
+  });
+  await flow("run", { ...run, preview: blocked.preview }, 409);
+  run.preview = (await flow("lookup", id)).preview;
+  const approval = await flow("run", run, 200, bob);
+  assert.equal(approval.state, "awaiting approval");
+  await flow("run", run, 409, bob);
+  await flow("approve", { ...run, request: approval.id }, 403, bob);
+  assert.equal(gateway.calls.length, 2);
+  await flow("approve", { ...run, request: approval.id });
+  assert.equal(gateway.calls.length, 3);
+  console.log(
+    "Workflow conditions, stale rules and second-person approval passed",
+  );
 } finally {
   await dispose();
 }
