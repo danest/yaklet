@@ -1,0 +1,34 @@
+# Workflows
+
+Choose **Workflows** in web chat. Select an action, enter the record ID and
+choose **Check record**. Read the current title and status before confirming.
+Local development uses fictional records with suggested IDs. No external
+actions run in this mode. Finance uses the restricted payments collection.
+
+## Bring your own service
+
+Set WORKFLOW_WORKSPACE on the API Worker to the exact workspace ID,
+WORKFLOW_URL to your fixed HTTPS gateway without query or credentials,
+WORKFLOW_TOKEN as a secret, and WORKFLOW_CATALOG to a JSON array like this.
+
+```json
+[{"id":"sales","name":"Sales","button":"Schedule follow-up","scope":"company","example":""}]
+```
+
+Use a restricted Knowledge collection ID for private actions. Company gives
+all full members edit access. Readers can look up a record. Editors and
+managers can request an operation. Choose a distinct stable ID per operation.
+
+The gateway receives an authenticated POST (bearer token) containing
+`{"operation":"lookup","connector":"sales","record":"DEAL-104"}`.
+Return 200 with string fields id, title, status and version, each up to 256
+bytes. Change the version when any relevant state changes. Only include
+data appropriate for the collection. Yaklet checks again on confirmation.
+
+For execution the gateway receives operation "execute", connector, record
+and version. Verify the version atomically and deduplicate Idempotency-Key
+before accepting the configured operation. Return 204 only after durable
+acceptance. Other responses and timeouts are ambiguous. Reconcile with
+your provider before proceeding. Yaklet reserves one attempt per workspace,
+mode, connector, record and version. Start with a sandbox adapter. This
+protocol does not install vendor credentials or native third-party adapters.

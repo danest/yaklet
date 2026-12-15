@@ -17,6 +17,7 @@ import { Route as WWorkspaceIdIntegrationsRouteImport } from './routes/w.$worksp
 import { Route as WWorkspaceIdKnowledgeRouteImport } from './routes/w.$workspaceId.knowledge'
 import { Route as WWorkspaceIdSettingsRouteImport } from './routes/w.$workspaceId.settings'
 import { Route as WWorkspaceIdSupportRouteImport } from './routes/w.$workspaceId.support'
+import { Route as WWorkspaceIdWorkflowsRouteImport } from './routes/w.$workspaceId.workflows'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
@@ -59,6 +60,11 @@ const WWorkspaceIdSupportRoute = WWorkspaceIdSupportRouteImport.update({
   path: '/support',
   getParentRoute: () => WWorkspaceIdRoute,
 } as any)
+const WWorkspaceIdWorkflowsRoute = WWorkspaceIdWorkflowsRouteImport.update({
+  id: '/workflows',
+  path: '/workflows',
+  getParentRoute: () => WWorkspaceIdRoute,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
@@ -68,6 +74,7 @@ export interface FileRoutesByFullPath {
   '/w/$workspaceId/knowledge': typeof WWorkspaceIdKnowledgeRoute
   '/w/$workspaceId/settings': typeof WWorkspaceIdSettingsRoute
   '/w/$workspaceId/support': typeof WWorkspaceIdSupportRoute
+  '/w/$workspaceId/workflows': typeof WWorkspaceIdWorkflowsRoute
   '/w/$workspaceId/': typeof WWorkspaceIdIndexRoute
 }
 export interface FileRoutesByTo {
@@ -77,6 +84,7 @@ export interface FileRoutesByTo {
   '/w/$workspaceId/knowledge': typeof WWorkspaceIdKnowledgeRoute
   '/w/$workspaceId/settings': typeof WWorkspaceIdSettingsRoute
   '/w/$workspaceId/support': typeof WWorkspaceIdSupportRoute
+  '/w/$workspaceId/workflows': typeof WWorkspaceIdWorkflowsRoute
   '/w/$workspaceId': typeof WWorkspaceIdIndexRoute
 }
 export interface FileRoutesById {
@@ -88,6 +96,7 @@ export interface FileRoutesById {
   '/w/$workspaceId/knowledge': typeof WWorkspaceIdKnowledgeRoute
   '/w/$workspaceId/settings': typeof WWorkspaceIdSettingsRoute
   '/w/$workspaceId/support': typeof WWorkspaceIdSupportRoute
+  '/w/$workspaceId/workflows': typeof WWorkspaceIdWorkflowsRoute
   '/w/$workspaceId/': typeof WWorkspaceIdIndexRoute
 }
 export interface FileRouteTypes {
@@ -100,6 +109,7 @@ export interface FileRouteTypes {
     | '/w/$workspaceId/knowledge'
     | '/w/$workspaceId/settings'
     | '/w/$workspaceId/support'
+    | '/w/$workspaceId/workflows'
     | '/w/$workspaceId/'
   fileRoutesByTo: FileRoutesByTo
   to:
@@ -109,6 +119,7 @@ export interface FileRouteTypes {
     | '/w/$workspaceId/knowledge'
     | '/w/$workspaceId/settings'
     | '/w/$workspaceId/support'
+    | '/w/$workspaceId/workflows'
     | '/w/$workspaceId'
   id:
     | '__root__'
@@ -119,6 +130,7 @@ export interface FileRouteTypes {
     | '/w/$workspaceId/knowledge'
     | '/w/$workspaceId/settings'
     | '/w/$workspaceId/support'
+    | '/w/$workspaceId/workflows'
     | '/w/$workspaceId/'
   fileRoutesById: FileRoutesById
 }
@@ -186,6 +198,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof WWorkspaceIdSupportRouteImport
       parentRoute: typeof WWorkspaceIdRoute
     }
+    '/w/$workspaceId/workflows': {
+      id: '/w/$workspaceId/workflows'
+      path: '/workflows'
+      fullPath: '/w/$workspaceId/workflows'
+      preLoaderRoute: typeof WWorkspaceIdWorkflowsRouteImport
+      parentRoute: typeof WWorkspaceIdRoute
+    }
   }
 }
 
@@ -194,6 +213,7 @@ interface WWorkspaceIdRouteChildren {
   WWorkspaceIdKnowledgeRoute: typeof WWorkspaceIdKnowledgeRoute
   WWorkspaceIdSettingsRoute: typeof WWorkspaceIdSettingsRoute
   WWorkspaceIdSupportRoute: typeof WWorkspaceIdSupportRoute
+  WWorkspaceIdWorkflowsRoute: typeof WWorkspaceIdWorkflowsRoute
   WWorkspaceIdIndexRoute: typeof WWorkspaceIdIndexRoute
 }
 
@@ -202,6 +222,7 @@ const WWorkspaceIdRouteChildren: WWorkspaceIdRouteChildren = {
   WWorkspaceIdKnowledgeRoute: WWorkspaceIdKnowledgeRoute,
   WWorkspaceIdSettingsRoute: WWorkspaceIdSettingsRoute,
   WWorkspaceIdSupportRoute: WWorkspaceIdSupportRoute,
+  WWorkspaceIdWorkflowsRoute: WWorkspaceIdWorkflowsRoute,
   WWorkspaceIdIndexRoute: WWorkspaceIdIndexRoute,
 }
 

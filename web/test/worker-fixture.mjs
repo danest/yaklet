@@ -12,6 +12,7 @@ import {
 const root = new URL("../../crates/server/build/", import.meta.url);
 const classes = ["Directory", "Workspace", "Hub"];
 export const actions = { status: 204, calls: [] };
+export const gateway = { version: "1", status: 204, calls: [] };
 export const orders = { status: "processing", calls: 0 };
 const testConnectors = process.env.YAKLET_TEST_CONNECTORS === "1";
 const worker = new Miniflare({
@@ -30,6 +31,29 @@ const worker = new Miniflare({
             outboundService: {
               type: "fetcher",
               async handler(req) {
+                if (req.url === "https://flows.example.test/v1") {
+                  assert.equal(
+                    req.headers.get("Authorization"),
+                    "Bearer workflow_fixture_token",
+                  );
+                  const data = await req.json();
+                  if (data.operation === "lookup")
+                    return WorkerResponse.json({
+                      id: data.record,
+                      title: "Acme",
+                      status: "Active",
+                      version: gateway.version,
+                      secret: "internal",
+                    });
+                  gateway.calls.push({
+                    data,
+                    key: req.headers.get("Idempotency-Key"),
+                  });
+                  return new WorkerResponse(null, {
+                    status: gateway.status,
+                    headers: { Location: "https://elsewhere.example.test/" },
+                  });
+                }
                 if (req.url === "https://actions.example.test/v1") {
                   if (
                     req.method !== "POST" ||
@@ -99,6 +123,34 @@ const worker = new Miniflare({
         env: {
           ...(testConnectors
             ? {
+                WORKFLOW_WORKSPACE: { type: "text", value: "dev-team" },
+                WORKFLOW_URL: {
+                  type: "text",
+                  value: "https://flows.example.test/v1",
+                },
+                WORKFLOW_TOKEN: {
+                  type: "text",
+                  value: "workflow_fixture_token",
+                },
+                WORKFLOW_CATALOG: {
+                  type: "text",
+                  value: JSON.stringify([
+                    {
+                      id: "sales",
+                      name: "Sales",
+                      button: "Follow up",
+                      scope: "company",
+                      example: "",
+                    },
+                    {
+                      id: "billing",
+                      name: "Finance",
+                      button: "Draft reminder",
+                      scope: "support_billing",
+                      example: "",
+                    },
+                  ]),
+                },
                 SUPPORT_ACTIONS_URL: {
                   type: "text",
                   value: "https://actions.example.test/v1",

@@ -1,0 +1,66 @@
+import { createFileRoute, Link } from "@tanstack/react-router";
+import { useEffect, useState } from "react";
+import { Problem } from "#/components/ui";
+import { flow, type Catalog } from "#/lib/workflows";
+import { Run } from "#/components/workflows/Run";
+export const Route = createFileRoute("/w/$workspaceId/workflows")({
+  ssr: false,
+  component: Workflows,
+  head: () => ({ meta: [{ title: "Workflows · yaklet" }] }),
+});
+function Workflows() {
+  const { workspace, me } = Route.useRouteContext();
+  return <Desk key={workspace.id + me.user.id} workspace={workspace.id} />;
+}
+function Desk({ workspace }: { workspace: string }) {
+  const [catalog, set] = useState<Catalog>();
+  const [error, problem] = useState("");
+  useEffect(() => {
+    flow<Catalog>(workspace, "list")
+      .then(set)
+      .catch((e) => problem(e.message));
+  }, [workspace]);
+  return (
+    <div
+      data-workflows
+      className="mx-auto max-w-3xl space-y-5 px-4 py-7 text-sm text-ink sm:px-8"
+    >
+      <Link
+        className="font-semibold text-blue"
+        to="/w/$workspaceId"
+        params={{ workspaceId: workspace }}
+      >
+        ← Back to chat
+      </Link>
+      <div className="flex flex-wrap items-center gap-3">
+        <h1 className="text-3xl font-bold">Workflows</h1>
+        {catalog && (
+          <span className="rounded-full bg-blue-tint px-3 py-1 text-xs font-semibold text-blue-deep">
+            {
+              {
+                demo: "Simulation",
+                connected: "Connected",
+                off: "Setup needed",
+              }[catalog.mode]
+            }
+          </span>
+        )}
+      </div>
+      {error && <Problem>{error}</Problem>}
+      {catalog && <Run workspace={workspace} catalog={catalog} />}
+      {catalog?.manager && (
+        <details className="text-ink-soft">
+          <summary className="cursor-pointer font-semibold">
+            Connection settings
+          </summary>
+          <p className="mt-2">
+            Your API Worker provides {catalog.items.length} actions available to
+            you. Set WORKFLOW_WORKSPACE, WORKFLOW_URL, WORKFLOW_CATALOG and the
+            WORKFLOW_TOKEN secret to connect a service. Manage who can use each
+            action in Knowledge.
+          </p>
+        </details>
+      )}
+    </div>
+  );
+}
