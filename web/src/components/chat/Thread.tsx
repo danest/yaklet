@@ -4,6 +4,7 @@ import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from "re
 import type { ReactNode } from "react";
 import { channelTitle, typingIn } from "#/lib/chat";
 import type { ChatState, Thread } from "#/lib/chat";
+import { Reviewer } from "./Reviewer";
 import { Composer } from "./Composer";
 import { lastEditable, MessageItem, PendingRow, StopFollowing, groupedWith, rowState, useStayAtEnd } from "./Messages";
 import type { Editing, RowContext } from "./Messages";
@@ -111,6 +112,11 @@ export function ThreadPanel({
           <Icon name="close" />
         </button>
       </header>
+      {canCapture && state.me && !channel.archived && (
+        <div className="max-h-[42%] overflow-y-auto">
+          <Reviewer key={thread.channel_id} user={state.me} workspace={context.workspaceId} thread={thread} />
+        </div>
+      )}
       <div
         ref={box}
         onScroll={() => {

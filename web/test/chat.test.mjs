@@ -14,6 +14,7 @@ const { formatBody, formattedText, findLinks } = await vite.ssrLoadModule("/src/
 const { parseSearch, searchMatches } = await vite.ssrLoadModule("/src/lib/protocol.ts");
 const { mergeMessages, changeLabels, Chat } = await vite.ssrLoadModule("/src/lib/chat.ts");
 const { chatsForUser, forgetChats } = await vite.ssrLoadModule("/src/lib/chat-session.ts");
+const {matchClaim,guidance}=await vite.ssrLoadModule("/src/lib/reviewer.ts");
 const { draftSuggestion } = await vite.ssrLoadModule("/src/lib/support.ts");
 const { sessionToken, COOKIE } = await vite.ssrLoadModule("/src/server/session.ts");
 
@@ -76,6 +77,18 @@ const pieces = [
 function text(random) {
   return Array.from({ length: random(50) }, () => pieces[random(pieces.length)]).join("");
 }
+
+test("thread guidance follows completed messages and withholds stale documents",()=>{
+  const first={body:"Charged them twice!",id:1};
+  const agent={body:"CHARGED them twice",id:2,work:{state:"working"}};
+  assert.equal(matchClaim([first,agent],"charged them twice").id,1);
+  agent.work.state="done";
+  assert.equal(matchClaim([first,agent],"charged them twice").id,2);
+  assert.equal(matchClaim([first],"charge"),undefined);
+  assert.equal(guidance({body:"# Policy\n\nCheck both events",warnings:[]}),"Check both events");
+  assert.equal(guidance({body:"outdated",warnings:["stale"]}),undefined);
+  assert.equal(guidance({body:"archived",warnings:[],archived:true}),undefined);
+});
 
 test("draft suggestions separate quoted text from private agent notes", () => {
   assert.deepEqual(draftSuggestion("T-412 · private notes\r\n\r\n> Hi Mira,\r\n> We can help.\r\n\r\nInternal only."), {
