@@ -106,6 +106,21 @@ ID returns 409. Only the five documented fields are allowed. Supply trusted
 customer and order IDs from your backend. Do not expose signing keys to
 customers or use a public browser to sign requests.
 
+## Review a draft inside web chat
+
+Choose **Use draft** under a completed agent answer in a channel, thread or
+DM. This opens a private editor. When there's a single Markdown quote block
+the editor extracts it. Otherwise it uses the whole answer, which may include
+internal notes. Check the wording before copying or sending. Ask the agent
+to put only the customer-facing text in one quote block for best results.
+
+**Copy reply** works before linking a ticket. A single distinct T-… reference
+is suggested, never loaded automatically. Verify the ID or type one, then
+choose **Load ticket**. Check the recipient and select **Check customer &
+order** for fresh evidence. Only actions you have permission to use appear.
+The dialog does not post edits or ticket records to the thread. Closing it
+discards your edits. Changing the linked ticket keeps the text for review.
+
 ## Configure ticket actions
 
 In **Support → Actions**, choose which buttons the team sees. The lookup

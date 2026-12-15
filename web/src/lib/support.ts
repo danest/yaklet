@@ -1,3 +1,19 @@
+// A suggestion only. Linking a ticket always requires a separate user action.
+export function draftSuggestion(body: string) {
+  const normalized = body.replace(/\r\n?/g, "\n").trim();
+  const ids = new Set(
+    normalized.match(/\bT-[a-zA-Z0-9_]+(?:-[a-zA-Z0-9_]+)*(?![\w-])/g),
+  );
+  const blocks = normalized.match(/^(?:> ?[^\n]*(?:\n|$))+/gm);
+  const quote =
+    blocks?.length === 1 ? blocks[0].replace(/^> ?/gm, "").trim() : "";
+  const ticket = ids.size === 1 ? [...ids][0] : "";
+  return {
+    text: quote || normalized,
+    ticket: ticket.length <= 96 ? ticket : "",
+  };
+}
+
 export type Case = {
   ticket: {
     id: string;

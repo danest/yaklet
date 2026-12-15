@@ -1,6 +1,6 @@
 // Messages: the open channel's, and each message's row, in the channel or
 // its thread, with what can be done to it.
-import { createContext, memo, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createContext, lazy, Suspense, memo, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { ReactNode, RefObject } from "react";
 import type { Chat, ChatState, Pending } from "#/lib/chat";
 import { channelTitle, isolated } from "#/lib/chat";
@@ -13,6 +13,7 @@ import { Icon, PersonPicture, StatusMark, dayLabel, dayOf, isTouch, timeOf, useR
 
 /** Messages from one person within this long show as one group. */
 const GROUP_MS = 5 * 60 * 1000;
+const ChatDraft = lazy(() => import("#/components/support/ChatDraft").then(({ ChatDraft }) => ({ default: ChatDraft })));
 
 export type Place = "channel" | "thread";
 
@@ -272,6 +273,7 @@ export const MessageItem = memo(function MessageItem({
   // elsewhere.
   useRedrawAt(status?.until_ms);
   const showBar = !isEditing;
+  const [drafting, setDrafting] = useState(false);
 
   // Tapped elsewhere on a phone: the buttons go.
   useEffect(() => {
@@ -399,6 +401,15 @@ export const MessageItem = memo(function MessageItem({
             agentName={author?.name ?? message.author}
             ownerName={author?.agent ? (author.agent.owner_id === me ? "you" : (peopleById[author.agent.owner_id]?.name ?? "its owner")) : "its owner"}
           />
+        )}
+        {author?.agent && message.work?.state === "done" && message.body?.trim() && (
+          <div className="mt-1 text-xs">
+            <button type="button" className="cursor-pointer rounded-md bg-blue-wash px-2.5 py-1.5 font-semibold text-blue hover:bg-blue-tint"
+              aria-haspopup="dialog" onClick={() => setDrafting(true)}>Use draft</button>
+            {drafting && <Suspense fallback={<span className="ml-2 text-ink-soft">Opening…</span>}>
+              <ChatDraft workspace={workspaceId} body={message.body} close={() => setDrafting(false)} />
+            </Suspense>}
+          </div>
         )}
         {message.images && <Images images={message.images} workspaceId={workspaceId} />}
         {message.files && <Files files={message.files} workspaceId={workspaceId} />}
