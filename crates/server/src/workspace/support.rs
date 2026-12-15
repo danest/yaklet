@@ -8,6 +8,7 @@ const DESK: &str = "support_desk";
 const BILLING: &str = "support_billing";
 pub(super) fn init(sql: &SqlStorage) {
     tickets::init(sql);
+    actions::init(sql);
     sql.exec("CREATE TABLE IF NOT EXISTS support_events(
         mode TEXT NOT NULL,event TEXT NOT NULL,created INTEGER NOT NULL,
         customer TEXT NOT NULL, kind TEXT NOT NULL, object TEXT NOT NULL,
@@ -27,6 +28,8 @@ pub(super) struct Query {
     ticket: Option<tickets::Input>,
     status: Option<String>,
     base: Option<u32>,
+    buttons: Option<actions::Buttons>,
+    approval: Option<actions::Approval>,
 }
 
 fn invalid() -> Failure {
@@ -297,6 +300,18 @@ impl Workspace {
         ) {
             return self.ticket_request(caller, mode, desk.permission, q);
         }
+        if matches!(
+            q.action.as_str(),
+            "actions" | "configure_actions" | "execute_action"
+        ) {
+            let payments = scopes
+                .iter()
+                .find(|c| c.id == BILLING)
+                .map(|c| c.permission);
+            return self
+                .action_request(caller, mode, desk.permission, payments, q)
+                .await;
+        }
         if q.action == "report" {
             return self.support_report(mode, term, billing);
         }
@@ -354,5 +369,6 @@ impl Workspace {
     }
 }
 
+mod actions;
 mod orders;
 mod tickets;

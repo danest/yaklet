@@ -5,6 +5,7 @@ import {
   money,
   request,
 } from "#/lib/support";
+import { ActionSettings } from "#/components/support/Actions";
 import { Reports } from "#/components/support/Reports";
 import { Tickets } from "#/components/support/Tickets";
 import { createFileRoute, Link } from "@tanstack/react-router";
@@ -168,7 +169,12 @@ function DeskView({ workspace, name }: { workspace: string; name: string }) {
       </header>
       {!desk?.setup && (
         <nav className="mb-5 flex flex-wrap gap-4 sm:gap-6 border-b border-blue-tint">
-          {["Tickets", "Customers & payments", "Reports"].map((tab) => (
+          {[
+            "Tickets",
+            "Customers & payments",
+            "Reports",
+            ...(desk?.manage ? ["Actions"] : []),
+          ].map((tab) => (
             <button
               key={tab}
               className={
@@ -201,6 +207,8 @@ function DeskView({ workspace, name }: { workspace: string; name: string }) {
               : "Enable test events"}
           </Button>
         </Card>
+      ) : view === "Actions" ? (
+        <ActionSettings workspace={workspace} />
       ) : view === "Reports" ? (
         <Reports workspace={workspace} />
       ) : view === "Tickets" ? (

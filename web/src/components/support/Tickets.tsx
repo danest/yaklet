@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { Actions, ReplyEditor, type Review } from "./Actions";
+import { useEffect, useState } from "react";
 import { Card, Button, Field, Problem } from "#/components/ui";
 import {
   type Case,
@@ -77,6 +78,7 @@ export function Tickets({
     setError("");
     try {
       await request(workspace, body);
+      setFound(undefined);
       await refresh();
     } catch (e) {
       setError((e as Error).message);
@@ -283,11 +285,29 @@ function Conversation({
   const [reply, setReply] = useState("");
   const [error, setError] = useState("");
   const [copied, setCopied] = useState("");
+  const [review, setReview] = useState<Review>();
+  const [revision, reload] = useState(0);
+  useEffect(() => {
+    let active = true;
+    request<Review>(workspace, { action: "actions", query: t.id })
+      .then((v) => {
+        if (active) setReview(v);
+      })
+      .catch((e) => {
+        if (active) {
+          setReview(undefined);
+          setError(e.message);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [workspace, t.id, entry.version, revision]);
   async function verify() {
     setEvidence(undefined);
     setError("");
     setChecking(true);
-    setReply("");
+    reload((n) => n + 1);
     setCopied("");
     try {
       const [record, order] = await Promise.all([
@@ -340,9 +360,11 @@ function Conversation({
         {t.message}
       </p>
       <div className="flex flex-wrap gap-4 text-sm">
-        <Button onClick={verify} busy={checking}>
-          {evidence ? "Refresh records" : "Check customer & order"}
-        </Button>
+        {review?.buttons.check && (
+          <Button onClick={verify} busy={checking}>
+            {evidence ? "Refresh records" : "Check customer & order"}
+          </Button>
+        )}
         <Button
           variant="quiet"
           onClick={() =>
@@ -402,37 +424,27 @@ function Conversation({
                     <strong>{money(p)}</strong>
                   </div>
                 ))}
-          {!reply ? (
+          {!reply && (
             <Button
               variant="plain"
               onClick={() => setReply(draft(evidence, t.subject))}
             >
               Prepare reply
             </Button>
-          ) : (
-            <div className="space-y-2">
-              <label className="font-semibold">
-                Suggested reply · Review before sharing
-                <textarea
-                  className="mt-2 block min-h-28 w-full rounded-lg border border-blue-tint p-3 font-normal"
-                  value={reply}
-                  onChange={(e) => {
-                    setReply(e.target.value);
-                    setCopied("");
-                  }}
-                />
-              </label>
-              <div className="flex flex-wrap items-center gap-3">
-                <Button variant="quiet" onClick={() => copy("reply", reply)}>
-                  {copied === "reply" ? "Copied" : "Copy reply"}
-                </Button>
-                <span className="text-xs text-ink-soft">
-                  Local template · Nothing sent
-                </span>
-              </div>
-            </div>
           )}
         </div>
+      )}
+      {review ? (
+        <Actions
+          key={review.preview}
+          review={review}
+          workspace={workspace}
+          reply={reply}
+          setReply={setReply}
+          reload={() => reload((n) => n + 1)}
+        />
+      ) : (
+        <ReplyEditor text={reply} setText={setReply} />
       )}
       {entry.changes.length > 0 && (
         <div className="space-y-1 text-xs text-ink-soft">
