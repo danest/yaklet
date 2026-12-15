@@ -636,6 +636,8 @@ from a ticket to verified order status and a reviewed reply. **Reports**
 charts the queue and, with separate permission, payment events. The
 [setup guide](docs/support.md) covers Stripe test webhooks, signed ticket
 intake, the read-only orders API and agent access in private conversations.
+Under **Actions**, managers can enable ticket lookups, reviewed replies,
+follow-up tasks and full refund requests through a sandbox connector.
 
 ### Agents
 

@@ -106,6 +106,60 @@ ID returns 409. Only the five documented fields are allowed. Supply trusted
 customer and order IDs from your backend. Do not expose signing keys to
 customers or use a public browser to sign requests.
 
+## Configure ticket actions
+
+In **Support → Actions**, choose which buttons the team sees. The lookup
+button uses the Orders API described above. A customer manager can configure
+the buttons and must also manage payments to change the refund setting.
+The other actions require customer edit permission, with payment edit
+permission as well for refunds. Agents cannot configure or execute actions.
+Changing button visibility does not revoke underlying read permissions.
+
+In the demo, all buttons start enabled and confirmations only record simulated
+activity. In a configured workspace, outbound buttons start disabled. **Copy
+reply** works without a connection. Write or paste a draft, or use **Prepare
+reply** after checking records. Choose **Review reply**, verify the ticket
+and recipient, and confirm. Tasks have their own text field. A full refund
+requires a single matching successful payment and a separate confirmation
+showing the amount, currency and payment ID. Verify eligibility first.
+
+### Connect a sandbox handler
+
+1. Use the API Worker's SUPPORT_WORKSPACE and synthetic records described above.
+2. Set SUPPORT_ACTIONS_URL to your integration's fixed HTTPS endpoint without
+   credentials, query or fragment. Set SUPPORT_ACTIONS_TOKEN as a Worker
+   secret. Redeploy the Worker. Never paste secrets into tickets or chat.
+3. Reload **Actions**, enable the operations your handler supports and save.
+   “Configured” means the bindings are present. Test delivery using a sample
+   ticket before relying on them.
+
+The Worker sends a JSON POST with bearer authentication and an
+`Idempotency-Key` header. These are example bodies for each operation.
+
+```json
+{"mode":"test","action":"reply","ticket_id":"T-412","customer_id":"cus_mira","order_id":"YS-1042","text":"Hi Mira, thanks for checking."}
+{"mode":"test","action":"task","ticket_id":"T-410","customer_id":"cus_sana","order_id":"YS-1038","text":"Check the delivery scan."}
+{"mode":"test","action":"refund","ticket_id":"T-410","customer_id":"cus_sana","order_id":"YS-1038","payment_intent_id":"pi_demo_3","amount":12400,"currency":"usd"}
+```
+
+The handler must authenticate the request, enforce its own operation
+allowlist, deduplicate the key, and verify the IDs against trusted records.
+Map the ticket to its actual recipient. For refunds, check the provider's
+current customer, order, currency and full refundable amount in minor units.
+Reject partial, mismatched or ineligible refunds. Keep the handler in sandbox
+mode. Yaklet does not include a direct Stripe refund or email adapter.
+
+Return HTTP 204 only after durably accepting the operation. Acceptance does
+not guarantee delivery or settlement. Yaklet never follows redirects. For
+other responses, timeouts (six seconds) or interruptions, reconcile pending
+or unconfirmed activity with the provider. There are no automatic retries.
+Reservations persist per payment ID for refunds and per ticket, operation
+and trimmed text for replies and tasks. Identical requests stay blocked even
+after an unknown result. The ticket shows the last eight permitted attempts.
+Receipts store actor ID, ticket, action, key, time and state. They omit draft
+text, tokens and provider responses. Refund activity requires payment edit
+permission. Drafts are local and discarded on leaving the ticket.
+
 ## Reports and verification
 
 Select **Reports** to see ticket counts by current status or intake source

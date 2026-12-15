@@ -24,7 +24,7 @@ pub(super) struct Input {
     message: String,
 }
 
-const SELECT:&str="SELECT json_object('ticket',json(input),'source',source,'created_ms',created,
+pub(super) const SELECT:&str="SELECT json_object('ticket',json(input),'source',source,'created_ms',created,
     'status',status,'version',version,'changes',json(changes)) AS value FROM support_tickets WHERE mode=?1";
 
 impl Workspace {

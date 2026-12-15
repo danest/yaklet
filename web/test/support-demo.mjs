@@ -14,6 +14,20 @@ try {
   await desk("sample_tickets");
   await desk("sample_tickets");
   assert.equal((await desk("list")).tickets.length, 3);
+  const preview = async (query) => desk("actions", { query });
+  const first = await preview("T-412");
+  assert.equal(first.refund.id, "pi_demo_0");
+  assert.equal((await preview("T-411")).refund, null);
+  await desk("execute_action", {
+    query: "T-412",
+    approval: {
+      kind: "reply",
+      text: "Demo only",
+      confirmed: true,
+      preview: first.preview,
+    },
+  });
+  assert.equal((await preview("T-412")).receipts[0].state, "simulated");
   const { user_id: agent_id } = await post(
     path + "/agents",
     { name: "Atlas", runtime: "codex" },

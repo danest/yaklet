@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 process.env.YAKLET_TEST_CONNECTORS = "1";
-const { login, worker, api, path, post, dispose, orders } =
+const { login, worker, api, path, post, dispose, orders, actions } =
   await import("./worker-fixture.mjs");
 try {
   const owner = await login("Ana"),
@@ -253,7 +253,98 @@ try {
   assert.deepEqual((await request({ ...report, agent })).payment_events, {
     succeeded: 1,
   });
-  await change("support_desk", 4);
+  const readActions = { action: "actions", query: ticket.id };
+  const initial = await request(readActions);
+  assert.equal(initial.ready, true);
+  assert.equal(initial.buttons.reply, false);
+  const configure = {
+    action: "configure_actions",
+    buttons: { ...initial.buttons, reply: true, task: true, refund: true },
+  };
+  const execute = (kind, preview, text = "", query = ticket.id) => ({
+    action: "execute_action",
+    query,
+    approval: { kind, preview, text, confirmed: true },
+  });
+  await request(execute("reply", initial.preview, "Hello"), 403);
+  await request({ ...configure, agent }, 403);
+  await request(configure);
+  await request(configure, 409);
+  await request(execute("reply", initial.preview, "Hello"), 409);
+  const { preview, refund } = await request(readActions);
+  assert.equal(refund.id, "pi_M");
+  const send = execute("reply", preview, "  Hello Mira  ");
+  await request({ ...send, agent }, 403);
+  await request(
+    { ...send, approval: { ...send.approval, confirmed: false } },
+    400,
+  );
+  await request(execute("reply", preview, " "), 400);
+  await request(execute("unknown", preview), 403);
+  assert.equal(actions.calls.length, 0);
+  await request(send);
+  await request(send, 409);
+  assert.deepEqual(actions.calls[0].body, {
+    action: "reply",
+    mode: "test",
+    ticket_id: "T-412",
+    customer_id: "cus_M",
+    order_id: "YS-1042",
+    text: "Hello Mira",
+  });
+  assert.match(actions.calls[0].key, /^[a-f0-9]{64}$/);
+  const pay = execute("refund", preview);
+  await request({ ...pay, approval: { ...pay.approval, amount: 1 } }, 400);
+  await Promise.all([request(pay), request(pay, 409)]);
+  const other = await request({ ...readActions, query: "T-413" });
+  await request(execute("refund", other.preview, "", "T-413"), 409);
+  assert.equal(actions.calls.length, 2);
+  assert.deepEqual(actions.calls[1].body, {
+    action: "refund",
+    mode: "test",
+    ticket_id: "T-412",
+    customer_id: "cus_M",
+    order_id: "YS-1042",
+    payment_intent_id: "pi_M",
+    amount: 8900,
+    currency: "usd",
+  });
+  for (const status of [302, 503]) {
+    actions.status = status;
+    const task = execute("task", preview, "Verify shipment " + status);
+    assert(!JSON.stringify(await request(task, 502)).includes("private"));
+    await request(task, 409);
+  }
+  assert.equal(actions.calls.length, 4);
+  assert.equal((await request(readActions)).receipts[0].state, "unconfirmed");
+  await change("support_desk", 4, { [bob.hello.user_id]: "read" });
+  await request(send, 403, bob);
+  await change("support_desk", 5, { [bob.hello.user_id]: "edit" });
+  const limitedActions = await request(readActions, 200, bob);
+  assert.equal(limitedActions.refund, null);
+  assert(!JSON.stringify(limitedActions).includes("pi_M"));
+  assert(!limitedActions.receipts.some((r) => r.kind === "refund"));
+  await request(configure, 403, bob);
+  await request(execute("refund", limitedActions.preview), 403, bob);
+  actions.status = 204;
+  await request(
+    execute("task", limitedActions.preview, "Check shipping"),
+    200,
+    bob,
+  );
+  await change("support_desk", 6);
+  await request(
+    execute("task", limitedActions.preview, "Check carrier"),
+    403,
+    bob,
+  );
+  await request({ ...resolve, status: "open", base: 4 });
+  await request(execute("reply", preview, "Changed"), 409);
+  await request({ ...resolve, base: 5 });
+  assert.equal(actions.calls.length, 5);
+  console.log(
+    "Action permissions, approvals, replay protection, provider failures and receipt filtering passed",
+  );
   await request({ ...report, agent }, 403);
   for (let i = 0; i < 101; i++)
     await request({

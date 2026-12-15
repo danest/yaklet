@@ -11,6 +11,7 @@ import {
 // No connection to a development workspace, deployed Worker or remote storage.
 const root = new URL("../../crates/server/build/", import.meta.url);
 const classes = ["Directory", "Workspace", "Hub"];
+export const actions = { status: 204, calls: [] };
 export const orders = { status: "processing", calls: 0 };
 const testConnectors = process.env.YAKLET_TEST_CONNECTORS === "1";
 const worker = new Miniflare({
@@ -28,7 +29,26 @@ const worker = new Miniflare({
         ? {
             outboundService: {
               type: "fetcher",
-              handler(req) {
+              async handler(req) {
+                if (req.url === "https://actions.example.test/v1") {
+                  if (
+                    req.method !== "POST" ||
+                    req.headers.get("Authorization") !==
+                      "Bearer action_test_fixture_only"
+                  )
+                    return new WorkerResponse(null, { status: 401 });
+                  actions.calls.push({
+                    key: req.headers.get("Idempotency-Key"),
+                    body: await req.json(),
+                  });
+                  return new WorkerResponse(
+                    actions.status === 204 ? null : "private failure",
+                    {
+                      status: actions.status,
+                      headers: { Location: "https://other.example.test/" },
+                    },
+                  );
+                }
                 orders.calls++;
                 if (
                   req.method !== "GET" ||
@@ -79,6 +99,14 @@ const worker = new Miniflare({
         env: {
           ...(testConnectors
             ? {
+                SUPPORT_ACTIONS_URL: {
+                  type: "text",
+                  value: "https://actions.example.test/v1",
+                },
+                SUPPORT_ACTIONS_TOKEN: {
+                  type: "text",
+                  value: "action_test_fixture_only",
+                },
                 ORDERS_BASE_URL: {
                   type: "text",
                   value: "https://orders.example.test/v1/orders",
