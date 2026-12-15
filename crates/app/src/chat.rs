@@ -7075,6 +7075,31 @@ impl Chat {
                 reply,
                 cx,
             ),
+            "support_customer" | "support_order" => {
+                let reply = call.answer.clone();
+                let request = agent_tools::support_request(
+                    &call.tool,
+                    &call.args,
+                    &session.agent_id,
+                    &conversation.id,
+                );
+                let api = self.api.clone();
+                let workspace = self.workspace_id.clone();
+                cx.spawn(async move |_, cx| {
+                    let answer = cx
+                        .background_executor()
+                        .spawn(async move {
+                            request.and_then(|req| {
+                                api.support(&workspace, &req)
+                                    .map(|v| v.to_string())
+                                    .map_err(|err| err.to_string())
+                            })
+                        })
+                        .await;
+                    let _ = reply.send(answer);
+                })
+                .detach();
+            }
             "knowledge_collections"
             | "list_knowledge"
             | "search_knowledge"

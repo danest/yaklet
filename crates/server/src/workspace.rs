@@ -1596,7 +1596,7 @@ impl Workspace {
                 self.someone_connected();
                 Ok(response)
             }
-            (Method::Post, ["support"]) => self.support(&caller, body(&mut req).await?),
+            (Method::Post, ["support"]) => self.support(&caller, body(&mut req).await?).await,
             (Method::Post, ["knowledge"]) => {
                 let request = body(&mut req).await?;
                 self.knowledge(&caller, request)

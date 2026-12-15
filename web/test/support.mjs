@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 process.env.YAKLET_TEST_CONNECTORS = "1";
-const { login, worker, api, path, post, dispose } =
+const { login, worker, api, path, post, dispose, orders } =
   await import("./worker-fixture.mjs");
 try {
   const owner = await login("Ana"),
@@ -127,6 +127,60 @@ try {
   assert.equal((await request({ action: "list" }, 200, bob)).billing, false);
   await change("support_desk", 2);
   await request({ action: "list" }, 403, bob);
+  const { user_id: agent_id } = await post(
+    path + "/agents",
+    { name: "Desk agent", runtime: "codex" },
+    owner.token,
+  );
+  const dm = await post(path + "/dms", { user_id: agent_id }, owner.token);
+  const agent = { agent_id, channel_id: dm.id };
+  const lookup = {
+    action: "order",
+    query: "YS-1042",
+    customer: "cus_M",
+    agent,
+  };
+  await request(lookup, 403);
+  await post(
+    path + "/knowledge",
+    { action: "access", agent_id, access: "read" },
+    owner.token,
+  );
+  await request(lookup, 403);
+  await change("support_desk", 3, { [agent_id]: "agent" });
+  await request(
+    {
+      ...lookup,
+      agent: {
+        agent_id,
+        channel_id: owner.hello.channels.find((c) => c.name === "general").id,
+      },
+    },
+    403,
+  );
+  await request({ ...lookup, query: "../../accounts" }, 400);
+  assert.equal(orders.calls, 0);
+  const result = await request(lookup);
+  assert.equal(result.status, "processing");
+  assert(!("notes" in result || "amount" in result));
+  orders.status = "shipped";
+  assert.equal((await request(lookup)).status, "shipped");
+  assert.equal(orders.calls, 2);
+  await request({ ...lookup, customer: "cus_wrong" }, 404);
+  for (const status of ["redirect", "offline", "huge", "unexpected"]) {
+    orders.status = status;
+    const error = await request(lookup, 502);
+    assert(!JSON.stringify(error).includes("private"));
+  }
+  assert.equal(orders.calls, 7);
+  const find = { action: "customer", query: "cus_M", agent };
+  await request({ action: "list", agent }, 403);
+  assert.deepEqual((await request(find)).payment_events, []);
+  await change("support_billing", 3, { [agent_id]: "agent" });
+  assert.equal((await request(find)).payment_events[0].id, "pi_M");
+  await change("support_desk", 4);
+  await request(lookup, 403);
+  console.log("Order freshness, response filtering and DM permissions passed");
   await deliver({ ...profile, id: "evt_gone", type: "customer.deleted" });
   assert.equal((await request({ action: "list" })).customers.length, 0);
   console.log("Signed Stripe events and customer/payment access passed");

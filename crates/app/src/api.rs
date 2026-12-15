@@ -421,6 +421,22 @@ impl Api {
         json(self.send("PATCH", &path, Some(update))?)
     }
 
+    pub fn support(
+        &self,
+        workspace: &str,
+        request: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let client = Self {
+            log: None,
+            ..self.clone()
+        };
+        json(client.send(
+            "POST",
+            &format!("/workspaces/{workspace}/support"),
+            Some(request),
+        )?)
+    }
+
     /// Keep private document contents out of the development network log.
     pub fn knowledge<T: DeserializeOwned>(
         &self,

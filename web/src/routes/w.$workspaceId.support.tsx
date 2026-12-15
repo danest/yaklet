@@ -62,6 +62,95 @@ async function request<T>(workspace: string, body: object) {
     );
   return data as T;
 }
+type Order = {
+  id: string;
+  customer_id: string;
+  source: string;
+  checked_ms: number;
+  status: string;
+  carrier: string | null;
+};
+function OrderLookup({
+  workspace,
+  customer,
+  suggestion,
+}: {
+  workspace: string;
+  customer: Customer;
+  suggestion: string;
+}) {
+  const [order, setOrder] = useState<Order>();
+  const [id, setId] = useState(suggestion);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  async function lookup() {
+    setBusy(true);
+    setOrder(undefined);
+    setError("");
+    try {
+      setOrder(
+        await request<Order>(workspace, {
+          action: "order",
+          customer: customer.id,
+          query: id.trim(),
+        }),
+      );
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <Card className="space-y-4">
+      <form
+        className="flex flex-wrap items-center gap-3"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void lookup();
+        }}
+      >
+        <div className="mr-auto">
+          <h2 className="text-lg font-semibold">Order lookup</h2>
+          <p className="text-sm text-ink-soft">
+            Check fulfillment for {customer.name ?? customer.id} · {customer.id}
+          </p>
+        </div>
+        <input
+          className="min-h-10 w-44 rounded-lg border border-blue-tint px-3 text-sm"
+          aria-label="Order ID"
+          required
+          maxLength={96}
+          disabled={busy}
+          placeholder="Order ID"
+          value={id}
+          onChange={(e) => {
+            setOrder(undefined);
+            setError("");
+            setId(e.target.value);
+          }}
+        />
+        <Button busy={busy} disabled={!id.trim()}>
+          {order ? "Refresh order" : "Fetch order"}
+        </Button>
+      </form>
+      {error && <Problem>{error}</Problem>}
+      {order && (
+        <div className="flex flex-wrap items-center gap-3 rounded-lg bg-blue-wash p-4 text-sm">
+          <strong>{order.id}</strong>
+          <span className="rounded-full bg-blue-tint px-3 py-1 font-semibold text-blue-deep capitalize">
+            {order.status}
+          </span>
+          {order.carrier && <span>{order.carrier}</span>}
+          <span className="ml-auto text-ink-soft">
+            {order.source} · Checked{" "}
+            {new Date(order.checked_ms).toLocaleTimeString()}
+          </span>
+        </div>
+      )}
+    </Card>
+  );
+}
 function DeskView({ workspace, name }: { workspace: string; name: string }) {
   const [desk, setDesk] = useState<Desk>();
   const [error, setError] = useState("");
@@ -162,6 +251,18 @@ function DeskView({ workspace, name }: { workspace: string; name: string }) {
           </form>
           {desk && (
             <div className="space-y-5">
+              {desk.customers.length === 1 && (
+                <OrderLookup
+                  key={desk.customers[0].id}
+                  workspace={workspace}
+                  customer={desk.customers[0]}
+                  suggestion={
+                    desk.payments.find(
+                      (p) => p.customer === desk.customers[0].id && p.order,
+                    )?.order ?? ""
+                  }
+                />
+              )}
               <div className="grid items-start gap-5 md:grid-cols-[minmax(225px,1fr)_2fr]">
                 <Card className="space-y-3">
                   <h2 className="text-lg font-semibold">Customers</h2>

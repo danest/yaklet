@@ -1,11 +1,18 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { Miniflare, Log, LogLevel } from "miniflare";
+import {
+  Miniflare,
+  Log,
+  LogLevel,
+  Response as WorkerResponse,
+} from "miniflare";
 
 // Exercise the actual Wasm and SQLite queries with fresh, disposable state.
 // No connection to a development workspace, deployed Worker or remote storage.
 const root = new URL("../../crates/server/build/", import.meta.url);
 const classes = ["Directory", "Workspace", "Hub"];
+export const orders = { status: "processing", calls: 0 };
+const testConnectors = process.env.YAKLET_TEST_CONNECTORS === "1";
 const worker = new Miniflare({
   cf: false,
   log: new Log(LogLevel.WARN),
@@ -17,21 +24,76 @@ const worker = new Miniflare({
   enableDevRegistry: false,
   workers: [
     {
+      dev: testConnectors
+        ? {
+            outboundService: {
+              type: "fetcher",
+              handler(req) {
+                orders.calls++;
+                if (
+                  req.method !== "GET" ||
+                  req.headers.get("Authorization") !==
+                    "Bearer order_test_fixture_only" ||
+                  req.url !== "https://orders.example.test/v1/orders/YS-1042"
+                )
+                  return new WorkerResponse(null, { status: 401 });
+                if (orders.status === "redirect")
+                  return new WorkerResponse(null, {
+                    status: 302,
+                    headers: { Location: "https://other.example.test/" },
+                  });
+                if (orders.status === "huge")
+                  return new WorkerResponse("x".repeat(32769));
+                if (orders.status === "offline")
+                  return new WorkerResponse("private upstream error", {
+                    status: 503,
+                  });
+                return WorkerResponse.json({
+                  id: "YS-1042",
+                  customer_id: "cus_M",
+                  status: orders.status,
+                  carrier: "Example Courier",
+                  notes: "private upstream note",
+                  amount: 8900,
+                });
+              },
+            },
+          }
+        : undefined,
       config: {
         name: "yaklet",
         compatibilityDate: "2026-09-01",
         manifest: {
           mainModule: "index.js",
           modules: {
-            "index.js": { type: "esm", contents: readFileSync(new URL("index.js", root), "utf8") },
-            "index_bg.wasm": { type: "wasm", contents: readFileSync(new URL("index_bg.wasm", root)) },
+            "index.js": {
+              type: "esm",
+              contents: readFileSync(new URL("index.js", root), "utf8"),
+            },
+            "index_bg.wasm": {
+              type: "wasm",
+              contents: readFileSync(new URL("index_bg.wasm", root)),
+            },
           },
         },
         env: {
-          ...(process.env.YAKLET_TEST_CONNECTORS === "1" ? {
-            SUPPORT_WORKSPACE: { type: "text", value: "dev-team" },
-            STRIPE_WEBHOOK_SECRET: { type: "text", value: "whsec_local_fixture_only" },
-          } : {}),
+          ...(testConnectors
+            ? {
+                ORDERS_BASE_URL: {
+                  type: "text",
+                  value: "https://orders.example.test/v1/orders",
+                },
+                ORDERS_TOKEN: {
+                  type: "text",
+                  value: "order_test_fixture_only",
+                },
+                SUPPORT_WORKSPACE: { type: "text", value: "dev-team" },
+                STRIPE_WEBHOOK_SECRET: {
+                  type: "text",
+                  value: "whsec_local_fixture_only",
+                },
+              }
+            : {}),
           DEV_TOOLS: { type: "text", value: "true" },
           HOSTED: { type: "text", value: "true" },
           FILES: { type: "r2", name: "files" },
@@ -42,7 +104,12 @@ const worker = new Miniflare({
             ]),
           ),
         },
-        exports: Object.fromEntries(classes.map((name) => [name, { type: "durable-object", storage: "sqlite" }])),
+        exports: Object.fromEntries(
+          classes.map((name) => [
+            name,
+            { type: "durable-object", storage: "sqlite" },
+          ]),
+        ),
       },
     },
   ],
@@ -53,7 +120,10 @@ const sockets = [];
 async function post(route, body, token) {
   const res = await worker.dispatchFetch(api + route, {
     method: "POST",
-    headers: { "Content-Type": "application/json", ...(token ? { Authorization: "Bearer " + token } : {}) },
+    headers: {
+      "Content-Type": "application/json",
+      ...(token ? { Authorization: "Bearer " + token } : {}),
+    },
     body: JSON.stringify(body),
   });
   assert.ok(res.ok, route + " " + res.status);
