@@ -40,3 +40,33 @@ records only. The development server allows test sign-in and shared mail.
 
 Run `worker-build --release` in crates/server and then `node test/support.mjs`
 in web. The tests use disposable state and local signatures.
+
+## Look up an order
+
+Select a customer on the web and enter an order ID. Every fetch checks the
+customer ID on the order. Demo mode simulates fulfillment locally.
+For an external test system, set ORDERS_BASE_URL to an HTTPS collection path
+like https://orders.example.test/v1/orders and install ORDERS_TOKEN as an API
+Worker secret for the configured workspace. Use a read-only sandbox token.
+The server sends a fresh GET to that path plus /{order_id} with bearer
+authorization. Use plain letters, digits, hyphens and underscores in IDs.
+The API should return a response of at most 32 KiB like this.
+
+```json
+{"id":"YS-1042","customer_id":"cus_mira","status":"shipped","carrier":"Parcel Express"}
+```
+
+Supported statuses are received, processing, packed, shipped, delivered,
+canceled, returned and delayed. Carrier is optional. Only these fields and
+the check time and source reach the caller. No order is cached. The check
+time records when the API answered, not when a shipment changed. Redirects,
+timeouts over six seconds, mismatched IDs and unknown statuses fail closed.
+
+For a desktop agent, enable Read in Knowledge → Your agents. Grant both
+the owner and the named agent access to Support · Customers. Add the
+corresponding payment grants only if needed. In a direct chat ask the agent
+to use `support_customer` with the exact customer ID and `support_order`
+with both customer and order IDs. For example, ask “Check cus_mira and order
+YS-1042. What happened to each payment attempt and has it shipped? Cite the
+check time.” The agent can only read through these tools. A model provider
+may receive this data. Never use real customer data in the demo.

@@ -21,6 +21,8 @@ pub(super) struct Query {
     #[serde(default)]
     query: String,
     agent: Option<Context>,
+    #[serde(default)]
+    customer: String,
 }
 
 fn invalid() -> Failure {
@@ -202,7 +204,7 @@ impl Workspace {
             .collect()
     }
 
-    pub(super) fn support(&self, caller: &Identity, q: Query) -> Api<Response> {
+    pub(super) async fn support(&self, caller: &Identity, q: Query) -> Api<Response> {
         let mode = self.support_mode()?;
         let admin = caller.role.unwrap_or_default().manages_people() && q.agent.is_none();
         if !self.desk_ready()? {
@@ -227,26 +229,57 @@ impl Workspace {
         if term.len() > 160 || term.chars().any(char::is_control) {
             return fail(400, "Use a shorter search.");
         }
-        if !matches!(q.action.as_str(), "list" | "setup") || q.agent.is_some() {
+        if q.action == "order" {
+            if !identifier(term) || !identifier(&q.customer) || !q.customer.starts_with("cus_") {
+                return fail(400, "Specify an order and a customer ID.");
+            }
+            let order = self.lookup_order(mode, term, &q.customer).await?;
+            // A grant or the DM can change while the external request is in flight.
+            if !self
+                .support_grants(caller, q.agent)?
+                .iter()
+                .any(|c| c.id == DESK)
+            {
+                return Err(denied());
+            }
+            return json(&order);
+        }
+        let specific = q.action == "customer";
+        if specific && !(identifier(term) && term.starts_with("cus_")) {
+            return fail(400, "Use the exact customer ID.");
+        }
+        if !specific && (!matches!(q.action.as_str(), "list" | "setup") || q.agent.is_some()) {
             return Err(denied());
         }
-        let customers=self.support_rows("WITH profiles AS (
+        let mut customers=self.support_rows("WITH profiles AS (
           SELECT summary AS value,created,customer,ROW_NUMBER() OVER(PARTITION BY customer ORDER BY json_extract(summary,'$.deleted') DESC,created DESC,rowid DESC) AS pos
           FROM support_events WHERE mode=?1 AND kind='profile')
           SELECT value FROM profiles WHERE pos=1 AND NOT json_extract(value,'$.deleted')
           AND (?2='' OR customer=?2 OR lower(json_extract(value,'$.email'))=lower(?2)
           OR instr(lower(json_extract(value,'$.name')),lower(?2))>0)
           ORDER BY created DESC,customer LIMIT 100",mode,term)?;
-        let payments = if billing {
+        let mut payments = if billing {
             self.support_rows("SELECT summary AS value FROM support_events
           WHERE mode=?1 AND kind='payment' AND (?2='' OR customer=?2 OR object=?2 OR json_extract(summary,'$.order')=?2)
           ORDER BY created DESC,event LIMIT 100",mode,term)?
         } else {
             vec![]
         };
+        if specific {
+            customers.retain(|c| c["id"] == term);
+            payments.retain(|p| p["customer"] == term);
+            if customers.is_empty() {
+                return fail(404, "Customer unavailable.");
+            }
+            return json(
+                &json!({"mode":mode,"customer":customers[0],"payment_access":billing,"payment_events":payments,"source":"Stripe event history","checked_ms":now_ms()}),
+            );
+        }
         json(
             &json!({"mode":mode,"customers":customers,"payments":payments,"billing":billing,
             "manage":desk.permission==Permission::Manage,"edit":matches!(desk.permission,Permission::Manage|Permission::Edit)}),
         )
     }
 }
+
+mod orders;
