@@ -40,6 +40,8 @@ pub(super) struct Query {
     confirmed: bool,
     rule: Option<rules::Rule>,
     request: Option<String>,
+    task: Option<String>,
+    days: Option<u8>,
 }
 fn denied() -> Failure {
     Failure(403, "This workflow is unavailable for your account.".into())
@@ -231,6 +233,9 @@ impl Workspace {
     pub(super) async fn workflow(&self, caller: &Identity, q: Query) -> Api<Response> {
         let cat = self.catalog()?;
         let mode = cat.mode;
+        if matches!(q.action.as_str(), "inbox" | "task" | "complete" | "decline") {
+            return self.inbox(caller, &cat, &q);
+        }
         if q.action == "list" {
             let grants = self.support_grants(caller, None)?;
             let items: Vec<_> =

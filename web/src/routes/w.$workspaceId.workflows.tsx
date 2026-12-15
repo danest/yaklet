@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { Problem } from "#/components/ui";
 import { flow, type Catalog } from "#/lib/workflows";
 import { Builder } from "#/components/workflows/Builder";
+import { Inbox } from "#/components/workflows/Inbox";
 import { Run } from "#/components/workflows/Run";
 export const Route = createFileRoute("/w/$workspaceId/workflows")({
   ssr: false,
@@ -54,6 +55,7 @@ function Desk({ workspace }: { workspace: string }) {
           <nav className="flex gap-5 border-b border-blue-tint">
             {[
               "Run",
+              "Inbox",
               ...(catalog.items.some((i) => i.permission === "manage")
                 ? ["Manage"]
                 : []),
@@ -72,6 +74,7 @@ function Desk({ workspace }: { workspace: string }) {
               </button>
             ))}
           </nav>
+          {tab === "Inbox" && <Inbox workspace={workspace} />}
           {tab === "Run" && <Run workspace={workspace} catalog={catalog} />}
           {tab === "Manage" && (
             <Builder workspace={workspace} catalog={catalog} saved={set} />
