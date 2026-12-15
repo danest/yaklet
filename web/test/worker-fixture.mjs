@@ -123,6 +123,10 @@ const worker = new Miniflare({
         env: {
           ...(testConnectors
             ? {
+                WORKFLOW_WEBHOOK_SECRET: {
+                  type: "text",
+                  value: "flow_local_fixture_only",
+                },
                 WORKFLOW_WORKSPACE: { type: "text", value: "dev-team" },
                 WORKFLOW_URL: {
                   type: "text",

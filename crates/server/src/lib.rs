@@ -178,12 +178,18 @@ async fn route(req: Request, env: Env) -> Result<Response> {
         // A published page's file, by its public address.
         ["s", publish_id, rest @ ..] => serve_published(&req, &env, publish_id, rest).await,
         // Signed integration events are delivered to just the configured workspace.
-        ["events", workspace, kind @ ("stripe" | "tickets")]
-            if plain(workspace) && req.method() == Method::Post =>
-        {
+        [
+            "events",
+            workspace,
+            kind @ ("stripe" | "tickets" | "workflows"),
+        ] if plain(workspace) && req.method() == Method::Post => {
             let mut req = req;
             if !env
-                .var("SUPPORT_WORKSPACE")
+                .var(if *kind == "workflows" {
+                    "WORKFLOW_WORKSPACE"
+                } else {
+                    "SUPPORT_WORKSPACE"
+                })
                 .is_ok_and(|id| id.to_string() == *workspace)
             {
                 return Response::error("not found", 404);

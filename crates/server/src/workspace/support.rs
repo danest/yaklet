@@ -45,7 +45,7 @@ fn identifier(s: &str) -> bool {
     s.len() <= 96 && crate::plain(s)
 }
 
-fn signed(raw: &[u8], signature: &str, key: &str, now: i64) -> bool {
+pub(super) fn signed(raw: &[u8], signature: &str, key: &str, now: i64) -> bool {
     if key.is_empty() || signature.len() > 2048 {
         return false;
     }

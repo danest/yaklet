@@ -3,6 +3,7 @@ export type Rule = {
   status: string;
   approval: boolean;
   paused: boolean;
+  monitor: boolean;
   note: string;
 };
 export type Item = {

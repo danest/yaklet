@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import assert from "node:assert/strict";
 process.env.YAKLET_TEST_CONNECTORS = "1";
 const { worker, login, api, path, gateway, dispose, post } =
@@ -115,6 +116,46 @@ try {
   );
   assert(!JSON.stringify(metrics).includes("DEAL-104"));
   console.log("Analytics match receipts without leaking private record IDs");
+  const event = async (event, status = 200, age = 0) => {
+    const time = Math.floor(Date.now() / 1000) - age,
+      body = JSON.stringify({ event, ...id });
+    const sig = createHmac("sha256", "flow_local_fixture_only")
+      .update(time + "." + body)
+      .digest("hex");
+    const r = await worker.dispatchFetch(api + "/events/dev-team/workflows", {
+      method: "POST",
+      headers: { "Yaklet-Signature": "t=" + time + ",v1=" + sig },
+      body,
+    });
+    assert.equal(r.status, status);
+    return (await r.json()).state;
+  };
+  assert.equal(await event("test1"), "off");
+  const active = (await flow("list")).items.find(
+    (i) => i.connector.id === "sales",
+  ).rule;
+  const monitor = await flow("configure", {
+    connector: "sales",
+    rule: { ...active, monitor: true },
+  });
+  await event("test1", 400, 310);
+  assert.equal(await event("test1"), "queued");
+  assert.equal(await event("test1"), "duplicate");
+  assert.equal((await flow("inbox")).events.length, 1);
+  assert.equal((await flow("inbox", {}, 200, bob)).events.length, 0);
+  const dismiss = { connector: "sales", request: "test1" };
+  await flow("dismiss", dismiss, 403, bob);
+  assert.equal((await flow("dismiss", dismiss)).events.length, 0);
+  assert.equal(await event("test1"), "duplicate");
+  await flow("configure", {
+    connector: "sales",
+    rule: { ...monitor, status: "Not Active" },
+  });
+  assert.equal(await event("test2"), "filtered");
+  assert.equal(gateway.calls.length, 3);
+  console.log(
+    "Webhook authentication, opt-in, conditions, deduplication and human-only execution passed",
+  );
 } finally {
   await dispose();
 }
