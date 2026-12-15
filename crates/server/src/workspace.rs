@@ -47,6 +47,7 @@ use guests::Guestness;
 mod models;
 pub(crate) mod pages;
 mod sites;
+mod support;
 mod vault;
 mod web;
 
@@ -1184,6 +1185,7 @@ impl DurableObject for Workspace {
         .expect("index agents by owner");
         create_search_index(&sql);
         knowledge::init(&sql);
+        support::init(&sql);
         let workspace = Self {
             state,
             sql,
@@ -1494,6 +1496,7 @@ impl Workspace {
                 let method = method.to_string();
                 return self.app_call(req, &method).await;
             }
+            ["internal", "stripe"] => return self.stripe_event(&mut req).await,
             ["internal", "hook", hook] => {
                 let hook = hook.to_string();
                 return self.hook_post(req, &hook).await;
@@ -1593,6 +1596,7 @@ impl Workspace {
                 self.someone_connected();
                 Ok(response)
             }
+            (Method::Post, ["support"]) => self.support(&caller, body(&mut req).await?),
             (Method::Post, ["knowledge"]) => {
                 let request = body(&mut req).await?;
                 self.knowledge(&caller, request)

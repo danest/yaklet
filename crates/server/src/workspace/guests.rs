@@ -230,6 +230,7 @@ impl Workspace {
             ["agents", ..]
                 | ["vault", ..]
                 | ["knowledge", ..]
+                | ["support", ..]
                 | ["sites", ..]
                 | ["models", ..]
                 | ["web", ..]

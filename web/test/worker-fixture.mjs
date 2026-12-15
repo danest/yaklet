@@ -28,6 +28,10 @@ const worker = new Miniflare({
           },
         },
         env: {
+          ...(process.env.YAKLET_TEST_CONNECTORS === "1" ? {
+            SUPPORT_WORKSPACE: { type: "text", value: "dev-team" },
+            STRIPE_WEBHOOK_SECRET: { type: "text", value: "whsec_local_fixture_only" },
+          } : {}),
           DEV_TOOLS: { type: "text", value: "true" },
           HOSTED: { type: "text", value: "true" },
           FILES: { type: "r2", name: "files" },

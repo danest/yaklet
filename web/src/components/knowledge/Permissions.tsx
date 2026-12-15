@@ -54,6 +54,17 @@ export function Permissions({ data, self, scope, save, cancel }: Props) {
         and previous revisions. Managers can change access. Choose a second
         manager for continuity.
       </p>
+      {scope.id === "support_desk" && (
+        <p className="font-semibold">
+          This grant also gives access to customer records in Support.
+        </p>
+      )}
+      {scope.id === "support_billing" && (
+        <p className="font-semibold">
+          People and agents with both Support grants can also see payment
+          amounts and events.
+        </p>
+      )}
       <Field
         label="Collection name"
         required
