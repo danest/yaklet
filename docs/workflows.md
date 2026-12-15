@@ -113,3 +113,12 @@ The Finance sample requires the Support payments grant.
 After building the Worker, run `npm run test:company` in web for a full
 10,000-record sweep against a disposable Worker. The shorter smoke test runs
 in `npm run test:worker`. Neither suite contacts external services.
+
+## Act from chat
+
+Hover over a message or tap it, choose **Start workflow** and either check a
+record or save a private follow-up for tomorrow. One unambiguous reference
+like SKU-1000 can prefill the record ID and matching action. Verify the
+suggestion before checking. No lookup happens automatically and the original
+message is not sent to your connector. The task option stores the text you
+approve in your inbox.

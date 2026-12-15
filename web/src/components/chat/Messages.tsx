@@ -4,6 +4,7 @@ import { createContext, lazy, Suspense, memo, useContext, useEffect, useLayoutEf
 import type { ReactNode, RefObject } from "react";
 import type { Chat, ChatState, Pending } from "#/lib/chat";
 import { channelTitle, isolated } from "#/lib/chat";
+import { recordIn } from "#/lib/workflows";
 import { formatBody, onlyEmoji } from "#/lib/format";
 import type { Channel, Message, Person, Replies } from "#/lib/protocol";
 import { AttachmentTile, EditBox } from "./Composer";
@@ -13,6 +14,7 @@ import { Icon, PersonPicture, StatusMark, dayLabel, dayOf, isTouch, timeOf, useR
 
 /** Messages from one person within this long show as one group. */
 const GROUP_MS = 5 * 60 * 1000;
+const ChatWorkflow = lazy(() => import("#/components/workflows/ChatWorkflow"));
 const ChatDraft = lazy(() => import("#/components/support/ChatDraft").then(({ ChatDraft }) => ({ default: ChatDraft })));
 
 export type Place = "channel" | "thread";
@@ -273,6 +275,8 @@ export const MessageItem = memo(function MessageItem({
   // elsewhere.
   useRedrawAt(status?.until_ms);
   const showBar = !isEditing;
+  const record = !author?.agent && !isEditing && me && !peopleById[me]?.guest && recordIn(message.body ?? "");
+  const [running, setRunning] = useState(false);
   const [drafting, setDrafting] = useState(false);
 
   // Tapped elsewhere on a phone: the buttons go.
@@ -411,6 +415,10 @@ export const MessageItem = memo(function MessageItem({
             </Suspense>}
           </div>
         )}
+        {record && (
+          <button type="button" className="mt-1 cursor-pointer rounded-md bg-blue-wash px-2.5 py-1.5 text-xs font-semibold text-blue hover:bg-blue-tint"
+            aria-haspopup="dialog" onClick={() => setRunning(true)}>Actions for {record}</button>
+        )}
         {message.images && <Images images={message.images} workspaceId={workspaceId} />}
         {message.files && <Files files={message.files} workspaceId={workspaceId} />}
         {message.previews && <Previews previews={message.previews} workspaceId={workspaceId} />}
@@ -460,6 +468,9 @@ export const MessageItem = memo(function MessageItem({
           </div>
         )}
       </div>
+      {running && <Suspense fallback={null}>
+        <ChatWorkflow body={message.body ?? ""} workspace={workspaceId} close={() => setRunning(false)} />
+      </Suspense>}
       {showBar && (
         <div
           className={`floating-low absolute top-0 right-4 z-10 -translate-y-1/3 gap-0.5 rounded-lg bg-paper p-0.5 group-focus-visible:flex group-has-[:focus-visible]:flex group-hover:flex ${chosen || picker ? "flex" : "hidden"}`}
@@ -467,6 +478,7 @@ export const MessageItem = memo(function MessageItem({
           {!channel.archived && threadable && button("Reply in thread", "thread", () => openThread(message.id))}
           {!channel.archived &&
             button(pinned ? "Unpin from this conversation" : "Pin to this conversation", "pin", () => chat.pin(message.channel_id, message.id, !pinned), pinned)}
+          {me && !peopleById[me]?.guest && button("Start workflow", "plug", () => { setChosen(false); setRunning(true); })}
           {button(saved ? "Remove from saved" : "Save for later", "bookmark", () => chat.save(message.channel_id, message.id, !saved), saved)}
           {!channel.archived && mine && !message.work &&
             button("Edit", "pencil", () => {

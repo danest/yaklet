@@ -51,3 +51,22 @@ export async function flow<T>(
 }
 export const input =
   "min-h-10 min-w-0 rounded-lg border border-field bg-paper px-3 text-sm";
+
+// Only suggest one unambiguous ID. The person always chooses whether to look it up.
+export function recordIn(body: string) {
+  const found = new Set(
+    body.match(/(?<![\w-])[A-Z][A-Z0-9_]{1,19}-[0-9]{1,32}(?![\w-])/g),
+  );
+  return found.size === 1 ? [...found][0] : "";
+}
+export function suggestRecord(body: string, catalog: Catalog) {
+  const record = recordIn(body);
+  if (!record) return { id: "", record: "" };
+  const prefix = record.split("-")[0].toLowerCase();
+  const matches = catalog.items.filter(
+    ({ connector: c }) =>
+      c.id.toLowerCase() === prefix ||
+      c.example.toLowerCase().startsWith(prefix + "-"),
+  );
+  return { id: matches.length === 1 ? matches[0].connector.id : "", record };
+}

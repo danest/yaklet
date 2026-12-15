@@ -14,7 +14,9 @@ const { formatBody, formattedText, findLinks } = await vite.ssrLoadModule("/src/
 const { parseSearch, searchMatches } = await vite.ssrLoadModule("/src/lib/protocol.ts");
 const { mergeMessages, changeLabels, Chat } = await vite.ssrLoadModule("/src/lib/chat.ts");
 const { chatsForUser, forgetChats } = await vite.ssrLoadModule("/src/lib/chat-session.ts");
-const {matchClaim,guidance}=await vite.ssrLoadModule("/src/lib/reviewer.ts");
+const { suggestRecord } = await vite.ssrLoadModule("/src/lib/workflows.ts");
+const { eligibleAgents, answer } = await vite.ssrLoadModule("/src/lib/specialists.ts");
+const { matchClaim, guidance }=await vite.ssrLoadModule("/src/lib/reviewer.ts");
 const { draftSuggestion } = await vite.ssrLoadModule("/src/lib/support.ts");
 const { sessionToken, COOKIE } = await vite.ssrLoadModule("/src/server/session.ts");
 
@@ -78,7 +80,6 @@ function text(random) {
   return Array.from({ length: random(50) }, () => pieces[random(pieces.length)]).join("");
 }
 
-const {eligibleAgents,answer}=await vite.ssrLoadModule("/src/lib/specialists.ts");
 test("only owned online agents qualify and old DM answers never fill a new review",()=>{
  const agent={user_id:"a",agent:{owner_id:"me"}};
  const people={a:agent,b:{...agent,user_id:"b",agent:{owner_id:"other"}},c:{...agent,user_id:"c"},d:{...agent,user_id:"d",removed:true}};
@@ -87,6 +88,13 @@ test("only owned online agents qualify and old DM answers never fill a new revie
  assert.equal(answer([response,q],"me","a",q.body),undefined);
  assert.equal(answer([q,q,response],"me","a",q.body),undefined);
  assert.equal(answer([q,response],"me","a",q.body),response);
+});
+test("workflow suggestions respect available actions and require a unique record",()=>{
+ const catalog={items:[{connector:{id:"inventory",example:"SKU-321"}}]};
+ assert.deepEqual(suggestRecord("Check SKU-1000. SKU-1000?",catalog),{id:"inventory",record:"SKU-1000"});
+ assert.equal(suggestRecord("SKU-1000 and SKU-1001",catalog).record,"");
+ assert.equal(suggestRecord("SKU-1000-x",catalog).record,"");
+ assert.equal(suggestRecord("INV-123",catalog).id,"");
 });
 test("thread guidance follows completed messages and withholds stale documents",()=>{
   const first={body:"Charged them twice!",id:1};
