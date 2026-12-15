@@ -65,7 +65,7 @@ not a finding that the author is wrong.
 The reviewer reads the current document on a match and every minute while
 the match remains visible. Use a short opening paragraph after the title.
 Long, archived or stale content is withheld. Guidance can be copied with its
-source. The reviewer never posts, triggers agents or reads restricted docs.
+source. By default, the reviewer only shows guidance. It never posts publicly or\nreads restricted documents. You can separately request a one-time private\nagent review as described below.
 
 ## Policy maintenance
 
@@ -146,3 +146,20 @@ matching IDs, collection and timestamps, without copying the gateway's
 title or status. Matches and filtered deliveries reserve the event ID.
 Each workflow shows the most recent 50 open events for managers. Refresh
 the inbox for new arrivals. Dismissal closes an event for the team.
+
+## Watch one reply with a specialist
+
+After adding a phrase watch, open **Ask an agent on the next match**,
+select an online agent that you own and choose **Watch once**. With the
+thread open, a new matching text reply and current Company guidance go
+to that agent in a DM. The private review stays out of public chat.
+**Stop** or close the thread to disarm. This watch does not run in the
+background or persist on reload.
+
+Use only in trusted internal threads with an appropriately restricted
+agent. The agent's provider receives the text. This uses an existing DM,
+so prior conversation and tools may still be available to that agent.
+The instruction asks for analysis only. The watch excludes old messages,
+edited replies, attachments, texts longer than 1,200 characters and replies
+from the selected reviewer. It disarms before the request goes out.
+A failing or out-of-date policy check skips the request.

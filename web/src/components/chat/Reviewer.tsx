@@ -2,7 +2,8 @@ import { useEffect, useState } from "react";
 import { Link } from "@tanstack/react-router";
 import { client, type Library, type Full } from "#/lib/knowledge";
 import { guidance, matchClaim, type Watch } from "#/lib/reviewer";
-import type { Thread } from "#/lib/chat";
+import { WatchAgent } from "./WatchAgent";
+import type { Thread, ChatState, Chat } from "#/lib/chat";
 import { Button, Problem } from "#/components/ui";
 import { input } from "#/lib/workflows";
 
@@ -14,10 +15,14 @@ function read(key: string): Watch | undefined {
 }
 
 export function Reviewer({
+  chat,
+  state,
   workspace,
   user,
   thread,
 }: {
+  chat: Chat;
+  state: ChatState;
   workspace: string;
   user: string;
   thread: Thread;
@@ -199,6 +204,15 @@ export function Reviewer({
             </div>
           </section>
         )
+      )}
+      {watch && !edit && (
+        <WatchAgent
+          key={thread.parent_id}
+          watch={watch}
+          thread={thread}
+          chat={chat}
+          state={state}
+        />
       )}
       {error && <Problem>{error}</Problem>}
     </div>
