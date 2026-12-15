@@ -28,6 +28,8 @@ const start = createServerEntry({
  * the API as any request does. Each a workspace's route.
  */
 const ALLOWED: [RegExp, string[], string[]?][] = [
+  // Knowledge calls authenticate with the workspace session and recheck collection access.
+  [/^\/workspaces\/[A-Za-z0-9_-]+\/knowledge$/, ["POST"]],
   // The live connection.
   [/^\/workspaces\/[A-Za-z0-9_-]+\/ws$/, ["GET"]],
   // Whether you're still in it, and making a channel.

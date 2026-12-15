@@ -1,6 +1,6 @@
 // The open thread, beside its channel (or over it on a narrow screen): the
 // message it's about, its replies, and a box to reply in.
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { channelTitle, typingIn } from "#/lib/chat";
 import type { ChatState, Thread } from "#/lib/chat";
@@ -8,6 +8,8 @@ import { Composer } from "./Composer";
 import { lastEditable, MessageItem, PendingRow, StopFollowing, groupedWith, rowState, useStayAtEnd } from "./Messages";
 import type { Editing, RowContext } from "./Messages";
 import { Icon } from "./shared";
+
+const ThreadCapture = lazy(() => import("../knowledge/ThreadCapture"));
 
 export function ThreadPanel({
   context,
@@ -25,6 +27,9 @@ export function ThreadPanel({
   blocked?: string;
 }) {
   const { chat, channel } = context;
+  const [capturing, setCapturing] = useState<number>();
+  const canCapture = thread.loaded && channel.kind === "public" && !channel.shared_with?.length &&
+    !channel.member_ids.length && state.me && state.people[state.me] && !state.people[state.me].guest;
   const box = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
   const atBottom = useRef(true);
@@ -83,6 +88,17 @@ export function ThreadPanel({
       <header className="flex min-h-12 items-center gap-2 border-b border-line pr-2 pl-4">
         <h2 className="text-[15px] font-bold">Thread</h2>
         <span className="min-w-0 flex-1 truncate text-[13px] text-ink-soft">{place}</span>
+        {canCapture && thread.parent && (
+          <button type="button" className="cursor-pointer text-[13px] font-semibold text-blue hover:underline"
+            onClick={() => setCapturing(thread.parent_id)}>Save to Knowledge</button>
+        )}
+        {canCapture && capturing === thread.parent_id && thread.parent && (
+          <Suspense fallback={<span>Opening…</span>}>
+            <ThreadCapture workspace={context.workspaceId} channel={channel.name} messages={[thread.parent, ...thread.replies]}
+              close={() => setCapturing(undefined)}
+              saved={() => { setCapturing(undefined); chat.showNotice("Saved to Company knowledge."); }} />
+          </Suspense>
+        )}
         <button
           type="button"
           onClick={() => chat.closeThread()}

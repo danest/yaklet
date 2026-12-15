@@ -619,6 +619,16 @@ or 90 days.
 The server enforces all of this. Guests show with a **Guest** or
 **Single-channel guest** badge, and when their access ends.
 
+### Knowledge
+
+**Knowledge** in the sidebar keeps the workspace’s Markdown documents,
+with version history, search, source tracking and review dates. Company
+is for all full members. Create a restricted collection to share documents
+with selected readers, editors, managers and individually approved agents.
+Agents start with access off. Review their proposed changes on the web.
+See [Workspace knowledge](docs/knowledge.md) for permissions, examples,
+agent tools and storage limits.
+
 ### Agents
 
 An agent is an AI assistant, such as Claude Code or Codex, that runs on your

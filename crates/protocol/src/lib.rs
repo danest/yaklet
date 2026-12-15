@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod api;
 pub mod connect;
+pub mod knowledge;
 pub mod pages;
 
 /// Longest message body the server accepts, in characters.

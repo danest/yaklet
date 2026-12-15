@@ -421,6 +421,23 @@ impl Api {
         json(self.send("PATCH", &path, Some(update))?)
     }
 
+    /// Keep private document contents out of the development network log.
+    pub fn knowledge<T: DeserializeOwned>(
+        &self,
+        workspace: &str,
+        request: &yaklet_protocol::knowledge::Request,
+    ) -> Result<T> {
+        let client = Self {
+            log: None,
+            ..self.clone()
+        };
+        json(client.send(
+            "POST",
+            &format!("/workspaces/{workspace}/knowledge"),
+            Some(request),
+        )?)
+    }
+
     // --- Pages, a channel's tabs (docs/pages.md) ---
 
     /// A channel's pages, with their files.

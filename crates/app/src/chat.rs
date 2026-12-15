@@ -52,6 +52,7 @@ actions!(
 mod agent_pages;
 mod agents_pane;
 mod integrations;
+mod knowledge;
 mod links;
 mod page_view;
 mod sharing;
@@ -676,6 +677,7 @@ enum Pane {
     Agents,
     /// The services the workspace's agents use, set up once for everyone.
     Integrations,
+    Knowledge,
     /// The secrets the workspace's agents use: other keys, on Integrations.
     Vault,
     /// What's deployed in the company's Cloudflare account.
@@ -1080,6 +1082,7 @@ pub struct Chat {
     hosted: bool,
     /// The integration open on the Integrations page, if one is.
     integration_open: Option<Integration>,
+    library: knowledge::State,
     /// Whether the integrations to add are listed.
     integrations_picking: bool,
     /// Whether removing the open integration is being asked about.
@@ -1684,6 +1687,7 @@ impl Chat {
             balances_asked: 0,
             hosted: false,
             integration_open: None,
+            library: knowledge::State::new(cx),
             integrations_picking: false,
             integration_removing: false,
             gateway_account_input,
@@ -7071,6 +7075,14 @@ impl Chat {
                 reply,
                 cx,
             ),
+            "knowledge_collections"
+            | "list_knowledge"
+            | "search_knowledge"
+            | "grep_knowledge"
+            | "read_knowledge"
+            | "propose_knowledge" => {
+                self.knowledge_tool(&call, &session.agent_id, &conversation.id, cx)
+            }
             "list_pages" | "make_page" | "update_page" | "read_page" | "page_data"
             | "set_page_data" => self.page_tool(&call, &conversation, &readable, cx),
             "web_search" | "read_web_page" => {
@@ -9891,6 +9903,11 @@ impl Chat {
     }
 
     fn show_pane(&mut self, pane: Pane, window: &mut Window, cx: &mut Context<Self>) {
+        if pane == Pane::Knowledge {
+            self.fetch_library(yaklet_protocol::knowledge::COMPANY.to_string(), cx);
+        } else if self.pane == Pane::Knowledge {
+            self.library.clear();
+        }
         if pane != Pane::Invite {
             self.removing = None;
             self.handing_over = None;
@@ -10721,6 +10738,7 @@ impl Chat {
                     .overflow_y_scroll()
                     .pb(px(8.))
                     .child(self.saved_row(cx))
+                    .when(!self.guest, |list| list.child(self.knowledge_row(cx)))
                     .children(
                         self.labels
                             .iter()
@@ -12404,6 +12422,7 @@ impl Chat {
             Pane::EditAgent => self.render_edit_agent(cx),
             Pane::Agents => self.render_agents(cx),
             Pane::Integrations => self.render_integrations(cx),
+            Pane::Knowledge => self.render_knowledge(cx),
             Pane::Vault => self.render_vault(cx),
             Pane::Sites => self.render_sites(cx),
         }
