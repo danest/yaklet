@@ -79,6 +79,28 @@ try {
   console.log(
     "Workflow conditions, stale rules and second-person approval passed",
   );
+  gateway.version = "5";
+  run.preview = (await flow("lookup", id)).preview;
+  const pending = await flow("run", run, 200, bob);
+  assert.equal((await flow("inbox")).requests[0].id, pending.id);
+  const cara = await login("Cara");
+  assert.equal((await flow("inbox", {}, 200, cara)).requests.length, 0);
+  await flow("decline", { request: pending.id }, 403, cara);
+  gateway.version = "6";
+  await flow("approve", { ...run, request: pending.id }, 409);
+  await flow("decline", { request: pending.id });
+  assert.equal((await flow("inbox")).requests.length, 0);
+  let queue = await flow("task", { task: "Check shipment", days: 1 });
+  const taskId = queue.tasks[0].id;
+  assert.equal(
+    (await flow("complete", { request: taskId }, 200, bob)).tasks.length,
+    0,
+  );
+  assert.equal((await flow("inbox")).tasks.length, 1);
+  assert.equal((await flow("complete", { request: taskId })).tasks.length, 0);
+  console.log(
+    "Private tasks, approval inbox, stale record and decline permissions passed",
+  );
 } finally {
   await dispose();
 }

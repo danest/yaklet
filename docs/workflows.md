@@ -44,3 +44,11 @@ workflow to allow lookups while blocking execution.
 Each save versions the rule and expires its pending requests. Approval
 checks the original requester's access, approver role, record and rule
 again. When the record changes, decline the old request and start again.
+
+## Inbox
+
+Use **Inbox** to check approvals and add private tasks with a due date.
+Choose **Review request** to fetch the latest evidence, then **Approve
+action** to submit or **Decline** to close it. The requester can withdraw.
+Choose **Refresh** to check for changes. Each list shows the first 50
+pending requests per operation and the first 100 open tasks by due date.
