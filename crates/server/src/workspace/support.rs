@@ -215,6 +215,57 @@ impl Workspace {
             .collect()
     }
 
+    // Aggregate in SQL independently of the 100-row display limit. No
+    // customer identifiers or free-form ticket text enter a report.
+    fn support_report(&self, mode: &str, period: &str, billing: bool) -> Api<Response> {
+        let checked = now_ms();
+        let since = match period {
+            "1" | "7" | "30" => {
+                checked - period.parse::<i64>().map_err(|_| invalid())? * 86_400_000
+            }
+            "all" => 0,
+            _ => return fail(400, "Choose 1, 7 or 30 days, or all history."),
+        };
+        #[derive(Deserialize)]
+        struct Bucket {
+            label: String,
+            n: i64,
+        }
+        let counts = |statement: &str, cutoff: i64| -> Api<Value> {
+            let rows = self
+                .sql
+                .exec(statement, vec![mode.into(), cutoff.into()])?
+                .to_array::<Bucket>()?;
+            Ok(Value::Object(
+                rows.into_iter()
+                    .map(|r| (r.label, Value::from(r.n)))
+                    .collect(),
+            ))
+        };
+        let tickets = counts(
+            "SELECT status AS label,COUNT(*) AS n FROM support_tickets
+            WHERE mode=? AND created>=? GROUP BY status",
+            since,
+        )?;
+        let sources = counts(
+            "SELECT source AS label,COUNT(*) AS n FROM support_tickets
+            WHERE mode=? AND created>=? GROUP BY source",
+            since,
+        )?;
+        let payments = if billing {
+            counts(
+                "SELECT json_extract(summary,'$.status') AS label,COUNT(*) AS n FROM support_events
+                WHERE mode=? AND created>=? AND kind='payment' GROUP BY label",
+                (since + 999) / 1000,
+            )?
+        } else {
+            Value::Null
+        };
+        json(
+            &json!({"tickets":tickets,"sources":sources,"payment_events":payments,"since_ms":since,"checked_ms":checked,"mode":mode}),
+        )
+    }
+
     pub(super) async fn support(&self, caller: &Identity, q: Query) -> Api<Response> {
         let mode = self.support_mode()?;
         let admin = caller.role.unwrap_or_default().manages_people() && q.agent.is_none();
@@ -245,6 +296,9 @@ impl Workspace {
             "ticket" | "create_ticket" | "set_status" | "sample_tickets"
         ) {
             return self.ticket_request(caller, mode, desk.permission, q);
+        }
+        if q.action == "report" {
+            return self.support_report(mode, term, billing);
         }
         if q.action == "order" {
             if !identifier(term) || !identifier(&q.customer) || !q.customer.starts_with("cus_") {

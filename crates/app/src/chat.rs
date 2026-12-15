@@ -7075,7 +7075,7 @@ impl Chat {
                 reply,
                 cx,
             ),
-            "support_customer" | "support_order" | "support_ticket" => {
+            "support_customer" | "support_order" | "support_ticket" | "support_report" => {
                 let reply = call.answer.clone();
                 let request = agent_tools::support_request(
                     &call.tool,
