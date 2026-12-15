@@ -68,13 +68,13 @@ function RecordAction({
   const [error, problem] = useState("");
   const [confirm, ask] = useState(false);
   const [state, finish] = useState("");
-  async function check(run = false) {
+  async function check(run = false, target = record) {
     wait(true);
     problem("");
     ask(false);
     finish("");
     try {
-      const params = { connector: c.id, record: record.trim() };
+      const params = { connector: c.id, record: target.trim() };
       if (run)
         finish(
           (
@@ -125,6 +125,30 @@ function RecordAction({
           {busy ? "Checking…" : result ? "Refresh" : "Check record"}
         </Button>
       </form>
+      {demo && (
+        <div className="flex flex-wrap items-center gap-2 text-xs text-ink-soft">
+          <Button
+            variant="quiet"
+            disabled={busy}
+            onClick={() => {
+              const [prefix, suffix] = record.split("-");
+              const next =
+                prefix === c.example.split("-")[0] &&
+                Number(suffix) >= 1000 &&
+                Number(suffix) < 1999
+                  ? Number(suffix) + 1
+                  : 1000;
+              const target = c.example.split("-")[0] + "-" + next;
+              set(target);
+              show(undefined);
+              void check(false, target);
+            }}
+          >
+            Next sample →
+          </Button>
+          <span>Explore 1,000 fictional records in {c.name}.</span>
+        </div>
+      )}
       {error && <Problem>{error}</Problem>}
       {result && (
         <div className="space-y-3 rounded-xl bg-blue-wash p-4 wrap-anywhere">
