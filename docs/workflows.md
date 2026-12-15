@@ -52,3 +52,17 @@ Choose **Review request** to fetch the latest evidence, then **Approve
 action** to submit or **Decline** to close it. The requester can withdraw.
 Choose **Refresh** to check for changes. Each list shows the first 50
 pending requests per operation and the first 100 open tasks by due date.
+
+## Private thread guidance
+
+In a public internal thread choose **Watch a phrase**, enter a phrase and
+select a current Company document. This preference belongs to one member,
+browser and channel. The last matching message in an open thread shows
+a private policy reference. Agent messages qualify only when complete.
+Matching ignores case and punctuation. This is a reason to check a claim,
+not a finding that the author is wrong.
+
+The reviewer reads the current document on a match and every minute while
+the match remains visible. Use a short opening paragraph after the title.
+Long, archived or stale content is withheld. Guidance can be copied with its
+source. The reviewer never posts, triggers agents or reads restricted docs.
