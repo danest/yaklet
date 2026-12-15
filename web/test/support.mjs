@@ -24,17 +24,23 @@ try {
   async function deliver(
     event,
     status = 200,
-    { time = now, extra = "", workspace = "dev-team" } = {},
+    { time = now, extra = "", workspace = "dev-team", ticket = false } = {},
   ) {
     const body = JSON.stringify(event);
-    const sig = createHmac("sha256", "whsec_local_fixture_only")
+    const sig = createHmac(
+      "sha256",
+      ticket ? "local_ticket_secret" : "whsec_local_fixture_only",
+    )
       .update(time + "." + body)
       .digest("hex");
     const res = await worker.dispatchFetch(
-      api + "/events/" + workspace + "/stripe",
+      api + "/events/" + workspace + (ticket ? "/tickets" : "/stripe"),
       {
         method: "POST",
-        headers: { "Stripe-Signature": "t=" + time + ",v1=bad,v1=" + sig },
+        headers: {
+          [ticket ? "Yaklet-Signature" : "Stripe-Signature"]:
+            "t=" + time + ",v1=bad,v1=" + sig,
+        },
         body: body + extra,
       },
     );
@@ -115,6 +121,48 @@ try {
       owner.token,
     );
   await change("support_desk", 1, { [bob.hello.user_id]: "read" });
+  const ticket = {
+    id: "T-412",
+    customer: "cus_M",
+    order: "YS-1042",
+    subject: "Two charges?",
+    message: "Please check.",
+  };
+  await deliver(ticket, 400, { ticket: true, extra: " " });
+  await deliver(ticket, 200, { ticket: true });
+  await deliver(ticket, 200, { ticket: true });
+  await deliver({ ...ticket, customer: "cus_other" }, 409, { ticket: true });
+  await deliver({ ...ticket, id: "T-111", message: "" }, 400, { ticket: true });
+  const getTicket = { action: "ticket", query: ticket.id };
+  const resolve = {
+    action: "set_status",
+    base: 1,
+    query: ticket.id,
+    status: "resolved",
+  };
+  await request(resolve, 403, bob);
+  await request({ action: "create_ticket", ticket }, 403, bob);
+  await request({ action: "sample_tickets" }, 403);
+  await request({ ...resolve, status: "bill" }, 400);
+  await request(resolve);
+  await request({ ...resolve, status: "open" }, 409);
+  await request({ ...resolve, status: "open", base: 2 });
+  const detail = await request(getTicket);
+  assert.equal(detail.version, 3);
+  assert.equal(detail.changes[0].by_id, owner.hello.user_id);
+  assert.equal(detail.status, "open");
+  assert.equal((await request({ action: "list" })).tickets.length, 1);
+  await request({
+    action: "create_ticket",
+    ticket: { ...ticket, id: "T-413" },
+  });
+  assert.equal(
+    (await request({ action: "list", query: "YS-1042" })).tickets.length,
+    2,
+  );
+  console.log(
+    "Ticket signatures, duplicate intake, transitions and concurrent edits passed",
+  );
   const limited = await request({ action: "list" }, 200, bob);
   assert.equal(limited.customers.length, 1);
   assert.deepEqual(limited.payments, []);
@@ -160,6 +208,8 @@ try {
   );
   await request({ ...lookup, query: "../../accounts" }, 400);
   assert.equal(orders.calls, 0);
+  assert.deepEqual((await request({ ...getTicket, agent })).ticket, ticket);
+  await request({ ...resolve, base: 3, agent }, 403);
   const result = await request(lookup);
   assert.equal(result.status, "processing");
   assert(!("notes" in result || "amount" in result));

@@ -177,9 +177,10 @@ async fn route(req: Request, env: Env) -> Result<Response> {
         ["p", token, rest @ ..] => serve_page(&req, &env, token, rest).await,
         // A published page's file, by its public address.
         ["s", publish_id, rest @ ..] => serve_published(&req, &env, publish_id, rest).await,
-        // An app's incoming webhook, as Slack's are: a secret address that
-        // posts to one channel.
-        ["events", workspace, "stripe"] if plain(workspace) && req.method() == Method::Post => {
+        // Signed integration events are delivered to just the configured workspace.
+        ["events", workspace, kind @ ("stripe" | "tickets")]
+            if plain(workspace) && req.method() == Method::Post =>
+        {
             let mut req = req;
             if !env
                 .var("SUPPORT_WORKSPACE")
@@ -187,14 +188,19 @@ async fn route(req: Request, env: Env) -> Result<Response> {
             {
                 return Response::error("not found", 404);
             }
-            let signature = req.headers().get("Stripe-Signature")?.unwrap_or_default();
+            let header = if *kind == "stripe" {
+                "Stripe-Signature"
+            } else {
+                "Yaklet-Signature"
+            };
+            let signature = req.headers().get(header)?.unwrap_or_default();
             forward_app_call(
                 &mut req,
                 &env,
                 workspace,
-                "stripe",
+                kind,
                 None,
-                &[("Stripe-Signature", &signature)],
+                &[(header, &signature)],
             )
             .await
         }

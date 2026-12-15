@@ -88,6 +88,10 @@ const worker = new Miniflare({
                   value: "order_test_fixture_only",
                 },
                 SUPPORT_WORKSPACE: { type: "text", value: "dev-team" },
+                TICKETS_WEBHOOK_SECRET: {
+                  type: "text",
+                  value: "local_ticket_secret",
+                },
                 STRIPE_WEBHOOK_SECRET: {
                   type: "text",
                   value: "whsec_local_fixture_only",

@@ -1496,7 +1496,8 @@ impl Workspace {
                 let method = method.to_string();
                 return self.app_call(req, &method).await;
             }
-            ["internal", "stripe"] => return self.stripe_event(&mut req).await,
+            ["internal", "stripe"] => return self.support_event(&mut req, false).await,
+            ["internal", "tickets"] => return self.support_event(&mut req, true).await,
             ["internal", "hook", hook] => {
                 let hook = hook.to_string();
                 return self.hook_post(req, &hook).await;

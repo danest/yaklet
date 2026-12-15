@@ -1,3 +1,11 @@
+import {
+  type Customer,
+  type Desk,
+  type Order,
+  money,
+  request,
+} from "#/lib/support";
+import { Tickets } from "#/components/support/Tickets";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useEffect, useRef, useState } from "react";
 import { Button, Card, Problem } from "#/components/ui";
@@ -7,35 +15,6 @@ export const Route = createFileRoute("/w/$workspaceId/support")({
   head: () => ({ meta: [{ title: "Support · yaklet" }] }),
   component: Support,
 });
-type Customer = { id: string; name: string | null; email: string | null };
-type Payment = {
-  id: string;
-  event: string;
-  customer: string;
-  amount: number;
-  currency: string;
-  status: string;
-  created: number;
-  order: string | null;
-};
-type Desk = {
-  mode: "demo" | "test";
-  setup?: boolean;
-  billing: boolean;
-  edit: boolean;
-  manage: boolean;
-  customers: Customer[];
-  payments: Payment[];
-};
-function money(p: Payment) {
-  if (!["usd", "gbp", "eur", "aud", "cad"].includes(p.currency))
-    return p.amount + " " + p.currency.toUpperCase() + " minor units";
-  return new Intl.NumberFormat("en-US", {
-    style: "currency",
-    currency: p.currency,
-    currencyDisplay: "code",
-  }).format(p.amount / 100);
-}
 function Support() {
   const { workspace, me } = Route.useRouteContext();
   return (
@@ -46,30 +25,6 @@ function Support() {
     />
   );
 }
-async function request<T>(workspace: string, body: object) {
-  const response = await fetch(
-    "/api/workspaces/" + encodeURIComponent(workspace) + "/support",
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    },
-  );
-  const data = await response.json().catch(() => null);
-  if (!response.ok || !data)
-    throw Error(
-      (data as { error?: string } | null)?.error ?? "Support is unavailable.",
-    );
-  return data as T;
-}
-type Order = {
-  id: string;
-  customer_id: string;
-  source: string;
-  checked_ms: number;
-  status: string;
-  carrier: string | null;
-};
 function OrderLookup({
   workspace,
   customer,
@@ -152,6 +107,7 @@ function OrderLookup({
   );
 }
 function DeskView({ workspace, name }: { workspace: string; name: string }) {
+  const [view, setView] = useState("Tickets");
   const [desk, setDesk] = useState<Desk>();
   const [error, setError] = useState("");
   const [term, setTerm] = useState("");
@@ -209,6 +165,27 @@ function DeskView({ workspace, name }: { workspace: string; name: string }) {
           {desk?.billing && access("support_billing", "Payment access")}
         </div>
       </header>
+      {!desk?.setup && (
+        <nav className="mb-5 flex gap-6 border-b border-blue-tint">
+          {["Tickets", "Customers & payments"].map((tab) => (
+            <button
+              key={tab}
+              className={
+                "cursor-pointer border-b-2 pb-3 text-sm font-semibold " +
+                (tab === view
+                  ? "border-blue text-blue"
+                  : "border-transparent text-ink-soft")
+              }
+              onClick={() => {
+                setView(tab);
+                void load();
+              }}
+            >
+              {tab}
+            </button>
+          ))}
+        </nav>
+      )}
       {error && <Problem>{error}</Problem>}
       {desk?.setup ? (
         <Card className="max-w-xl space-y-4 md:p-7">
@@ -223,6 +200,12 @@ function DeskView({ workspace, name }: { workspace: string; name: string }) {
               : "Enable test events"}
           </Button>
         </Card>
+      ) : view === "Tickets" ? (
+        desk ? (
+          <Tickets desk={desk} workspace={workspace} refresh={() => load()} />
+        ) : busy ? (
+          <p>Opening queue…</p>
+        ) : null
       ) : (
         <>
           <form

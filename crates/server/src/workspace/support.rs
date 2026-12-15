@@ -7,6 +7,7 @@ use yaklet_protocol::knowledge::{Context, Permission};
 const DESK: &str = "support_desk";
 const BILLING: &str = "support_billing";
 pub(super) fn init(sql: &SqlStorage) {
+    tickets::init(sql);
     sql.exec("CREATE TABLE IF NOT EXISTS support_events(
         mode TEXT NOT NULL,event TEXT NOT NULL,created INTEGER NOT NULL,
         customer TEXT NOT NULL, kind TEXT NOT NULL, object TEXT NOT NULL,
@@ -23,6 +24,9 @@ pub(super) struct Query {
     agent: Option<Context>,
     #[serde(default)]
     customer: String,
+    ticket: Option<tickets::Input>,
+    status: Option<String>,
+    base: Option<u32>,
 }
 
 fn invalid() -> Failure {
@@ -74,19 +78,26 @@ impl Workspace {
         fail(404, "Support is not configured for this workspace.")
     }
 
-    pub(super) async fn stripe_event(&self, req: &mut Request) -> Api<Response> {
+    pub(super) async fn support_event(&self, req: &mut Request, ticket: bool) -> Api<Response> {
         let mode = self.support_mode()?;
-        let key = self
-            .env
-            .secret("STRIPE_WEBHOOK_SECRET")
-            .map_err(|_| denied())?;
-        let signature = req.headers().get("Stripe-Signature")?.unwrap_or_default();
+        let (secret, header) = if ticket {
+            ("TICKETS_WEBHOOK_SECRET", "Yaklet-Signature")
+        } else {
+            ("STRIPE_WEBHOOK_SECRET", "Stripe-Signature")
+        };
+        let key = self.env.secret(secret).map_err(|_| denied())?;
+        let signature = req.headers().get(header)?.unwrap_or_default();
         let raw = read_body_up_to(req, crate::MAX_APP_CALL_BYTES).await?;
         if mode != "test" || !signed(&raw, &signature, &key.to_string(), now_ms() / 1000) {
             return fail(400, "Invalid webhook signature.");
         }
         if !self.desk_ready()? {
             return fail(409, "Initialize Support before subscribing.");
+        }
+        if ticket {
+            let input = serde_json::from_slice(&raw).map_err(|_| invalid())?;
+            self.new_ticket(mode, input, "webhook")?;
+            return json(&json!({"received":true}));
         }
         let event: Value = serde_json::from_slice(&raw).map_err(|_| invalid())?;
         self.ingest(mode, &event)?;
@@ -229,6 +240,12 @@ impl Workspace {
         if term.len() > 160 || term.chars().any(char::is_control) {
             return fail(400, "Use a shorter search.");
         }
+        if matches!(
+            q.action.as_str(),
+            "ticket" | "create_ticket" | "set_status" | "sample_tickets"
+        ) {
+            return self.ticket_request(caller, mode, desk.permission, q);
+        }
         if q.action == "order" {
             if !identifier(term) || !identifier(&q.customer) || !q.customer.starts_with("cus_") {
                 return fail(400, "Specify an order and a customer ID.");
@@ -275,11 +292,13 @@ impl Workspace {
                 &json!({"mode":mode,"customer":customers[0],"payment_access":billing,"payment_events":payments,"source":"Stripe event history","checked_ms":now_ms()}),
             );
         }
+        let tickets = self.ticket_list(mode, term)?;
         json(
-            &json!({"mode":mode,"customers":customers,"payments":payments,"billing":billing,
+            &json!({"tickets":tickets,"mode":mode,"customers":customers,"payments":payments,"billing":billing,
             "manage":desk.permission==Permission::Manage,"edit":matches!(desk.permission,Permission::Manage|Permission::Edit)}),
         )
     }
 }
 
 mod orders;
+mod tickets;

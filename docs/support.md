@@ -70,3 +70,38 @@ with both customer and order IDs. For example, ask “Check cus_mira and order
 YS-1042. What happened to each payment attempt and has it shipped? Cite the
 check time.” The agent can only read through these tools. A model provider
 may receive this data. Never use real customer data in the demo.
+
+## From a customer request to a reply
+
+In **Tickets**, select **Load sample tickets** in an empty development
+queue, or **New ticket** for a manual request. Open T-412 and choose
+**Check customer & order**. Review the customer, the order match and
+the payment attempts. **Prepare reply** creates a local editable template.
+It does not call a model, send anything, or store the reply with the ticket.
+**Copy request for agent DM** gives you a prompt for an authorized agent.
+Its `support_ticket` tool takes one ticket ID. The agent can retrieve the
+linked customer and order separately, then write a draft in the DM.
+
+Customer collection readers can see ticket text. Keep sensitive details
+out of it. Editors can create, resolve, mark waiting and reopen tickets.
+A change records the actor and time, requires the current version and
+preserves up to 100 changes. Refresh the queue for new tickets. Search by
+exact ticket, order or customer ID. The queue shows up to 100 results.
+
+### Connect a ticket source
+
+On the configured API workspace set a separate TICKETS_WEBHOOK_SECRET
+Worker secret. A trusted integration can POST synthetic requests to
+`/events/{workspace}/tickets` with a JSON body like this one.
+
+```json
+{"id":"T-412","customer":"cus_mira","order":"YS-1042","subject":"Was I charged twice?","message":"Please check the two attempts and shipment."}
+```
+
+Use a Yaklet-Signature header of `t=<unix seconds>,v1=<lowercase hex>`.
+Compute HMAC-SHA256 using the ticket secret over the decimal timestamp,
+a period and the unmodified request bytes. Sign each delivery within five
+minutes. Retries with the same ID and content are idempotent. A conflicting
+ID returns 409. Only the five documented fields are allowed. Supply trusted
+customer and order IDs from your backend. Do not expose signing keys to
+customers or use a public browser to sign requests.
