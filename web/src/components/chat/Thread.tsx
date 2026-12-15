@@ -50,6 +50,8 @@ export function ThreadPanel({
   useEffect(() => {
     const key = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+      // Focus can fall back to the document when a dialog button disappears.
+      if (document.querySelector("dialog[open]")) return;
       chat.closeThread();
     };
     document.addEventListener("keydown", key);

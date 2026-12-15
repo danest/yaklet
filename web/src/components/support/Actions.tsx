@@ -178,7 +178,7 @@ export function ReplyEditor({
       </div>
       <textarea
         id="support-draft"
-        className="block min-h-28 w-full rounded-lg border border-blue-tint bg-paper p-3 font-normal"
+        className="block min-h-28 max-h-72 w-full field-sizing-content rounded-lg border border-blue-tint bg-paper p-3 font-normal"
         placeholder="Write or paste a reply here…"
         value={text}
         readOnly={locked}

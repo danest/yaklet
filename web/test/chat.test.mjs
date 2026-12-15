@@ -14,6 +14,7 @@ const { formatBody, formattedText, findLinks } = await vite.ssrLoadModule("/src/
 const { parseSearch, searchMatches } = await vite.ssrLoadModule("/src/lib/protocol.ts");
 const { mergeMessages, changeLabels, Chat } = await vite.ssrLoadModule("/src/lib/chat.ts");
 const { chatsForUser, forgetChats } = await vite.ssrLoadModule("/src/lib/chat-session.ts");
+const { draftSuggestion } = await vite.ssrLoadModule("/src/lib/support.ts");
 const { sessionToken, COOKIE } = await vite.ssrLoadModule("/src/server/session.ts");
 
 const cases = Number(process.env.FUZZ_CASES ?? 512);
@@ -75,6 +76,25 @@ const pieces = [
 function text(random) {
   return Array.from({ length: random(50) }, () => pieces[random(pieces.length)]).join("");
 }
+
+test("draft suggestions separate quoted text from private agent notes", () => {
+  assert.deepEqual(draftSuggestion("T-412 · private notes\r\n\r\n> Hi Mira,\r\n> We can help.\r\n\r\nInternal only."), {
+    ticket: "T-412", text: "Hi Mira,\nWe can help.",
+  });
+  assert.deepEqual(draftSuggestion("Thanks for checking in."), { ticket: "", text: "Thanks for checking in." });
+  assert.equal(draftSuggestion("T-412 or T-411").ticket, "");
+  assert.equal(draftSuggestion("T-412 and T-412").ticket, "T-412");
+  assert.equal(draftSuggestion("T-" + "a".repeat(95)).ticket, "");
+  const ambiguous = "> First reply\n\n> Another answer";
+  assert.equal(draftSuggestion(ambiguous).text, ambiguous);
+});
+
+property("draft extraction preserves arbitrary quoted customer text and never selects between two ticket IDs", (random) => {
+  const reply = "Hi " + text(random).replace(/[\r\n]+/g, " ") + "!";
+  const draft = draftSuggestion("T-100 and T-200\nInternal note\n> " + reply + "\nEnd note");
+  assert.equal(draft.ticket, "");
+  assert.equal(draft.text, reply);
+});
 
 property("Unicode links and search hits stay ordered and on character boundaries", (random) => {
   const body = text(random);
