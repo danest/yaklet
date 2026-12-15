@@ -107,6 +107,20 @@ function Steps({
         <input
           type="checkbox"
           className="mt-1 size-4 accent-blue"
+          checked={r.monitor}
+          onChange={(e) => update({ monitor: e.target.checked })}
+        />
+        <span>
+          <strong>Watch incoming events</strong>
+          <span className="block text-ink-soft">
+            Send matches to the managers’ inbox for review.
+          </span>
+        </span>
+      </label>
+      <label className="flex gap-3 items-start">
+        <input
+          type="checkbox"
+          className="mt-1 size-4 accent-blue"
           checked={r.approval}
           onChange={(e) => update({ approval: e.target.checked })}
         />

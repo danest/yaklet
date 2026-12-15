@@ -13,7 +13,9 @@ pub(super) struct Rule {
     version: u32,
     status: String,
     approval: bool,
-    paused: bool,
+    pub(super) paused: bool,
+    #[serde(default)]
+    pub(super) monitor: bool,
     #[serde(default)]
     note: String,
 }
@@ -161,6 +163,17 @@ impl Workspace {
                     ],
                 )?;
             }
+            "dismiss" => {
+                let c = cat
+                    .items
+                    .iter()
+                    .find(|c| c.id == q.connector)
+                    .ok_or_else(denied)?;
+                if self.workflow_role(caller, &c.scope)? != Permission::Manage {
+                    return Err(denied());
+                }
+                self.sql.exec("UPDATE workflow_events SET closed=? WHERE mode=? AND event=? AND scope=? AND connector=? AND closed IS NULL",vec![now_ms().into(),cat.mode.into(),q.request.clone().unwrap_or_default().into(),c.scope.clone().into(),c.id.clone().into()])?;
+            }
             "decline" => {
                 let id = q.request.as_deref().ok_or_else(denied)?;
                 let row=self.sql.exec("SELECT id,connector,record,actor,preview,created,state,scope FROM workflow_requests WHERE id=? AND mode=? AND state='waiting'",vec![id.into(),cat.mode.into()])?.to_array::<Review>()?.pop().ok_or_else(denied)?;
@@ -187,17 +200,25 @@ impl Workspace {
         }
         let tasks=self.sql.exec("SELECT json_object('id',id,'text',text,'due',due) AS value FROM workflow_tasks WHERE owner=? AND done IS NULL ORDER BY due,id LIMIT 100",vec![user.clone().into()])?.to_array::<ValueRow>()?.into_iter().map(|r|serde_json::from_str::<Value>(&r.value).map_err(|_|denied())).collect::<Api<Vec<_>>>()?;
         let mut requests = vec![];
+        let mut events = vec![];
         let grants = self.support_grants(caller, None)?;
         for c in &cat.items {
             let Some(g) = grants.iter().find(|g| g.id == c.scope) else {
                 continue;
             };
+            if g.permission == Permission::Manage {
+                for row in self.sql.exec("SELECT json_object('id',event,'record',record,'connector',connector,'received',received) AS value FROM workflow_events WHERE mode=? AND scope=? AND connector=? AND closed IS NULL ORDER BY received DESC LIMIT 50",vec![cat.mode.into(),c.scope.clone().into(),c.id.clone().into()])?.to_array::<ValueRow>()?{
+                let mut v:Value=serde_json::from_str(&row.value).map_err(|_|denied())?;
+                v["button"]=json!(c.button);
+                events.push(v)
+             }
+            }
             let rows=self.sql.exec("SELECT id,connector,record,actor,preview,created,state,scope FROM workflow_requests WHERE mode=? AND scope=? AND connector=? AND (actor=? OR ?=1) AND state='waiting' ORDER BY created LIMIT 50",vec![cat.mode.into(),c.scope.clone().into(),c.id.clone().into(),user.clone().into(),i32::from(g.permission==Permission::Manage).into()])?.to_array::<Review>()?;
             for r in rows {
                 let name = self.person(&r.actor)?.map(|p| p.name).unwrap_or_default();
                 requests.push(json!({"id":r.id,"connector":r.connector,"button":c.button,"record":r.record,"mine":&r.actor==user,"name":name,"preview":r.preview,"created":r.created}));
             }
         }
-        json(&json!({"tasks":tasks,"requests":requests}))
+        json(&json!({"tasks":tasks,"requests":requests,"events":events}))
     }
 }

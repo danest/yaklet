@@ -122,3 +122,27 @@ like SKU-1000 can prefill the record ID and matching action. Verify the
 suggestion before checking. No lookup happens automatically and the original
 message is not sent to your connector. The task option stores the text you
 approve in your inbox.
+
+## Queue matching events
+
+Choose **Manage → Watch incoming events** for a workflow. The status
+condition and pause switch apply to incoming events too. Test this in
+simulation with **Run → Simulate incoming event**. Managers can open the
+matching record in **Inbox** or dismiss the item for their team. Record
+checks and the normal approval rule still apply. Events never execute
+connector actions and contain no approval capability.
+
+For a connected gateway set the API Worker's WORKFLOW_WEBHOOK_SECRET to a
+separate signing key. POST this JSON to `/events/{workspace}/workflows`
+using the same Yaklet-Signature scheme described in [Support](support.md)
+for tickets, with the workflow signing key. Use distinct event IDs.
+
+```json
+{"event":"ev-801","connector":"sales","record":"DEAL-104"}
+```
+
+Only configured connectors can trigger a fresh lookup. The inbox stores
+matching IDs, collection and timestamps, without copying the gateway's
+title or status. Matches and filtered deliveries reserve the event ID.
+Each workflow shows the most recent 50 open events for managers. Refresh
+the inbox for new arrivals. Dismissal closes an event for the team.

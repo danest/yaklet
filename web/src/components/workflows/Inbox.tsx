@@ -11,12 +11,26 @@ type Request = {
   mine: boolean;
   created: number;
 };
+type Incoming = {
+  id: string;
+  connector: string;
+  record: string;
+  button: string;
+  received: number;
+};
 type Queue = {
+  events: Incoming[];
   requests: Request[];
   tasks: { id: string; text: string; due: number }[];
 };
 
-export function Inbox({ workspace }: { workspace: string }) {
+export function Inbox({
+  workspace,
+  inspect,
+}: {
+  workspace: string;
+  inspect: (item: Incoming) => void;
+}) {
   const [queue, set] = useState<Queue>();
   const [review, open] = useState<{ id: string; check: Result }>();
   const [task, write] = useState("");
@@ -24,6 +38,22 @@ export function Inbox({ workspace }: { workspace: string }) {
   const [error, problem] = useState(""),
     [busy, wait] = useState(false),
     [notice, notify] = useState("");
+  async function dismiss(e: Incoming) {
+    wait(true);
+    problem("");
+    try {
+      set(
+        await flow<Queue>(workspace, "dismiss", {
+          connector: e.connector,
+          request: e.id,
+        }),
+      );
+    } catch (err) {
+      problem((err as Error).message);
+    } finally {
+      wait(false);
+    }
+  }
   async function run(action: string, r?: Request, id?: string) {
     wait(true);
     problem("");
@@ -87,6 +117,22 @@ export function Inbox({ workspace }: { workspace: string }) {
           {notice}
         </p>
       )}
+      {queue?.events.map((e) => (
+        <Card key={e.id} className="space-y-3 wrap-anywhere sm:p-6">
+          <p className="text-xs font-semibold text-ink-soft">
+            Incoming event · {new Date(e.received).toLocaleString()}
+          </p>
+          <h3 className="font-bold text-base">
+            {e.button} · {e.record}
+          </h3>
+          <div className="flex gap-4">
+            <Button onClick={() => inspect(e)}>Open workflow</Button>
+            <Button variant="quiet" onClick={() => dismiss(e)}>
+              Dismiss for team
+            </Button>
+          </div>
+        </Card>
+      ))}
       {queue?.requests.map((r) => (
         <Card key={r.id} className="space-y-3 wrap-anywhere sm:p-6">
           <p className="text-xs font-semibold text-ink-soft">

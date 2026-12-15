@@ -16,6 +16,7 @@ function Workflows() {
   return <Desk key={workspace.id + me.user.id} workspace={workspace.id} />;
 }
 function Desk({ workspace }: { workspace: string }) {
+  const [suggestion, suggest] = useState<{ id: string; record: string }>();
   const [tab, select] = useState("Run");
   const [catalog, set] = useState<Catalog>();
   const [error, problem] = useState("");
@@ -69,15 +70,32 @@ function Desk({ workspace }: { workspace: string }) {
                     ? "border-blue text-blue"
                     : "border-transparent text-ink-soft")
                 }
-                onClick={() => select(t)}
+                onClick={() => {
+                  suggest(undefined);
+                  select(t);
+                }}
               >
                 {t}
               </button>
             ))}
           </nav>
-          {tab === "Inbox" && <Inbox workspace={workspace} />}
+          {tab === "Inbox" && (
+            <Inbox
+              workspace={workspace}
+              inspect={(e) => {
+                suggest({ id: e.connector, record: e.record });
+                select("Run");
+              }}
+            />
+          )}
           {tab === "Activity" && <Activity workspace={workspace} />}
-          {tab === "Run" && <Run workspace={workspace} catalog={catalog} />}
+          {tab === "Run" && (
+            <Run
+              workspace={workspace}
+              catalog={catalog}
+              suggestion={suggestion}
+            />
+          )}
           {tab === "Manage" && (
             <Builder workspace={workspace} catalog={catalog} saved={set} />
           )}

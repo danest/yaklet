@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use yaklet_protocol::knowledge::Permission;
 
+mod events;
 mod gateway;
 mod rules;
 mod simulation;
@@ -13,6 +14,7 @@ use gateway::Gateway;
 
 pub(super) fn init(sql: &SqlStorage) {
     rules::init(sql);
+    events::init(sql);
     sql.exec("CREATE TABLE IF NOT EXISTS workflow_runs(
  key TEXT PRIMARY KEY,scope TEXT NOT NULL,mode TEXT NOT NULL,connector TEXT NOT NULL,
  record TEXT NOT NULL,actor TEXT NOT NULL,started INTEGER NOT NULL,finished INTEGER,state TEXT NOT NULL);
@@ -238,7 +240,10 @@ impl Workspace {
         if q.action == "activity" {
             return self.workflow_activity(caller, &cat, q.period.as_deref().unwrap_or("7"));
         }
-        if matches!(q.action.as_str(), "inbox" | "task" | "complete" | "decline") {
+        if matches!(
+            q.action.as_str(),
+            "inbox" | "task" | "complete" | "decline" | "dismiss"
+        ) {
             return self.inbox(caller, &cat, &q);
         }
         if q.action == "list" {
@@ -271,6 +276,9 @@ impl Workspace {
             .find(|c| c.id == q.connector)
             .ok_or_else(denied)?;
         let role = self.workflow_role(caller, &c.scope)?;
+        if q.action == "simulate_event" && mode == "demo" && role == Permission::Manage {
+            return self.queue_event(&cat, c, &random_hex(12)?, &q.record).await;
+        }
         if q.action == "configure" {
             if role != Permission::Manage {
                 return Err(denied());

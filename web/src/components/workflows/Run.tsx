@@ -81,6 +81,30 @@ function RecordAction({
   const [error, problem] = useState("");
   const [confirm, ask] = useState(false);
   const [state, finish] = useState("");
+  async function simulate() {
+    wait(true);
+    problem("");
+    finish("");
+    ask(false);
+    try {
+      const { state } = await flow<{ state: string }>(
+        workspace,
+        "simulate_event",
+        { connector: c.id, record: record.trim() },
+      );
+      finish(
+        state === "queued"
+          ? "Added to Inbox"
+          : state === "filtered"
+            ? "Status did not match"
+            : "Event monitoring is off",
+      );
+    } catch (e) {
+      problem((e as Error).message);
+    } finally {
+      wait(false);
+    }
+  }
   async function check(run = false, target = record) {
     wait(true);
     problem("");
@@ -162,6 +186,16 @@ function RecordAction({
           <span>Explore 1,000 fictional records in {c.name}.</span>
         </div>
       )}
+      {demo && item.rule.monitor && item.permission === "manage" && (
+        <Button
+          variant="quiet"
+          disabled={busy || !record.trim()}
+          onClick={simulate}
+        >
+          Simulate incoming event
+        </Button>
+      )}
+      {state && !result && <p role="status">{state}</p>}
       {error && <Problem>{error}</Problem>}
       {result && (
         <div className="space-y-3 rounded-xl bg-blue-wash p-4 wrap-anywhere">
