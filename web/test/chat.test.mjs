@@ -16,7 +16,7 @@ const { mergeMessages, changeLabels, Chat } = await vite.ssrLoadModule("/src/lib
 const { chatsForUser, forgetChats } = await vite.ssrLoadModule("/src/lib/chat-session.ts");
 const { suggestRecord } = await vite.ssrLoadModule("/src/lib/workflows.ts");
 const { eligibleAgents, answer } = await vite.ssrLoadModule("/src/lib/specialists.ts");
-const { matchClaim, guidance }=await vite.ssrLoadModule("/src/lib/reviewer.ts");
+const { matchClaim, guidance, nextClaim }=await vite.ssrLoadModule("/src/lib/reviewer.ts");
 const { draftSuggestion } = await vite.ssrLoadModule("/src/lib/support.ts");
 const { sessionToken, COOKIE } = await vite.ssrLoadModule("/src/server/session.ts");
 
@@ -95,6 +95,12 @@ test("workflow suggestions respect available actions and require a unique record
  assert.equal(suggestRecord("SKU-1000 and SKU-1001",catalog).record,"");
  assert.equal(suggestRecord("SKU-1000-x",catalog).record,"");
  assert.equal(suggestRecord("INV-123",catalog).id,"");
+});
+test("single-use agent watches skip historical messages, own responses, edits and attachments",()=>{
+ const m={id:9,body:"charged twice",author_id:"bob"};
+ const messages=[m,{...m,id:10,author_id:"reviewer"},{...m,id:11,files:[{}]},{...m,id:12,edited_at_ms:200},{...m,id:13},{...m,id:14}];
+ assert.equal(nextClaim(messages,9,m.body,"reviewer").id,13);
+ assert.equal(nextClaim(messages,14,m.body,"reviewer"),undefined);
 });
 test("thread guidance follows completed messages and withholds stale documents",()=>{
   const first={body:"Charged them twice!",id:1};

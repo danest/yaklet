@@ -26,3 +26,25 @@ export function guidance(doc: Full) {
     .find((p) => p && !p.startsWith("#"));
   return text && text.length <= 600 ? text : undefined;
 }
+
+export function nextClaim(
+  replies: Message[],
+  after: number,
+  phrase: string,
+  agent: string,
+) {
+  return matchClaim(
+    replies
+      .filter(
+        (m) =>
+          m.id > after &&
+          m.author_id !== agent &&
+          !m.edited_at_ms &&
+          !m.images?.length &&
+          !m.files?.length &&
+          m.body?.length <= 1200,
+      )
+      .reverse(),
+    phrase,
+  );
+}

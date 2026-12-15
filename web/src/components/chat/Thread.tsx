@@ -118,7 +118,7 @@ export function ThreadPanel({
       </header>
       {canCapture && state.me && !channel.archived && (
         <div className="max-h-[42%] overflow-y-auto">
-          <Reviewer key={thread.channel_id} user={state.me} workspace={context.workspaceId} thread={thread} />
+          <Reviewer state={state} chat={chat} key={thread.channel_id} user={state.me} workspace={context.workspaceId} thread={thread} />
         </div>
       )}
       <div

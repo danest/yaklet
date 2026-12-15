@@ -2,9 +2,14 @@ import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Button, Problem } from "#/components/ui";
 import { type Chat, type ChatState } from "#/lib/chat";
-import { eligibleAgents, answer, promptFor } from "#/lib/specialists";
+import {
+  eligibleAgents,
+  answer,
+  promptFor,
+  askPrivately,
+  type Review,
+} from "#/lib/specialists";
 
-type Review = { agent: string; name: string; prompt: string; channel: string };
 export function Specialists({
   chat,
   state,
@@ -65,19 +70,6 @@ function ReviewDialog({
     const batch = crypto.randomUUID().slice(0, 8);
     try {
       for (const [i, id] of chosen.entries()) {
-        const { id: channel } = await chat.openDirect([id]);
-        const fresh = chat.get();
-        const agent = eligibleAgents(fresh).find((p) => p.user_id === id);
-        if (
-          !agent ||
-          fresh.connection !== "open" ||
-          fresh.attachments[channel]?.length ||
-          fresh.pending.some((p) => p.channel_id === channel) ||
-          fresh.newer[channel]
-        )
-          throw Error(
-            "Check the agent is online and clear pending files or messages in its DM.",
-          );
         const prompt = promptFor(
           [
             "Check the evidence and propose a next step.",
@@ -87,13 +79,8 @@ function ReviewDialog({
           question,
           batch,
         );
-        chat.loadHistory(channel);
-        if (!chat.send(channel, prompt))
-          throw Error("Could not send the question.");
-        set((list) => [
-          ...list,
-          { channel, agent: id, name: agent.name, prompt },
-        ]);
+        const review = await askPrivately(chat, id, prompt);
+        set((list) => [...list, review]);
       }
     } catch (e) {
       problem((e as Error).message);
