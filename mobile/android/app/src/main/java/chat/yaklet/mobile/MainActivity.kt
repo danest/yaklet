@@ -284,13 +284,19 @@ private fun SignIn(c: Chat) {
             "Yaklet",
             Modifier.size(48.dp),
         )
-        Text("Sign in to Yaklet", fontSize = 26.sp, fontWeight = FontWeight.Bold)
-        val api = origin(BuildConfig.YAKLET_API)
-        if (api == null) {
-            Text("Set the company HTTPS API origin before building.")
+        var changing by remember { mutableStateOf(false) }
+        val api = c.server.api
+        if (changing || api == null) {
+            ConnectServer(c, if (api != null) ({ changing = false }) else null) {
+                changing = false
+                email = ""
+                code = ""
+                link = false
+            }
             return@Column
         }
-        Text(api.host, color = colors.onSurfaceVariant)
+        Text("Sign in to Yaklet", fontSize = 26.sp, fontWeight = FontWeight.Bold)
+        TextButton({ changing = true }, enabled = !c.busy) { Text(api.host + " · Change server") }
         if (!link)
             OutlinedTextField(
                 email,
@@ -334,7 +340,7 @@ private fun SignIn(c: Chat) {
                 if (c.requested) "Change email" else if (link) "Use email" else "Use a sign-in link"
             )
         }
-        if (local) {
+        if (local && api.host == "localhost") {
             HorizontalDivider()
             Text("Local test accounts", fontSize = 13.sp)
             listOf("Ana", "Bob").forEach { user ->

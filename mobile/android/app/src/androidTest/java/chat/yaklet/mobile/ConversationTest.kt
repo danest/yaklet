@@ -32,6 +32,47 @@ class ConversationTest {
     }
 
     @Test
+    fun connectServer() {
+        assumeTrue(local)
+        assumeTrue(InstrumentationRegistry.getArguments().getString("qr") == "true")
+        waitFor { !chat.busy }
+        if (chat.token.isNotBlank()) ui.runOnUiThread { chat.logout() }
+        waitFor { chat.token.isEmpty() }
+        val png = File(ui.activity.filesDir, "qr.png")
+        val img = android.graphics.BitmapFactory.decodeFile(png.absolutePath)
+        val pixels = IntArray(img.width * img.height)
+        img.getPixels(pixels, 0, img.width, 0, 0, img.width, img.height)
+        val source = com.google.zxing.RGBLuminanceSource(img.width, img.height, pixels)
+        val decoded =
+            com.google.zxing.qrcode
+                .QRCodeReader()
+                .decode(
+                    com.google.zxing.BinaryBitmap(com.google.zxing.common.HybridBinarizer(source))
+                )
+                .text
+        assertEquals("http://localhost:3000", decoded)
+        assertEquals(decoded, serverAddress(decoded))
+        for (bad in
+            listOf(
+                "http://other.test",
+                "https://alice@team.test",
+                "https://team.test/a",
+                "https://team.test?token=x",
+                "file:///tmp",
+            )) assertNull(serverAddress(bad))
+        ui.onNodeWithText("Change server", substring = true).performClick()
+        ui.onNodeWithText("Scan QR code").assertIsDisplayed()
+        ui.onNodeWithTag("server-url").performTextInput(decoded)
+        ui.onNodeWithText("Continue").performClick()
+        waitFor { ui.onAllNodesWithText("Connect").fetchSemanticsNodes().isNotEmpty() }
+        ui.onNodeWithText("Connect").performClick()
+        waitFor { chat.server.selected == decoded }
+        enter()
+        assertEquals("Bob", chat.name)
+        assertEquals("/mobile/v1", chat.server.api?.encodedPath)
+    }
+
+    @Test
     fun channelAndReply() {
         enter()
         val message = "Android QA " + UUID.randomUUID().toString().take(6)

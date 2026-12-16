@@ -10,6 +10,7 @@ const vite = await createServer({
   server: { middlewareMode: true, watch: null, hmr: false, ws: false },
 });
 after(() => vite.close());
+const { mobile } = await vite.ssrLoadModule("/src/server/mobile.ts");
 const { formatBody, formattedText, findLinks } = await vite.ssrLoadModule("/src/lib/format.tsx");
 const { parseSearch, searchMatches } = await vite.ssrLoadModule("/src/lib/protocol.ts");
 const { agentShortcuts, mergeMessages, changeLabels, Chat } = await vite.ssrLoadModule("/src/lib/chat.ts");
@@ -357,4 +358,24 @@ test("native entry verifies fresh top-level requests and issues a private sessio
  for(const r of [await entry(path,auth,false),await entry(path,{}),await entry(path,{...auth,Origin:"https://web.test"}),await entry(path,{...auth,Cookie:"x=1"}),await entry("/desktop//bad.test",auth)]){
  assert.equal(r.status,401);assert.equal(r.headers.get("set-cookie"),null)
  }
+});
+
+test("mobile discovery and bearer-only gateway keep the same origin", async()=>{
+ const call=(path,init,handler=()=>assert.fail("Unexpected upstream"))=>mobile(new Request("https://chat.example"+path,init),handler);
+ assert.deepEqual(await (await call("/.well-known/yaklet.json")).json(),{yaklet:1});
+ const headers={cookie:"session=not-an-auth-method",authorization:"Bearer native-only"};
+ assert.equal((await call("/mobile/v1/me",{headers:{cookie:headers.cookie}})).status,401);
+ for(const path of ["/dev/sign-in","/internal/directory","/me?help=1","/workspaces/team/vault","/workspaces/team/ws/other"]) {
+   assert.equal((await call("/mobile/v1"+path,{headers})).status,404);
+ }
+ const res=await call("/mobile/v1/me",{headers},(path,init)=>{
+   assert.equal(path,"/me");
+   assert.equal(init.headers.get("cookie"),null);
+   assert.equal(init.headers.get("authorization"),headers.authorization);
+   assert.equal(init.redirect,"manual");
+   return new Response("{}",{headers:{"Set-Cookie":"private"}});
+ });
+ assert.equal(res.headers.get("set-cookie"),null);
+ assert.match(res.headers.get("cache-control"),/no-store/);
+ assert.equal((await call("/mobile/v1/me",{headers},()=>Response.redirect("https://other.example"))).status,502);
 });

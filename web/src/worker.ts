@@ -12,6 +12,7 @@ import {
   defaultStreamHandler,
 } from "@tanstack/react-start/server";
 import { env } from "cloudflare:workers";
+import {mobile} from "./server/mobile";
 import {desktopEntry} from "./server/desktop";
 import { sessionToken } from "./server/session";
 
@@ -84,6 +85,11 @@ const MAX_BODY = 110 * 1024 * 1024;
 export default {
   async fetch(request: Request, ...rest: unknown[]): Promise<Response> {
     const url = new URL(request.url);
+    if (url.pathname === "/.well-known/yaklet.json" || url.pathname.startsWith("/mobile/v1/")) {
+      return mobile(request, (path, init) => import.meta.env.DEV
+        ? fetch((import.meta.env.VITE_YAKLET_API ?? "http://localhost:8787") + path, init)
+        : env.API.fetch("https://api" + path, init), import.meta.env.DEV);
+    }
     // Apps' calls and webhooks, with their own token or secret: passed on as
     // they are, never with the cookie.
     if (url.pathname.startsWith("/desktop/")) {

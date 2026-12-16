@@ -45,10 +45,47 @@ enum Config {
     #endif
     return nil
   }
-  static let api = origin("YAKLET_API"), web = origin("YAKLET_WEB")
+  static func server(_ input: String) -> URL? {
+    var value = input.trimmingCharacters(in: .whitespacesAndNewlines)
+    if value.hasSuffix("/") { value.removeLast() }
+    guard value.count <= 260,
+      value.range(of: #"^(https?://)?[A-Za-z0-9.-]+(:[0-9]{1,5})?$"#, options: .regularExpression)
+        != nil
+    else { return nil }
+    if !value.contains("://") { value = "https://" + value }
+    guard let url = URL(string: value), let host = url.host, !host.isEmpty,
+      (1...65535).contains(url.port ?? 443)
+    else { return nil }
+    if url.scheme == "https" { return url }
+    #if DEBUG
+      if ["localhost", "127.0.0.1"].contains(host) { return url }
+    #endif
+    return nil
+  }
+  static var selected: URL? { UserDefaults.standard.string(forKey: "serverOrigin").flatMap(server) }
+  static var api: URL? { selected?.appendingPathComponent("mobile/v1") ?? origin("YAKLET_API") }
+  static var web: URL? { selected ?? origin("YAKLET_WEB") }
+  static func discover(_ address: URL) async -> Bool {
+    let client = URLSession(configuration: .ephemeral, delegate: NoRedirect(), delegateQueue: nil)
+    defer { client.invalidateAndCancel() }
+    do {
+      let request = URLRequest(
+        url: address.appendingPathComponent(".well-known/yaklet.json"), timeoutInterval: 10)
+      let (bytes, response) = try await client.bytes(for: request)
+      guard (response as? HTTPURLResponse)?.statusCode == 200,
+        response.mimeType == "application/json"
+      else { return false }
+      var data = Data()
+      for try await byte in bytes {
+        guard data.count < 4096 else { return false }
+        data.append(byte)
+      }
+      return (try? JSONSerialization.jsonObject(with: data) as? JSON)?.num("yaklet") == 1
+    } catch { return false }
+  }
   static var local: Bool {
     #if DEBUG
-      return api?.host == "localhost" && api?.port == 8787
+      return api?.host == "localhost" && (api?.port == 8787 || api?.port == 3000)
     #else
       return false
     #endif
@@ -202,10 +239,12 @@ private final class NoRedirect: NSObject, URLSessionTaskDelegate {
   var label: String { teams.first { $0.str("id") == team }?.str("name") ?? "Yaklet" }
   var guest: Bool { teams.first { $0.str("id") == team }?["guest"] != nil }
 
-  private func request(_ route: String, _ data: JSON? = nil, auth: String? = nil) async throws
+  private func request(
+    _ route: String, _ data: JSON? = nil, auth: String? = nil, base: URL? = Config.api
+  ) async throws
     -> JSON
   {
-    guard let url = Config.api?.appendingPathComponent(route) else { throw URLError(.badURL) }
+    guard let url = base?.appendingPathComponent(route) else { throw URLError(.badURL) }
     var req = URLRequest(url: url, timeoutInterval: 20)
     let credential = auth ?? token
     if !credential.isEmpty {
@@ -288,8 +327,9 @@ private final class NoRedirect: NSObject, URLSessionTaskDelegate {
   }
   func signOut() {
     let old = token
+    let base = Config.api
     clear()
-    Task { _ = try? await request("/auth/logout", [:], auth: old) }
+    Task { _ = try? await request("/auth/logout", [:], auth: old, base: base) }
   }
   func direct(_ id: String) async {
     let previous = team

@@ -46,6 +46,8 @@ struct Home: View {
   @State var link = ""
   @State var filter = ""
   @State var showLink = false
+  @State var changingServer = false
+  @AppStorage("serverOrigin") private var selectedServer = ""
   var ground: Color {
     theme == "tokyo"
       ? Color(red: 0.102, green: 0.106, blue: 0.149) : Color(uiColor: .systemBackground)
@@ -177,9 +179,9 @@ struct Home: View {
       VStack(alignment: .leading, spacing: 16) {
         Image(systemName: "bubble.left.and.bubble.right.fill").foregroundStyle(.tint).font(
           .largeTitle)
-        Text("Sign in to Yaklet").font(.title.bold())
-        if let api = Config.api {
-          Text(api.host ?? "").foregroundStyle(.secondary)
+        if let api = Config.api, !changingServer {
+          Text("Sign in to Yaklet").font(.title.bold())
+          Button((api.host ?? "") + " · Change server") { changingServer = true }
           if showLink {
             SecureField("Sign-in link or token", text: $link)
             Button("Sign in") {
@@ -224,7 +226,18 @@ struct Home: View {
             }
           }
         } else {
-          Text("Set YAKLET_API to your company’s HTTPS API origin before building.")
+          ServerSetup(canCancel: Config.api != nil) { url in
+            if let url {
+              selectedServer = url.absoluteString
+              input = ""
+              link = ""
+              code = ""
+              showLink = false
+              chat.codeSent = false
+              chat.error = ""
+            }
+            changingServer = false
+          }
         }
       }.textInputAutocapitalization(.never).autocorrectionDisabled().textFieldStyle(.roundedBorder)
         .disabled(chat.busy).padding(24).padding(.top, 44)

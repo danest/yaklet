@@ -11,7 +11,7 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 // Keep the key in Android Keystore, bind the ciphertext to this deployment.
-class Vault(ctx: Context) {
+class Vault(private val ctx: Context) {
     private val preferences = ctx.getSharedPreferences("account", Context.MODE_PRIVATE)
     private val alias = "chat.yaklet.signin"
 
@@ -39,7 +39,7 @@ class Vault(ctx: Context) {
                 if (data.size <= 12) return ""
                 val c = cipher()
                 c.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, data, 0, 12))
-                c.updateAAD(BuildConfig.YAKLET_API.toByteArray())
+                c.updateAAD(Server(ctx).identity.toByteArray())
                 String(c.doFinal(data, 12, data.size - 12))
             }
             .getOrDefault("")
@@ -51,7 +51,7 @@ class Vault(ctx: Context) {
         }
         val c = cipher()
         c.init(Cipher.ENCRYPT_MODE, key())
-        c.updateAAD(BuildConfig.YAKLET_API.toByteArray())
+        c.updateAAD(Server(ctx).identity.toByteArray())
         preferences
             .edit()
             .putString(
