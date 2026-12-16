@@ -98,6 +98,7 @@ struct Home: View {
       .background(ground)
       .navigationTitle(chat.root != nil ? "Thread" : chat.room?.title ?? chat.label)
       .navigationBarTitleDisplayMode(.inline)
+      .toolbar(chat.token.isEmpty ? .hidden : .visible, for: .navigationBar)
       .toolbar {
         if let room = chat.room {
           ToolbarItem(placement: .topBarLeading) {
@@ -188,11 +189,21 @@ struct Home: View {
       }
     }
   }
+  private var mark: Image {
+    // The command-line simulator build includes a loose PNG instead of a compiled catalog.
+    if let path = Bundle.main.path(forResource: "YakletMark", ofType: "png"),
+      let image = UIImage(contentsOfFile: path)
+    {
+      return Image(uiImage: image)
+    }
+    return Image("YakletMark")
+  }
   var login: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 16) {
-        Image(systemName: "bubble.left.and.bubble.right.fill").foregroundStyle(.tint).font(
-          .largeTitle)
+        mark.resizable().scaledToFit().frame(width: 54, height: 54)
+          .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+          .accessibilityHidden(true)
         if let api = Config.api, !changingServer {
           Text("Sign in to Yaklet").font(.title.bold())
           Button((api.host ?? "") + " · Change server") { changingServer = true }
@@ -254,7 +265,8 @@ struct Home: View {
           }
         }
       }.textInputAutocapitalization(.never).autocorrectionDisabled().textFieldStyle(.roundedBorder)
-        .disabled(chat.busy).padding(24).padding(.top, 44)
+        .disabled(chat.busy).frame(maxWidth: 420, alignment: .leading)
+        .padding(.horizontal, 24).padding(.vertical, 36).frame(maxWidth: .infinity)
     }
   }
   var directory: some View {

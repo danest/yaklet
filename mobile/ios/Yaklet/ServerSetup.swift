@@ -28,8 +28,11 @@ struct ServerSetup: View {
     }
   }
   var body: some View {
-    Text("Connect to Yaklet").font(.title.bold())
-    Text("On your computer, open Yaklet and choose Connect phone.").foregroundStyle(.secondary)
+    VStack(alignment: .leading, spacing: 6) {
+      Text("Connect to Yaklet").font(.title.bold())
+      Text("Open Yaklet on your computer and choose **Connect phone**.")
+        .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+    }
     Button {
       Task {
         if AVCaptureDevice.default(for: .video) != nil
@@ -45,7 +48,8 @@ struct ServerSetup: View {
           "Camera unavailable. Enter the server address below or allow camera access in Settings."
       }
     } label: {
-      Label("Scan QR code", systemImage: "qrcode.viewfinder").frame(maxWidth: .infinity)
+      Label("Scan QR code", systemImage: "qrcode.viewfinder").font(.headline).frame(
+        maxWidth: .infinity)
     }
     .buttonStyle(.borderedProminent).controlSize(.large).disabled(checking)
     .sheet(isPresented: $scanning) {
@@ -61,26 +65,39 @@ struct ServerSetup: View {
           .toolbar { Button("Cancel") { scanning = false } }
       }
     }
-    TextField("Server address", text: $address).keyboardType(.URL).textContentType(.URL)
-      .textFieldStyle(.plain).padding(12).background(
-        .quaternary, in: RoundedRectangle(cornerRadius: 10)
-      ).disabled(checking)
-      .accessibilityIdentifier("server-url").onSubmit { check(address) }
+    HStack(spacing: 12) {
+      Rectangle().frame(height: 1).foregroundStyle(.quaternary)
+      Text("or").font(.subheadline).foregroundStyle(.secondary).fixedSize()
+      Rectangle().frame(height: 1).foregroundStyle(.quaternary)
+    }
+    VStack(alignment: .leading, spacing: 7) {
+      Text("Server address").font(.subheadline.weight(.medium))
+      TextField("chat.company.com", text: $address).keyboardType(.URL).textContentType(.URL)
+        .textFieldStyle(.plain).padding(.horizontal, 14).frame(minHeight: 50)
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(.secondary.opacity(0.45)))
+        .disabled(checking).submitLabel(.continue)
+        .accessibilityLabel("Server address").accessibilityIdentifier("server-url")
+        .onSubmit { if !checking && !address.isEmpty { check(address) } }
+    }
     if !problem.isEmpty { Text(problem).foregroundStyle(.red).font(.callout) }
-    Button(checking ? "Checking…" : "Continue") { check(address) }
-      .buttonStyle(.bordered).disabled(address.isEmpty || checking)
-      .alert(
-        "Connect to this server?",
-        isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }),
-        presenting: pending
-      ) { server in
-        Button("Cancel", role: .cancel) {}
-        Button("Connect") { done(server) }
-      } message: { server in
-        Text(
-          server.absoluteString
-            + "\n\nConfirm this matches the address your team uses before signing in.")
-      }
+    Button {
+      check(address)
+    } label: {
+      Text(checking ? "Checking…" : "Continue").font(.headline).frame(maxWidth: .infinity)
+    }
+    .buttonStyle(.bordered).controlSize(.large).disabled(address.isEmpty || checking)
+    .alert(
+      "Connect to this server?",
+      isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }),
+      presenting: pending
+    ) { server in
+      Button("Cancel", role: .cancel) {}
+      Button("Connect") { done(server) }
+    } message: { server in
+      Text(
+        server.absoluteString
+          + "\n\nConfirm this matches the address your team uses before signing in.")
+    }
     if canCancel { Button("Cancel") { done(nil) } }
   }
 }

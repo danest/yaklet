@@ -42,6 +42,7 @@ plutil -insert MinimumOSVersion -string 17.0 "$info"
 plutil -insert CFBundleSupportedPlatforms -json '["iPhoneSimulator"]' "$info"
 plutil -insert UIDeviceFamily -json '[1,2]' "$info"
 sips -z 180 180 Yaklet/Assets.xcassets/AppIcon.appiconset/Yaklet.png --out "$app/Icon.png" >/dev/null
+cp "$app/Icon.png" "$app/YakletMark.png"
 plutil -insert CFBundleIconFiles -json '["Icon.png"]' "$info"
 codesign --force --sign - "$app"
 "${SIMCTL:-$dev/usr/bin/simctl}" install "${1:-booted}" "$app"
