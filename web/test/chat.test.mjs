@@ -22,6 +22,7 @@ const { sessionToken, COOKIE } = await vite.ssrLoadModule("/src/server/session.t
 
 const { resolveTheme } = await vite.ssrLoadModule("/src/components/Appearance.tsx");
 const { messagePath, readTarget, safeReturn } = await vite.ssrLoadModule("/src/lib/links.ts");
+const { previewSlack } = await vite.ssrLoadModule("/src/lib/slack.ts");
 const cases = Number(process.env.FUZZ_CASES ?? 512);
 const seed = Number(process.env.FUZZ_SEED ?? 42137);
 assert.ok(Number.isSafeInteger(cases) && cases > 0 && Number.isSafeInteger(seed));
@@ -286,4 +287,11 @@ test("message links round-trip without allowing external redirects",()=>{
  assert.deepEqual(readTarget(path.split("=")[1]),m);
  assert.equal(safeReturn(path),path);
  for(const bad of ["//host/","/w/a?at=x.0","/w/a?at=x.2.3",path+"&token=xyz","/w/a?at=x.9999999999999999"])assert.equal(safeReturn(bad),"/");
+});
+
+test("Slack folder preview ignores private data and orphaned replies",async()=>{
+const file=(path,value)=>({webkitRelativePath:"export/"+path,size:1,text:async()=>JSON.stringify(value)});
+const m={type:"message",ts:"1729000000.111111",user:"U1",text:"Hello <@U1>"};
+const p=await previewSlack([file("users.json",[{id:"U1",name:"Ana"}]),file("channels.json",[{id:"C1",name:"public"},{id:"C2",name:"secret",is_private:true}]),file("secret/2026-01-01.json",[m]),file("public/2026-01-01.json",[m,{...m,ts:"1729000001.000000",thread_ts:"0"},m])]);
+assert.equal(p.rooms.length,1);assert.equal(p.skipped,2);assert.equal(p.rooms[0].rows[0].body,"Hello @Ana");assert.equal(p.rooms[0].rows[0].author,"Ana");
 });

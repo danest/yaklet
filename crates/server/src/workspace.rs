@@ -46,6 +46,7 @@ mod knowledge;
 use guests::Guestness;
 mod inbox;
 mod library;
+mod migration;
 mod models;
 pub(crate) mod pages;
 mod schedule;
@@ -1192,6 +1193,7 @@ impl DurableObject for Workspace {
         support::init(&sql);
         workflows::init(&sql);
         schedule::init(&sql);
+        migration::init(&sql);
         inbox::init(&sql);
         let workspace = Self {
             state,
@@ -1613,6 +1615,7 @@ impl Workspace {
             }
             (Method::Post, ["library"]) => self.library(&caller, body(&mut req).await?),
             (Method::Post, ["schedule"]) => self.schedule(&caller, body(&mut req).await?).await,
+            (Method::Post, ["migration"]) => self.migration(&caller, body(&mut req).await?),
             (Method::Post, ["inbox"]) => self.chat_inbox(&caller, body(&mut req).await?),
             (Method::Post, ["workflows"]) => self.workflow(&caller, body(&mut req).await?).await,
             (Method::Post, ["support"]) => self.support(&caller, body(&mut req).await?).await,

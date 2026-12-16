@@ -29,7 +29,7 @@ const start = createServerEntry({
  */
 const ALLOWED: [RegExp, string[], string[]?][] = [
   // Knowledge calls authenticate with the workspace session and recheck collection access.
-  [/^\/workspaces\/[A-Za-z0-9_-]+\/(knowledge|support|inbox|library|schedule|workflows)$/, ["POST"]],
+  [/^\/workspaces\/[A-Za-z0-9_-]+\/(knowledge|support|inbox|library|schedule|migration|workflows)$/, ["POST"]],
   // The live connection.
   [/^\/workspaces\/[A-Za-z0-9_-]+\/ws$/, ["GET"]],
   // Whether you're still in it, and making a channel.

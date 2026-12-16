@@ -82,7 +82,7 @@ export function Sidebar({
             Saved for later
           </PlainRow>
         </div>
-        {!guest && <WorkspaceTools workspaceId={workspaceId} />}
+        {!guest && <WorkspaceTools workspaceId={workspaceId} migration={role==="owner" && <button className={toolLink} onClick={()=>show({kind:"migration"})}>Import Slack</button>} />}
         {state.labels.map((label) => {
           // Folded, only those open or with something new show.
           const rows = (label.channel_ids ?? [])
@@ -428,7 +428,7 @@ function SidebarMenu({
 
 const toolLink = "flex min-h-8 items-center gap-2 rounded-md px-2 text-[13px] text-ink-soft no-underline hover:bg-line";
 
-function WorkspaceTools({ workspaceId }: { workspaceId: string }) {
+function WorkspaceTools({ workspaceId,migration }: { workspaceId: string;migration: React.ReactNode }) {
   const [open, setOpen] = useState(false);
   return (
     <div className="mx-2">
@@ -442,6 +442,7 @@ function WorkspaceTools({ workspaceId }: { workspaceId: string }) {
         <span className="ml-auto"><Icon name={open ? "chevron-down" : "chevron-right"} /></span>
       </button>
       <div hidden={!open} className="ml-4 pl-2">
+        {migration}
         <Link to="/w/$workspaceId/knowledge" params={{ workspaceId }}
           className={toolLink}>
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden>
