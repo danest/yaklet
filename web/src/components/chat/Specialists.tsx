@@ -24,7 +24,7 @@ export function Specialists({
   return (
     <>
       <button
-        className="cursor-pointer font-semibold text-blue hover:underline"
+        className="min-h-9 cursor-pointer rounded-md px-1 font-semibold text-blue hover:bg-blue-tint"
         onClick={() => show(true)}
       >
         Ask agents
@@ -90,14 +90,15 @@ function ReviewDialog({
   }
   return createPortal(
     <dialog
+      data-desk
       ref={dialog}
       aria-label="Private agent review"
       onCancel={close}
       onKeyDown={(e) => e.stopPropagation()}
-      className="m-auto max-h-[90dvh] w-[min(610px,94vw)] space-y-4 overflow-y-auto rounded-2xl bg-paper p-6 text-sm text-ink shadow-xl backdrop:bg-slate-950/40"
+      className="m-auto max-h-[90dvh] w-[min(610px,94vw)] space-y-4 overflow-y-auto rounded-xl bg-paper p-4 text-sm text-ink shadow-xl backdrop:bg-slate-950/40"
     >
-      <div className="flex items-center justify-between">
-        <h2 className="text-xl font-bold">Private agent review</h2>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="text-base font-semibold">Private agent review</h2>
         <Button variant="quiet" onClick={close}>
           Close
         </Button>
@@ -124,11 +125,11 @@ function ReviewDialog({
               return (
                 <label
                   key={id}
-                  className="flex items-center gap-3 rounded-lg border border-line p-3"
+                  className="flex items-center gap-3 rounded-md bg-ground px-2 py-2"
                 >
                   <input
                     type="checkbox"
-                    className="size-4 accent-blue"
+                    className="size-4 shrink-0 accent-blue"
                     checked={index >= 0}
                     disabled={index < 0 && chosen.length >= 3}
                     onChange={() =>
@@ -139,8 +140,10 @@ function ReviewDialog({
                       )
                     }
                   />
-                  <strong>{a.name}</strong>
-                  <span className="ml-auto text-ink-soft">
+                  <strong className="min-w-0 wrap-anywhere" dir="auto">
+                    {a.name}
+                  </strong>
+                  <span className="ml-auto max-w-[52%] text-right text-ink-soft wrap-anywhere">
                     {[
                       "Check evidence",
                       "Challenge assumptions",
@@ -183,7 +186,9 @@ function ReviewDialog({
                 className="space-y-2 border-t border-line pt-4"
               >
                 <div className="flex flex-wrap items-center gap-2">
-                  <strong>{r.name}</strong>
+                  <strong className="wrap-anywhere" dir="auto">
+                    {r.name}
+                  </strong>
                   <span className="text-xs text-ink-soft">
                     {["Evidence", "Second opinion", "Customer draft"][i]}
                   </span>

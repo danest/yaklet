@@ -16,5 +16,6 @@ export const Route = createFileRoute("/w/$workspaceId")({
     if (!workspace) throw notFound();
     return { me: context.me, workspace };
   },
-  component: Outlet,
+  component: () => <div data-workspace><Outlet /></div>,
+  head: () => ({ meta: [{ name: "theme-color", content: "#fafafa" }] }),
 });

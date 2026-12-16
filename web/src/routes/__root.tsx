@@ -15,9 +15,8 @@ import { forgetChats, forgetDrafts } from "#/lib/chat-session";
 import { getMe, signOut } from "#/server/yaklet";
 import appCss from "../styles.css?url";
 
-// The bar along the top: deep orange while developing, the same as the
-// desktop app's development builds, so a local page is never mistaken for
-// the real site.
+// Orange marks local builds. Workspaces use a compact DEV badge,
+// while the public pages keep the full brand bar.
 const BAR = import.meta.env.DEV ? "#c2560c" : "#1f5fbf";
 
 export const Route = createRootRoute({
@@ -77,6 +76,8 @@ function TopBar() {
   // The signed-out homepage is wider than the app pages, and a workspace's
   // chat fills the window.
   const home = !me && pathname === "/";
+  const workspaceId = /^\/w\/([^/]+)/.exec(pathname)?.[1];
+  const workspace = me?.workspaces.find((w) => w.id === workspaceId);
   const chat = /^\/w\/[^/]+\/?$/.test(pathname);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState("");
@@ -99,6 +100,39 @@ function TopBar() {
     }
   }
 
+  if (workspace && me) {
+    return (
+      <header className="bg-[#fafafa] pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pl-[env(safe-area-inset-left)] text-[13px] text-ink-soft shadow-[inset_0_-1px_#e9e9ed]">
+        <div className="flex h-9 items-center gap-2 px-4">
+          <Link to="/" className="inline-flex h-full shrink-0 items-center gap-1.5 font-bold text-ink">
+            <Logo height={16} color="#25262b" />
+            yaklet
+          </Link>
+          {import.meta.env.DEV && (
+            <span className="rounded bg-orange-100 px-1 text-[10px] font-bold tracking-wide text-orange-800">DEV</span>
+          )}
+          {!chat && (
+            <>
+              <span aria-hidden className="text-field">/</span>
+              <Link to="/w/$workspaceId" params={{ workspaceId: workspace.id }}
+                className="min-w-0 truncate font-medium hover:text-ink" title={workspace.name + " chat"}>
+                {workspace.name} chat
+              </Link>
+            </>
+          )}
+          <div className="ml-auto flex min-w-0 items-center gap-4 text-xs max-sm:shrink-0">
+            <span className="hidden truncate sm:block" title={me.user.email}>{me.user.email}</span>
+            <button type="button" onClick={leave} disabled={busy}
+              className="h-9 shrink-0 cursor-pointer font-medium hover:text-ink disabled:opacity-60">
+              {busy ? "One sec…" : "Sign out"}
+            </button>
+          </div>
+        </div>
+        {problem && <p role="alert" className="bg-coral-wash px-4 py-2 text-center text-sm text-coral">{problem}</p>}
+      </header>
+    );
+  }
+
   const bar = BAR;
 
   return (
@@ -107,7 +141,7 @@ function TopBar() {
       style={{ backgroundColor: bar }}
     >
       <div
-        className={`mx-auto flex h-11 w-full items-center justify-between px-4 ${chat ? "" : home ? "max-w-4xl" : "max-w-xl"}`}
+        className={`mx-auto flex h-11 w-full items-center justify-between px-4 ${home ? "max-w-4xl" : "max-w-xl"}`}
       >
         <Link
           to="/"

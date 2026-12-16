@@ -19,13 +19,7 @@ export const Route = createFileRoute("/w/$workspaceId/support")({
 });
 function Support() {
   const { workspace, me } = Route.useRouteContext();
-  return (
-    <DeskView
-      key={workspace.id + me.user.id}
-      workspace={workspace.id}
-      name={workspace.name}
-    />
-  );
+  return <DeskView key={workspace.id + me.user.id} workspace={workspace.id} />;
 }
 function OrderLookup({
   workspace,
@@ -74,7 +68,7 @@ function OrderLookup({
           </p>
         </div>
         <input
-          className="min-h-10 w-44 rounded-lg border border-blue-tint px-3 text-sm"
+          className="min-h-10 w-44 max-w-full rounded-lg border border-field px-3 text-sm"
           aria-label="Order ID"
           required
           maxLength={96}
@@ -108,7 +102,7 @@ function OrderLookup({
     </Card>
   );
 }
-function DeskView({ workspace, name }: { workspace: string; name: string }) {
+function DeskView({ workspace }: { workspace: string }) {
   const [view, setView] = useState("Tickets");
   const [desk, setDesk] = useState<Desk>();
   const [error, setError] = useState("");
@@ -138,7 +132,7 @@ function DeskView({ workspace, name }: { workspace: string; name: string }) {
   }, [workspace]);
   const access = (collection: string, title: string) => (
     <Link
-      className="text-sm font-medium text-blue"
+      className="inline-flex min-h-7 items-center text-xs text-ink-soft hover:text-ink"
       to="/w/$workspaceId/knowledge"
       params={{ workspaceId: workspace }}
       search={{ collection }}
@@ -147,28 +141,24 @@ function DeskView({ workspace, name }: { workspace: string; name: string }) {
     </Link>
   );
   return (
-    <div className="mx-auto max-w-6xl px-4 pt-6 pb-14 text-ink md:px-8">
-      <Link
-        to="/w/$workspaceId"
-        params={{ workspaceId: workspace }}
-        className="text-sm font-medium text-blue"
-      >
-        ← {name} chat
-      </Link>
-      <header className="mt-4 mb-5 flex flex-wrap items-center gap-3">
-        <h1 className="text-3xl font-bold">Support</h1>
+    <div
+      data-desk
+      className="mx-auto max-w-6xl px-4 pt-4 pb-10 text-ink wrap-anywhere md:px-7 md:pt-5"
+    >
+      <header className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1">
+        <h1 className="text-lg font-semibold">Support</h1>
         {desk && (
-          <span className="rounded-md bg-blue-tint px-2.5 py-1 text-xs font-semibold text-blue-deep">
+          <span className="text-xs font-medium text-ink-soft">
             {desk.mode === "demo" ? "Simulated data" : "Stripe test mode"}
           </span>
         )}
-        <div className="ml-auto flex flex-wrap gap-4">
+        <div className="flex flex-wrap items-center gap-4 sm:ml-auto">
           {desk?.manage && access("support_desk", "Customer access")}
           {desk?.billing && access("support_billing", "Payment access")}
         </div>
       </header>
       {!desk?.setup && (
-        <nav className="mb-5 flex flex-wrap gap-4 sm:gap-6 border-b border-blue-tint">
+        <nav className="mb-3 flex flex-wrap justify-between gap-x-1 border-b border-line sm:justify-start sm:gap-5">
           {[
             "Tickets",
             "Customers & payments",
@@ -177,10 +167,11 @@ function DeskView({ workspace, name }: { workspace: string; name: string }) {
           ].map((tab) => (
             <button
               key={tab}
+              aria-pressed={tab === view}
               className={
-                "cursor-pointer border-b-2 pb-3 text-sm font-semibold " +
+                "min-h-9 cursor-pointer border-b-2 text-[13px] font-medium hover:text-ink " +
                 (tab === view
-                  ? "border-blue text-blue"
+                  ? "border-ink text-ink"
                   : "border-transparent text-ink-soft")
               }
               onClick={() => {
@@ -188,7 +179,14 @@ function DeskView({ workspace, name }: { workspace: string; name: string }) {
                 if (tab !== "Reports") void load();
               }}
             >
-              {tab}
+              {tab === "Customers & payments" ? (
+                <>
+                  Customers
+                  <span className="max-sm:sr-only"> &amp; payments</span>
+                </>
+              ) : (
+                tab
+              )}
             </button>
           ))}
         </nav>
@@ -229,7 +227,7 @@ function DeskView({ workspace, name }: { workspace: string; name: string }) {
             <input
               type="search"
               aria-label="Find a customer"
-              className="min-h-10 min-w-48 flex-1 rounded-lg border border-ink-faint/40 bg-paper px-3"
+              className="min-h-10 min-w-48 flex-1 rounded-lg border border-field bg-paper px-3"
               placeholder={
                 desk?.billing
                   ? "Name, email, customer ID, payment ID or order ID"
@@ -257,7 +255,7 @@ function DeskView({ workspace, name }: { workspace: string; name: string }) {
                   }
                 />
               )}
-              <div className="grid items-start gap-5 md:grid-cols-[minmax(225px,1fr)_2fr]">
+              <div className="grid items-start gap-5 grid-cols-1 md:grid-cols-[minmax(225px,1fr)_minmax(0,2fr)]">
                 <Card className="space-y-3">
                   <h2 className="text-lg font-semibold">Customers</h2>
                   {!desk.customers.length && <p>No matching customers.</p>}
@@ -266,7 +264,7 @@ function DeskView({ workspace, name }: { workspace: string; name: string }) {
                       type="button"
                       key={c.id}
                       onClick={() => load(c.id)}
-                      className="block w-full cursor-pointer rounded-lg border border-blue-tint p-3 text-left wrap-anywhere hover:bg-blue-wash"
+                      className="block w-full cursor-pointer rounded-md px-2 py-1.5 text-left wrap-anywhere hover:bg-ground"
                     >
                       <strong className="block text-sm">
                         {c.name || c.id}

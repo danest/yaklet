@@ -25,17 +25,11 @@ export function Run({
       <Card>No connections available. Ask a workspace manager for access.</Card>
     );
   return (
-    <Card className="space-y-5 sm:p-6">
-      <div>
-        <h2 className="text-lg font-bold">What do you need to do?</h2>
-        <p className="text-ink-soft">
-          Choose an action and check the record before you continue.
-        </p>
-      </div>
+    <Card className="space-y-3">
       <label className="block font-semibold">
         Action
         <select
-          className={input + " mt-2 block w-full font-normal"}
+          className={input + " mt-1 block w-full font-normal"}
           value={item?.connector.id ?? ""}
           onChange={(e) => choose(e.target.value)}
         >
@@ -142,7 +136,7 @@ function RecordAction({
         <label className="min-w-36 flex-1 font-semibold">
           Record ID
           <input
-            className={input + " mt-2 block w-full font-normal"}
+            className={input + " mt-1 block w-full font-normal"}
             value={record}
             disabled={busy}
             onChange={(e) => {
@@ -183,7 +177,7 @@ function RecordAction({
           >
             Next sample →
           </Button>
-          <span>Explore 1,000 fictional records in {c.name}.</span>
+          <span>{c.name} · 1,000 sample records</span>
         </div>
       )}
       {demo && item.rule.monitor && item.permission === "manage" && (
@@ -198,14 +192,14 @@ function RecordAction({
       {state && !result && <p role="status">{state}</p>}
       {error && <Problem>{error}</Problem>}
       {result && (
-        <div className="space-y-3 rounded-xl bg-blue-wash p-4 wrap-anywhere">
+        <div className="space-y-2 rounded-md bg-ground p-3 wrap-anywhere">
           <div className="flex flex-wrap justify-between gap-1 text-xs text-ink-soft">
             <span>
               {c.name} · {result.record.id}
             </span>
             <span>Checked {new Date(result.checked).toLocaleTimeString()}</span>
           </div>
-          <p className="font-bold text-base">{result.record.title}</p>
+          <p className="font-semibold text-[15px]">{result.record.title}</p>
           <p>{result.record.status}</p>
           {result.rule.note && (
             <p className="font-semibold">{result.rule.note}</p>
@@ -232,7 +226,7 @@ function RecordAction({
                     : "Confirm"}{" "}
                 “{c.button}” for {result.record.id}?
               </p>
-              <div className="flex gap-4">
+              <div className="flex flex-wrap gap-3">
                 <Button disabled={busy} onClick={() => check(true)}>
                   {result.rule.approval
                     ? "Request approval"

@@ -1,6 +1,6 @@
 # Support
 
-Open **Support** in the web sidebar as an owner or admin. In local development
+Open **Workspace tools → Support** in the web sidebar as an owner or admin. In local development
 with no SUPPORT_WORKSPACE setting, **Start sample workspace** loads fictional
 customers and payment events. Data is stored separately from chat and Knowledge.
 Selecting a customer searches by ID. Search also accepts partial names, exact

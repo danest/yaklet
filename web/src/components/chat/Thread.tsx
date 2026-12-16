@@ -30,6 +30,9 @@ export function ThreadPanel({
 }) {
   const { chat, channel } = context;
   const [capturing, setCapturing] = useState<number>();
+  const [toolsFor, setToolsFor] = useState<number>();
+  const toolsOpen = toolsFor === thread.parent_id;
+  const toolsButton = useRef<HTMLButtonElement>(null);
   const canCapture = thread.loaded && channel.kind === "public" && !channel.shared_with?.length &&
     !channel.member_ids.length && state.me && state.people[state.me] && !state.people[state.me].guest;
   const box = useRef<HTMLDivElement>(null);
@@ -54,11 +57,16 @@ export function ThreadPanel({
       if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
       // Focus can fall back to the document when a dialog button disappears.
       if (document.querySelector("dialog[open]")) return;
+      if (toolsOpen) {
+        setToolsFor(undefined);
+        toolsButton.current?.focus();
+        return;
+      }
       chat.closeThread();
     };
     document.addEventListener("keydown", key);
     return () => document.removeEventListener("keydown", key);
-  }, [chat]);
+  }, [chat, toolsOpen]);
 
   // Opened at the end; new replies followed if the end was in view.
   useLayoutEffect(() => {
@@ -89,15 +97,22 @@ export function ThreadPanel({
 
   return (
     <aside aria-label="Thread" className="flex min-h-0 flex-1 flex-col">
-      <header className="flex min-h-12 items-center gap-2 border-b border-line pr-2 pl-4">
-        <h2 className="text-[15px] font-bold">Thread</h2>
-        <span className="min-w-0 flex-1 truncate text-[13px] text-ink-soft">{place}</span>
+      <header className="flex min-h-11 shrink-0 items-center gap-1 border-b border-line pr-2 pl-4">
+        <div className="@container flex min-w-0 flex-1">
+          <div className="flex min-w-0 flex-col justify-center leading-tight @min-[10rem]:flex-row @min-[10rem]:items-baseline @min-[10rem]:gap-2">
+            <h2 className="text-[14px] font-semibold">Thread</h2>
+            <span title={place} className="truncate text-xs text-ink-soft">{place}</span>
+          </div>
+        </div>
         {canCapture && thread.parent && !channel.archived && (
           <div className="shrink-0 text-[13px]"><Specialists key={thread.parent_id} chat={chat} state={state} seed={thread.parent.body} /></div>
         )}
         {canCapture && thread.parent && (
-          <button type="button" className="cursor-pointer text-[13px] font-semibold text-blue hover:underline"
-            onClick={() => setCapturing(thread.parent_id)}>Save to Knowledge</button>
+          <button type="button" ref={toolsButton} title="Thread tools" aria-label="Thread tools" aria-expanded={toolsOpen}
+            className="flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-md text-ink-soft hover:bg-blue-tint aria-expanded:bg-blue-wash aria-expanded:text-blue"
+            onClick={() => setToolsFor(toolsOpen ? undefined : thread.parent_id)}>
+            <Icon name="more" size={18} />
+          </button>
         )}
         {canCapture && capturing === thread.parent_id && thread.parent && (
           <Suspense fallback={<span>Opening…</span>}>
@@ -111,14 +126,22 @@ export function ThreadPanel({
           onClick={() => chat.closeThread()}
           title="Close (Esc)"
           aria-label="Close the thread"
-          className="flex size-8 cursor-pointer items-center justify-center rounded-md text-ink-soft hover:bg-blue-tint"
+          className="flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-md text-ink-soft hover:bg-blue-tint"
         >
           <Icon name="close" />
         </button>
       </header>
-      {canCapture && state.me && !channel.archived && (
-        <div className="max-h-[42%] overflow-y-auto">
-          <Reviewer state={state} chat={chat} key={thread.channel_id} user={state.me} workspace={context.workspaceId} thread={thread} />
+      {canCapture && state.me && thread.parent && (
+        <div key={thread.parent_id} className="max-h-[42%] overflow-y-auto overscroll-contain">
+          {toolsOpen && (
+            <button type="button" className="flex min-h-10 w-full cursor-pointer items-center gap-2 border-b border-line px-4 text-[13px] font-semibold text-blue hover:bg-blue-tint"
+              onClick={() => setCapturing(thread.parent_id)}>
+              <Icon name="bookmark" size={14} />Save to Knowledge
+            </button>
+          )}
+          {!channel.archived && (
+            <Reviewer toolsOpen={toolsOpen} closeTools={() => { setToolsFor(undefined); toolsButton.current?.focus(); }} state={state} chat={chat} user={state.me} workspace={context.workspaceId} thread={thread} />
+          )}
         </div>
       )}
       <div

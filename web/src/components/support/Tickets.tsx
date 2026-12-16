@@ -104,10 +104,10 @@ export function Tickets({
     }
   }
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center gap-3">
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
         <form
-          className="mr-auto flex flex-wrap gap-2"
+          className="mr-auto flex w-full min-w-0 items-center gap-2 sm:max-w-sm sm:flex-1"
           onSubmit={(e) => {
             e.preventDefault();
             void search();
@@ -117,19 +117,29 @@ export function Tickets({
             type="search"
             placeholder="Ticket, order or customer ID"
             aria-label="Search tickets"
-            className="w-60 rounded-lg border border-blue-tint bg-paper px-3 text-sm"
+            className="min-h-10 min-w-0 flex-1 rounded-lg border border-field bg-paper px-3 text-sm"
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
           />
-          <Button variant="plain" busy={busy}>
-            Find ticket
+          <Button
+            variant="plain"
+            busy={busy}
+            aria-label="Find ticket"
+            className="shrink-0 max-sm:px-3"
+          >
+            <span className="sm:hidden">Find</span>
+            <span className="hidden sm:inline">Find ticket</span>
           </Button>
         </form>
-        <Button variant="quiet" onClick={() => void refresh()}>
+        <Button
+          variant="quiet"
+          className="text-ink-soft"
+          onClick={() => void refresh()}
+        >
           Refresh queue
         </Button>
         {desk.edit && (
-          <Button onClick={() => setCreate(!create)}>
+          <Button variant="plain" onClick={() => setCreate(!create)}>
             {create ? "Cancel" : "+ New ticket"}
           </Button>
         )}
@@ -200,21 +210,35 @@ export function Tickets({
           )}
         </Card>
       ) : (
-        <div className="grid items-start gap-5 md:grid-cols-[310px_minmax(0,1fr)]">
-          <Card className="space-y-3">
-            <h2 className="text-sm font-semibold text-ink-soft">
+        <div className="grid grid-cols-1 items-start gap-3 md:grid-cols-[265px_minmax(0,1fr)] md:gap-6">
+          <label className="block min-w-0 text-sm font-semibold text-ink-soft md:hidden">
+            Ticket queue · {queue.length}
+            {queue.length === 100 ? " shown" : ""}
+            <select
+              className="mt-1 block min-h-10 w-full rounded-lg border border-field bg-paper px-3 text-ink"
+              value={entry.ticket.id}
+              onChange={(event) => setSelected(event.target.value)}
+            >
+              {queue.map(({ ticket, status }) => (
+                <option key={ticket.id} value={ticket.id}>
+                  {ticket.id} · {ticket.subject} · {status}
+                </option>
+              ))}
+            </select>
+          </label>
+          <aside className="hidden min-w-0 space-y-0.5 md:block">
+            <h2 className="px-2 pt-1 pb-1.5 text-xs font-medium text-ink-soft">
               Queue · {queue.length}
               {queue.length === 100 ? " shown" : ""}
             </h2>
             {queue.map((c) => (
               <button
                 key={c.ticket.id}
+                aria-pressed={entry === c}
                 onClick={() => setSelected(c.ticket.id)}
                 className={
-                  "block w-full cursor-pointer space-y-1 rounded-lg border p-3 text-left wrap-anywhere " +
-                  (entry === c
-                    ? "border-blue bg-blue-wash"
-                    : "border-blue-tint hover:bg-blue-wash")
+                  "block w-full cursor-pointer space-y-0.5 rounded-md px-2 py-2 text-left wrap-anywhere " +
+                  (entry === c ? "bg-[#eeeef1]" : "hover:bg-ground")
                 }
               >
                 <div className="flex items-center justify-between gap-2 text-xs">
@@ -229,7 +253,7 @@ export function Tickets({
                 </div>
               </button>
             ))}
-          </Card>
+          </aside>
           <Conversation
             key={entry.ticket.id}
             entry={entry}
@@ -254,12 +278,12 @@ function Status({ status }: { status: string }) {
   return (
     <span
       className={
-        "rounded-full px-2 py-1 text-xs font-semibold capitalize " +
+        "inline-flex shrink-0 items-center gap-1.5 text-xs font-medium capitalize before:size-1.5 before:rounded-full before:bg-current " +
         (status === "open"
-          ? "bg-blue-tint text-blue-deep"
+          ? "text-blue-deep"
           : status === "resolved"
-            ? "bg-emerald-50 text-emerald-800"
-            : "bg-amber-50 text-amber-800")
+            ? "text-emerald-700"
+            : "text-amber-800")
       }
     >
       {status}
@@ -349,7 +373,12 @@ export function Conversation({
     }
   }
   return (
-    <Card className="space-y-4 wrap-anywhere md:p-6">
+    <section
+      className={
+        "min-w-0 space-y-3 wrap-anywhere" +
+        (chatDraft ? "" : " md:border-l md:border-line md:pt-1 md:pl-6")
+      }
+    >
       <div className="flex items-center justify-between gap-2 text-xs text-ink-soft">
         <span>
           {t.id} · {entry.source} · {time(entry.created_ms)}
@@ -357,17 +386,21 @@ export function Conversation({
         <Status status={entry.status} />
       </div>
       <div>
-        <h2 className="text-xl font-bold">{t.subject}</h2>
+        <h2 className="text-[17px] font-semibold">{t.subject}</h2>
         <p className="mt-1 text-sm text-ink-soft">
           {t.customer} · {t.order}
         </p>
       </div>
-      <p className="rounded-lg bg-blue-wash p-4 text-sm whitespace-pre-wrap">
+      <p className="text-[14px] leading-relaxed whitespace-pre-wrap">
         {t.message}
       </p>
-      <div className="flex flex-wrap gap-4 text-sm">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm">
         {review?.buttons.check && (
-          <Button onClick={verify} busy={checking}>
+          <Button
+            variant={evidence || reply.trim() ? "plain" : "primary"}
+            onClick={verify}
+            busy={checking}
+          >
             {evidence ? "Refresh records" : "Check customer & order"}
           </Button>
         )}
@@ -467,6 +500,7 @@ export function Conversation({
         <div className="flex flex-wrap gap-3 text-sm">
           {entry.status !== "resolved" && (
             <Button
+              variant="plain"
               disabled={busy || checking}
               onClick={() => update("resolved")}
             >
@@ -474,7 +508,7 @@ export function Conversation({
             </Button>
           )}
           <Button
-            variant="plain"
+            variant="quiet"
             disabled={busy || checking}
             onClick={() => update(entry.status === "open" ? "waiting" : "open")}
           >
@@ -482,6 +516,6 @@ export function Conversation({
           </Button>
         </div>
       )}
-    </Card>
+    </section>
   );
 }

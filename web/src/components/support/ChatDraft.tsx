@@ -47,25 +47,26 @@ export function ChatDraft({
   }
   return createPortal(
     <dialog
+      data-desk
       ref={dialog}
       aria-label="Private reply draft"
       onCancel={close}
       onKeyDown={(e) => e.stopPropagation()}
       onClick={(e) => e.stopPropagation()}
-      className="m-auto max-h-[92dvh] w-[min(680px,94vw)] overflow-y-auto rounded-2xl bg-canvas text-sm text-ink shadow-xl backdrop:bg-slate-950/40"
+      className="m-auto max-h-[92dvh] w-[min(680px,94vw)] overflow-y-auto rounded-xl bg-paper text-sm text-ink shadow-xl backdrop:bg-slate-950/40"
     >
-      <header className="sticky top-0 z-10 flex items-center gap-3 border-b border-blue-tint bg-paper px-5 py-4">
+      <header className="sticky top-0 z-10 flex items-center gap-3 bg-paper px-4 pt-4 pb-1">
         <div className="mr-auto">
-          <h2 className="text-lg font-bold">Private reply draft</h2>
+          <h2 className="text-base font-semibold">Private reply draft</h2>
           <p className="text-xs text-ink-soft">
             Only you can see these edits. Nothing is posted to chat.
           </p>
         </div>
-        <Button variant="plain" onClick={close}>
+        <Button variant="quiet" onClick={close}>
           Close
         </Button>
       </header>
-      <div className="space-y-4 bg-blue-wash p-4 sm:p-5">
+      <div className="space-y-3 p-4">
         {entry ? (
           <>
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -83,7 +84,7 @@ export function ChatDraft({
           </>
         ) : (
           <>
-            <div className="space-y-2 rounded-xl bg-paper p-4">
+            <div className="space-y-2">
               {suggestion.text === body.trim().replace(/\r\n?/g, "\n") && (
                 <p className="text-xs text-ink-soft">
                   This is the full agent answer. Remove any internal notes
@@ -110,7 +111,7 @@ export function ChatDraft({
                 <input
                   id="support-ticket-id"
                   disabled={busy}
-                  className="min-h-10 min-w-0 flex-1 rounded-lg border border-blue-tint bg-paper px-3"
+                  className="min-h-10 min-w-36 flex-1 rounded-lg border border-line bg-paper px-3"
                   placeholder="Ticket ID, e.g. T-412"
                   value={query}
                   maxLength={96}

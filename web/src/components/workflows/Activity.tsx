@@ -44,9 +44,9 @@ export function Activity({ workspace }: { workspace: string }) {
   const label = data?.mode === "demo" ? "Simulated" : "Accepted";
   const complete = sum("success") + sum("unknown");
   return (
-    <Card className="space-y-5 sm:p-6">
+    <Card className="space-y-3">
       <div className="flex flex-wrap items-center gap-3">
-        <h2 className="mr-auto text-lg font-bold">Workflow activity</h2>
+        <h2 className="mr-auto text-[15px] font-semibold">Workflow activity</h2>
         <select
           aria-label="Activity period"
           className={input}
@@ -71,9 +71,9 @@ export function Activity({ workspace }: { workspace: string }) {
               ["Awaiting review", sum("waiting")],
               ["Declined", sum("declined")],
             ].map(([title, value]) => (
-              <div key={title} className="rounded-lg bg-blue-wash p-3">
+              <div key={title} className="rounded-md bg-ground p-2">
                 <div className="text-xs text-ink-soft">{title}</div>
-                <strong className="block text-2xl">{value}</strong>
+                <strong className="block text-lg tabular-nums">{value}</strong>
               </div>
             ))}
           </div>

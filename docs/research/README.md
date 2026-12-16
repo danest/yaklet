@@ -6,6 +6,7 @@ the dates.
 
 | Note | What it's for |
 |---|---|
+| [Slack for small teams](slack-small-teams.md) | Everyday chat coverage, gaps, suggested build order and the cost of self-hosting. |
 | [Glean: integrations](glean-integrations.md) | The Integrations page: what admins connect and what each person connects, their app or yours, permissions, agents never holding credentials, approvals before acting. |
 | [Viktor: integrations](viktor-integrations.md) | The Integrations page too: each connection owned by whoever connects it, shared or private, a Connect button in chat, off/automatic/ask per tool, and how it compares with Glean. |
 | [OpenCode: how it builds its agent](opencode-harness.md) | yaklet's own agent: the loop, tools, instructions to the model, asking before acting, long conversations, gateways, ACP. |

@@ -1,6 +1,6 @@
 # Workflows
 
-Choose **Workflows** in web chat. Select an action, enter the record ID and
+In web chat, open **Workspace tools → Workflows**. Select an action, enter the record ID and
 choose **Check record**. Read the current title and status before confirming.
 Local development uses fictional records with suggested IDs. No external
 actions run in this mode. Finance uses the restricted payments collection.
@@ -55,10 +55,10 @@ pending requests per operation and the first 100 open tasks by due date.
 
 ## Private thread guidance
 
-In a public internal thread choose **Watch a phrase**, enter a phrase and
+In a public internal thread open **⋯ → Watch a phrase**, enter a phrase and
 select a current Company document. This preference belongs to one member,
 browser and channel. The last matching message in an open thread shows
-a private policy reference. Agent messages qualify only when complete.
+a private **Policy check**. Expand it for the source and one-time agent review. Agent messages qualify only when complete.
 Matching ignores case and punctuation. This is a reason to check a claim,
 not a finding that the author is wrong.
 

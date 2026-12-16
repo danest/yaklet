@@ -196,3 +196,62 @@ label,
   outline-width: 2px;
   outline-offset: -2px;
 }
+
+
+/* A quiet, dense workspace. Keep the public site and sign-in unchanged. */
+[data-workspace],
+dialog[data-desk] {
+  --color-ink: #202126;
+  --color-field: #717580;
+  --color-ink-soft: #61646e;
+  --color-ground: #f8f8f9;
+  --color-line: #e8e8ec;
+  --color-blue: #5056bf;
+  --color-blue-deep: #383e9d;
+  --color-blue-wash: #efeffb;
+  --color-blue-tint: #f6f6fa;
+  font-size: 14px;
+  color: var(--color-ink);
+}
+body:has([data-workspace]) {
+  background: white;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+}
+[data-workspace] :focus-visible {
+  outline-width: 2px;
+}
+[data-desk] {
+  font-size: 13px;
+  --radius-xl: 8px;
+  --radius-lg: 6px;
+  --text-sm: 13px;
+  --text-sm--line-height: 1.45;
+  --color-blue-wash: #efeff2;
+}
+[data-desk] :is(input, select, textarea):not([type=checkbox], [type=radio]) {
+  border-color: #d9d9df;
+}
+[data-desk] :is(input, select, textarea):focus-visible {
+  outline-offset: 0;
+}
+@media (pointer: fine) {
+  [data-desk] :is(input, select, button).min-h-10 {
+    min-height: 32px;
+  }
+  [data-desk] :is(input, select, button).min-h-10,
+  [data-desk] button.pressable {
+    font-size: 13px;
+    padding-inline: 10px;
+  }
+}
+
+/* Desk content shares one canvas. A divider separates adjacent sections. */
+[data-desk] .raised {
+  box-shadow: none;
+  border-radius: 0;
+  padding: 0;
+}
+[data-desk] .raised + .raised {
+  border-top: 1px solid var(--color-line);
+  padding-top: 12px;
+}

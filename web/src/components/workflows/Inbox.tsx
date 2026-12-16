@@ -101,9 +101,9 @@ export function Inbox({
     void run("inbox");
   }, [workspace]);
   return (
-    <fieldset disabled={busy} className="space-y-4">
+    <fieldset disabled={busy} className="min-w-0 space-y-3">
       <div className="flex justify-between items-center">
-        <h2 className="text-lg font-bold">Needs your attention</h2>
+        <h2 className="text-[15px] font-semibold">Needs your attention</h2>
         <Button variant="quiet" onClick={() => run("inbox")}>
           Refresh
         </Button>
@@ -118,14 +118,14 @@ export function Inbox({
         </p>
       )}
       {queue?.events.map((e) => (
-        <Card key={e.id} className="space-y-3 wrap-anywhere sm:p-6">
+        <Card key={e.id} className="space-y-3 wrap-anywhere">
           <p className="text-xs font-semibold text-ink-soft">
             Incoming event · {new Date(e.received).toLocaleString()}
           </p>
-          <h3 className="font-bold text-base">
+          <h3 className="font-semibold text-[14px]">
             {e.button} · {e.record}
           </h3>
-          <div className="flex gap-4">
+          <div className="flex flex-wrap gap-3">
             <Button onClick={() => inspect(e)}>Open workflow</Button>
             <Button variant="quiet" onClick={() => dismiss(e)}>
               Dismiss for team
@@ -134,18 +134,18 @@ export function Inbox({
         </Card>
       ))}
       {queue?.requests.map((r) => (
-        <Card key={r.id} className="space-y-3 wrap-anywhere sm:p-6">
+        <Card key={r.id} className="space-y-3 wrap-anywhere">
           <p className="text-xs font-semibold text-ink-soft">
             {r.mine
               ? "Waiting for another manager"
               : r.name + " asked for approval"}{" "}
             · {new Date(r.created).toLocaleString()}
           </p>
-          <h3 className="font-bold text-base">
+          <h3 className="font-semibold text-[14px]">
             {r.button} · {r.record}
           </h3>
           {review?.id === r.id && (
-            <div className="space-y-2 rounded-xl bg-blue-wash p-4">
+            <div className="space-y-2 rounded-md bg-ground p-2">
               <strong>{review.check.record.title}</strong>
               <p>
                 {review.check.record.status} · Checked{" "}
@@ -154,7 +154,7 @@ export function Inbox({
               <p>{review.check.rule.note}</p>
             </div>
           )}
-          <div className="flex gap-4">
+          <div className="flex flex-wrap gap-3">
             {!r.mine &&
               (review?.id === r.id ? (
                 <Button onClick={() => run("approve", r)}>
@@ -172,8 +172,8 @@ export function Inbox({
       {queue && !queue.requests.length && (
         <p className="text-ink-soft">No pending approvals.</p>
       )}
-      <Card className="space-y-4 sm:p-6">
-        <h2 className="font-bold text-base">My tasks</h2>
+      <Card className="space-y-3">
+        <h2 className="font-semibold text-[14px]">My tasks</h2>
         <form
           className="flex flex-wrap gap-2"
           onSubmit={(e) => {
