@@ -895,6 +895,7 @@ export class Chat {
       return;
     }
     showNotice({
+      pushWorkspace: channel.kind === "direct" || mentionsMe ? this.workspaceId : undefined,
       channelId: id,
       messageId: message.id,
       title,

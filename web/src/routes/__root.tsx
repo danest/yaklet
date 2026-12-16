@@ -48,6 +48,7 @@ export const Route = createRootRoute({
       { rel: "stylesheet", href: appCss },
       { rel: "icon", type: "image/svg+xml", href: "/favicon.svg" },
       // iPhones and iPads use this when someone adds yaklet to their home screen.
+      { rel: "manifest", href: "/app.webmanifest" },
       { rel: "apple-touch-icon", href: "/apple-touch-icon.png" },
     ],
   }),
@@ -88,6 +89,7 @@ function TopBar() {
     setProblem("");
     try {
       await signOut();
+      if (typeof caches !== "undefined") await caches.delete("yaklet-alerts").catch(()=>{});
       // Unsent drafts, and the chats, stay with whoever wrote them, not
       // this browser.
       forgetDrafts();

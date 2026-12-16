@@ -49,6 +49,7 @@ mod library;
 mod migration;
 mod models;
 pub(crate) mod pages;
+mod push;
 mod schedule;
 mod sites;
 mod support;
@@ -1194,6 +1195,7 @@ impl DurableObject for Workspace {
         workflows::init(&sql);
         schedule::init(&sql);
         migration::init(&sql);
+        push::init(&sql);
         inbox::init(&sql);
         let workspace = Self {
             state,
@@ -1247,6 +1249,10 @@ impl DurableObject for Workspace {
             self.wake_by(now_ms() + 60000)
                 .await
                 .map_err(|e| Error::RustError(e.1))?;
+        }
+        if let Err(Failure(_, err)) = self.push_due().await {
+            console_error!("Push failed: {err}");
+            let _ = self.wake_by(now_ms() + 60_000).await;
         }
         // Last, as what's above may set the alarm for later.
         if let Err(Failure(_, error)) = self.connect_alarm().await {
@@ -1559,6 +1565,10 @@ impl Workspace {
             // Someone signed out: close that session's sockets.
             ["internal", "close-session"] => {
                 let ended: EndedSession = body(&mut req).await?;
+                self.sql.exec(
+                    "DELETE FROM devices WHERE session=?",
+                    vec![ended.session.as_str().into()],
+                )?;
                 {
                     let now = now_ms();
                     let mut sessions = self.ended_sessions.borrow_mut();
@@ -1616,6 +1626,7 @@ impl Workspace {
             (Method::Post, ["library"]) => self.library(&caller, body(&mut req).await?),
             (Method::Post, ["schedule"]) => self.schedule(&caller, body(&mut req).await?).await,
             (Method::Post, ["migration"]) => self.migration(&caller, body(&mut req).await?),
+            (Method::Post, ["push"]) => self.push_device(&caller, body(&mut req).await?),
             (Method::Post, ["inbox"]) => self.chat_inbox(&caller, body(&mut req).await?),
             (Method::Post, ["workflows"]) => self.workflow(&caller, body(&mut req).await?).await,
             (Method::Post, ["support"]) => self.support(&caller, body(&mut req).await?).await,
@@ -4546,6 +4557,7 @@ impl Workspace {
             )?;
             planned = true;
         }
+        self.queue_push(message.id).await?;
         if planned {
             self.remember_name()?;
             self.wake_for_emails().await?;
@@ -5483,6 +5495,8 @@ impl Workspace {
     /// among its people, marked removed, so what they said keeps a name.
     fn remove_person(&self, removal: &Removal) -> Api<()> {
         let user_id = removal.user_id.as_str();
+        self.sql
+            .exec("DELETE FROM devices WHERE owner=?", vec![user_id.into()])?;
         self.sql
             .exec("DELETE FROM deliveries WHERE owner=?", vec![user_id.into()])?;
         self.sql.exec(
