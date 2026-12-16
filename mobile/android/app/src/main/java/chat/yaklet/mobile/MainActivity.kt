@@ -1,10 +1,13 @@
 package chat.yaklet.mobile
 
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
@@ -40,7 +43,8 @@ class MainActivity : ComponentActivity() {
         setContent {
             val dark =
                 when (chat.mode) {
-                    "dark", "tokyo" -> true
+                    "dark",
+                    "tokyo" -> true
                     "system" -> isSystemInDarkTheme()
                     else -> false
                 }
@@ -79,6 +83,11 @@ private val tokyo =
 
 @Composable
 private fun Yaklet(c: Chat, dark: Boolean) {
+    val permission =
+        rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+            if (it && !c.alerts) c.changeAlerts()
+            else if (!it) c.error = "Allow notifications in Android settings to receive alerts."
+        }
     val palette =
         when {
             c.mode == "tokyo" -> tokyo
@@ -151,6 +160,22 @@ private fun Yaklet(c: Chat, dark: Boolean) {
                                                 c.theme(key)
                                             }
                                         }
+                                    Option(
+                                        if (c.alerts) "Turn off notifications"
+                                        else "Notify me of DMs and mentions"
+                                    ) {
+                                        when {
+                                            c.alerts -> c.changeAlerts()
+                                            !BuildConfig.FCM_CONFIGURED ->
+                                                c.error =
+                                                    "Notifications are not configured for this build."
+                                            Build.VERSION.SDK_INT >= 33 ->
+                                                permission.launch(
+                                                    android.Manifest.permission.POST_NOTIFICATIONS
+                                                )
+                                            else -> c.changeAlerts()
+                                        }
+                                    }
                                     if (c.teams.size > 1)
                                         Option("Switch workspace") { c.select("") }
                                     Option("Sign out") { c.logout() }

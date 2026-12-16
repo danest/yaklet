@@ -1,6 +1,24 @@
 import SwiftUI
+import UserNotifications
+
+final class Notifications: NSObject, UIApplicationDelegate {
+  static var registration: ((Result<String, Error>) -> Void)?
+
+  func application(
+    _ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken token: Data
+  ) {
+    Self.registration?(.success(token.map { String(format: "%02x", $0) }.joined()))
+  }
+
+  func application(
+    _ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error
+  ) {
+    Self.registration?(.failure(error))
+  }
+}
 
 @main struct Yaklet: App {
+  @UIApplicationDelegateAdaptor(Notifications.self) var notifications
   @StateObject private var chat = Session()
   @AppStorage("theme") private var theme = "system"
   @Environment(\.scenePhase) var phase
@@ -11,7 +29,10 @@ import SwiftUI
         .preferredColorScheme(theme == "system" ? nil : theme == "light" ? .light : .dark)
         .onChange(of: phase) { _, v in
           if v == .background { chat.disconnect() }
-          if v == .active { chat.connect() }
+          if v == .active {
+            chat.connect()
+            chat.refreshAlerts()
+          }
         }
     }
   }
@@ -103,6 +124,9 @@ struct Home: View {
                 Text("Dark").tag("dark")
                 Text("Tokyo Night").tag("tokyo")
               }
+              Button(chat.alerts ? "Turn off notifications" : "Notify me of DMs and mentions") {
+                Task { await chat.changeAlerts() }
+              }.disabled(chat.changingAlerts || !chat.connected)
               if chat.teams.count > 1 { Button("Switch workspace") { chat.select("") } }
               Button("Sign out", role: .destructive) { chat.signOut() }
             } label: {

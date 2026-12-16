@@ -1,6 +1,7 @@
 import Foundation
 import Security
 import SwiftUI
+import UserNotifications
 
 typealias JSON = [String: Any]
 extension Dictionary where Key == String, Value == Any {
@@ -109,6 +110,84 @@ private final class NoRedirect: NSObject, URLSessionTaskDelegate {
   @Published var more = false
   @Published var drafts = [String: String]()
   @Published var token = Vault.read()
+  @Published var alerts = false
+  @Published var changingAlerts = false
+  private var alertTeams: Set<String> {
+    get { Set(UserDefaults.standard.stringArray(forKey: "alertTeams") ?? []) }
+    set { UserDefaults.standard.set(Array(newValue), forKey: "alertTeams") }
+  }
+  private var registrationTimeout: Task<Void, Never>?
+
+  func changeAlerts() async {
+    guard !changingAlerts, !team.isEmpty, connected else { return }
+    let selected = team
+    changingAlerts = true
+    defer { if Notifications.registration == nil { changingAlerts = false } }
+    do {
+      if alerts {
+        _ = try await request(path + "/push", ["action": "remove-native"])
+        alertTeams.remove(selected)
+        if selected == team { alerts = false }
+        return
+      }
+      guard
+        try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
+      else {
+        error = "Allow notifications in Settings to receive alerts."
+        return
+      }
+      if selected == team { registerAlerts([selected], interactive: true) }
+    } catch { self.error = error.localizedDescription }
+  }
+
+  func refreshAlerts() {
+    let optedIn = alertTeams.intersection(teams.map { $0.str("id") })
+    if !optedIn.isEmpty && !changingAlerts && Notifications.registration == nil {
+      registerAlerts(optedIn, interactive: false)
+    }
+  }
+
+  private func registerAlerts(_ ids: Set<String>, interactive: Bool) {
+    let session = token
+    changingAlerts = true
+    registrationTimeout?.cancel()
+    Notifications.registration = { [weak self] result in
+      Notifications.registration = nil
+      guard let self, self.token == session else { return }
+      self.registrationTimeout?.cancel()
+      Task { @MainActor in
+        defer { if self.token == session { self.changingAlerts = false } }
+        for id in ids where self.token == session && (interactive || self.alertTeams.contains(id)) {
+          do {
+            let endpoint = "apns:" + (try result.get())
+            _ = try await self.request(
+              "/workspaces/" + id + "/push",
+              [
+                "action": "add", "endpoint": endpoint,
+                "offset": -TimeZone.current.secondsFromGMT() / 60,
+              ])
+            guard self.token == session else { return }
+            self.alertTeams.insert(id)
+            if self.team == id { self.alerts = true }
+          } catch {
+            if interactive {
+              self.error =
+                "Could not enable alerts. Check the app’s push configuration and connection."
+            }
+          }
+        }
+      }
+    }
+    registrationTimeout = Task { [weak self] in
+      try? await Task.sleep(for: .seconds(25))
+      guard !Task.isCancelled else { return }
+      Notifications.registration = nil
+      self?.changingAlerts = false
+      if interactive { self?.error = "Notification registration timed out. Try again." }
+    }
+    UIApplication.shared.registerForRemoteNotifications()
+  }
+
   private let http = URLSession(
     configuration: .ephemeral, delegate: NoRedirect(), delegateQueue: nil)
   private var socket: URLSessionWebSocketTask?, connection: Task<Void, Never>?,
@@ -172,6 +251,7 @@ private final class NoRedirect: NSObject, URLSessionTaskDelegate {
       name = (result["user"] as? JSON)?.str("name") ?? ""
       teams = result.rows("workspaces")
       if teams.count == 1 { select(teams[0].str("id")) }
+      refreshAlerts()
     } catch { self.error = error.localizedDescription }
   }
   func select(_ id: String) {
@@ -189,10 +269,16 @@ private final class NoRedirect: NSObject, URLSessionTaskDelegate {
     tools = nil
     me = ""
     team = id
+    alerts = alertTeams.contains(id)
     error = ""
     if !id.isEmpty { connect() }
   }
   func clear() {
+    Notifications.registration = nil
+    registrationTimeout?.cancel()
+    changingAlerts = false
+    alertTeams = []
+    UNUserNotificationCenter.current().removeAllDeliveredNotifications()
     select("")
     teams = []
     name = ""

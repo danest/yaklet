@@ -49,6 +49,80 @@ val local
 
 class Chat(app: Application) : AndroidViewModel(app) {
     private val vault = Vault(app)
+    private val subscriptions = Subscriptions(app)
+    var alerts by mutableStateOf(false)
+    var changingAlerts by mutableStateOf(false)
+
+    fun changeAlerts() {
+        if (team.isEmpty() || !connected || changingAlerts) return
+        val selected = team
+        val session = token
+        changingAlerts = true
+        if (alerts) {
+            viewModelScope.launch {
+                try {
+                    request(
+                        "/workspaces/$selected/push",
+                        json("action" to "remove-native"),
+                        session,
+                    )
+                    if (session == token) {
+                        subscriptions.teams -= selected
+                        if (selected == team) alerts = false
+                    }
+                } catch (e: Exception) {
+                    error = "Could not turn off notifications. Check your connection."
+                } finally {
+                    changingAlerts = false
+                }
+            }
+        } else {
+            subscriptions.token(
+                { device ->
+                    viewModelScope.launch {
+                        try {
+                            if (token != session) return@launch
+                            withContext(Dispatchers.IO) {
+                                subscriptions.register(selected, device, session)
+                            }
+                            if (token == session) {
+                                subscriptions.teams += selected
+                                if (selected == team) alerts = true
+                            }
+                        } catch (e: Exception) {
+                            error =
+                                "Could not enable alerts. Check the server configuration and connection."
+                        } finally {
+                            changingAlerts = false
+                        }
+                    }
+                },
+                {
+                    changingAlerts = false
+                    error = "Check notification permissions and Google Play services."
+                },
+            )
+        }
+    }
+
+    private fun refreshAlerts() {
+        if (subscriptions.teams.isEmpty() || token.isEmpty()) return
+        val session = token
+        subscriptions.token(
+            { device ->
+                viewModelScope.launch {
+                    for (id in subscriptions.teams) {
+                        if (session != token || id !in subscriptions.teams) continue
+                        withContext(Dispatchers.IO) {
+                            runCatching { subscriptions.register(id, device, session) }
+                        }
+                    }
+                }
+            },
+            {},
+        )
+    }
+
     private val prefs = app.getSharedPreferences("appearance", 0)
     private val http =
         OkHttpClient.Builder()
@@ -172,6 +246,7 @@ class Chat(app: Application) : AndroidViewModel(app) {
     fun select(id: String) {
         stop()
         team = id
+        alerts = id in subscriptions.teams
         channels = emptyList()
         people = emptyMap()
         unread = emptySet()
@@ -186,6 +261,7 @@ class Chat(app: Application) : AndroidViewModel(app) {
 
     fun clear() {
         select("")
+        subscriptions.clear()
         vault.save("")
         token = ""
         name = ""
@@ -218,6 +294,7 @@ class Chat(app: Application) : AndroidViewModel(app) {
 
     fun resume() {
         active = true
+        refreshAlerts()
         connect()
     }
 
