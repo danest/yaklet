@@ -1,6 +1,7 @@
 // The chat in the browser: channels and direct messages down the side, the
 // open one's messages, its thread beside it, and a box to write in. The
 // same workspace as the desktop app, over the same live connection.
+import { readTarget } from "#/lib/links";
 import { useRouter } from "@tanstack/react-router";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
@@ -185,7 +186,7 @@ export function ChatApp({ userId, workspaceId, workspaceName, guest }: { userId:
   /** Opens a message where it was said, lit up: a reply in its thread,
    * beside what it replies to. */
   const goTo = useCallback(
-    (message: Message) => {
+    (message: Pick<Message, "channel_id" | "id" | "parent_id">) => {
       // Its channel gone since, or left: nothing to open.
       if (!chat.get().channels.some((c) => c.id === message.channel_id)) return;
       setCard(undefined);
@@ -198,6 +199,16 @@ export function ChatApp({ userId, workspaceId, workspaceName, guest }: { userId:
     },
     [chat],
   );
+
+  const linked = useRef(false);
+  useEffect(() => {
+    if (linked.current || state.connection !== "open" || !state.me) return;
+    linked.current = true;
+    const target = readTarget(new URL(location.href).searchParams.get("at"));
+    if (!target) return;
+    if (!state.channels.some(c => c.id === target.channel_id)) chat.showNotice("You don’t have access to this conversation.");
+    else goTo(target);
+  }, [state, chat, goTo]);
 
   function searchChanged(text: string) {
     setSearchText(text);

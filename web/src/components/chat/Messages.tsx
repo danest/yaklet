@@ -14,6 +14,7 @@ import { Icon, PersonPicture, StatusMark, dayLabel, dayOf, isTouch, timeOf, useR
 
 /** Messages from one person within this long show as one group. */
 const GROUP_MS = 5 * 60 * 1000;
+const MessageTools = lazy(() => import("./MessageTools"));
 const ChatWorkflow = lazy(() => import("#/components/workflows/ChatWorkflow"));
 const ChatDraft = lazy(() => import("#/components/support/ChatDraft").then(({ ChatDraft }) => ({ default: ChatDraft })));
 
@@ -263,6 +264,7 @@ export const MessageItem = memo(function MessageItem({
   const myAgents = !!author?.agent && author.agent.owner_id === me;
   const pinned = !!message.pinned_by;
   const threadable = place === "channel" && !message.parent_id;
+  const [tools, setTools] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [chosen, setChosen] = useState(false);
   const [picker, setPicker] = useState<HTMLElement | null>(null);
@@ -468,6 +470,7 @@ export const MessageItem = memo(function MessageItem({
           </div>
         )}
       </div>
+      {tools && <Suspense fallback={null}><MessageTools chat={chat} message={message} close={() => setTools(false)} /></Suspense>}
       {running && <Suspense fallback={null}>
         <ChatWorkflow body={message.body ?? ""} workspace={workspaceId} close={() => setRunning(false)} />
       </Suspense>}
@@ -475,6 +478,7 @@ export const MessageItem = memo(function MessageItem({
         <div
           className={`floating-low absolute top-0 right-4 z-10 -translate-y-1/3 gap-0.5 rounded-lg bg-paper p-0.5 group-focus-visible:flex group-has-[:focus-visible]:flex group-hover:flex ${chosen || picker ? "flex" : "hidden"}`}
         >
+          {button("Message actions", "more", () => { setChosen(false); setTools(true); })}
           {!channel.archived && threadable && button("Reply in thread", "thread", () => openThread(message.id))}
           {!channel.archived &&
             button(pinned ? "Unpin from this conversation" : "Pin to this conversation", "pin", () => chat.pin(message.channel_id, message.id, !pinned), pinned)}

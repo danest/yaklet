@@ -1,0 +1,109 @@
+import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { Button, Problem } from "../ui";
+import type { Chat } from "#/lib/chat";
+import { channelTitle, useChat } from "#/lib/chat";
+import type { Message } from "#/lib/protocol";
+import { messagePath } from "#/lib/links";
+export default function MessageTools({
+  chat,
+  message,
+  close,
+}: {
+  chat: Chat;
+  message: Message;
+  close: () => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null),
+    state = useChat(chat);
+  const [to, set] = useState(""),
+    [error, fail] = useState("");
+  const url = location.origin + messagePath(chat.workspaceId, message);
+  const targets = state.channels.filter(
+    (c) => !c.archived && !state.left.has(c.id) && !c.shared_with?.length,
+  );
+  useEffect(() => {
+    const d = dialog.current!;
+    d.showModal();
+    return () => d.close();
+  }, []);
+  function done(text: string) {
+    chat.showNotice(text);
+    close();
+  }
+  return createPortal(
+    <dialog
+      ref={dialog}
+      data-desk
+      aria-label="Message actions"
+      onCancel={close}
+      onClick={(e) => e.stopPropagation()}
+      onKeyDown={(e) => e.stopPropagation()}
+      className="m-auto w-[min(94vw,410px)] max-h-[88dvh] space-y-3 overflow-auto rounded-xl bg-paper p-4 text-ink shadow-xl backdrop:bg-black/35"
+    >
+      <header className="flex items-center justify-between">
+        <strong className="text-sm">Message actions</strong>
+        <Button variant="quiet" onClick={close}>
+          Close
+        </Button>
+      </header>
+      <div className="flex items-center gap-2">
+        <input
+          aria-label="Message link"
+          className="min-w-0 flex-1 rounded-md bg-ground p-2"
+          readOnly
+          value={url}
+          onFocus={(e) => e.target.select()}
+        />
+        <Button
+          variant="plain"
+          onClick={async () => {
+            try {
+              await navigator.clipboard.writeText(url);
+              done("Link copied.");
+            } catch {
+              fail("Select the link to copy it manually.");
+            }
+          }}
+        >
+          Copy link
+        </Button>
+      </div>
+      <p className="text-xs text-ink-soft">
+        Only people with access can open this link. Forwarding sends the link
+        alone.
+      </p>
+      <div className="flex items-center gap-2">
+        <select
+          aria-label="Forward to"
+          className="min-h-9 min-w-0 flex-1 rounded-md border border-line bg-paper px-2"
+          value={to}
+          onChange={(e) => set(e.target.value)}
+        >
+          <option value="">Forward to…</option>
+          {targets.map((c) => (
+            <option key={c.id} value={c.id}>
+              {c.kind === "direct" ? "" : "#"}
+              {channelTitle(state, c)}
+            </option>
+          ))}
+        </select>
+        <Button
+          disabled={
+            !targets.some((c) => c.id === to) || state.connection !== "open"
+          }
+          onClick={() => {
+            if (chat.get().attachments[to]?.length)
+              return fail("Clear pending uploads in that conversation first.");
+            if (chat.send(to, url)) done("Link sent.");
+            else fail("Could not send this link.");
+          }}
+        >
+          Forward
+        </Button>
+      </div>
+      {error && <Problem>{error}</Problem>}
+    </dialog>,
+    document.body,
+  );
+}
