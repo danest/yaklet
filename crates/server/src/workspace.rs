@@ -45,6 +45,7 @@ mod guests;
 mod knowledge;
 use guests::Guestness;
 mod calls;
+mod checklist;
 mod inbox;
 mod library;
 mod migration;
@@ -1198,6 +1199,7 @@ impl DurableObject for Workspace {
         schedule::init(&sql);
         migration::init(&sql);
         push::init(&sql);
+        checklist::init(&sql);
         inbox::init(&sql);
         let workspace = Self {
             state,
@@ -1631,6 +1633,7 @@ impl Workspace {
             (Method::Post, ["migration"]) => self.migration(&caller, body(&mut req).await?),
             (Method::Post, ["push"]) => self.push_device(&caller, body(&mut req).await?),
             (Method::Post, ["calls"]) => self.call_signals(&caller, body(&mut req).await?),
+            (Method::Post, ["checklist"]) => self.checklist(&caller, body(&mut req).await?),
             (Method::Post, ["inbox"]) => self.chat_inbox(&caller, body(&mut req).await?),
             (Method::Post, ["workflows"]) => self.workflow(&caller, body(&mut req).await?).await,
             (Method::Post, ["support"]) => self.support(&caller, body(&mut req).await?).await,

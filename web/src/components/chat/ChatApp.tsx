@@ -29,6 +29,7 @@ const NewDirect = lazy(() => import("./Panes").then((m) => ({ default: m.NewDire
 const Pins = lazy(() => import("./Panes").then((m) => ({ default: m.Pins })));
 const Library = lazy(() => import("./Library"));
 const Migration = lazy(() => import("./Migration"));
+const Checklist = lazy(() => import("./Checklist"));
 const Call = lazy(() => import("./Call"));
 const Inbox = lazy(() => import("./Inbox"));
 const Saved = lazy(() => import("./Panes").then((m) => ({ default: m.Saved })));
@@ -618,6 +619,7 @@ function ChannelMessages({
   gone: boolean;
   goneName?: string;
 }) {
+  const [listFor, list] = useState<string>();
   const [calling, call] = useState<string>();
   useEffect(() => call(undefined), [channel.id]);
   const [peopleOpen, setPeopleOpen] = useState(false);
@@ -713,6 +715,7 @@ function ChannelMessages({
           </button>
         )}
         {!guest && !channel.archived && channel.kind==="direct" && channel.member_ids.length===2 && channel.member_ids.every(id=>!state.people[id]?.agent) && <button className="cursor-pointer rounded-md px-2 py-1 text-[13px] text-ink-soft hover:bg-ground" onClick={()=>call(channel.id)}>Call</button>}
+        {!guest && channel.kind!=="direct" && !channel.shared_with?.length && <button aria-label="Channel checklist" title="Channel checklist" className="grid size-8 shrink-0 cursor-pointer place-items-center rounded-md text-ink-soft hover:bg-ground" onClick={()=>list(listFor===channel.id?undefined:channel.id)}><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4"><path d="m1 4 2 2 3-4M8 4h7M1 11l2 2 3-4M8 11h7"/></svg></button>}
         {headerButton("Pinned messages", "pin", () => show({ kind: "channel", id: channel.id, view: "pins" }))}
         {headerButton(muted ? "Muted · click to be notified again" : "Mute: no notifications from here", muted ? "bell-off" : "bell", () => chat.mute(channel.id, !muted), muted)}
         {channel.kind !== "direct" && headerButton("Topic, name and more", "info", () => show({ kind: "channel", id: channel.id, view: "details" }))}
@@ -737,6 +740,7 @@ function ChannelMessages({
           />
         )}
       </header>
+      {listFor===channel.id && <Suspense fallback={null}><Checklist key={channel.id} workspace={chat.workspaceId} state={state} channel={channel} close={()=>list(undefined)}/></Suspense>}
       {calling===channel.id && <Suspense fallback={null}><Call key={channel.id} workspace={chat.workspaceId} channel={channel.id} close={()=>call(undefined)}/></Suspense>}
       {sites.length > 0 && (
         <Suspense fallback={null}>
