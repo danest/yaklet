@@ -12,29 +12,13 @@ import {
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { homedir } from "node:os";
+import { publisher } from "./publisher.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const base = join(root, "deploy/cloudflare");
 const out = join(root, "target/cloudflare-template");
 const preview = process.argv.includes("--preview");
-const repo = preview ? "" : process.env.YAKLET_TEMPLATE_REPO;
-const relay = preview
-  ? "https://relay.fixture.test"
-  : process.env.YAKLET_RELAY_ORIGIN;
-if (
-  !preview &&
-  (!repo || !/^https:\/\/github\.com\/[\w-]+\/[\w.-]+$/.test(repo))
-)
-  throw Error("Set YAKLET_TEMPLATE_REPO to the public GitHub template URL");
-if (
-  !relay ||
-  !/^https:\/\/[a-z0-9.-]+\.[a-z]+$/.test(relay) ||
-  new URL(relay).origin !== relay ||
-  (!preview && /\.(test|invalid|example)$/.test(relay))
-)
-  throw Error(
-    "Set YAKLET_RELAY_ORIGIN to the canonical public HTTPS origin in the store apps",
-  );
+const { relay, button } = publisher(process.env, preview);
 if (!preview && process.argv.includes("--prebuilt")) {
   throw Error("Reusing build outputs is available only with --preview");
 }
@@ -118,15 +102,16 @@ write("wrangler.jsonc", {
   },
   migrations: [{ tag: "v1", new_sqlite_classes: classes }],
 });
-const button = preview
-  ? "Local test package. The relay origin is a test fixture. Do not publish."
-  : "[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=" +
-    repo +
-    ")";
+if (preview)
+  cpSync(
+    join(base, "publisher.env.example"),
+    join(out, "publisher.env.example"),
+  );
 write(
   "README.md",
   "# Yaklet for your team\n\n" +
-    button +
+    (button ??
+      "**Local preview.** The deploy button is disabled and push uses a test address. The publisher copies `publisher.env.example` to `publisher.env` in the source project and fills in both URLs before building a release.\n\n## Installation after publication") +
     "\n\n" +
     readFileSync(join(base, "install.md"), "utf8"),
 );
