@@ -1,0 +1,11 @@
+**/build/
+.gradle/
+.idea/
+local.properties
+DerivedData/
+xcuserdata/
+*.xcuserstate
+*.xcresult
+*.jks
+*.keystore
+**/.kotlin/
