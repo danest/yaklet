@@ -20,5 +20,14 @@ await update("follow");const reply=await send("Reply",root.id);
 assert.equal((await list("Replies"))[0].id,reply.id);
 await update("mute");assert.equal((await list("Replies")).length,0);
 await send("@Bob question",root.id);assert.equal((await list("Replies")).length,1);
+const left=await send("First"),right=await send("Second");
+await update("follow",left.id);await update("follow",right.id);
+const first=await send("One",left.id),second=await send("Two",right.id);
+await b.ask("read",{type:"read",channel_id:main,message_id:second.id});
+await update("seen",first.id);
+assert.equal((await list("Unread")).some(m=>m.id===first.id),false);
+assert.equal((await list("Unread")).some(m=>m.id===second.id),true);
+await update("unread",first.id);await update("seen",first.id);
+assert.equal((await list("Unread")).some(m=>m.id===first.id),true);
 console.log("inbox checks passed");
 }finally{await dispose()}

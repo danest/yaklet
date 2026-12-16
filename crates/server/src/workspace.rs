@@ -4522,7 +4522,7 @@ impl Workspace {
             return Ok(());
         }
         self.remember_name()?;
-        self.state.storage().set_alarm(CLEAN_UP_SOON_MS).await?;
+        self.wake_by(now_ms() + CLEAN_UP_SOON_MS).await?;
         Ok(())
     }
 
@@ -5513,6 +5513,10 @@ impl Workspace {
             .exec("DELETE FROM deliveries WHERE owner=?", vec![user_id.into()])?;
         self.sql.exec(
             "DELETE FROM inbox_flags WHERE owner=?",
+            vec![user_id.into()],
+        )?;
+        self.sql.exec(
+            "DELETE FROM thread_reads WHERE owner=?",
             vec![user_id.into()],
         )?;
         self.sql.exec(

@@ -2,6 +2,7 @@
 // through the web app's /api pass-through (src/worker.ts), and what the
 // server has said over it. React reads it with useChat.
 import { useSyncExternalStore } from "react";
+import { team } from "./team";
 import { chatsForUser } from "./chat-session";
 import { formattedText } from "#/lib/format";
 import { forgetNotices, showNotice } from "#/lib/notify";
@@ -219,6 +220,7 @@ export class Chat {
   private litTimer?: ReturnType<typeof setTimeout>;
   private closed = false;
   private typingSaid: Record<string, number> = {};
+  private threadSeen = new Map<number, number>();
   private readSaid: Record<string, number> = {};
   /** The newest message heard of in each channel, replies too, so reading
    * the channel covers them. */
@@ -1477,6 +1479,16 @@ export class Chat {
   /** Marks a channel read up to its newest message: loaded, unread or
    * heard of, replies and all. */
   read(channelId: string) {
+    // The channel cursor also passes replies in collapsed threads. Record
+    // only the thread actually open in this chat for the personal Inbox.
+    const thread = this.state.thread;
+    const reply = thread?.replies.at(-1);
+    if (thread?.loaded && thread.channel_id === channelId && reply && reply.id > (this.threadSeen.get(thread.parent_id) ?? 0)) {
+      this.threadSeen.set(thread.parent_id, reply.id);
+      void team(this.workspaceId, "inbox", { action: "seen", channel: channelId, id: reply.id }).catch(() => {
+        if (this.threadSeen.get(thread.parent_id) === reply.id) this.threadSeen.delete(thread.parent_id);
+      });
+    }
     const newest = Math.max(
       this.state.messages[channelId]?.at(-1)?.id ?? 0,
       this.state.unread[channelId]?.newest ?? 0,
