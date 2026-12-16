@@ -115,6 +115,9 @@ private final class NoRedirect: NSObject, URLSessionTaskDelegate {
     heartbeat: Task<Void, Never>?
   private var channels = [JSON](), pending = [String: (String, String)]()
   var path: String { "/workspaces/" + team }
+  var chatRoute: String {
+    "?desktop=chat&room=" + (room?.id ?? "") + (root.map { "&thread=" + String($0.id) } ?? "")
+  }
   var draftKey: String { (room?.id ?? "") + "." + String(root?.id ?? 0) }
   var visible: [Post] { root.map { [$0] + replies } ?? posts }
   var label: String { teams.first { $0.str("id") == team }?.str("name") ?? "Yaklet" }
