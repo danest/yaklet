@@ -276,6 +276,7 @@ async fn route(req: Request, env: Env) -> Result<Response> {
                         | &"support"
                         | &"inbox"
                         | &"library"
+                        | &"schedule"
                         | &"workflows"
                 )
             ) =>
