@@ -29,6 +29,7 @@ const NewDirect = lazy(() => import("./Panes").then((m) => ({ default: m.NewDire
 const Pins = lazy(() => import("./Panes").then((m) => ({ default: m.Pins })));
 const Library = lazy(() => import("./Library"));
 const Migration = lazy(() => import("./Migration"));
+const Call = lazy(() => import("./Call"));
 const Inbox = lazy(() => import("./Inbox"));
 const Saved = lazy(() => import("./Panes").then((m) => ({ default: m.Saved })));
 const SearchResults = lazy(() => import("./Panes").then((m) => ({ default: m.SearchResults })));
@@ -617,6 +618,8 @@ function ChannelMessages({
   gone: boolean;
   goneName?: string;
 }) {
+  const [calling, call] = useState<string>();
+  useEffect(() => call(undefined), [channel.id]);
   const [peopleOpen, setPeopleOpen] = useState(false);
   // Its messages, its sites, or one of them, by its tab.
   const [showing, setShowing] = useState<SiteTab>({ kind: "messages" });
@@ -709,6 +712,7 @@ function ChannelMessages({
             Add guests
           </button>
         )}
+        {!guest && !channel.archived && channel.kind==="direct" && channel.member_ids.length===2 && channel.member_ids.every(id=>!state.people[id]?.agent) && <button className="cursor-pointer rounded-md px-2 py-1 text-[13px] text-ink-soft hover:bg-ground" onClick={()=>call(channel.id)}>Call</button>}
         {headerButton("Pinned messages", "pin", () => show({ kind: "channel", id: channel.id, view: "pins" }))}
         {headerButton(muted ? "Muted · click to be notified again" : "Mute: no notifications from here", muted ? "bell-off" : "bell", () => chat.mute(channel.id, !muted), muted)}
         {channel.kind !== "direct" && headerButton("Topic, name and more", "info", () => show({ kind: "channel", id: channel.id, view: "details" }))}
@@ -733,6 +737,7 @@ function ChannelMessages({
           />
         )}
       </header>
+      {calling===channel.id && <Suspense fallback={null}><Call key={channel.id} workspace={chat.workspaceId} channel={channel.id} close={()=>call(undefined)}/></Suspense>}
       {sites.length > 0 && (
         <Suspense fallback={null}>
           <PageTabs channel={channel} showing={page ? showing : listing ? { kind: "sites" } : { kind: "messages" }} recent={lastSite} choose={showTab} />

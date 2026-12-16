@@ -44,6 +44,7 @@ mod connect;
 mod guests;
 mod knowledge;
 use guests::Guestness;
+mod calls;
 mod inbox;
 mod library;
 mod migration;
@@ -1106,6 +1107,7 @@ pub struct Workspace {
     /// picture in memory while copying it, so only a few go at once.
     previewing: Cell<usize>,
     /// Sessions signed out lately, and when.
+    calls: RefCell<HashMap<String, calls::Call>>,
     ended_sessions: RefCell<HashMap<String, i64>>,
     /// For each person, when the second began in which they were last said
     /// to be typing, and how many times in it, so a busy or misbehaving app
@@ -1208,6 +1210,7 @@ impl DurableObject for Workspace {
             page_fetching: Cell::new(0),
             page_fetching_each: RefCell::default(),
             previewing: Cell::new(0),
+            calls: RefCell::default(),
             ended_sessions: RefCell::default(),
             typing_passed: RefCell::default(),
             hosts_passed: RefCell::default(),
@@ -1627,6 +1630,7 @@ impl Workspace {
             (Method::Post, ["schedule"]) => self.schedule(&caller, body(&mut req).await?).await,
             (Method::Post, ["migration"]) => self.migration(&caller, body(&mut req).await?),
             (Method::Post, ["push"]) => self.push_device(&caller, body(&mut req).await?),
+            (Method::Post, ["calls"]) => self.call_signals(&caller, body(&mut req).await?),
             (Method::Post, ["inbox"]) => self.chat_inbox(&caller, body(&mut req).await?),
             (Method::Post, ["workflows"]) => self.workflow(&caller, body(&mut req).await?).await,
             (Method::Post, ["support"]) => self.support(&caller, body(&mut req).await?).await,
