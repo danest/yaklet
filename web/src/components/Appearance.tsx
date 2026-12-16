@@ -1,3 +1,4 @@
+import { desktop } from "#/lib/desktop";
 import { useEffect, useState } from "react";
 
 export const themes = {
@@ -24,6 +25,7 @@ export function Appearance() {
         choose(v && Object.hasOwn(themes, v) ? (v as Theme) : "system");
       } catch {}
     };
+    document.documentElement.toggleAttribute("data-native", desktop());
     read();
     window.addEventListener("storage", read);
     return () => window.removeEventListener("storage", read);

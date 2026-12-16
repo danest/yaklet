@@ -5,6 +5,7 @@ import type { ReactNode, RefObject } from "react";
 import type { Chat, ChatState, Pending } from "#/lib/chat";
 import { channelTitle, isolated } from "#/lib/chat";
 import { recordIn } from "#/lib/workflows";
+import {launch} from "#/lib/desktop";
 import { useImages } from "./TeamEmoji";
 import { formatBody, onlyEmoji } from "#/lib/format";
 import type { Channel, Message, Person, Replies } from "#/lib/protocol";
@@ -265,7 +266,10 @@ export const MessageItem = memo(function MessageItem({
   const myAgents = !!author?.agent && author.agent.owner_id === me;
   const pinned = !!message.pinned_by;
   const threadable = place === "channel" && !message.parent_id;
-  const [tools, setTools] = useState(false);
+  const [tools, setTools] = useState(() => {
+    const target=launch()?.message;
+    return !!target && message.id===target.id && target.channel_id===message.channel_id;
+  });
   const [confirming, setConfirming] = useState(false);
   const [chosen, setChosen] = useState(false);
   const [picker, setPicker] = useState<HTMLElement | null>(null);

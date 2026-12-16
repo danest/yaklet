@@ -1,0 +1,30 @@
+import { readTarget } from "./links";
+
+export function desktopTarget(search: string, embedded: boolean) {
+  if (!embedded) return;
+  const query = new URLSearchParams(search);
+  const tool = query.get("desktop");
+  const room = query.get("room");
+  const message = readTarget(query.get("at"));
+  if (
+    tool === "inbox" ||
+    tool === "library" ||
+    tool === "migration" ||
+    tool === "usage"
+  )
+    return { tool } as const;
+  if (
+    (tool === "chat" || tool === "checklist" || tool === "call") &&
+    room &&
+    /^[\w-]{1,128}$/.test(room)
+  )
+    return { tool, room } as const;
+  if (tool === "actions" && message) return { tool, message } as const;
+}
+export function desktop() {
+  return (
+    typeof window !== "undefined" &&
+    (window as Window & { yakletDesktop?: boolean }).yakletDesktop === true
+  );
+}
+export const launch = () => desktopTarget(location.search, desktop());

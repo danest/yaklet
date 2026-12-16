@@ -1,5 +1,6 @@
 // The sidebar: search, saved messages, your labels, channels and direct
 // messages, and you at the bottom, with pausing notifications.
+import {desktop} from "#/lib/desktop";
 import { Link } from "@tanstack/react-router";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { Chat, ChatState } from "#/lib/chat";
@@ -73,7 +74,7 @@ export function Sidebar({
         </Link>
       </div>
       {searchBox}
-      <NotificationsPrompt />
+      {!desktop() && <NotificationsPrompt />}
       <nav className="min-h-0 flex-1 overflow-y-auto overscroll-contain pb-3">
         <div className="pt-1">
           <PlainRow chosen={pane.kind === "inbox"} onClick={() => show({kind:"inbox"})} icon={<Icon name="thread" size={14}/>}>Inbox</PlainRow>

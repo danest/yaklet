@@ -105,7 +105,7 @@ function TopBar() {
 
   if (workspace && me) {
     return (
-      <header className="bg-ground pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pl-[env(safe-area-inset-left)] text-[13px] text-ink-soft shadow-[inset_0_-1px_var(--color-line)]">
+      <header data-web-bar className="bg-ground pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pl-[env(safe-area-inset-left)] text-[13px] text-ink-soft shadow-[inset_0_-1px_var(--color-line)]">
         <div className="flex h-9 items-center gap-2 px-4">
           <Link to="/" className="inline-flex h-full shrink-0 items-center gap-1.5 font-bold text-ink">
             <Logo height={16} color="currentColor" dots="var(--color-paper)" />

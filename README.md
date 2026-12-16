@@ -93,6 +93,31 @@ Set while building, it becomes the app's default, which is how a bundled app
 opened from Finder finds your server:
 `YAKLET_SERVER=https://chat.example.com crates/app/bundle-macos.sh`.
 
+### Workspace tools on Mac
+
+Deploy the web app with the same API as the Mac app. Set both origins when
+building the bundle, for example
+
+```sh
+YAKLET_SERVER=https://api.example.com YAKLET_WEB_URL=https://chat.example.com crates/app/bundle-macos.sh
+```
+
+Only set `YAKLET_WEB_URL` to your own trusted Yaklet site. It receives the
+Mac session over HTTPS to open a private WebKit view in the window. A debug
+build using the local API on port 8787 defaults to http://localhost:3000
+while the web dev server runs. Without a configured site, native chat works
+but the workspace views need that setting.
+
+Open **Inbox**, **Files & search**, or **Workspace tools** in the sidebar.
+Use the checklist in a channel or **Call** in a one-to-one conversation.
+Both people join from the same DM. **Chat & clips** opens the shared
+composer for scheduling, custom emoji and clips. Finish drafts there before
+choosing **Back to chat**. That returns to native chat and discards the
+private view. Agent hosting continues while you use the tools. Calls and
+recording depend on WebKit and device permissions. Use a browser with
+screen capture support for screen sharing. Mac notifications require the
+app to be running. On phones use the responsive web app.
+
 Drag over messages to select their text, across as many as you like; hold
 the drag above or below the list to scroll to more. Double-click takes a word,
 triple-click a message, Shift-click extends, and ⌘A with nothing typed selects
