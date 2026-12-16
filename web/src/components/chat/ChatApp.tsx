@@ -135,6 +135,7 @@ export function ChatApp({ userId, workspaceId, workspaceName, guest }: { userId:
   // The channel last open here, or #general, once the channels are first
   // known. Not on a phone, where the list comes first, as in the app.
   const started = useRef(false);
+  const initialThread = useRef<number | undefined>(undefined);
   useEffect(() => {
     if (started.current || !state.channels.length) return;
     started.current = true;
@@ -142,7 +143,11 @@ export function ChatApp({ userId, workspaceId, workspaceName, guest }: { userId:
     if (target) {
       if (target.tool === "inbox" || target.tool === "library") { setPane({kind:target.tool}); return; }
       if ((target.tool === "migration" || target.tool === "usage") && state.people[userId]?.role === "owner") { setPane({kind:target.tool}); return; }
-      if (target.room && state.channels.some(c=>c.id===target.room)) { setPane({ kind: "channel", id: target.room }); return; }
+      if (target.room && state.channels.some(c=>c.id===target.room)) {
+        initialThread.current = target.thread;
+        setPane({ kind: "channel", id: target.room });
+        return;
+      }
       if (target.tool === "actions") return;
     }
     if (!wide()) return;
@@ -158,6 +163,10 @@ export function ChatApp({ userId, workspaceId, workspaceName, guest }: { userId:
   const channelId = pane.kind === "channel" ? pane.id : undefined;
   useEffect(() => {
     chat.open(openId);
+    if (openId && initialThread.current) {
+      chat.openThread(openId, initialThread.current);
+      initialThread.current = undefined;
+    }
     if (openId) remember(workspaceId, openId);
   }, [chat, openId, workspaceId]);
   useEffect(() => {

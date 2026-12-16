@@ -82,6 +82,10 @@ class Chat(app: Application) : AndroidViewModel(app) {
     var tool by mutableStateOf<Tool?>(null)
     var more by mutableStateOf(false)
     val drafts = mutableStateMapOf<String, String>()
+    val chatRoute
+        get() =
+            "?desktop=chat&room=" + room?.id.orEmpty() + (root?.let { "&thread=" + it.mid } ?: "")
+
     val key
         get() = room?.id.orEmpty() + "." + (root?.mid ?: 0)
 

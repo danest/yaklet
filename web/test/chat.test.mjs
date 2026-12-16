@@ -333,6 +333,10 @@ test("desktop links select a pane only in the signed workspace surface",()=>{
   assert.equal(desktopTarget("?desktop="+tool+"&room=team",true).room,"team");
   assert.equal(desktopTarget("?desktop="+tool+"&room=../secret",true),undefined);
  }
+ assert.equal(desktopTarget("?desktop=chat&room=team&thread=12",true).thread,12);
+ for(const id of ["", "0", "1.2", "-1", "2.1", "9999999999999999"])
+  assert.equal(desktopTarget("?desktop=chat&room=team&thread="+id,true),undefined);
+ assert.equal(desktopTarget("?desktop=call&room=team&thread=12",true),undefined);
  assert.equal(desktopTarget("?desktop=actions&at=team.10.2",true).message.parent_id,2);
  assert.equal(desktopTarget("?desktop=actions&at=team.2.10",true),undefined);
 });

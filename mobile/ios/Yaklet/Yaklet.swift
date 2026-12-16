@@ -86,7 +86,7 @@ struct Home: View {
                 }
               }
               Button("Chat, clips & scheduling") {
-                chat.tools = Tool(room.title, "?desktop=chat&room=" + room.id)
+                chat.tools = Tool(room.title, chat.chatRoute)
               }
               Button("Files & search") { chat.tools = Tool("Files & search", "?desktop=library") }
             } label: {
@@ -297,7 +297,7 @@ struct Conversation: View {
       Divider()
       HStack(alignment: .bottom, spacing: 10) {
         Button {
-          chat.tools = Tool("Attachments & clips", "?desktop=chat&room=" + (chat.room?.id ?? ""))
+          chat.tools = Tool("Attachments & clips", chat.chatRoute)
         } label: {
           Label("Attachments", systemImage: "plus.circle")
         }.labelStyle(.iconOnly).font(.title2)

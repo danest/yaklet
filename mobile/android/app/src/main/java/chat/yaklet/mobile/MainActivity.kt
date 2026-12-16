@@ -188,8 +188,7 @@ fun Yaklet(c: Chat) {
                                                 )
                                         }
                                     Option("Chat, clips & scheduling") {
-                                        c.tool =
-                                            Tool(c.title(room), "?desktop=chat&room=" + room.id)
+                                        c.tool = Tool(c.title(room), c.chatRoute)
                                     }
                                     Option("Files & search") {
                                         c.tool = Tool("Files & search", "?desktop=library")
@@ -445,7 +444,7 @@ private fun ColumnScope.Conversation(c: Chat, room: Row) {
         Modifier.fillMaxWidth().padding(vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        IconButton({ c.tool = Tool("Attachments & clips", "?desktop=chat&room=" + room.id) }) {
+        IconButton({ c.tool = Tool("Attachments & clips", c.chatRoute) }) {
             Icon(Icons.Default.Add, "Attachments", tint = colors.primary)
         }
         BasicTextField(

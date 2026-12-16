@@ -17,8 +17,14 @@ export function desktopTarget(search: string, embedded: boolean) {
     (tool === "chat" || tool === "checklist" || tool === "call") &&
     room &&
     /^[\w-]{1,128}$/.test(room)
-  )
-    return { tool, room } as const;
+  ) {
+    const id = query.get("thread");
+    if (id === null) return { tool, room } as const;
+    const parent = readTarget(room + "." + id);
+    if (tool === "chat" && parent && !parent.parent_id)
+      return { tool, room, thread: parent.id } as const;
+    return;
+  }
   if (tool === "actions" && message) return { tool, message } as const;
 }
 // Only changes presentation. Access is always checked against the session.
