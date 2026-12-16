@@ -281,6 +281,7 @@ async fn route(req: Request, env: Env) -> Result<Response> {
                         | &"push"
                         | &"calls"
                         | &"checklist"
+                        | &"emoji"
                         | &"workflows"
                 )
             ) =>

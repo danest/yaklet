@@ -477,7 +477,7 @@ export function Composer({
       </div>
       {tooLong && <p className="mt-1 text-[12px] text-coral">{[...text].length - MAX_BODY_CHARS} characters too long.</p>}
       {failed && <p className="mt-1 text-[12px] text-coral">Take out what couldn't be added to send the message.</p>}
-      {picking && <EmojiPicker anchor={emojiButton.current} onPick={insert} onClose={() => setPicking(false)} />}
+      {picking && <EmojiPicker custom anchor={emojiButton.current} onPick={insert} onClose={() => setPicking(false)} />}
     </div>
   );
 }

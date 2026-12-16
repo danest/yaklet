@@ -1,6 +1,7 @@
 // The chat in the browser: channels and direct messages down the side, the
 // open one's messages, its thread beside it, and a box to write in. The
 // same workspace as the desktop app, over the same live connection.
+import { TeamEmoji } from "./TeamEmoji";
 import { readTarget } from "#/lib/links";
 import { useRouter } from "@tanstack/react-router";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -365,6 +366,7 @@ export function ChatApp({ userId, workspaceId, workspaceName, guest }: { userId:
     // pads itself clear of the notch, so its own colour reaches the edge:
     // the sidebar on the left, the messages on the right, or on a phone
     // the one that's showing, on both.
+    <TeamEmoji key={workspaceId} workspace={workspaceId} manage={!guest && managesPeople(state.people[userId]?.role)}>
     <div data-chat-shell className="flex h-[calc(100dvh-2.25rem-env(safe-area-inset-top))] min-h-0 bg-paper">
       <aside className={`${pane.kind === "none" ? "flex" : "hidden"} w-full shrink-0 flex-col border-r border-line bg-ground pl-[env(safe-area-inset-left)] max-md:pr-[env(safe-area-inset-right)] md:flex md:w-[calc(14rem+env(safe-area-inset-left))]`}>
         <Sidebar
@@ -463,6 +465,7 @@ export function ChatApp({ userId, workspaceId, workspaceName, guest }: { userId:
         </Suspense>
       )}
     </div>
+    </TeamEmoji>
   );
 }
 
