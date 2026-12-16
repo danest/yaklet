@@ -7,12 +7,12 @@ import { renderToStaticMarkup } from "react-dom/server";
 const vite = await createServer({
   configFile: false,
   resolve: { tsconfigPaths: true },
-  server: { middlewareMode: true, watch: null, hmr: false },
+  server: { middlewareMode: true, watch: null, hmr: false, ws: false },
 });
 after(() => vite.close());
 const { formatBody, formattedText, findLinks } = await vite.ssrLoadModule("/src/lib/format.tsx");
 const { parseSearch, searchMatches } = await vite.ssrLoadModule("/src/lib/protocol.ts");
-const { mergeMessages, changeLabels, Chat } = await vite.ssrLoadModule("/src/lib/chat.ts");
+const { agentShortcuts, mergeMessages, changeLabels, Chat } = await vite.ssrLoadModule("/src/lib/chat.ts");
 const { chatsForUser, forgetChats } = await vite.ssrLoadModule("/src/lib/chat-session.ts");
 const { suggestRecord } = await vite.ssrLoadModule("/src/lib/workflows.ts");
 const { eligibleAgents, answer } = await vite.ssrLoadModule("/src/lib/specialists.ts");
@@ -79,6 +79,23 @@ const pieces = [
 function text(random) {
   return Array.from({ length: random(50) }, () => pieces[random(pieces.length)]).join("");
 }
+
+test("agent shortcuts never duplicate listed DMs or discard access to a closed DM", () => {
+  const a = { user_id: "a", name: "Policy", agent: { owner_id: "me" } };
+  const dm = { id: "dm", kind: "direct", member_ids: ["me", "a"] };
+  const state = {
+    me: "me", people: { a, b: { ...a, user_id: "b", removed: true }, human: { name: "Jo" } },
+    labels: [{ channel_ids: ["dm"] }], channels: [dm], left: new Set(), closed: new Set(), muted: new Set(), unread: {},
+  };
+  assert.deepEqual(agentShortcuts(state), []);
+  state.closed.add("dm");
+  assert.deepEqual(agentShortcuts(state), [a]);
+  assert.deepEqual(agentShortcuts(state, "dm"), []);
+  state.unread.dm = { messages: 1, mentions: 0 };
+  assert.deepEqual(agentShortcuts(state), []);
+  assert.deepEqual(agentShortcuts({ ...state, channels: [{ ...dm, group: true }] }), [a]);
+  assert.deepEqual(agentShortcuts({ ...state, me: undefined }), []);
+});
 
 test("only owned online agents qualify and old DM answers never fill a new review",()=>{
  const agent={user_id:"a",agent:{owner_id:"me"}};

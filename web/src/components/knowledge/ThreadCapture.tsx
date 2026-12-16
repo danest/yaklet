@@ -62,6 +62,7 @@ export default function ThreadCapture({
   }
   return (
     <dialog
+      data-desk
       ref={dialog}
       aria-label="Save thread to Knowledge"
       className="m-auto max-h-[90dvh] w-[min(680px,95vw)] overflow-y-auto rounded-xl bg-paper p-5 text-ink backdrop:bg-black/30"

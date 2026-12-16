@@ -279,7 +279,7 @@ export function ChatApp({ userId, workspaceId, workspaceName, guest }: { userId:
 
   const searchField = (ref?: React.Ref<HTMLInputElement>) => (
     <div className="px-3 pb-2">
-      <label className="flex min-h-9 items-center gap-2 rounded-lg border border-field bg-paper px-2.5 text-ink-soft focus-within:border-blue focus-within:ring-1 focus-within:ring-blue">
+      <label className="flex min-h-8 items-center gap-2 rounded-md bg-[#efeff1] px-2.5 text-ink-soft focus-within:ring-2 focus-within:ring-blue">
         <Icon name="search" size={14} />
         <input
           ref={ref}
@@ -346,8 +346,8 @@ export function ChatApp({ userId, workspaceId, workspaceName, guest }: { userId:
     // pads itself clear of the notch, so its own colour reaches the edge:
     // the sidebar on the left, the messages on the right, or on a phone
     // the one that's showing, on both.
-    <div data-chat-shell className="flex h-[calc(100dvh-2.75rem-env(safe-area-inset-top))] min-h-0 bg-paper">
-      <aside className={`${pane.kind === "none" ? "flex" : "hidden"} w-full shrink-0 flex-col border-r border-line bg-[#f5f7fb] pl-[env(safe-area-inset-left)] max-md:pr-[env(safe-area-inset-right)] md:flex md:w-[calc(15rem+env(safe-area-inset-left))]`}>
+    <div data-chat-shell className="flex h-[calc(100dvh-2.25rem-env(safe-area-inset-top))] min-h-0 bg-paper">
+      <aside className={`${pane.kind === "none" ? "flex" : "hidden"} w-full shrink-0 flex-col border-r border-line bg-ground pl-[env(safe-area-inset-left)] max-md:pr-[env(safe-area-inset-right)] md:flex md:w-[calc(14rem+env(safe-area-inset-left))]`}>
         <Sidebar
           chat={chat}
           state={state}
@@ -645,8 +645,8 @@ function ChannelMessages({
 
   return (
     <>
-      <header className="relative flex min-h-12 items-center gap-1.5 border-b border-line px-2 md:px-3">
-        <button type="button" onClick={toList} className="cursor-pointer px-1 text-[18px] text-ink-soft md:hidden" aria-label="Back">
+      <header className="relative flex min-h-11 items-center gap-1.5 border-b border-line px-2 md:px-3">
+        <button type="button" onClick={toList} className="size-9 shrink-0 cursor-pointer rounded-md text-[22px] text-ink-soft hover:bg-blue-tint md:hidden" aria-label="Back">
           ‹
         </button>
         <button
@@ -656,7 +656,7 @@ function ChannelMessages({
           className={`flex min-w-0 shrink items-center gap-1.5 rounded-md px-1.5 py-1 enabled:cursor-pointer enabled:hover:bg-blue-tint ${peopleOpen ? "bg-blue-wash" : ""}`}
         >
           <span className="flex shrink-0 items-center text-ink-soft">{channel.kind === "public" ? "#" : channel.kind === "private" ? <LockMark /> : null}</span>
-          <h2 className="truncate text-[16px] font-bold" onMouseEnter={titleIfCut}>
+          <h2 className="truncate text-[14px] font-semibold" onMouseEnter={titleIfCut}>
             {title}
           </h2>
           {other && other !== state.me && <StatusMark status={statusOf(state, other)} />}

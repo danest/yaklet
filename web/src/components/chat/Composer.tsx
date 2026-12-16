@@ -371,7 +371,7 @@ export function Composer({
           </button>
         </div>
       )}
-      <div className="rounded-lg border border-field bg-paper focus-within:border-blue focus-within:ring-1 focus-within:ring-blue">
+      <div className="rounded-lg border border-line bg-paper shadow-xs focus-within:border-[#aaaeb9] focus-within:ring-1 focus-within:ring-line">
       {attachments.length > 0 && (
         <ul className="flex flex-wrap gap-2 px-3 pt-2.5" aria-label="Added to the message">
           {attachments.map((attachment) => (
@@ -379,7 +379,7 @@ export function Composer({
           ))}
         </ul>
       )}
-      <div className="flex items-end gap-1 py-2 pr-2 pl-1.5">
+      <div className="flex items-end gap-1 py-1.5 pr-2 pl-1.5">
         <button
           type="button"
           aria-label="Add images or files"
@@ -406,7 +406,7 @@ export function Composer({
             name, or a group's eight, stays one line, cut short. */}
         <div className="relative flex min-w-0 flex-1">
           {!text && (
-            <span aria-hidden="true" data-field-hint className="pointer-events-none absolute inset-x-0 top-0 truncate text-base text-field md:text-[15px]">
+            <span aria-hidden="true" data-field-hint className="pointer-events-none absolute inset-x-0 top-0 truncate text-base text-field md:text-[14px]">
               {placeholder}
             </span>
           )}
@@ -433,7 +433,7 @@ export function Composer({
               chat.attach(channel.id, files, parentId);
             }}
             onKeyDown={keyDown}
-            className="max-h-60 min-h-6 flex-1 resize-none border-0 bg-transparent text-base md:text-[15px]"
+            className="max-h-60 min-h-6 flex-1 resize-none border-0 bg-transparent text-base md:text-[14px]"
             // The box round it shows it's focused; the site's focus outline
             // (styles.css, outside Tailwind's layers) would draw a second.
             style={{ outline: "none" }}
@@ -574,7 +574,7 @@ export function EditBox({ initial, save, cancel }: { initial: string; save: (bod
             cancel();
           }
         }}
-        className="w-full resize-y rounded-md border border-blue bg-paper px-2 py-1 text-base ring-1 ring-blue md:text-[15px]"
+        className="w-full resize-y rounded-md border border-blue bg-paper px-2 py-1 text-base ring-1 ring-blue md:text-[14px]"
         style={{ outline: "none" }}
         rows={Math.min(8, text.split("\n").length + 1)}
       />

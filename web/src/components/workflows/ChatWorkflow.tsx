@@ -50,16 +50,17 @@ export default function ChatWorkflow({
   }
   return createPortal(
     <dialog
+      data-desk
       data-chat-flow
       aria-label="Start a workflow"
       ref={dialog}
       onKeyDown={(e) => e.stopPropagation()}
       onCancel={close}
       onClick={(e) => e.stopPropagation()}
-      className="m-auto max-h-[90dvh] w-[min(640px,94vw)] space-y-4 overflow-y-auto rounded-2xl bg-blue-wash p-5 text-sm text-ink shadow-xl backdrop:bg-slate-950/40"
+      className="m-auto max-h-[90dvh] w-[min(640px,94vw)] space-y-4 overflow-y-auto rounded-xl bg-paper p-4 text-sm text-ink shadow-xl backdrop:bg-slate-950/40"
     >
       <div className="flex flex-wrap items-center gap-3">
-        <h2 className="mr-auto text-lg font-bold">From this message</h2>
+        <h2 className="mr-auto text-base font-semibold">From this message</h2>
         <Button variant="quiet" onClick={close}>
           Close
         </Button>
@@ -74,6 +75,7 @@ export default function ChatWorkflow({
                 ? "border-blue text-blue"
                 : "border-transparent text-ink-soft")
             }
+            aria-pressed={personal === !!i}
             onClick={() => toggle(!!i)}
           >
             {tab}
@@ -82,7 +84,7 @@ export default function ChatWorkflow({
       </div>
       {problem && <Problem>{problem}</Problem>}
       {personal ? (
-        <div className="space-y-3 rounded-xl bg-paper p-4">
+        <div className="space-y-3">
           {done ? (
             <p role="status">Added to your private inbox. Due tomorrow.</p>
           ) : (

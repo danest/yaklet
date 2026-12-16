@@ -209,8 +209,8 @@ a WebSocket ping, so it sends `ping` as text, and Cloudflare answers `pong`
 without waking the workspace.
 
 **Settings**, beside the workspace's name, is where owners and admins manage
-people and invitations. **Integrations**, in the sidebar, is where they set
-up what agents use (see Integrations, below).
+people and invitations. **Workspace tools** groups Knowledge, Support,
+[Workflows](docs/workflows.md) and Integrations in the web sidebar.
 
 The page can't sign in to the API itself: the session cookie is
 `httpOnly`, and a browser can't set a WebSocket's `Authorization` header. So
@@ -621,7 +621,7 @@ The server enforces all of this. Guests show with a **Guest** or
 
 ### Knowledge
 
-**Knowledge** in the sidebar keeps the workspace’s Markdown documents,
+**Knowledge** (under **Workspace tools** on the web) keeps the workspace’s Markdown documents,
 with version history, search, source tracking and review dates. Company
 is for all full members. Create a restricted collection to share documents
 with selected readers, editors, managers and individually approved agents.
@@ -631,7 +631,7 @@ agent tools and storage limits.
 
 ### Support
 
-Open **Support** in the web sidebar to try a fictional customer journey
+Open **Workspace tools → Support** in the web sidebar to try a fictional customer journey
 from a ticket to verified order status and a reviewed reply. **Reports**
 charts the queue and, with separate permission, payment events. The
 [setup guide](docs/support.md) covers Stripe test webhooks, signed ticket
@@ -818,7 +818,7 @@ it back on, by setting `AI = "off"` under `[vars]` in
 
 ### Integrations
 
-**Integrations**, in the sidebar of both apps, is where a workspace sets up
+**Integrations** (under **Workspace tools** on the web) is where a workspace sets up
 the services its agents use, once for everyone, so nobody needs them on
 their own computer: **TinyFish** for web search, models through **yaklet's
 models** (where the server provides them), **OpenRouter**, **Vercel AI

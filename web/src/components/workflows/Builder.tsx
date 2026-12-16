@@ -22,9 +22,9 @@ export function Builder({
   const item = managed.find((i) => i.connector.id === id) ?? managed[0];
   if (!item) return null;
   return (
-    <Card className="space-y-5 sm:p-6">
+    <Card className="space-y-3">
       <div>
-        <h2 className="text-lg font-bold">Set up a workflow</h2>
+        <h2 className="text-[15px] font-semibold">Set up a workflow</h2>
         <p className="text-ink-soft">
           Choose when your team can take an action.
         </p>
@@ -32,7 +32,7 @@ export function Builder({
       <label className="block font-semibold">
         1 · Choose the action
         <select
-          className={input + " mt-2 block w-full font-normal"}
+          className={input + " mt-1 block w-full font-normal"}
           value={item.connector.id}
           onChange={(e) => choose(e.target.value)}
         >
@@ -92,14 +92,14 @@ function Steps({
     }
   }
   return (
-    <fieldset className="space-y-5" disabled={busy}>
+    <fieldset className="space-y-3" disabled={busy}>
       <label className="block font-semibold">
         2 · Only when status matches
         <input
           value={r.status}
           placeholder="Any status"
           maxLength={128}
-          className={input + " mt-2 block w-full font-normal"}
+          className={input + " mt-1 block w-full font-normal"}
           onChange={(e) => update({ status: e.target.value })}
         />
       </label>
@@ -137,11 +137,11 @@ function Steps({
           value={r.note}
           placeholder="Optional instructions"
           maxLength={120}
-          className={input + " mt-2 block w-full font-normal"}
+          className={input + " mt-1 block w-full font-normal"}
           onChange={(e) => update({ note: e.target.value })}
         />
       </label>
-      <div className="flex flex-wrap items-center gap-2 rounded-xl bg-blue-wash p-4 font-semibold">
+      <div className="flex flex-wrap items-center gap-2 rounded-md bg-ground p-2 font-semibold">
         {r.paused ? (
           "Paused"
         ) : (

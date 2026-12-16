@@ -178,7 +178,7 @@ export function ReplyEditor({
       </div>
       <textarea
         id="support-draft"
-        className="block min-h-28 max-h-72 w-full field-sizing-content rounded-lg border border-blue-tint bg-paper p-3 font-normal"
+        className="block min-h-20 max-h-72 w-full field-sizing-content rounded-md border border-line bg-paper p-2.5 font-normal"
         placeholder="Write or paste a reply here…"
         value={text}
         readOnly={locked}
@@ -242,7 +242,7 @@ export function Actions({
     }
   }
   return (
-    <div className="space-y-3 border-t border-blue-tint pt-4 text-sm">
+    <div className="space-y-2 border-t border-line pt-3 text-sm">
       <ReplyEditor text={reply} setText={setReply} locked={busy} />
       <div className="text-xs text-ink-soft">
         {!review.edit
@@ -344,13 +344,21 @@ export function Actions({
       {error && <Problem>{error}</Problem>}
       {receipts.length > 0 && (
         <div role="status" className="space-y-1 text-xs text-ink-soft">
-          <strong>Recent activity</strong>
-          {receipts.map((r, i) => (
-            <div key={i}>
-              {labels[r.kind]} · {r.state} ·{" "}
-              {new Date(r.stamp).toLocaleString()} · {r.actor}
-            </div>
-          ))}
+          <div>
+            {labels[receipts[0].kind]} · {receipts[0].state} ·{" "}
+            {new Date(receipts[0].stamp).toLocaleString()}
+          </div>
+          <details>
+            <summary className="cursor-pointer py-1 font-medium hover:text-ink">
+              Recent activity ({receipts.length})
+            </summary>
+            {receipts.map((r, i) => (
+              <div key={i}>
+                {labels[r.kind]} · {r.state} ·{" "}
+                {new Date(r.stamp).toLocaleString()} · {r.actor}
+              </div>
+            ))}
+          </details>
         </div>
       )}
     </div>

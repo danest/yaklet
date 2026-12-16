@@ -1,6 +1,6 @@
 # Workspace knowledge
 
-Open **Knowledge** in the desktop or web sidebar. One workspace holds one
+Open **Knowledge** on desktop or **Workspace tools → Knowledge** in web chat. One workspace holds one
 company library with optional restricted collections. Use a path such as
 `support/refunds.md` or `engineering/runbooks/failed-deploy.md` to organize
 Markdown documents. Search is scoped to the selected collection.
@@ -55,7 +55,7 @@ already downloaded, copied, sent in chat or supplied to a model.
    The web editor lets you see the latest text and keep your draft while
    you reconcile the two. Restoring an old revision makes a new one.
 
-In an internal public thread on the web, **Save to Knowledge** opens a
+In an internal public thread on the web, **⋯ → Save to Knowledge** opens a
 draft with its text and a note identifying the thread. Edit it before
 saving to Company. This option is unavailable for direct messages,
 private channels and channels with guests or other organizations.

@@ -154,7 +154,7 @@ export function MessageList({ context, state, editing, messages, pending }: { co
     const day = dayOf(message.sent_at_ms);
     if (!previous || dayOf(previous.sent_at_ms) !== day) {
       items.push(
-        <div key={`day-${day}`} className="my-3 flex items-center gap-3 px-4 text-[12px] font-semibold text-ink-soft">
+        <div key={`day-${day}`} className="my-2 flex items-center gap-3 px-4 text-[12px] font-medium text-ink-soft">
           <span className="h-px flex-1 bg-line" />
           {dayLabel(message.sent_at_ms)}
           <span className="h-px flex-1 bg-line" />
@@ -180,11 +180,11 @@ export function MessageList({ context, state, editing, messages, pending }: { co
         <div ref={content} data-list>
         <StopFollowing.Provider value={stopFollowing}>
         {!messages && <p className="px-4 py-6 text-center text-[14px] text-ink-soft">Loading…</p>}
-        {messages && !state.older[channel.id] && (
+        {messages && !messages.length && !state.older[channel.id] && (
           <p className="px-4 pt-4 pb-2 text-[14px] text-ink-soft">
             {channel.kind === "direct"
               ? `This is the start of your conversation with ${channelTitle(state, channel)}.`
-              : `This is the very start of #${channel.name}.${messages.length ? "" : " Say hello."}`}
+              : `Say hello in #${channel.name}.`}
           </p>
         )}
         {state.loading[channel.id] && messages && <p className="py-2 text-center text-[13px] text-ink-soft">Loading earlier messages…</p>}
@@ -328,14 +328,14 @@ export const MessageItem = memo(function MessageItem({
         if (!showBar || !isTouch() || (event.target as HTMLElement).closest("a, button, textarea, input")) return;
         setChosen((was) => !was);
       }}
-      className={`group relative isolate flex gap-2.5 px-4 hover:bg-[#f7f9fc] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-blue ${grouped ? "py-0.5" : "pt-2 pb-0.5"} ${freshMention ? "bg-[#fffaeb]" : ""} ${chosen ? "bg-[#f7f9fc]" : ""}`}
+      className={`group relative isolate flex gap-2.5 px-4 hover:bg-ground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-blue ${grouped ? "py-0.5" : "pt-2 pb-0.5"} ${freshMention ? "bg-[#fffaeb]" : ""} ${chosen ? "bg-[#f7f9fc]" : ""}`}
     >
       {/* Where a jump landed, fading after a moment. Under the row's text
           rather than its own colour, so hovering a row changes it at once
           instead of taking the fade's 700 ms. */}
       <span aria-hidden="true" className={`pointer-events-none absolute inset-0 -z-10 bg-[#fff3c4] transition-opacity duration-700 ${lit ? "opacity-100" : "opacity-0"}`} />
-      <div className="w-9 shrink-0">
-        {!grouped && <PersonPicture person={author} workspaceId={workspaceId} size={36} onClick={() => showProfile(message.author_id)} />}
+      <div className="w-8 shrink-0">
+        {!grouped && <PersonPicture person={author} workspaceId={workspaceId} size={32} onClick={() => showProfile(message.author_id)} />}
       </div>
       <div className="min-w-0 flex-1">
         {!grouped && (
@@ -408,7 +408,7 @@ export const MessageItem = memo(function MessageItem({
         )}
         {author?.agent && message.work?.state === "done" && message.body?.trim() && (
           <div className="mt-1 text-xs">
-            <button type="button" className="cursor-pointer rounded-md bg-blue-wash px-2.5 py-1.5 font-semibold text-blue hover:bg-blue-tint"
+            <button type="button" className="cursor-pointer rounded px-0 py-1 font-semibold text-blue hover:bg-blue-tint"
               aria-haspopup="dialog" onClick={() => setDrafting(true)}>Use draft</button>
             {drafting && <Suspense fallback={<span className="ml-2 text-ink-soft">Opening…</span>}>
               <ChatDraft workspace={workspaceId} body={message.body} close={() => setDrafting(false)} />
@@ -416,8 +416,8 @@ export const MessageItem = memo(function MessageItem({
           </div>
         )}
         {record && (
-          <button type="button" className="mt-1 cursor-pointer rounded-md bg-blue-wash px-2.5 py-1.5 text-xs font-semibold text-blue hover:bg-blue-tint"
-            aria-haspopup="dialog" onClick={() => setRunning(true)}>Actions for {record}</button>
+          <button type="button" className="mt-1 cursor-pointer rounded px-0 py-1 text-xs font-semibold text-blue hover:bg-blue-tint"
+            aria-haspopup="dialog" onClick={() => setRunning(true)}>Actions for {record} <span aria-hidden>→</span></button>
         )}
         {message.images && <Images images={message.images} workspaceId={workspaceId} />}
         {message.files && <Files files={message.files} workspaceId={workspaceId} />}

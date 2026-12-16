@@ -1,4 +1,4 @@
-import { createFileRoute, Link } from "@tanstack/react-router";
+import { createFileRoute } from "@tanstack/react-router";
 import { useEffect, useMemo, useState } from "react";
 import { Button, Card, Field, Problem } from "#/components/ui";
 import { Permissions } from "#/components/knowledge/Permissions";
@@ -26,15 +26,11 @@ function Knowledge() {
   const { workspace, me } = Route.useRouteContext();
   const { collection = "company", doc, version } = Route.useSearch();
   return (
-    <div className="mx-auto max-w-6xl px-4 pt-6 pb-16 text-ink md:px-8">
-      <Link
-        to="/w/$workspaceId"
-        params={{ workspaceId: workspace.id }}
-        className="text-sm font-medium text-blue"
-      >
-        ← {workspace.name} chat
-      </Link>
-      <h1 className="mt-4 mb-6 text-3xl font-bold">Knowledge</h1>
+    <div
+      data-desk
+      className="mx-auto max-w-6xl px-4 pt-4 pb-10 text-ink md:px-7 md:pt-5"
+    >
+      <h1 className="mb-4 text-lg font-semibold">Knowledge</h1>
       {workspace.guest ? (
         <Problem>Knowledge is available to full members only.</Problem>
       ) : (
@@ -73,6 +69,7 @@ function LibraryPage({
   version?: number;
 }) {
   const navigate = Route.useNavigate();
+  const [collectionsOpen, showCollections] = useState(false);
   const request = useMemo(() => client(workspace, scope), [workspace, scope]);
   const [data, setData] = useState<Library>();
   const [document, setDocument] = useState<Full>();
@@ -225,6 +222,7 @@ function LibraryPage({
   const enter = (v: View) => {
     if (view === "Editor" && !confirm("Leave without saving this draft?"))
       return;
+    showCollections(false);
     setView(v);
     setError("");
     setNotice("");
@@ -233,74 +231,94 @@ function LibraryPage({
   return (
     <fieldset
       disabled={busy}
-      className="grid min-w-0 items-start gap-5 md:grid-cols-[235px_minmax(0,1fr)]"
+      className="grid min-w-0 grid-cols-1 items-start gap-3 md:gap-6 md:grid-cols-[210px_minmax(0,1fr)]"
     >
-      <nav className="space-y-3" aria-label="Knowledge collections">
-        <div className="text-xs font-bold tracking-wider text-ink-soft uppercase">
-          Collections
-        </div>
-        <div className="max-h-72 overflow-y-auto">
-          {data.collections.map((c) => (
-            <button
-              key={c.id}
-              className={
-                "flex w-full cursor-pointer items-center gap-2 rounded-lg px-3 py-2 text-left wrap-anywhere hover:bg-blue-wash " +
-                (scope === c.id
-                  ? "bg-paper font-bold text-blue-deep"
-                  : "text-ink-soft")
-              }
-              aria-current={scope === c.id ? "page" : undefined}
-              onClick={() => {
-                if (
-                  view === "Editor" &&
-                  !confirm("Leave without saving this draft?")
-                )
-                  return;
-                if (c.id === scope) back();
-                else go(c.id);
-              }}
-            >
-              {c.id === "company" ? (
-                <span aria-hidden>▤</span>
-              ) : (
-                <svg
-                  width="14"
-                  height="16"
-                  className="shrink-0"
-                  viewBox="0 0 16 18"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="1.5"
-                  aria-label="Restricted"
-                >
-                  <rect x="2" y="7" width="12" height="9" rx="2" />
-                  <path d="M5 7V5a3 3 0 016 0v2" />
-                </svg>
-              )}
-              {c.name}
-            </button>
-          ))}
-        </div>
-        <div className="flex flex-col items-start gap-2 border-t border-line pt-2 text-sm">
-          {data.manager && (
-            <Button variant="quiet" onClick={() => enter("Permissions")}>
-              {scope === "company"
-                ? "+ Restricted collection"
-                : "Manage access"}
-            </Button>
-          )}
-          {!!data.agents.length && (
-            <Button variant="quiet" onClick={() => enter("Agents")}>
-              Your agents
-            </Button>
-          )}
+      <nav aria-label="Knowledge collections">
+        <button
+          type="button"
+          aria-expanded={collectionsOpen}
+          onClick={() => showCollections(!collectionsOpen)}
+          className="flex min-h-10 w-full cursor-pointer items-center justify-between gap-2 rounded-md bg-ground px-3 text-sm font-semibold text-ink-soft md:hidden"
+        >
+          Collections &amp; access
+          <span aria-hidden>{collectionsOpen ? "−" : "+"}</span>
+        </button>
+        <div
+          className={
+            collectionsOpen
+              ? "space-y-3 pt-3 md:pt-0"
+              : "hidden space-y-3 md:block"
+          }
+        >
+          <div className="hidden px-2 text-xs font-medium text-ink-soft md:block">
+            Collections
+          </div>
+          <div className="max-h-72 overflow-y-auto">
+            {data.collections.map((c) => (
+              <button
+                key={c.id}
+                className={
+                  "flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left wrap-anywhere hover:bg-blue-wash " +
+                  (scope === c.id
+                    ? "bg-[#eeeef1] font-semibold text-ink"
+                    : "text-ink-soft")
+                }
+                aria-current={scope === c.id ? "page" : undefined}
+                onClick={() => {
+                  if (
+                    view === "Editor" &&
+                    !confirm("Leave without saving this draft?")
+                  )
+                    return;
+                  showCollections(false);
+                  if (c.id === scope) back();
+                  else go(c.id);
+                }}
+              >
+                {c.id === "company" ? (
+                  <span aria-hidden>▤</span>
+                ) : (
+                  <svg
+                    width="14"
+                    height="16"
+                    className="shrink-0"
+                    viewBox="0 0 16 18"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.5"
+                    aria-label="Restricted"
+                  >
+                    <rect x="2" y="7" width="12" height="9" rx="2" />
+                    <path d="M5 7V5a3 3 0 016 0v2" />
+                  </svg>
+                )}
+                {c.name}
+              </button>
+            ))}
+          </div>
+          <div className="flex flex-col items-start gap-1 px-2 pt-1 text-sm">
+            {data.manager && (
+              <Button variant="quiet" onClick={() => enter("Permissions")}>
+                {scope === "company"
+                  ? "+ Restricted collection"
+                  : "Manage access"}
+              </Button>
+            )}
+            {!!data.agents.length && (
+              <Button variant="quiet" onClick={() => enter("Agents")}>
+                Your agents
+              </Button>
+            )}
+          </div>
         </div>
       </nav>
-      <Card className="min-w-0 space-y-4 p-5 md:p-7">
+      <section className="min-w-0 space-y-3 md:border-l md:border-line md:pl-6">
         <header className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0">
-            <h2 className="text-xl font-bold wrap-anywhere">{current.name}</h2>
-            <div className="text-sm text-ink-soft">
+            <h2 className="text-[16px] font-semibold wrap-anywhere">
+              {current.name}
+            </h2>
+            <div className="text-xs text-ink-soft">
               {scope === "company"
                 ? "All full workspace members"
                 : "Restricted collection"}{" "}
@@ -426,14 +444,27 @@ function LibraryPage({
           />
         ) : (
           <>
-            <div className="flex flex-wrap gap-x-5 border-b border-line text-sm">
+            <select
+              className="min-h-10 w-full rounded-lg border border-field bg-paper px-3 text-sm font-semibold sm:hidden"
+              aria-label="Document view"
+              value={view}
+              onChange={(event) => enter(event.target.value as View)}
+            >
+              {tabs.map(([v, n]) => (
+                <option key={v} value={v}>
+                  {v} · {n}
+                </option>
+              ))}
+            </select>
+            <div className="hidden flex-wrap gap-x-5 border-b border-line text-sm sm:flex">
               {tabs.map(([v, n]) => (
                 <button
                   key={v}
+                  aria-pressed={v === view}
                   className={
-                    "cursor-pointer border-b-2 py-2 font-semibold " +
+                    "cursor-pointer border-b-2 py-1.5 font-medium " +
                     (v === view
-                      ? "border-blue text-blue"
+                      ? "border-ink text-ink"
                       : "border-transparent text-ink-soft hover:text-blue")
                   }
                   onClick={() => enter(v)}
@@ -482,7 +513,7 @@ function LibraryPage({
             </Button>
           </>
         )}
-      </Card>
+      </section>
     </fieldset>
   );
 }
@@ -552,7 +583,8 @@ function Documents({
             quietLabel
             type="search"
             label="Search documents"
-            placeholder="Search paths and document text"
+            className="text-sm"
+            placeholder="Search documents"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
@@ -585,18 +617,20 @@ function Documents({
       {rows.map(({ document: d, excerpt, line }, i) => {
         const dir = folder(d.path);
         return (
-          <div key={d.id}>
+          <div key={d.id} className="mt-0">
             {dir && (!i || dir !== folder(rows[i - 1].document.path)) && (
-              <h3 className="mt-5 mb-1 text-xs font-bold tracking-wide text-ink-soft">
+              <h3 className="mt-4 mb-0.5 text-xs font-semibold text-ink-soft">
                 {dir}
               </h3>
             )}
             <button
-              className="w-full cursor-pointer rounded-lg border border-line p-3 text-left wrap-anywhere hover:border-blue hover:bg-blue-tint"
+              className="-mx-2 w-[calc(100%+1rem)] cursor-pointer rounded-md px-2 py-2 text-left wrap-anywhere hover:bg-ground"
               onClick={() => open(d.id)}
             >
               <span className="flex flex-wrap items-center justify-between gap-x-3">
-                <strong>{d.path.slice(dir.length)}</strong>
+                <span className="text-[14px] font-medium">
+                  {d.path.slice(dir.length)}
+                </span>
                 <span className="text-xs text-ink-soft">
                   v{d.version} · {d.owner}
                 </span>
@@ -606,11 +640,11 @@ function Documents({
                   {line} · {excerpt}
                 </span>
               )}
-              <span className="mt-1 block text-sm text-ink-soft">
+              <span className="mt-0.5 block text-xs text-ink-soft">
                 {d.note} · Review by {date(due(d))}
               </span>
               {!d.archived && d.warnings.length > 0 && (
-                <span className="mt-2 block text-sm font-semibold text-amber-800">
+                <span className="mt-0.5 block text-xs text-amber-800">
                   Needs review · {d.warnings.join(" · ")}
                 </span>
               )}

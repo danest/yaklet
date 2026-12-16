@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Link } from "@tanstack/react-router";
 import { client, type Library, type Full } from "#/lib/knowledge";
 import { guidance, matchClaim, type Watch } from "#/lib/reviewer";
+import { Icon } from "./shared";
 import { WatchAgent } from "./WatchAgent";
 import type { Thread, ChatState, Chat } from "#/lib/chat";
 import { Button, Problem } from "#/components/ui";
@@ -15,12 +16,16 @@ function read(key: string): Watch | undefined {
 }
 
 export function Reviewer({
+  toolsOpen,
+  closeTools,
   chat,
   state,
   workspace,
   user,
   thread,
 }: {
+  toolsOpen: boolean;
+  closeTools: () => void;
   chat: Chat;
   state: ChatState;
   workspace: string;
@@ -29,7 +34,12 @@ export function Reviewer({
 }) {
   const key = ["review", workspace, user, thread.channel_id].join("/");
   const [watch, set] = useState(() => read(key));
-  const [edit, show] = useState(false);
+  const [expanded, expand] = useState(false);
+  const [editing, show] = useState(false);
+  const edit = editing && toolsOpen;
+  useEffect(() => {
+    if (!toolsOpen) show(false);
+  }, [toolsOpen]);
   const [docs, list] = useState<Library["documents"]>([]);
   const [phrase, write] = useState(watch?.phrase ?? "");
   const [id, select] = useState(watch?.doc ?? "");
@@ -92,25 +102,52 @@ export function Reviewer({
       if (next) localStorage.setItem(key, JSON.stringify(next));
       else localStorage.removeItem(key);
       set(next);
+      expand(!!next);
+      closeTools();
       show(false);
     } catch {
       problem("Browser storage unavailable.");
     }
   }
+  if (!watch && !toolsOpen) return null;
+  const visible = expanded && !toolsOpen;
   return (
-    <div data-reviewer className="border-b border-line px-4 py-2 text-[13px]">
-      <div className="flex items-center justify-between gap-2">
+    <div
+      data-reviewer
+      className="border-b border-line px-4 text-[13px] wrap-anywhere"
+    >
+      <div className="flex min-h-10 items-center justify-between gap-2">
         <button
-          className="cursor-pointer font-semibold text-blue hover:underline"
-          onClick={() => show(!edit)}
+          className="flex min-h-10 min-w-0 flex-1 cursor-pointer items-center gap-1 text-left font-semibold text-blue hover:underline"
+          aria-expanded={watch && !toolsOpen ? expanded : edit}
+          onClick={() => {
+            if (!watch || toolsOpen) show(!edit);
+            else {
+              expand(!expanded);
+              show(false);
+            }
+          }}
         >
-          {edit
-            ? "Close settings"
-            : watch
-              ? "Reviewer on · " + watch.phrase
-              : "+ Watch a phrase"}
+          <Icon
+            name={
+              (watch && !toolsOpen ? expanded : edit)
+                ? "chevron-down"
+                : "chevron-right"
+            }
+          />
+          <span className="truncate" title={watch?.phrase}>
+            {!watch
+              ? "Watch a phrase"
+              : toolsOpen
+                ? edit
+                  ? "Close settings"
+                  : "Edit phrase watch"
+                : match
+                  ? "Policy check · " + match.author
+                  : "Watching · " + watch.phrase}
+          </span>
         </button>
-        <span className="text-xs text-ink-soft">Only you</span>
+        <span className="shrink-0 text-xs text-ink-soft">Only you</span>
       </div>
       {edit ? (
         <div className="space-y-2 py-2">
@@ -141,7 +178,7 @@ export function Reviewer({
           {!docs.length && (
             <p>Add a current Company document to get started.</p>
           )}
-          <div className="flex gap-3">
+          <div className="flex flex-wrap gap-3">
             <Button
               disabled={
                 !docs.some((d) => d.id === selected) || phrase.trim().length < 4
@@ -158,6 +195,7 @@ export function Reviewer({
           </div>
         </div>
       ) : (
+        visible &&
         match &&
         source && (
           <section className="my-2 space-y-2 rounded-xl bg-blue-wash p-3 wrap-anywhere">
@@ -207,6 +245,7 @@ export function Reviewer({
       )}
       {watch && !edit && (
         <WatchAgent
+          expanded={visible}
           key={thread.parent_id}
           watch={watch}
           thread={thread}

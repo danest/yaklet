@@ -3,7 +3,7 @@
 import { Link } from "@tanstack/react-router";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { Chat, ChatState } from "#/lib/chat";
-import { channelTitle, inSidebar, isGroup, landing, rowCount, statusOf } from "#/lib/chat";
+import { agentShortcuts, channelTitle, inSidebar, isGroup, landing, rowCount, statusOf } from "#/lib/chat";
 import { askPermission, permission } from "#/lib/notify";
 import type { Permission } from "#/lib/notify";
 import { MAX_LABELS, managesPeople } from "#/lib/protocol";
@@ -61,16 +61,14 @@ export function Sidebar({
       ?.focus();
   });
   const row = (c: Channel) => <Row key={c.id} state={state} channel={c} chosen={open === c.id} onClick={() => show({ kind: "channel", id: c.id })} onMenu={openMenu({ kind: "channel", id: c.id })} />;
-  const agents = Object.values(state.people)
-    .filter((p) => p.agent?.owner_id === state.me && !p.removed)
-    .sort((a, b) => a.name.localeCompare(b.name));
+  const agents = agentShortcuts(state, open);
   return (
     <>
-      <div className="flex items-center justify-between gap-2 px-4 pt-3 pb-2">
-        <h1 className="truncate text-[16px] font-bold" onMouseEnter={titleIfCut}>
+      <div className="flex items-center justify-between gap-2 min-h-11 px-4">
+        <h1 className="truncate text-[13px] font-semibold" onMouseEnter={titleIfCut}>
           {workspaceName}
         </h1>
-        <Link to="/w/$workspaceId/settings" params={{ workspaceId }} className="shrink-0 text-[13px] font-medium text-blue no-underline hover:underline">
+        <Link to="/w/$workspaceId/settings" params={{ workspaceId }} className="shrink-0 text-[12px] font-medium text-ink-soft no-underline hover:underline">
           Settings
         </Link>
       </div>
@@ -82,33 +80,7 @@ export function Sidebar({
             Saved for later
           </PlainRow>
         </div>
-        {!guest && (
-          <Link to="/w/$workspaceId/knowledge" params={{ workspaceId }}
-            className="mx-2 flex min-h-8 items-center gap-2 rounded-md px-2 text-[14px] text-ink-soft no-underline hover:bg-[#e9eef6]">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden>
-              <path d="M12 6Q8 3 2 5v14q6-2 10 1 4-3 10-1V5q-6-2-10 1v14" />
-            </svg>
-            Knowledge
-          </Link>
-        )}
-        {!guest && (
-          <Link to="/w/$workspaceId/support" params={{ workspaceId }}
-            className="mx-2 flex min-h-8 items-center gap-2 rounded-md px-2 text-[14px] text-ink-soft no-underline hover:bg-[#e9eef6]">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden>
-              <path d="M3 15v-3a9 9 0 1 1 18 0v5q0 4-5 4h-4M3 11h4v7H5q-2 0-2-2zM21 11h-4v7h4" />
-            </svg>
-            Support
-          </Link>
-        )}
-        {!guest && (
-          <Link to="/w/$workspaceId/workflows" params={{ workspaceId }}
-            className="mx-2 flex min-h-8 items-center gap-2 rounded-md px-2 text-[14px] text-ink-soft no-underline hover:bg-[#e9eef6]">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden>
-              <path d="M3 3h7v7H3zM14 14h7v7h-7zM6 10v7h8M10 6h7v8" />
-            </svg>
-            Workflows
-          </Link>
-        )}
+        {!guest && <WorkspaceTools workspaceId={workspaceId} />}
         {state.labels.map((label) => {
           // Folded, only those open or with something new show.
           const rows = (label.channel_ids ?? [])
@@ -140,7 +112,7 @@ export function Sidebar({
             {agents.map((agent) => (
               <PlainRow
                 key={agent.user_id}
-                chosen={!!open && state.channels.find((c) => c.id === open)?.member_ids.includes(agent.user_id) === true && state.channels.find((c) => c.id === open)?.member_ids.length === 2}
+                chosen={false}
                 onClick={() =>
                   void chat
                     .openDirect([agent.user_id])
@@ -156,27 +128,13 @@ export function Sidebar({
             ))}
           </>
         )}
-        {/* The services agents use, set up once for everyone. */}
-        {!guest && (
-          <Link
-            to="/w/$workspaceId/integrations"
-            params={{ workspaceId }}
-            search={{}}
-            className="mx-2 mt-2 flex min-h-8 w-[calc(100%-1rem)] items-center gap-2 rounded-md px-2 text-[14px] text-ink-soft no-underline hover:bg-[#e9eef6]"
-          >
-            <span className="flex w-4 justify-center">
-              <Icon name="plug" size={14} />
-            </span>{" "}
-            Integrations
-          </Link>
-        )}
         {/* As the app's: owners and admins manage people, and members
             invite them if the workspace lets everyone. In Settings. */}
         {!guest && (managesPeople(role) || state.membersCanInvite) && (
           <Link
             to="/w/$workspaceId/settings"
             params={{ workspaceId }}
-            className="mx-2 mt-2 flex min-h-8 w-[calc(100%-1rem)] items-center gap-2 rounded-md px-2 text-[14px] text-ink-soft no-underline hover:bg-[#e9eef6]"
+            className="mx-2 mt-2 flex min-h-8 w-[calc(100%-1rem)] items-center gap-2 rounded-md px-2 text-[13px] text-ink-soft no-underline hover:bg-[#ededf0]"
           >
             <span className="flex w-4 justify-center">+</span> {managesPeople(role) ? "People" : "Invite people"}
           </Link>
@@ -238,7 +196,7 @@ function MoreButton({ label, chosen, onMenu }: { label: string; chosen?: boolean
         const box = event.currentTarget.getBoundingClientRect();
         onMenu({ x: box.left, y: box.bottom + 4 }, event.currentTarget);
       }}
-      className={`absolute top-1 right-1 flex size-6 cursor-pointer items-center justify-center rounded-md text-ink-soft opacity-0 group-hover:opacity-100 hover:bg-[#dbe3ee] focus-visible:opacity-100 [@media(hover:none)]:static [@media(hover:none)]:size-8 [@media(hover:none)]:opacity-100 ${chosen ? "bg-blue-wash" : "bg-[#e9eef6] [@media(hover:none)]:bg-transparent"}`}
+      className={`absolute top-1 right-1 flex size-6 cursor-pointer items-center justify-center rounded-md text-ink-soft opacity-0 group-hover:opacity-100 hover:bg-[#dbe3ee] focus-visible:opacity-100 [@media(hover:none)]:static [@media(hover:none)]:size-8 [@media(hover:none)]:opacity-100 ${chosen ? "bg-blue-wash" : "bg-[#ededf0] [@media(hover:none)]:bg-transparent"}`}
     >
       <Icon name="more" size={14} />
     </button>
@@ -260,7 +218,7 @@ function LabelHeading({ label, onToggle, onMenu }: { label: Label; onToggle: () 
         type="button"
         aria-expanded={!label.collapsed}
         onClick={onToggle}
-        className="flex min-h-8 min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-md px-2 text-left text-[12px] font-semibold text-ink-soft group-hover:bg-[#e9eef6]"
+        className="flex min-h-8 min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-md px-2 text-left text-[12px] font-semibold text-ink-soft group-hover:bg-[#ededf0]"
       >
         <Icon name={label.collapsed ? "chevron-right" : "chevron-down"} size={12} />
         <span className="truncate" onMouseEnter={titleIfCut}>
@@ -345,7 +303,7 @@ function SidebarMenu({
       type="button"
       role="menuitem"
       onClick={onClick}
-      className={`flex w-full cursor-pointer items-center gap-2 px-3 py-1.5 text-left text-[14px] hover:bg-blue-tint focus-visible:bg-blue-tint ${extra}`}
+      className={`flex w-full cursor-pointer items-center gap-2 px-3 py-1.5 text-left text-[13px] hover:bg-blue-tint focus-visible:bg-blue-tint ${extra}`}
     >
       {label}
     </button>
@@ -376,10 +334,10 @@ function SidebarMenu({
             setProblem("");
           }}
           placeholder="Projects"
-          className="min-h-9 w-full rounded-md border border-field bg-paper px-2 text-base md:text-[14px]"
+          className="min-h-8 w-full rounded-md border border-field bg-paper px-2 text-base md:text-[13px]"
         />
         {problem && <p className="mt-1 text-[13px] text-coral">{problem}</p>}
-        <div className="mt-2 flex gap-3 text-[14px]">
+        <div className="mt-2 flex gap-3 text-[13px]">
           <button type="submit" className="cursor-pointer font-semibold text-blue">
             Save
           </button>
@@ -466,12 +424,65 @@ function SidebarMenu({
   );
 }
 
+const toolLink = "flex min-h-8 items-center gap-2 rounded-md px-2 text-[13px] text-ink-soft no-underline hover:bg-[#ededf0]";
+
+function WorkspaceTools({ workspaceId }: { workspaceId: string }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="mx-2">
+      <button type="button" aria-label="Workspace tools" aria-expanded={open} onClick={() => setOpen(!open)}
+        className="flex min-h-8 w-full cursor-pointer items-center gap-2 rounded-md px-2 text-[13px] text-ink-soft hover:bg-[#ededf0]">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.3" aria-hidden>
+          <rect x="2" y="2" width="4.5" height="4.5" rx="1" /><rect x="9.5" y="2" width="4.5" height="4.5" rx="1" />
+          <rect x="2" y="9.5" width="4.5" height="4.5" rx="1" /><rect x="9.5" y="9.5" width="4.5" height="4.5" rx="1" />
+        </svg>
+        Workspace tools
+        <span className="ml-auto"><Icon name={open ? "chevron-down" : "chevron-right"} /></span>
+      </button>
+      <div hidden={!open} className="ml-4 pl-2">
+        <Link to="/w/$workspaceId/knowledge" params={{ workspaceId }}
+          className={toolLink}>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden>
+            <path d="M12 6Q8 3 2 5v14q6-2 10 1 4-3 10-1V5q-6-2-10 1v14" />
+          </svg>
+          Knowledge
+        </Link>
+        <Link to="/w/$workspaceId/support" params={{ workspaceId }}
+          className={toolLink}>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden>
+            <path d="M3 15v-3a9 9 0 1 1 18 0v5q0 4-5 4h-4M3 11h4v7H5q-2 0-2-2zM21 11h-4v7h4" />
+          </svg>
+          Support
+        </Link>
+        <Link to="/w/$workspaceId/workflows" params={{ workspaceId }}
+          className={toolLink}>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden>
+            <path d="M3 3h7v7H3zM14 14h7v7h-7zM6 10v7h8M10 6h7v8" />
+          </svg>
+          Workflows
+        </Link>
+        <Link
+          to="/w/$workspaceId/integrations"
+          params={{ workspaceId }}
+          search={{}}
+          className={toolLink}
+        >
+          <span className="flex w-4 justify-center">
+            <Icon name="plug" size={14} />
+          </span>{" "}
+          Integrations
+        </Link>
+      </div>
+    </div>
+  );
+}
+
 function PlainRow({ chosen, onClick, icon, children }: { chosen: boolean; onClick: () => void; icon: React.ReactNode; children: React.ReactNode }) {
   return (
     <button
       type="button"
       onClick={onClick}
-      className={`mx-2 flex min-h-8 w-[calc(100%-1rem)] cursor-pointer items-center gap-2 rounded-md px-2 text-left text-[14px] ${chosen ? "bg-blue-wash font-semibold text-blue-deep" : "text-ink-soft hover:bg-[#e9eef6]"}`}
+      className={`mx-2 flex min-h-8 w-[calc(100%-1rem)] cursor-pointer items-center gap-2 rounded-md px-2 text-left text-[13px] ${chosen ? "bg-[#e9e9ed] font-semibold text-ink" : "text-ink-soft hover:bg-[#ededf0]"}`}
     >
       <span className="flex w-4 justify-center">{icon}</span> {children}
     </button>
@@ -480,7 +491,7 @@ function PlainRow({ chosen, onClick, icon, children }: { chosen: boolean; onClic
 
 function Heading({ label, add, addLabel }: { label: string; add?: () => void; addLabel: string }) {
   return (
-    <div className="flex min-h-11 items-center justify-between px-4 pt-3">
+    <div className="flex min-h-9 items-center justify-between px-4 pt-2">
       <span className="text-[12px] font-semibold text-ink-soft">{label}</span>
       {add && (
         <button
@@ -488,7 +499,7 @@ function Heading({ label, add, addLabel }: { label: string; add?: () => void; ad
           onClick={add}
           aria-label={addLabel}
           title={addLabel}
-          className="flex size-6 cursor-pointer items-center justify-center rounded-md text-[16px] text-ink-soft hover:bg-[#e9eef6]"
+          className="flex size-6 cursor-pointer items-center justify-center rounded-md text-[16px] text-ink-soft hover:bg-[#ededf0]"
         >
           +
         </button>
@@ -517,7 +528,7 @@ function Row({ state, channel, chosen, onClick, onMenu }: { state: ChatState; ch
       <button
         type="button"
         onClick={onClick}
-        className={`flex min-h-8 min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md px-2 text-left text-[14px] ${!chosen && (count > 0 || bold) ? "[@media(hover:hover)]:group-hover:pr-9" : ""} ${chosen ? "bg-blue-wash font-semibold text-blue-deep" : bold ? "font-semibold text-ink group-hover:bg-[#e9eef6]" : "text-ink-soft group-hover:bg-[#e9eef6]"} ${muted && !chosen ? "opacity-70" : ""}`}
+        className={`flex min-h-8 min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md px-2 text-left text-[13px] ${!chosen && (count > 0 || bold || (other && state.people[other]?.agent)) ? "[@media(hover:hover)]:group-hover:pr-9" : ""} ${chosen ? "bg-[#e9e9ed] font-semibold text-ink" : bold ? "font-semibold text-ink group-hover:bg-[#ededf0]" : "text-ink-soft group-hover:bg-[#ededf0]"} ${muted && !chosen ? "opacity-70" : ""}`}
       >
         <span className="flex w-4 shrink-0 justify-center text-ink-soft">
           {channel.kind === "direct" ? (
@@ -534,10 +545,12 @@ function Row({ state, channel, chosen, onClick, onMenu }: { state: ChatState; ch
             "#"
           )}
         </span>
-        <span className="min-w-0 flex-1 truncate" onMouseEnter={titleIfCut}>
+        <span className="min-w-0 truncate" onMouseEnter={titleIfCut}>
           {title}
         </span>
         {other && other !== state.me && <StatusMark status={statusOf(state, other)} />}
+        {other && state.people[other]?.agent && <span className="shrink-0 rounded bg-[#e8ecf2] px-1 text-[11px] font-semibold text-ink-soft">Agent</span>}
+        <span className="flex-1" />
         {muted && <Icon name="bell-off" size={12} />}
         {!chosen && count > 0 && <span className="rounded-full bg-coral px-1.5 text-[11px] font-bold text-white tabular-nums">{count > 99 ? "99+" : count}</span>}
         {!chosen && bold && count === 0 && <span aria-label="unread" className="size-[7px] shrink-0 rounded-full bg-blue" />}
@@ -562,10 +575,10 @@ function You({ chat, state, workspaceId, chosen, onClick }: { chat: Chat; state:
     <div className="relative border-t border-line pb-[env(safe-area-inset-bottom)]">
       {menu && <PauseMenu chat={chat} paused={paused} close={() => setMenu(false)} />}
       <div className={`flex items-center gap-2 px-2 py-1.5 ${chosen ? "bg-blue-wash" : ""}`}>
-        <button type="button" onClick={onClick} className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-left hover:bg-[#e9eef6]">
+        <button type="button" onClick={onClick} className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-left hover:bg-[#ededf0]">
           <PersonPicture person={me} workspaceId={workspaceId} size={26} online={state.online.has(me.user_id)} />
           <span className="min-w-0">
-            <span className="block truncate text-[14px] font-semibold" onMouseEnter={titleIfCut}>
+            <span className="block truncate text-[13px] font-semibold" onMouseEnter={titleIfCut}>
               {me.name}
             </span>
             {note && (
@@ -581,7 +594,7 @@ function You({ chat, state, workspaceId, chosen, onClick }: { chat: Chat; state:
           aria-label="Pause notifications"
           aria-expanded={menu}
           onClick={() => setMenu(!menu)}
-          className={`flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-md hover:bg-[#e9eef6] ${menu ? "bg-[#e9eef6]" : ""} ${paused ? "text-blue" : "text-ink-soft"}`}
+          className={`flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-md hover:bg-[#ededf0] ${menu ? "bg-[#ededf0]" : ""} ${paused ? "text-blue" : "text-ink-soft"}`}
         >
           <Icon name="moon" size={15} />
         </button>
@@ -629,7 +642,7 @@ function PauseMenu({ chat, paused, close }: { chat: Chat; paused: boolean; close
             chat.pause(until());
             close();
           }}
-          className="block w-full cursor-pointer px-3 py-1.5 text-left text-[14px] hover:bg-blue-tint"
+          className="block w-full cursor-pointer px-3 py-1.5 text-left text-[13px] hover:bg-blue-tint"
         >
           {label}
         </button>

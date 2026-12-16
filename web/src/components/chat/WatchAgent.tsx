@@ -13,11 +13,13 @@ import { Button, Problem } from "#/components/ui";
 import { input } from "#/lib/workflows";
 
 export function WatchAgent({
+  expanded,
   state,
   chat,
   thread,
   watch,
 }: {
+  expanded: boolean;
   state: ChatState;
   chat: Chat;
   thread: Thread;
@@ -89,7 +91,7 @@ export function WatchAgent({
     );
     return (
       <div className="mt-2 space-y-2 rounded-xl border border-blue-tint p-3">
-        <div className="flex justify-between">
+        <div className="flex flex-wrap justify-between gap-2">
           <strong>{review.name} · Private review</strong>
           <Button variant="quiet" onClick={() => show(undefined)}>
             Dismiss
@@ -108,7 +110,7 @@ export function WatchAgent({
   }
   if (armed)
     return (
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 pb-2">
         <span>
           {state.people[armed.id]?.name} will check the next match once.
         </span>
@@ -117,10 +119,10 @@ export function WatchAgent({
         </Button>
       </div>
     );
-  if (!agents.length && !error) return null;
+  if ((!expanded || !agents.length) && !error) return null;
   return (
-    <details className="mt-1">
-      <summary className="cursor-pointer text-blue">
+    <details className="pb-2" open={error ? true : undefined}>
+      <summary className="min-h-7 cursor-pointer text-blue">
         Ask an agent on the next match
       </summary>
       <p className="my-2 text-ink-soft">
@@ -131,7 +133,7 @@ export function WatchAgent({
       <div className="flex flex-wrap gap-2">
         <select
           aria-label="Review agent"
-          className={input + " flex-1"}
+          className={input + " max-w-full flex-1"}
           value={agent}
           onChange={(e) => choose(e.target.value)}
         >

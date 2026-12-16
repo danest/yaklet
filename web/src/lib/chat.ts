@@ -1977,6 +1977,18 @@ export function inSidebar(state: ChatState, channel: Channel, openId: string | u
   return !state.closed.has(channel.id) || channel.id === openId || rowCount(state, channel) > 0;
 }
 
+/** Already listed DMs, including those organized under a label, have
+ * unread counts and menus of their own. Only offer shortcuts for the rest. */
+export function agentShortcuts(state: ChatState, openId?: string) {
+  if (!state.me) return [];
+  const listed = new Set(state.channels
+    .filter((c) => c.kind === "direct" && !isGroup(c) && inSidebar(state, c, openId))
+    .flatMap((c) => c.member_ids));
+  return Object.values(state.people)
+    .filter((p) => p.agent?.owner_id === state.me && !p.removed && !listed.has(p.user_id))
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+
 /** How many things want your attention, for the tab's title: every direct
  * message unread, and in channels the mentions of you; muted, only those. */
 export function attentionCount(state: ChatState): number {
