@@ -45,6 +45,11 @@ struct Workspace: UIViewRepresentable {
     config.websiteDataStore = .nonPersistent()
     config.applicationNameForUserAgent = "YakletMobile/1 " + theme
     config.allowsInlineMediaPlayback = true
+    // Remote audio can arrive well after the explicit Join gesture.
+    if URLComponents(url: url, resolvingAgainstBaseURL: true)?.queryItems?.contains(
+      URLQueryItem(name: "desktop", value: "call")) == true {
+      config.mediaTypesRequiringUserActionForPlayback = []
+    }
     let view = WKWebView(frame: .zero, configuration: config)
     view.navigationDelegate = context.coordinator
     var req = URLRequest(url: url)

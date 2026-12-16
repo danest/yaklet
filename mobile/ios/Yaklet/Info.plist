@@ -6,6 +6,6 @@
 <key>YAKLET_WEB</key><string>$(YAKLET_WEB)</string>
 <key>UILaunchScreen</key><dict/>
 <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
-<key>NSCameraUsageDescription</key><string>Record video when you choose to share a clip.</string>
+<key>NSCameraUsageDescription</key><string>Use your camera when you turn on video in a call or record a clip.</string>
 <key>NSMicrophoneUsageDescription</key><string>Use audio in calls, voice messages and video clips.</string>
 </dict></plist>
