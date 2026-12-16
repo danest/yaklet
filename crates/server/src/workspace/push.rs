@@ -1,5 +1,6 @@
 use super::*;
 mod native;
+pub(crate) mod relay;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use serde_json::json;
 use worker::{
@@ -101,8 +102,14 @@ impl Workspace {
         let Some(session) = c.session.as_deref() else {
             return fail(403, "Sign in to manage devices.");
         };
+        if q.action == "relay" {
+            return match self.push_relay(session) {
+                Some(client) => client.registration(),
+                None => fail(503, "Shared notifications are not configured."),
+            };
+        }
         if q.action == "remove-native" {
-            self.sql.exec("DELETE FROM devices WHERE session=? AND (endpoint LIKE 'apns:%' OR endpoint LIKE 'fcm:%')", vec![session.into()])?;
+            self.sql.exec("DELETE FROM devices WHERE session=? AND (endpoint LIKE 'apns:%' OR endpoint LIKE 'fcm:%' OR endpoint LIKE 'relay:%')", vec![session.into()])?;
             return json(&true);
         }
         let owned = vec![q.endpoint.as_str().into(), session.into()];
@@ -118,11 +125,17 @@ impl Workspace {
                 .exec("DELETE FROM devices WHERE endpoint=? AND session=?", owned)?;
             return json(&true);
         }
-        let native = q.endpoint.starts_with("apns:") || q.endpoint.starts_with("fcm:");
+        let shared = relay::handle(&q.endpoint);
+        if !shared && q.endpoint.starts_with("relay:") {
+            return fail(400, "Malformed relay handle.");
+        }
+        let native = shared || q.endpoint.starts_with("apns:") || q.endpoint.starts_with("fcm:");
         if !native && self.push_config().is_none() {
             return fail(503, "Push is not configured.");
         }
-        if native && native::for_device(&self.env, &q.endpoint).is_none() {
+        if (shared && self.push_relay(session).is_none())
+            || (native && !shared && native::for_device(&self.env, &q.endpoint).is_none())
+        {
             return fail(
                 400,
                 "Unsupported token or native alerts are not configured.",
@@ -137,16 +150,28 @@ impl Workspace {
             return fail(400, "Unsupported provider or quiet hours.");
         }
         if self.count(
-            "SELECT COUNT(*) AS n FROM devices WHERE owner=? AND endpoint!=? AND expires>? AND NOT (?=1 AND session=? AND (endpoint LIKE 'apns:%' OR endpoint LIKE 'fcm:%'))",
+            "SELECT COUNT(*) AS n FROM devices WHERE owner=? AND endpoint!=? AND expires>? AND NOT (?=1 AND session=? AND (endpoint LIKE 'apns:%' OR endpoint LIKE 'fcm:%' OR endpoint LIKE 'relay:%'))",
             vec![c.user_id.as_str().into(), q.endpoint.as_str().into(),now_ms().into(),i64::from(native).into(),session.into()],
         )? >= 10
         {
             return fail(400, "Remove an old device first.");
         }
+        if shared {
+            if self.count(
+                "SELECT COUNT(*) AS n FROM devices WHERE endpoint=? AND session!=?",
+                vec![q.endpoint.as_str().into(), session.into()],
+            )? > 0
+            {
+                return fail(400, "Invalid relay handle.");
+            }
+            // A new sealed handle is issued on foreground refresh. Keep any
+            // queued messages for the same authenticated installation.
+            self.sql.exec("UPDATE OR IGNORE push_queue SET endpoint=? WHERE session=? AND endpoint LIKE 'relay:%'",vec![q.endpoint.as_str().into(), session.into()])?;
+        }
         if native {
             // A native session represents one app installation. Token rotation
             // must not leave earlier tokens subscribed.
-            self.sql.exec("DELETE FROM devices WHERE session=? AND (endpoint LIKE 'apns:%' OR endpoint LIKE 'fcm:%')",vec![session.into()])?;
+            self.sql.exec("DELETE FROM devices WHERE session=? AND (endpoint LIKE 'apns:%' OR endpoint LIKE 'fcm:%' OR endpoint LIKE 'relay:%')",vec![session.into()])?;
         }
         self.sql.exec(
             "INSERT OR REPLACE INTO devices VALUES(?,?,?,?,?,?,?)",
@@ -166,6 +191,7 @@ impl Workspace {
         if self.env.var("PUSH_CONTACT").is_err()
             && self.env.secret("APNS_CONFIG").is_err()
             && self.env.secret("FCM_SERVICE_ACCOUNT").is_err()
+            && self.env.var("PUSH_RELAY").is_err()
         {
             return Ok(());
         }
@@ -205,7 +231,13 @@ impl Workspace {
                 && self.paused_until(u)?.unwrap_or(0) <= now
                 && self.read_position(u, c)? < j.mid
             {
-                let code = if let Some(native) = native::for_device(&self.env, &j.endpoint) {
+                let code = if relay::handle(&j.endpoint) {
+                    if let Some(client) = self.push_relay(&j.session) {
+                        client.deliver(&j.endpoint, j.mid).await
+                    } else {
+                        503
+                    }
+                } else if let Some(native) = native::for_device(&self.env, &j.endpoint) {
                     native.deliver(&j.endpoint).await.unwrap_or(503)
                 } else if let (Some(aud), Some((public, key, contact))) =
                     (provider(&j.endpoint), web.as_ref())

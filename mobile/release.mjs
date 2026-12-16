@@ -42,6 +42,12 @@ export function check(platform, env) {
       return false;
     }
   };
+  if (env.YAKLET_RELAY_ORIGIN) {
+    requireValue(
+      "YAKLET_RELAY_ORIGIN",
+      (s) => https(s) && new URL(s).origin === s,
+    );
+  }
   requireValue("YAKLET_PRIVACY_URL", https);
   requireValue(
     "YAKLET_DELETE_URL",
@@ -167,6 +173,9 @@ function release(platform, build) {
       "DEVELOPMENT_TEAM=" + env.YAKLET_TEAM_ID,
       "MARKETING_VERSION=" + env.YAKLET_VERSION,
       "CURRENT_PROJECT_VERSION=" + env.YAKLET_BUILD,
+      ...(env.YAKLET_RELAY_ORIGIN
+        ? ["YAKLET_RELAY_ORIGIN=" + env.YAKLET_RELAY_ORIGIN]
+        : []),
       ...["YAKLET_DELETE_URL", "YAKLET_PRIVACY_URL"].map(
         (key) => key + "=" + env[key],
       ),

@@ -146,11 +146,18 @@ pub(crate) fn dev_tools(env: &Env) -> bool {
 
 #[event(fetch)]
 async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
-    let response = match route(req, env).await {
-        Ok(response) => response,
-        Err(error) => {
-            console_error!("request failed: {error}");
-            Response::error("Internal server error", 500)?
+    let response = if env.durable_object("PUSH_DEVICE").is_ok() {
+        match workspace::push::relay::route(req, env).await {
+            Ok(res) => res,
+            Err(error) => http::failure_response(error)?,
+        }
+    } else {
+        match route(req, env).await {
+            Ok(response) => response,
+            Err(error) => {
+                console_error!("request failed: {error}");
+                Response::error("Internal server error", 500)?
+            }
         }
     };
     // Account data, session replies, invitations and errors are private.

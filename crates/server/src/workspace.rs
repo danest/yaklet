@@ -52,7 +52,7 @@ mod library;
 mod migration;
 mod models;
 pub(crate) mod pages;
-mod push;
+pub(crate) mod push;
 mod schedule;
 mod sites;
 mod support;

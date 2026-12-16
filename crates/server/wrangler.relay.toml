@@ -1,0 +1,20 @@
+# Run once by the app publisher. Never include these secrets in a company deployment.
+name = "yaklet-push"
+main = "build/index.js"
+compatibility_date = "2026-09-01"
+
+[build]
+command = "worker-build --release"
+
+[[ratelimits]]
+name = "RELAY_LIMIT"
+namespace_id = "41520"
+simple = { limit = 120, period = 60 }
+
+[[durable_objects.bindings]]
+name = "PUSH_DEVICE"
+class_name = "PushDevice"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["PushDevice"]

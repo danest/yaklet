@@ -71,19 +71,37 @@ class Subscriptions(private val app: Application) {
                 .addPathSegment(team)
                 .addPathSegment("push")
                 .build()
+        fun post(target: okhttp3.HttpUrl, body: Row, authenticated: Boolean): String {
+            val request =
+                Request.Builder()
+                    .url(target)
+                    .apply { if (authenticated) header("Authorization", "Bearer $session") }
+                    .post(body.toString().toRequestBody("application/json".toMediaType()))
+                    .build()
+            client.newCall(request).execute().use {
+                check(it.isSuccessful)
+                return it.peekBody(8192).string()
+            }
+        }
+        var endpoint = "fcm:$token"
+        if (BuildConfig.YAKLET_RELAY_ORIGIN.isNotEmpty()) {
+            // Only the app publisher can choose where a provider token goes.
+            val relay = checkNotNull(origin(BuildConfig.YAKLET_RELAY_ORIGIN))
+            check(relay.isHttps)
+            val challenge = Row(post(url, json("action" to "relay"), true))
+            check(challenge.getString("origin") == BuildConfig.YAKLET_RELAY_ORIGIN)
+            val registration = json("endpoint" to endpoint, "binding" to challenge.getString("binding"))
+            endpoint = Row(post(checkNotNull(relay.resolve("/v1/register")), registration, false))
+                .getString("endpoint")
+            check(endpoint.startsWith("relay:") && Vault(app).read() == session)
+        }
         val body =
             json(
                 "action" to "add",
-                "endpoint" to "fcm:$token",
+                "endpoint" to endpoint,
                 "offset" to -TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60000,
             )
-        val request =
-            Request.Builder()
-                .url(url)
-                .header("Authorization", "Bearer $session")
-                .post(body.toString().toRequestBody("application/json".toMediaType()))
-                .build()
-        client.newCall(request).execute().use { check(it.isSuccessful) }
+        post(url, body, true)
     }
 
     companion object {
