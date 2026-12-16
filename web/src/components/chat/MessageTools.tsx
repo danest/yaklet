@@ -4,6 +4,7 @@ import { Button, Problem } from "../ui";
 import type { Chat } from "#/lib/chat";
 import { channelTitle, useChat } from "#/lib/chat";
 import type { Message } from "#/lib/protocol";
+import { team } from "#/lib/team";
 import { messagePath } from "#/lib/links";
 export default function MessageTools({
   chat,
@@ -18,6 +19,23 @@ export default function MessageTools({
     state = useChat(chat);
   const [to, set] = useState(""),
     [error, fail] = useState("");
+  const [mode, change] = useState("");
+  async function update(action: string) {
+    try {
+      const r = await team<{ mode: string }>(chat.workspaceId, "inbox", {
+        action,
+        id: message.id,
+        channel: message.channel_id,
+      });
+      change(r.mode);
+      if (action === "unread") done("Marked unread in Inbox.");
+    } catch (e) {
+      fail(String(e));
+    }
+  }
+  useEffect(() => {
+    void update("status");
+  }, []);
   const url = location.origin + messagePath(chat.workspaceId, message);
   const targets = state.channels.filter(
     (c) => !c.archived && !state.left.has(c.id) && !c.shared_with?.length,
@@ -101,6 +119,22 @@ export default function MessageTools({
         >
           Forward
         </Button>
+      </div>
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-2">
+        <Button variant="quiet" onClick={() => update("unread")}>
+          Mark unread in Inbox
+        </Button>
+        <select
+          className="min-h-8 bg-paper"
+          aria-label="Thread in Inbox"
+          value={mode}
+          disabled={!mode}
+          onChange={(e) => update(e.target.value)}
+        >
+          <option value="auto">Thread · Automatic</option>
+          <option value="follow">Follow thread</option>
+          <option value="mute">Mute replies</option>
+        </select>
       </div>
       {error && <Problem>{error}</Problem>}
     </dialog>,
