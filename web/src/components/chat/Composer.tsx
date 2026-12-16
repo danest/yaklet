@@ -20,6 +20,7 @@ import { BROADCASTS, MAX_BODY_CHARS, visibleTo } from "#/lib/protocol";
 import type { Channel } from "#/lib/protocol";
 import { humanSize } from "#/lib/uploads";
 import { MOST_SECONDS, Recorder } from "#/lib/voice";
+import { Later } from "./Schedule";
 import { EmojiPicker } from "./EmojiPicker";
 import { FileBadge } from "./Media";
 import { Icon, MiddleCut, PersonPicture, capitalized, composing, isTouch } from "./shared";
@@ -250,6 +251,7 @@ export function Composer({
     box.current?.focus();
   }
 
+  const [later, schedule] = useState(false);
   const tooLong = [...text].length > MAX_BODY_CHARS;
   const failed = attachments.some((a) => a.failed);
   const sendable = !tooLong && !failed && (!!text.trim() || attachments.length > 0);
@@ -461,6 +463,8 @@ export function Composer({
             <Icon name="mic" size={18} />
           </button>
         )}
+        {!recorder && !attachments.length && sendable && <button type="button" className="size-8 shrink-0 cursor-pointer rounded-md text-ink-soft hover:bg-ground" aria-label="Schedule message" title="Schedule message" onClick={()=>schedule(true)}>◷</button>}
+        {later && <Later chat={chat} channel={channel.id} target={parentId} body={text} onDoneCancel={()=>schedule(false)} onDone={()=>{setText("");schedule(false)}}/>}
         <button
           type="button"
           onClick={submit}

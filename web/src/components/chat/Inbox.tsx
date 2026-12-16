@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import type { ChatState } from "#/lib/chat";
 import { channelTitle } from "#/lib/chat";
+import { Queue } from "./Schedule";
 import { team } from "#/lib/team";
 import { Button, Problem } from "../ui";
 type Item = {
@@ -23,7 +24,7 @@ export default function Inbox({
   workspace: string;
   state: ChatState;
   back: () => void;
-  open: (m: Item) => void;
+  open: (m: Pick<Item, "id" | "channel_id" | "parent_id">) => void;
 }) {
   const [filter, pick] = useState("All"),
     [items, set] = useState<Item[]>(),
@@ -60,6 +61,7 @@ export default function Inbox({
           Refresh
         </Button>
       </header>
+      <Queue workspace={workspace} refresh={rev} open={open} />
       <div className="my-3 flex flex-wrap gap-1">
         {["All", "Unread", "Mentions", "Replies", "DMs"].map((t) => (
           <button

@@ -48,6 +48,7 @@ mod inbox;
 mod library;
 mod models;
 pub(crate) mod pages;
+mod schedule;
 mod sites;
 mod support;
 mod vault;
@@ -1190,6 +1191,7 @@ impl DurableObject for Workspace {
         knowledge::init(&sql);
         support::init(&sql);
         workflows::init(&sql);
+        schedule::init(&sql);
         inbox::init(&sql);
         let workspace = Self {
             state,
@@ -1237,6 +1239,12 @@ impl DurableObject for Workspace {
         }
         if let Err(Failure(_, error)) = self.wake_for_emails().await {
             console_error!("setting the alarm for emails: {error}");
+        }
+        if let Err(Failure(_, error)) = self.deliver().await {
+            console_error!("scheduled delivery: {error}");
+            self.wake_by(now_ms() + 60000)
+                .await
+                .map_err(|e| Error::RustError(e.1))?;
         }
         // Last, as what's above may set the alarm for later.
         if let Err(Failure(_, error)) = self.connect_alarm().await {
@@ -1604,6 +1612,7 @@ impl Workspace {
                 Ok(response)
             }
             (Method::Post, ["library"]) => self.library(&caller, body(&mut req).await?),
+            (Method::Post, ["schedule"]) => self.schedule(&caller, body(&mut req).await?).await,
             (Method::Post, ["inbox"]) => self.chat_inbox(&caller, body(&mut req).await?),
             (Method::Post, ["workflows"]) => self.workflow(&caller, body(&mut req).await?).await,
             (Method::Post, ["support"]) => self.support(&caller, body(&mut req).await?).await,
@@ -5471,6 +5480,8 @@ impl Workspace {
     /// among its people, marked removed, so what they said keeps a name.
     fn remove_person(&self, removal: &Removal) -> Api<()> {
         let user_id = removal.user_id.as_str();
+        self.sql
+            .exec("DELETE FROM deliveries WHERE owner=?", vec![user_id.into()])?;
         self.sql.exec(
             "DELETE FROM inbox_flags WHERE owner=?",
             vec![user_id.into()],

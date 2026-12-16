@@ -4,6 +4,7 @@ import { Button, Problem } from "../ui";
 import type { Chat } from "#/lib/chat";
 import { channelTitle, useChat } from "#/lib/chat";
 import type { Message } from "#/lib/protocol";
+import { Later } from "./Schedule";
 import { team } from "#/lib/team";
 import { messagePath } from "#/lib/links";
 export default function MessageTools({
@@ -19,6 +20,7 @@ export default function MessageTools({
     state = useChat(chat);
   const [to, set] = useState(""),
     [error, fail] = useState("");
+  const [later, schedule] = useState(false);
   const [mode, change] = useState("");
   async function update(action: string) {
     try {
@@ -49,6 +51,16 @@ export default function MessageTools({
     chat.showNotice(text);
     close();
   }
+  if (later)
+    return (
+      <Later
+        chat={chat}
+        channel={message.channel_id}
+        target={message.id}
+        onDoneCancel={close}
+        onDone={close}
+      />
+    );
   return createPortal(
     <dialog
       ref={dialog}
@@ -136,6 +148,9 @@ export default function MessageTools({
           <option value="mute">Mute replies</option>
         </select>
       </div>
+      <Button variant="quiet" onClick={() => schedule(true)}>
+        Remind me
+      </Button>
       {error && <Problem>{error}</Problem>}
     </dialog>,
     document.body,
