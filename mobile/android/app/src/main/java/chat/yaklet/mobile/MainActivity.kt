@@ -26,6 +26,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.*
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
+import androidx.core.view.WindowCompat
 import java.text.DateFormat
 import java.util.Date
 
@@ -35,7 +36,20 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        setContent { Yaklet(chat) }
+        val bars = WindowCompat.getInsetsController(window, window.decorView)
+        setContent {
+            val dark =
+                when (chat.mode) {
+                    "dark", "tokyo" -> true
+                    "system" -> isSystemInDarkTheme()
+                    else -> false
+                }
+            SideEffect {
+                bars.isAppearanceLightStatusBars = !dark
+                bars.isAppearanceLightNavigationBars = !dark
+            }
+            Yaklet(chat, dark)
+        }
     }
 
     override fun onStart() {
@@ -64,8 +78,7 @@ private val tokyo =
     )
 
 @Composable
-fun Yaklet(c: Chat) {
-    val dark = c.mode == "dark" || (c.mode == "system" && isSystemInDarkTheme())
+private fun Yaklet(c: Chat, dark: Boolean) {
     val palette =
         when {
             c.mode == "tokyo" -> tokyo
