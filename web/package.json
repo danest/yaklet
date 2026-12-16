@@ -7,7 +7,7 @@
   },
   "scripts": {
     "test:desktop": "node test/desktop.mjs",
-    "test:worker": "cd ../crates/server && worker-build --release && cd ../../web && node test/worker.mjs && node test/knowledge.mjs && node test/support.mjs && node test/support-demo.mjs && node test/workflows.mjs && node test/inbox.mjs && node test/company.mjs",
+    "test:worker": "cd ../crates/server && worker-build --release && cd ../../web && node test/worker.mjs && node test/knowledge.mjs && node test/support.mjs && node test/support-demo.mjs && node test/workflows.mjs && node test/inbox.mjs && node test/library.mjs && node test/company.mjs",
     "test:company": "COMPANY_SIZE=1000 node test/company.mjs",
     "test": "node --test test/*.test.mjs",
     "dev": "vite dev --port 3000",
