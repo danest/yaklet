@@ -10,7 +10,7 @@ use emojis::{Emoji, Group};
 use gpui::{
     App, Bounds, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
     KeyDownEvent, MouseDownEvent, Pixels, ScrollStrategy, SharedString, UniformListScrollHandle,
-    Window, div, prelude::*, px, rgb, uniform_list,
+    Window, div, prelude::*, px, uniform_list,
 };
 
 use yaklet_protocol::is_reaction;
@@ -74,7 +74,7 @@ impl EmojiPicker {
         recent: Vec<String>,
         opener: Rc<Cell<Bounds<Pixels>>>,
         for_reaction: bool,
-        colors: TextInputColors,
+        colors: fn() -> TextInputColors,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {

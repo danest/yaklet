@@ -7,8 +7,11 @@ use std::sync::Arc;
 use gpui::{
     AnyView, App, Context, Div, ElementId, FontFeatures, FontWeight, MouseButton, Pixels, Point,
     SharedString, Stateful, Svg, Window, WindowControlArea, div, point, prelude::*, px, relative,
-    rgb, rgba, svg,
+    rgba, svg,
 };
+
+pub mod appearance;
+pub use appearance::rgb;
 
 pub const GROUND: u32 = 0xeef2f7;
 pub const PAPER: u32 = 0xffffff;
@@ -127,7 +130,7 @@ impl Render for Tip {
             .py(px(4.))
             .rounded(px(6.))
             .bg(rgba(0x0b1220ee))
-            .text_color(rgb(PAPER))
+            .text_color(gpui::rgb(PAPER))
             .text_size(px(12.))
             .line_height(relative(LEADING_TIGHT))
             .child(self.0.clone())
@@ -260,8 +263,12 @@ pub fn title_bar(moving: &Rc<Cell<bool>>) -> Stateful<Div> {
         .pr(px(16.))
         .flex()
         .items_center()
-        .bg(rgb(BAR))
-        .text_color(rgb(PAPER))
+        .bg(if appearance::resolved() == appearance::Appearance::Light {
+            gpui::rgb(BAR)
+        } else {
+            rgb(GROUND)
+        })
+        .text_color(gpui::rgb(PAPER))
         .on_mouse_down(MouseButton::Left, move |_, _, _| press.set(true))
         .on_mouse_up(MouseButton::Left, move |_, _, _| release.set(false))
         .on_mouse_down_out(move |_, _, _| outside.set(false))

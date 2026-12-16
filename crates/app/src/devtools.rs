@@ -11,7 +11,7 @@ use std::time::Duration;
 use async_channel::{Receiver, Sender};
 use gpui::{
     AnyElement, Context, FontWeight, ListAlignment, ListState, SharedString, Window, div, list,
-    prelude::*, px, relative, rgb,
+    prelude::*, px, relative,
 };
 use jiff::ZonedDateTime;
 use serde_json::Value;

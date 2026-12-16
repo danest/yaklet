@@ -28,7 +28,7 @@ use std::rc::Rc;
 
 use gpui::{
     App, Bounds, Context, Entity, Focusable, FontWeight, KeyBinding, Menu, MenuItem, OsAction,
-    Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, relative, rgb, size,
+    Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, relative, size,
 };
 use yaklet_protocol::api::{DEV_PEOPLE, Me, ServerInfo, Session, Workspace};
 
@@ -108,8 +108,13 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        cx.observe_window_appearance(window, |_, window, cx| {
+            appearance::system(window.appearance());
+            cx.refresh_windows();
+        })
+        .detach();
         let input = |placeholder: &'static str, cx: &mut Context<Self>| {
-            cx.new(|cx| TextInput::new(placeholder, input_colors(), cx))
+            cx.new(|cx| TextInput::new(placeholder, input_colors, cx))
         };
         let email_input = input("you@company.com", cx);
         let code_input = input("6-digit code", cx);
@@ -921,6 +926,7 @@ fn main() {
         .run(move |cx: &mut App| {
             #[cfg(target_os = "macos")]
             set_dock_icon();
+            appearance::initialize(cx);
             std::thread::spawn(images::tidy_cache);
             TextInput::bind_keys(cx);
             cx.bind_keys([

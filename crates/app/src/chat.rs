@@ -22,7 +22,7 @@ use gpui::{
     PathPromptOptions, Pixels, Point, PromptButton, PromptLevel, RenderImage, ScrollHandle,
     SharedString, Stateful, StyledImage, StyledText, Subscription, WeakEntity, Window, actions,
     anchored, canvas, deferred, div, ease_out_quint, img, list, point, prelude::*, px, relative,
-    rgb, rgba,
+    rgba,
 };
 use jiff::{Timestamp, ToSpan, ZonedDateTime, civil::Date, tz::AmbiguousOffset};
 use yaklet_protocol::api::{
@@ -1194,7 +1194,7 @@ impl Chat {
         // Shift-Return starts a new line; the box grows to ten before it
         // scrolls.
         let composer = cx.new(|cx| {
-            TextInput::new("", input_colors(), cx)
+            TextInput::new("", input_colors, cx)
                 .accept_files()
                 .multiline(10)
                 .talks()
@@ -1228,7 +1228,7 @@ impl Chat {
             },
         )
         .detach();
-        let channel_name_input = cx.new(|cx| TextInput::new("sales", input_colors(), cx));
+        let channel_name_input = cx.new(|cx| TextInput::new("sales", input_colors, cx));
         cx.subscribe_in(
             &channel_name_input,
             window,
@@ -1238,10 +1238,10 @@ impl Chat {
         // Re-render as the name is typed, to show what it will be saved as.
         cx.observe(&channel_name_input, |_, _, cx| cx.notify())
             .detach();
-        let share_org_input = cx.new(|cx| TextInput::new("Your organization", input_colors(), cx));
+        let share_org_input = cx.new(|cx| TextInput::new("Your organization", input_colors, cx));
         let join_link_input =
-            cx.new(|cx| TextInput::new("yaklet-connect:https://…", input_colors(), cx));
-        let join_org_input = cx.new(|cx| TextInput::new("Your organization", input_colors(), cx));
+            cx.new(|cx| TextInput::new("yaklet-connect:https://…", input_colors, cx));
+        let join_org_input = cx.new(|cx| TextInput::new("Your organization", input_colors, cx));
         cx.subscribe_in(
             &share_org_input,
             window,
@@ -1260,11 +1260,11 @@ impl Chat {
         // A long topic wraps, all of it in sight as it's changed; Return
         // still saves it.
         let topic_input = cx.new(|cx| {
-            TextInput::new("What it’s for", input_colors(), cx)
+            TextInput::new("What it’s for", input_colors, cx)
                 .multiline(4)
                 .one_paragraph()
         });
-        let rename_input = cx.new(|cx| TextInput::new("sales", input_colors(), cx));
+        let rename_input = cx.new(|cx| TextInput::new("sales", input_colors, cx));
         for input in [&topic_input, &rename_input] {
             cx.subscribe_in(input, window, |chat, _, _: &Submitted, window, cx| {
                 chat.save_details(window, cx)
@@ -1272,7 +1272,7 @@ impl Chat {
             .detach();
             cx.observe(input, |_, _, cx| cx.notify()).detach();
         }
-        let label_input = cx.new(|cx| TextInput::new("Projects", input_colors(), cx).cancellable());
+        let label_input = cx.new(|cx| TextInput::new("Projects", input_colors, cx).cancellable());
         cx.subscribe_in(
             &label_input,
             window,
@@ -1289,8 +1289,8 @@ impl Chat {
             },
         )
         .detach();
-        let invite_input = cx.new(|cx| TextInput::new("name@company.com", input_colors(), cx));
-        let guest_search = cx.new(|cx| TextInput::new("Search for a channel", input_colors(), cx));
+        let invite_input = cx.new(|cx| TextInput::new("name@company.com", input_colors, cx));
+        let guest_search = cx.new(|cx| TextInput::new("Search for a channel", input_colors, cx));
         cx.observe(&guest_search, |_, _, cx| cx.notify()).detach();
         // The button says "Send invites" once there are several addresses.
         cx.observe(&invite_input, |_, _, cx| cx.notify()).detach();
@@ -1300,7 +1300,7 @@ impl Chat {
             |chat, _, _: &Submitted, window, cx| chat.send_invites(window, cx),
         )
         .detach();
-        let name_input = cx.new(|cx| TextInput::new("Your name", input_colors(), cx));
+        let name_input = cx.new(|cx| TextInput::new("Your name", input_colors, cx));
         cx.subscribe_in(&name_input, window, |chat, _, _: &Submitted, window, cx| {
             chat.save_profile(window, cx)
         })
@@ -1308,7 +1308,7 @@ impl Chat {
         let bio_input = cx.new(|cx| {
             TextInput::new(
                 "What you do, where you are, how best to reach you",
-                input_colors(),
+                input_colors,
                 cx,
             )
             .multiline(8)
@@ -1320,7 +1320,7 @@ impl Chat {
             chat.save_profile(window, cx)
         })
         .detach();
-        let agent_name_input = cx.new(|cx| TextInput::new("Claude", input_colors(), cx));
+        let agent_name_input = cx.new(|cx| TextInput::new("Claude", input_colors, cx));
         cx.subscribe_in(
             &agent_name_input,
             window,
@@ -1353,7 +1353,7 @@ impl Chat {
         .detach();
         cx.observe_global::<agents::Claims>(|chat, cx| chat.host_agents(cx))
             .detach();
-        let status_input = cx.new(|cx| TextInput::new("What’s your status?", input_colors(), cx));
+        let status_input = cx.new(|cx| TextInput::new("What’s your status?", input_colors, cx));
         cx.subscribe_in(
             &status_input,
             window,
@@ -1367,7 +1367,7 @@ impl Chat {
         .detach();
         // Changing a message you sent: Return saves, Escape doesn't.
         let edit_input = cx.new(|cx| {
-            TextInput::new("", input_colors(), cx)
+            TextInput::new("", input_colors, cx)
                 .multiline(10)
                 .cancellable()
         });
@@ -1387,7 +1387,7 @@ impl Chat {
         // The search box hands the arrow keys, Return and Escape to the
         // results, as the box does to suggestions.
         let search_input = cx.new(|cx| {
-            let mut input = TextInput::new(format!("Search {workspace_name}"), search_colors(), cx);
+            let mut input = TextInput::new(format!("Search {workspace_name}"), search_colors, cx);
             input.set_suggesting(true, cx);
             input
         });
@@ -1399,7 +1399,7 @@ impl Chat {
         // Replies: Return sends, Shift-Return starts a line, Escape closes
         // the thread, and `:name` and `@name` suggest as in the main box.
         let reply_input = cx.new(|cx| {
-            TextInput::new("Reply…", input_colors(), cx)
+            TextInput::new("Reply…", input_colors, cx)
                 .multiline(10)
                 .cancellable()
                 .talks()
@@ -1490,20 +1490,19 @@ impl Chat {
                 workspace_id.clone(),
             )
         });
-        let vault_name_input = cx.new(|cx| TextInput::new("GITHUB_TOKEN", input_colors(), cx));
+        let vault_name_input = cx.new(|cx| TextInput::new("GITHUB_TOKEN", input_colors, cx));
         let gateway_account_input =
-            cx.new(|cx| TextInput::new("32 letters and digits", input_colors(), cx));
-        let gateway_id_input = cx.new(|cx| TextInput::new("my-gateway", input_colors(), cx));
-        let models_limit_input = cx.new(|cx| TextInput::new("No limit", input_colors(), cx));
+            cx.new(|cx| TextInput::new("32 letters and digits", input_colors, cx));
+        let gateway_id_input = cx.new(|cx| TextInput::new("my-gateway", input_colors, cx));
+        let models_limit_input = cx.new(|cx| TextInput::new("No limit", input_colors, cx));
         let cloudflare_account_input =
-            cx.new(|cx| TextInput::new("Not needed for one account", input_colors(), cx));
-        let app_name_input = cx.new(|cx| TextInput::new("Deploy Bot", input_colors(), cx));
-        let app_about_input =
-            cx.new(|cx| TextInput::new("Says when we deploy", input_colors(), cx));
+            cx.new(|cx| TextInput::new("Not needed for one account", input_colors, cx));
+        let app_name_input = cx.new(|cx| TextInput::new("Deploy Bot", input_colors, cx));
+        let app_about_input = cx.new(|cx| TextInput::new("Says when we deploy", input_colors, cx));
         let vault_note_input =
-            cx.new(|cx| TextInput::new("Opens pull requests on our GitHub", input_colors(), cx));
-        let model_filter_input = cx.new(|cx| TextInput::new("Find a model", input_colors(), cx));
-        let sites_filter = cx.new(|cx| TextInput::new("Find a site", input_colors(), cx));
+            cx.new(|cx| TextInput::new("Opens pull requests on our GitHub", input_colors, cx));
+        let model_filter_input = cx.new(|cx| TextInput::new("Find a model", input_colors, cx));
+        let sites_filter = cx.new(|cx| TextInput::new("Find a site", input_colors, cx));
         // The list narrows as it's typed in, and Return opens the first
         // site it shows.
         cx.subscribe(&sites_filter, |chat, _, _: &Typed, cx| {
@@ -5362,7 +5361,7 @@ impl Chat {
         let for_reaction = matches!(target, PickerTarget::Reaction(..) | PickerTarget::Status);
         let view = {
             let opener = opener.clone();
-            cx.new(|cx| EmojiPicker::new(recent, opener, for_reaction, input_colors(), window, cx))
+            cx.new(|cx| EmojiPicker::new(recent, opener, for_reaction, input_colors, window, cx))
         };
         let events = cx.subscribe_in(&view, window, |chat, _, event, window, cx| match event {
             PickerEvent::Picked(emoji) => chat.picked(emoji.clone(), window, cx),
@@ -12468,8 +12467,8 @@ impl Chat {
                     chat.search_focused(window, cx);
                 }),
             )
-            .w(px(400.))
-            .min_w(px(120.))
+            .w(px(292.))
+            .min_w(px(110.))
             .flex_shrink(1.)
             .h(px(26.))
             .px(px(8.))
@@ -13996,7 +13995,7 @@ impl Chat {
                     .on_click(cx.listener(move |chat, _, window, cx| {
                         chat.remove_attachment(key, window, cx)
                     }))
-                    .child(icon("close", 10.).text_color(rgb(PAPER))),
+                    .child(icon("close", 10.).text_color(gpui::rgb(PAPER))),
             )
     }
 
@@ -14670,7 +14669,7 @@ impl Chat {
                     .hover(|style| style.bg(rgba(0xffffff1f)))
                     .active(|style| style.bg(rgba(0xffffff2e)))
                     .on_click(cx.listener(|chat, _, window, cx| chat.close_file_view(window, cx)))
-                    .child(icon("close", 16.).text_color(rgb(PAPER))),
+                    .child(icon("close", 16.).text_color(gpui::rgb(PAPER))),
             );
 
         let viewport = window.viewport_size();
@@ -14778,7 +14777,7 @@ impl Chat {
             .track_focus(&self.preview_focus)
             .on_key_down(cx.listener(Self::file_view_key))
             .bg(rgba(0x0b1220f2))
-            .text_color(rgb(PAPER))
+            .text_color(gpui::rgb(PAPER))
             .flex()
             .flex_col()
             .child(header)
@@ -14918,7 +14917,7 @@ impl Chat {
                         .px(px(4.))
                         .rounded(px(4.))
                         .bg(rgba(0x0b1220b3))
-                        .text_color(rgb(PAPER))
+                        .text_color(gpui::rgb(PAPER))
                         .text_size(px(10.))
                         .line_height(px(15.))
                         .font_weight(FontWeight::BOLD)
@@ -17803,7 +17802,7 @@ impl Chat {
                     .hover(|style| style.bg(rgba(0xffffff1f)))
                     .active(|style| style.bg(rgba(0xffffff2e)))
                     .on_click(cx.listener(|chat, _, window, cx| chat.close_preview(window, cx)))
-                    .child(icon("close", 16.).text_color(rgb(PAPER))),
+                    .child(icon("close", 16.).text_color(gpui::rgb(PAPER))),
             );
 
         let arrow = |id: &'static str, icon_name: &'static str, step: isize| {
@@ -17837,7 +17836,7 @@ impl Chat {
                         .on_click(cx.listener(move |chat, _, window, cx| {
                             chat.step_preview(step, window, cx)
                         }))
-                        .child(icon(icon_name, 20.).text_color(rgb(PAPER))),
+                        .child(icon(icon_name, 20.).text_color(gpui::rgb(PAPER))),
                 )
         };
 
@@ -17853,7 +17852,7 @@ impl Chat {
             .track_focus(&self.preview_focus)
             .on_key_down(cx.listener(Self::preview_key))
             .bg(rgba(0x0b1220f2))
-            .text_color(rgb(PAPER))
+            .text_color(gpui::rgb(PAPER))
             .flex()
             .flex_col()
             .child(header)
@@ -18169,6 +18168,7 @@ impl Render for Chat {
                             .items_center()
                             .gap_4()
                             .text_size(px(12.))
+                            .child(appearance::picker())
                             .when(devtools::ENABLED, |bar| {
                                 bar.child(
                                     div()
@@ -18971,7 +18971,7 @@ fn snippet(body: &str, found: &[Range<usize>]) -> (String, Vec<Range<usize>>) {
 fn search_colors() -> TextInputColors {
     TextInputColors {
         placeholder: rgb(ON_BAR_SOFT).into(),
-        cursor: rgb(PAPER).into(),
+        cursor: gpui::rgb(PAPER).into(),
         selection: rgba(0xffffff4d).into(),
     }
 }
