@@ -28,6 +28,7 @@ export const testDevices = {
     return video();
   },
   async getUserMedia(options: MediaStreamConstraints) {
+    if (options.video && !options.audio) return video();
     const ctx = new AudioContext();
     const sink = ctx.createMediaStreamDestination();
     const tone = ctx.createOscillator();

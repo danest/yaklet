@@ -2,7 +2,7 @@
 
 Open a direct conversation with a teammate. Both participants select Call and
 Join call in the same DM. No outbound ring is sent. Each person grants microphone
-permission. After connecting, select Share screen to open the browser picker.
+permission. After connecting, choose Turn camera on to share video. Turn it off to switch to Share screen in browsers with a display picker. Camera and screen sharing use the same outgoing video track.
 Leave the conversation to disconnect. Signaling expires after 25 seconds without
 a heartbeat or when the workspace object restarts.
 
@@ -34,3 +34,23 @@ ends after 30 seconds.
 These synthetic tracks exercise playback, signaling and recording. Separately
 test real device permissions, screen picker cancellation and restrictive
 networks in your deployment.
+
+## Automated mobile media check
+
+Use the two [mobile test clients](../mobile/README.md) with the local development
+service. Override the web origin with `YAKLET_WEB=http://localhost:3001` on
+the iOS simulator build and `-PYAKLET_WEB=http://localhost:3001` on both
+Android debug APK builds. Forward Android port 3001 as well.
+
+Run `YAKLET_PHONE_TEST=1 npm run test:media` from web, then
+`YAKLET_PHONE_TEST=1 node mobile/pair.mjs "$IOS_ID" "$ANDROID_SERIAL"`
+from the repository root. This mode only operates on the local simulated input
+client. Both phones join, mute, unmute and turn on a moving test pattern.
+The test requires advancing inbound audio packet and decoded video frame
+counts on both sides. It does not prove physical microphone or speaker quality.
+
+The normal ICE configuration is used by default. To exercise a local TCP TURN
+relay, forward port 34789 on Android and set `YAKLET_TEST_RELAY` on the
+test server to the disposable password of the relay's local user named
+`local`. Bind the relay to loopback and restrict it to loopback peers.
+The test client receives this value. Never use production credentials here.

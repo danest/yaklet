@@ -194,6 +194,27 @@ try {
   await expectState(bob, dm, (m) => m.count === 0);
   await expectState(ana, answer, (m) => m.count === 0);
   console.log("Two-way DMs and deletion passed");
+  if (process.env.YAKLET_PHONE_TEST === "1") {
+    const url = "http://localhost:3001/__test_stats/";
+    const reset = await fetch(url, { method: "POST" });
+    assert.equal(reset.status, 204, "Start the phone media test server first");
+    try {
+      for (const cmd of [ana, bob])
+        await cmd("tool", "?desktop=call&room=ROOM");
+      let stats = {};
+      for (let i = 0; i < 90; i++) {
+        await sleep(1000);
+        stats = await (await fetch(url)).json();
+        if (["ios", "android"].every((os) => stats[os]?.passed)) break;
+      }
+      console.log("Inbound WebRTC statistics", stats);
+      for (const os of ["ios", "android"])
+        assert(stats[os]?.passed, os + " did not receive both media tracks");
+      await sleep(12000);
+    } finally {
+      for (const cmd of [ana, bob]) await cmd("close");
+    }
+  }
 } finally {
   for (const result of await Promise.allSettled(cleanup.map((f) => f())))
     if (result.status === "rejected") {

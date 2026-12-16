@@ -82,6 +82,7 @@ fun ColumnScope.Workspace(chat: Chat, tool: Tool) {
             WebView(context).apply {
                 layoutParams = android.view.ViewGroup.LayoutParams(-1, -1)
                 settings.useWideViewPort = true
+                settings.mediaPlaybackRequiresUserGesture = !tool.route.startsWith("?desktop=call&")
                 settings.javaScriptEnabled = true
                 settings.domStorageEnabled = true
                 settings.allowFileAccess = false

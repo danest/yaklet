@@ -31,7 +31,9 @@ export default function Call({
 }) {
   const [status, say] = useState(""),
     [error, fail] = useState(""),
-    [sharing, share] = useState(false),
+    [source, setSource] = useState<"camera" | "screen">(),
+    [switching, setSwitching] = useState(false),
+    [mediaError, setMediaError] = useState(""),
     [watching, watch] = useState(false),
     [muted, mute] = useState(false);
   const audio = useRef<HTMLAudioElement>(null),
@@ -39,7 +41,7 @@ export default function Call({
   const [id] = useState(() => crypto.randomUUID());
   const session = useRef<{
     mic?: MediaStream;
-    screen?: MediaStream;
+    outgoing?: MediaStream;
     sender?: RTCRtpSender;
     pc?: RTCPeerConnection;
     ended?: boolean;
@@ -52,7 +54,7 @@ export default function Call({
     session.ended = true;
     clearTimeout(session.timer);
     clearTimeout(session.deadline);
-    stop(session.screen);
+    stop(session.outgoing);
     stop(session.mic);
     session.pc?.close();
     if (session.mic) void signal("leave").catch(() => {});
@@ -166,36 +168,65 @@ export default function Call({
       failed(e);
     }
   }
-  async function toggle() {
+  async function toggle(kind: "camera" | "screen") {
     const sender = session.sender;
-    if (!sender) return;
-    if (session.screen) {
-      stop(session.screen);
-      session.screen = undefined;
-      share(false);
-      await sender.replaceTrack(null);
-      return;
-    }
-    const stream = await navigator.mediaDevices.getDisplayMedia({
-      video: true,
-      audio: false,
-    });
-    if (session.ended) {
+    if (!sender || switching || session.ended) return;
+    setSwitching(true);
+    setMediaError("");
+    let stream: MediaStream | undefined;
+    try {
+      if (session.outgoing) {
+        stop(session.outgoing);
+        session.outgoing = undefined;
+        setSource(undefined);
+        await sender.replaceTrack(null);
+        return;
+      }
+      stream =
+        kind === "camera"
+          ? await navigator.mediaDevices.getUserMedia({
+              video: { facingMode: "user" },
+              audio: false,
+            })
+          : await navigator.mediaDevices.getDisplayMedia({
+              video: true,
+              audio: false,
+            });
+      if (session.ended) {
+        stop(stream);
+        return;
+      }
+      const track = stream.getVideoTracks()[0];
+      if (!track) throw Error("No video source");
+      await sender.replaceTrack(track);
+      if (session.ended || track.readyState === "ended") {
+        stop(stream);
+        return;
+      }
+      session.outgoing = stream;
+      track.onended = () => {
+        if (session.outgoing !== stream || session.ended) return;
+        session.outgoing = undefined;
+        setSource(undefined);
+        void sender.replaceTrack(null).catch(() => {});
+      };
+      setSource(kind);
+    } catch {
       stop(stream);
-      return;
+      if (!session.ended)
+        setMediaError(
+          kind === "camera"
+            ? "Camera unavailable. Check camera permissions. Audio is still connected."
+            : "Screen sharing did not start. Audio is still connected.",
+        );
+    } finally {
+      setSwitching(false);
     }
-    session.screen = stream;
-    const track = stream.getVideoTracks()[0];
-    track.onended = () => {
-      if (session.screen === stream) void toggle().catch(failed);
-    };
-    await sender.replaceTrack(track);
-    share(true);
   }
   return (
     <section className="space-y-2 bg-ground px-4 py-3 text-[13px]">
       <div className="flex flex-wrap items-center gap-2">
-        <strong>Voice call</strong>
+        <strong>{source === "camera" ? "Video call" : "Voice call"}</strong>
         <span className="mr-auto text-ink-soft">
           {status ||
             "Both people join from this DM. Your microphone stays off until you join."}
@@ -214,19 +245,26 @@ export default function Call({
               >
                 {muted ? "Unmute" : "Mute"}
               </Button>
-              {typeof navigator.mediaDevices?.getDisplayMedia ===
-                "function" && (
+              {source !== "screen" && (
                 <Button
                   variant="plain"
-                  onClick={() =>
-                    void toggle().catch((e) => {
-                      if (e.name !== "NotAllowedError") failed(e);
-                    })
-                  }
+                  disabled={switching}
+                  onClick={() => void toggle("camera")}
                 >
-                  {sharing ? "Stop sharing" : "Share screen"}
+                  {source === "camera" ? "Turn camera off" : "Turn camera on"}
                 </Button>
               )}
+              {source !== "camera" &&
+                typeof navigator.mediaDevices?.getDisplayMedia ===
+                  "function" && (
+                  <Button
+                    variant="plain"
+                    disabled={switching}
+                    onClick={() => void toggle("screen")}
+                  >
+                    {source === "screen" ? "Stop sharing" : "Share screen"}
+                  </Button>
+                )}
             </>
           )
         )}
@@ -249,6 +287,7 @@ export default function Call({
         </p>
       )}
       {error && <Problem>{error}</Problem>}
+      {mediaError && !error && <Problem>{mediaError}</Problem>}
       <audio
         autoPlay
         controls={status === "Connected"}
