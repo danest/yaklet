@@ -80,6 +80,7 @@ export function contentTypeOf(name: string): string {
     mp3: "audio/mpeg",
     m4a: "audio/mp4",
     wav: "audio/wav",
+    webm: "video/webm",
     mp4: "video/mp4",
     mov: "video/quicktime",
   };
@@ -110,6 +111,7 @@ export function fileKind(name: string): string {
     mp3: "Audio",
     m4a: "Audio",
     wav: "Audio",
+    webm: "Video",
     mp4: "Video",
     mov: "Video",
   };
