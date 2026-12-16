@@ -1,0 +1,2 @@
+SETUP_TOKEN= # Generate a random owner setup token with a password manager (at least 24 characters). Save it for first sign-in.
+VAULT_KEY= # Generate a different random vault key (at least 32 characters). Back it up and keep it unchanged.

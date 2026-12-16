@@ -135,13 +135,14 @@ function OpenLink({ token }: { token: string }) {
 
 /** The server's setup link: its first owner signs in, as an address of
  * theirs, to make its workspace. */
-function SetUp({ token }: { token: string }) {
+function SetUp({ token: fromLink }: { token?: string }) {
+  const [token, setToken] = useState(fromLink ?? "");
   const router = useRouter();
   const [email, setEmail] = useState("");
   // Out of the address bar and history once read: it signs in owners.
   useEffect(() => {
-    void router.navigate({ to: "/signin", search: {}, replace: true });
-  }, [router]);
+    if (fromLink) void router.navigate({ to: "/signin", search: {}, replace: true });
+  }, [router, fromLink]);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState("");
   async function start(event: FormEvent) {
@@ -163,10 +164,9 @@ function SetUp({ token }: { token: string }) {
   return (
     <Page centered>
       <Card className="mx-auto max-w-sm">
-        <h1 className="text-[22px] font-bold">Set up yaklet</h1>
-        <p className="mt-1 text-sm text-ink-soft">
-          Your email address is your account here. Nothing is sent to it: this
-          link signs you in.
+        <h1 className="text-[22px] font-bold">Set up Yaklet</h1>
+        <p className="mt-1 text-sm text-ink-soft" data-setup-note>
+          Create your owner account. Your email is used for sign-in. No email will be sent.
         </p>
         <form onSubmit={start} className="mt-4 space-y-3">
           <Field
@@ -180,8 +180,21 @@ function SetUp({ token }: { token: string }) {
             value={email}
             onChange={(event) => setEmail(event.target.value)}
           />
+          {!fromLink && (
+            <Field
+              label="Setup token from Cloudflare"
+              type="password"
+              name="setup-token"
+              autoComplete="off"
+              placeholder="SETUP_TOKEN"
+              required
+              minLength={16}
+              value={token}
+              onChange={(event) => setToken(event.target.value)}
+            />
+          )}
           <Button type="submit" busy={busy} className="w-full">
-            Sign in
+            Continue
           </Button>
         </form>
         <Problem>{problem}</Problem>
@@ -333,18 +346,13 @@ function SignInForm({ invited }: { invited?: string }) {
   // No email: people sign in with links an owner or admin sends, and the
   // server's set up with its setup link.
   if (!info.sends_email) {
+    if (info.setup) return <SetUp />;
     const unset = info.can_create_workspace && !info.hosted;
     return (
       <Page centered>
         <Card className="mx-auto max-w-sm">
           <h1 className="text-[22px] font-bold">Welcome to yaklet</h1>
-          {info.setup ? (
-            <p className="mt-1 text-sm text-ink-soft" data-setup-note>
-              Setting it up? Open the setup link: this page’s address with{" "}
-              <code className="text-ink">?setup=</code> and the SETUP_TOKEN you
-              gave the server after it.
-            </p>
-          ) : unset ? (
+          {unset ? (
             <p className="mt-1 text-sm text-ink-soft" data-setup-note>
               This server doesn’t send email, so it’s set up with a setup link.
               Whoever runs it sets a SETUP_TOKEN secret, then opens this page’s
@@ -357,7 +365,7 @@ function SignInForm({ invited }: { invited?: string }) {
               workspace for a sign-in link, and open it, or paste it here.
             </p>
           )}
-          {!info.setup && !unset && <PasteLink autoFocus />}
+          {!unset && <PasteLink autoFocus />}
         </Card>
       </Page>
     );
