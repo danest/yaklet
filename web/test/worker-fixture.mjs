@@ -16,6 +16,8 @@ export const gateway = { version: "1", status: 204, calls: [] };
 export const orders = { status: "processing", calls: 0 };
 export const pushes=[];
 const pushKeys=process.env.YAKLET_TEST_PUSH==="1"?await crypto.subtle.generateKey({name:"ECDSA",namedCurve:"P-256"},true,["sign","verify"]):null;
+const mobilePush = process.env.YAKLET_TEST_NATIVE_PUSH === "1"
+  ? await import("./native-providers.mjs") : null;
 const testConnectors = process.env.YAKLET_TEST_CONNECTORS === "1";
 const worker = new Miniflare({
   cf: false,
@@ -28,11 +30,12 @@ const worker = new Miniflare({
   enableDevRegistry: false,
   workers: [
     {
-      dev: testConnectors || pushKeys
+      dev: testConnectors || pushKeys || mobilePush
         ? {
             outboundService: {
               type: "fetcher",
               async handler(req) {
+                if (mobilePush) return mobilePush.deliver(req);
                 if(pushKeys){
                   assert.equal(new URL(req.url).origin,"https://fcm.googleapis.com");
                   const jwt=req.headers.get("authorization").split("t=")[1].split(",")[0].split(".");
@@ -132,6 +135,7 @@ const worker = new Miniflare({
           },
         },
         env: {
+          ...mobilePush?.credentials,
           ...(testConnectors
             ? {
                 WORKFLOW_WEBHOOK_SECRET: {
