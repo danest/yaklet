@@ -7,6 +7,17 @@ two private values. See the [company instructions](install.md). The generated
 template has no Rust compilation or second Worker to configure. Existing
 two-Worker installations keep their original resources and migration history.
 
+## Publisher settings
+
+Leave [publisher.env.example](publisher.env.example) unchanged for local testing.
+Run `node deploy/cloudflare/package.mjs --preview` with no accounts or domains.
+Preview builds ignore any publisher settings in your shell.
+
+For a release, copy the example to `deploy/cloudflare/publisher.env` and
+replace both URLs. These are public settings shared by every installation.
+Company-specific secrets stay in Cloudflare. The packager rejects the example
+values and does not copy the filled-in file into the template.
+
 ## Publisher release
 
 1. Set up the [shared relay](../../docs/native-push.md) once. Use the same
@@ -17,7 +28,7 @@ two-Worker installations keep their original resources and migration history.
    and the web dependencies with `npm ci --prefix web`. Run from the repository root.
 
 ```sh
-node deploy/cloudflare/package.mjs
+node --env-file=deploy/cloudflare/publisher.env deploy/cloudflare/package.mjs
 (cd target/cloudflare-template && wrangler deploy --dry-run --outdir ../template-dry)
 node web/test/cloudflare-install.mjs
 ```
