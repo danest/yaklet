@@ -46,6 +46,7 @@ mod knowledge;
 use guests::Guestness;
 mod calls;
 mod checklist;
+mod emoji;
 mod inbox;
 mod library;
 mod migration;
@@ -1200,6 +1201,7 @@ impl DurableObject for Workspace {
         migration::init(&sql);
         push::init(&sql);
         checklist::init(&sql);
+        emoji::init(&sql);
         inbox::init(&sql);
         let workspace = Self {
             state,
@@ -1634,6 +1636,7 @@ impl Workspace {
             (Method::Post, ["push"]) => self.push_device(&caller, body(&mut req).await?),
             (Method::Post, ["calls"]) => self.call_signals(&caller, body(&mut req).await?),
             (Method::Post, ["checklist"]) => self.checklist(&caller, body(&mut req).await?),
+            (Method::Post, ["emoji"]) => self.emoji(&caller, body(&mut req).await?),
             (Method::Post, ["inbox"]) => self.chat_inbox(&caller, body(&mut req).await?),
             (Method::Post, ["workflows"]) => self.workflow(&caller, body(&mut req).await?).await,
             (Method::Post, ["support"]) => self.support(&caller, body(&mut req).await?).await,
@@ -4427,7 +4430,7 @@ impl Workspace {
         on: bool,
     ) -> Api<()> {
         let channel = self.writable_channel(channel_id, user_id)?;
-        if on && !is_reaction(emoji) {
+        if on && !is_reaction(emoji) && !self.custom_reaction(emoji)? {
             return fail(400, "A reaction is one emoji.");
         }
         let exists = self.count(

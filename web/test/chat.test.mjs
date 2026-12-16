@@ -295,3 +295,8 @@ const m={type:"message",ts:"1729000000.111111",user:"U1",text:"Hello <@U1>"};
 const p=await previewSlack([file("users.json",[{id:"U1",name:"Ana"}]),file("channels.json",[{id:"C1",name:"public"},{id:"C2",name:"secret",is_private:true}]),file("secret/2026-01-01.json",[m]),file("public/2026-01-01.json",[m,{...m,ts:"1729000001.000000",thread_ts:"0"},m])]);
 assert.equal(p.rooms.length,1);assert.equal(p.skipped,2);assert.equal(p.rooms[0].rows[0].body,"Hello @Ana");assert.equal(p.rooms[0].rows[0].author,"Ana");
 });
+
+test("team emoji only render known codes outside code spans",()=>{
+ const html=renderToStaticMarkup(formatBody(":yak: :unknown: `:yak:`",{people:[],images:new Map([[":yak:","/img"]])}));
+ assert.equal(html.split("<img").length,2);assert.match(html,/:unknown:/);
+});

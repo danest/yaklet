@@ -13,6 +13,7 @@ export interface Mentionable {
 }
 
 interface Options {
+  images?: Map<string,string>;
   /** Everyone who could be mentioned, to find "@Name" in the text. */
   people: Mentionable[];
   /** Your own id, so mentions of you stand out. */
@@ -446,6 +447,14 @@ function styled(text: string, style: Style, key: string, options: Options): Reac
  * @channel, @here and @everyone. */
 function mentions(text: string, options: Options, key: string): ReactNode[] {
   const { people, me, onMention } = options;
+  if (options.images?.size && text.includes(":")) {
+    const pieces = text.split(/(:[a-z0-9_]{2,24}:)/g);
+    if (pieces.length > 1) return pieces.flatMap<ReactNode>((part, i) => {
+      const src = options.images?.get(part);
+      return src ? [<img key={key+"-emoji-"+i} alt={part} title={part} className="inline-block size-[1.4em] align-middle" src={src}/>]
+        : mentions(part, {...options, images:undefined}, key+"-"+i);
+    });
+  }
   if (!text.includes("@")) return [text];
   const names = people.map((p) => ({ ...p, folded: p.name.toLowerCase() })).sort((a, b) => b.name.length - a.name.length);
   const out: ReactNode[] = [];

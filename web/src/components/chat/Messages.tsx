@@ -5,6 +5,7 @@ import type { ReactNode, RefObject } from "react";
 import type { Chat, ChatState, Pending } from "#/lib/chat";
 import { channelTitle, isolated } from "#/lib/chat";
 import { recordIn } from "#/lib/workflows";
+import { useImages } from "./TeamEmoji";
 import { formatBody, onlyEmoji } from "#/lib/format";
 import type { Channel, Message, Person, Replies } from "#/lib/protocol";
 import { AttachmentTile, EditBox } from "./Composer";
@@ -268,6 +269,7 @@ export const MessageItem = memo(function MessageItem({
   const [confirming, setConfirming] = useState(false);
   const [chosen, setChosen] = useState(false);
   const [picker, setPicker] = useState<HTMLElement | null>(null);
+  const images = useImages();
   const mentionsMe = !!me && !!message.mentions?.includes(me);
   // New to you since you last read the channel, and someone else's.
   const freshMention = mentionsMe && !mine && freshAfter !== undefined && message.id > freshAfter;
@@ -389,6 +391,7 @@ export const MessageItem = memo(function MessageItem({
           <Folded foldable={!big && !message.work && foldable(message.body ?? "")} className={big ? "text-[32px] leading-tight" : ""}>
             {formatBody(message.body ?? "", {
               people,
+              images,
               me,
               onMention: showProfile,
               after: message.edited_at_ms ? (
@@ -437,7 +440,7 @@ export const MessageItem = memo(function MessageItem({
                   onClick={() => chat.react(message.channel_id, message.id, r.emoji, !yours)}
                   className={`pressable flex h-6 cursor-pointer items-center gap-1 rounded-full border px-2 text-[14px] disabled:cursor-default ${yours ? "border-blue bg-blue-wash" : "border-line bg-paper hover:border-field"}`}
                 >
-                  {r.emoji}
+                  {images?.has(r.emoji) ? <img className="size-5" src={images.get(r.emoji)} alt={r.emoji}/> : r.emoji}
                   <span className={`text-[12px] font-semibold tabular-nums ${yours ? "text-blue" : "text-ink-soft"}`}>{r.user_ids.length}</span>
                 </button>
               );
@@ -497,7 +500,7 @@ export const MessageItem = memo(function MessageItem({
           {!channel.archived && button("React", "smile", (el) => setPicker(picker ? null : el), !!picker)}
         </div>
       )}
-      {picker && <EmojiPicker anchor={picker} onPick={react} onClose={() => setPicker(null)} />}
+      {picker && <EmojiPicker custom anchor={picker} onPick={react} onClose={() => setPicker(null)} />}
     </div>
   );
 });
