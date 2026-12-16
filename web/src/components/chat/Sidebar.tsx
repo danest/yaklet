@@ -134,7 +134,7 @@ export function Sidebar({
           <Link
             to="/w/$workspaceId/settings"
             params={{ workspaceId }}
-            className="mx-2 mt-2 flex min-h-8 w-[calc(100%-1rem)] items-center gap-2 rounded-md px-2 text-[13px] text-ink-soft no-underline hover:bg-[#ededf0]"
+            className="mx-2 mt-2 flex min-h-8 w-[calc(100%-1rem)] items-center gap-2 rounded-md px-2 text-[13px] text-ink-soft no-underline hover:bg-line"
           >
             <span className="flex w-4 justify-center">+</span> {managesPeople(role) ? "People" : "Invite people"}
           </Link>
@@ -196,7 +196,7 @@ function MoreButton({ label, chosen, onMenu }: { label: string; chosen?: boolean
         const box = event.currentTarget.getBoundingClientRect();
         onMenu({ x: box.left, y: box.bottom + 4 }, event.currentTarget);
       }}
-      className={`absolute top-1 right-1 flex size-6 cursor-pointer items-center justify-center rounded-md text-ink-soft opacity-0 group-hover:opacity-100 hover:bg-[#dbe3ee] focus-visible:opacity-100 [@media(hover:none)]:static [@media(hover:none)]:size-8 [@media(hover:none)]:opacity-100 ${chosen ? "bg-blue-wash" : "bg-[#ededf0] [@media(hover:none)]:bg-transparent"}`}
+      className={`absolute top-1 right-1 flex size-6 cursor-pointer items-center justify-center rounded-md text-ink-soft opacity-0 group-hover:opacity-100 hover:bg-line focus-visible:opacity-100 [@media(hover:none)]:static [@media(hover:none)]:size-8 [@media(hover:none)]:opacity-100 ${chosen ? "bg-blue-wash" : "bg-line [@media(hover:none)]:bg-transparent"}`}
     >
       <Icon name="more" size={14} />
     </button>
@@ -218,7 +218,7 @@ function LabelHeading({ label, onToggle, onMenu }: { label: Label; onToggle: () 
         type="button"
         aria-expanded={!label.collapsed}
         onClick={onToggle}
-        className="flex min-h-8 min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-md px-2 text-left text-[12px] font-semibold text-ink-soft group-hover:bg-[#ededf0]"
+        className="flex min-h-8 min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-md px-2 text-left text-[12px] font-semibold text-ink-soft group-hover:bg-line"
       >
         <Icon name={label.collapsed ? "chevron-right" : "chevron-down"} size={12} />
         <span className="truncate" onMouseEnter={titleIfCut}>
@@ -424,14 +424,14 @@ function SidebarMenu({
   );
 }
 
-const toolLink = "flex min-h-8 items-center gap-2 rounded-md px-2 text-[13px] text-ink-soft no-underline hover:bg-[#ededf0]";
+const toolLink = "flex min-h-8 items-center gap-2 rounded-md px-2 text-[13px] text-ink-soft no-underline hover:bg-line";
 
 function WorkspaceTools({ workspaceId }: { workspaceId: string }) {
   const [open, setOpen] = useState(false);
   return (
     <div className="mx-2">
       <button type="button" aria-label="Workspace tools" aria-expanded={open} onClick={() => setOpen(!open)}
-        className="flex min-h-8 w-full cursor-pointer items-center gap-2 rounded-md px-2 text-[13px] text-ink-soft hover:bg-[#ededf0]">
+        className="flex min-h-8 w-full cursor-pointer items-center gap-2 rounded-md px-2 text-[13px] text-ink-soft hover:bg-line">
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.3" aria-hidden>
           <rect x="2" y="2" width="4.5" height="4.5" rx="1" /><rect x="9.5" y="2" width="4.5" height="4.5" rx="1" />
           <rect x="2" y="9.5" width="4.5" height="4.5" rx="1" /><rect x="9.5" y="9.5" width="4.5" height="4.5" rx="1" />
@@ -482,7 +482,7 @@ function PlainRow({ chosen, onClick, icon, children }: { chosen: boolean; onClic
     <button
       type="button"
       onClick={onClick}
-      className={`mx-2 flex min-h-8 w-[calc(100%-1rem)] cursor-pointer items-center gap-2 rounded-md px-2 text-left text-[13px] ${chosen ? "bg-[#e9e9ed] font-semibold text-ink" : "text-ink-soft hover:bg-[#ededf0]"}`}
+      className={`mx-2 flex min-h-8 w-[calc(100%-1rem)] cursor-pointer items-center gap-2 rounded-md px-2 text-left text-[13px] ${chosen ? "bg-line font-semibold text-ink" : "text-ink-soft hover:bg-line"}`}
     >
       <span className="flex w-4 justify-center">{icon}</span> {children}
     </button>
@@ -499,7 +499,7 @@ function Heading({ label, add, addLabel }: { label: string; add?: () => void; ad
           onClick={add}
           aria-label={addLabel}
           title={addLabel}
-          className="flex size-6 cursor-pointer items-center justify-center rounded-md text-[16px] text-ink-soft hover:bg-[#ededf0]"
+          className="flex size-6 cursor-pointer items-center justify-center rounded-md text-[16px] text-ink-soft hover:bg-line"
         >
           +
         </button>
@@ -528,14 +528,14 @@ function Row({ state, channel, chosen, onClick, onMenu }: { state: ChatState; ch
       <button
         type="button"
         onClick={onClick}
-        className={`flex min-h-8 min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md px-2 text-left text-[13px] ${!chosen && (count > 0 || bold || (other && state.people[other]?.agent)) ? "[@media(hover:hover)]:group-hover:pr-9" : ""} ${chosen ? "bg-[#e9e9ed] font-semibold text-ink" : bold ? "font-semibold text-ink group-hover:bg-[#ededf0]" : "text-ink-soft group-hover:bg-[#ededf0]"} ${muted && !chosen ? "opacity-70" : ""}`}
+        className={`flex min-h-8 min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md px-2 text-left text-[13px] ${!chosen && (count > 0 || bold || (other && state.people[other]?.agent)) ? "[@media(hover:hover)]:group-hover:pr-9" : ""} ${chosen ? "bg-line font-semibold text-ink" : bold ? "font-semibold text-ink group-hover:bg-line" : "text-ink-soft group-hover:bg-line"} ${muted && !chosen ? "opacity-70" : ""}`}
       >
         <span className="flex w-4 shrink-0 justify-center text-ink-soft">
           {channel.kind === "direct" ? (
             other ? (
               <Dot online={state.online.has(other)} />
             ) : (
-              <span title={`${channel.member_ids.length} people`} className="flex size-4 items-center justify-center rounded bg-[#dfe5ee] text-[10px] font-bold text-ink-soft">
+              <span title={`${channel.member_ids.length} people`} className="flex size-4 items-center justify-center rounded bg-line text-[10px] font-bold text-ink-soft">
                 {channel.member_ids.length}
               </span>
             )
@@ -549,7 +549,7 @@ function Row({ state, channel, chosen, onClick, onMenu }: { state: ChatState; ch
           {title}
         </span>
         {other && other !== state.me && <StatusMark status={statusOf(state, other)} />}
-        {other && state.people[other]?.agent && <span className="shrink-0 rounded bg-[#e8ecf2] px-1 text-[11px] font-semibold text-ink-soft">Agent</span>}
+        {other && state.people[other]?.agent && <span className="shrink-0 rounded bg-line px-1 text-[11px] font-semibold text-ink-soft">Agent</span>}
         <span className="flex-1" />
         {muted && <Icon name="bell-off" size={12} />}
         {!chosen && count > 0 && <span className="rounded-full bg-coral px-1.5 text-[11px] font-bold text-white tabular-nums">{count > 99 ? "99+" : count}</span>}
@@ -575,7 +575,7 @@ function You({ chat, state, workspaceId, chosen, onClick }: { chat: Chat; state:
     <div className="relative border-t border-line pb-[env(safe-area-inset-bottom)]">
       {menu && <PauseMenu chat={chat} paused={paused} close={() => setMenu(false)} />}
       <div className={`flex items-center gap-2 px-2 py-1.5 ${chosen ? "bg-blue-wash" : ""}`}>
-        <button type="button" onClick={onClick} className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-left hover:bg-[#ededf0]">
+        <button type="button" onClick={onClick} className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-left hover:bg-line">
           <PersonPicture person={me} workspaceId={workspaceId} size={26} online={state.online.has(me.user_id)} />
           <span className="min-w-0">
             <span className="block truncate text-[13px] font-semibold" onMouseEnter={titleIfCut}>
@@ -594,7 +594,7 @@ function You({ chat, state, workspaceId, chosen, onClick }: { chat: Chat; state:
           aria-label="Pause notifications"
           aria-expanded={menu}
           onClick={() => setMenu(!menu)}
-          className={`flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-md hover:bg-[#ededf0] ${menu ? "bg-[#ededf0]" : ""} ${paused ? "text-blue" : "text-ink-soft"}`}
+          className={`flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-md hover:bg-line ${menu ? "bg-line" : ""} ${paused ? "text-blue" : "text-ink-soft"}`}
         >
           <Icon name="moon" size={15} />
         </button>

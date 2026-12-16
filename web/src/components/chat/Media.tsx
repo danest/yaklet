@@ -35,7 +35,7 @@ export function Images({ images, workspaceId }: { images: ImageInfo[]; workspace
       type="button"
       onClick={() => setOpen(index)}
       aria-label={`${image.name}, full size`}
-      className="relative block shrink-0 cursor-zoom-in overflow-hidden rounded-lg border border-line bg-[#f5f7fb]"
+      className="relative block shrink-0 cursor-zoom-in overflow-hidden rounded-lg border border-line bg-ground"
       style={{ width, height }}
     >
       <img src={imagePath(workspaceId, image.id)} alt={image.name} loading="lazy" className="size-full object-cover" />
@@ -355,7 +355,7 @@ export function WorkView({ message, work, agentName, ownerName }: { message: Mes
         <ul className="flex flex-col gap-0.5 pl-3.5">
           {steps.map((step, n) => (
             <li key={n} className="flex items-start gap-1.5">
-              <span className={step.status === "done" ? "text-[#2e8540]" : step.status === "failed" ? "text-coral" : "text-ink-soft"}>
+              <span className={step.status === "done" ? "text-mint" : step.status === "failed" ? "text-coral" : "text-ink-soft"}>
                 {step.status === "done" ? "✓" : step.status === "failed" ? "✗" : "…"}
               </span>
               <span className="min-w-0 text-ink-soft">{step.title}</span>

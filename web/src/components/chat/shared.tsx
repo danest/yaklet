@@ -271,7 +271,7 @@ export function roleName(role: Role): string {
 }
 
 export function Pill({ children, tone = "plain" }: { children: ReactNode; tone?: "plain" | "blue" | "amber" }) {
-  const colors = { plain: "bg-[#e8ecf2] text-ink-soft", blue: "bg-blue-wash text-blue-deep", amber: "bg-[#fdf0c4] text-[#7a5300]" }[tone];
+  const colors = { plain: "bg-line text-ink-soft", blue: "bg-blue-wash text-blue-deep", amber: "bg-amber-100 text-amber-950" }[tone];
   return <span className={`shrink-0 rounded-full px-2 py-0.5 text-[11px] font-semibold ${colors}`}>{children}</span>;
 }
 

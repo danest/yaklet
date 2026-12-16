@@ -214,7 +214,8 @@ dialog[data-desk] {
   color: var(--color-ink);
 }
 body:has([data-workspace]) {
-  background: white;
+  background: var(--color-paper);
+  color: var(--color-ink);
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
 }
 [data-workspace] :focus-visible {
@@ -229,7 +230,7 @@ body:has([data-workspace]) {
   --color-blue-wash: #efeff2;
 }
 [data-desk] :is(input, select, textarea):not([type=checkbox], [type=radio]) {
-  border-color: #d9d9df;
+  border-color: var(--control-line, #d9d9df);
 }
 [data-desk] :is(input, select, textarea):focus-visible {
   outline-offset: 0;
@@ -255,3 +256,65 @@ body:has([data-workspace]) {
   border-top: 1px solid var(--color-line);
   padding-top: 12px;
 }
+
+/* Workspace colors reach portals, too. Public pages keep their own palette. */
+:root[data-appearance]:is([data-appearance="dark"],[data-appearance="tokyo"]):has([data-workspace]) {
+  color-scheme: dark;
+  --color-paper: #202125;
+  --color-ground: #18191c;
+  --color-line: #34353b;
+  --color-ink: #f1f1f4;
+  --color-ink-soft: #b3b4be;
+  --color-field: #a3a5b2;
+  --control-line: #50535e;
+  --color-blue: #a9b5ff;
+  --color-blue-deep: #cbd3ff;
+  --color-blue-wash: #323751;
+  --color-blue-tint: #2b2d39;
+  --color-mint: #9ce5bb;
+  --color-mint-wash: #193c30;
+  --color-coral: #ff979f;
+  --color-coral-wash: #492731;
+  --color-amber-50: #46371e;
+  --color-amber-100: #493820;
+  --color-amber-800: #ffd685;
+  --color-amber-950: #ffe6ab;
+  --color-emerald-50: var(--color-mint-wash);
+  --color-emerald-700: var(--color-mint);
+  --color-emerald-800: var(--color-mint);
+  --color-emerald-900: var(--color-mint);
+  --color-rose-50: var(--color-coral-wash);
+  --color-rose-800: var(--color-coral);
+  --color-red-700: var(--color-coral);
+  &[data-appearance="tokyo"] {
+    --color-paper: #1a1b26;
+    --color-ground: #16161e;
+    --color-ink: #c0caf5;
+    --color-ink-soft: #a9b1d6;
+    --color-field: #939bc3;
+    --color-line: #292e42;
+    --control-line: #414868;
+    --color-blue: #7aa2f7;
+    --color-blue-deep: #bb9af7;
+    --color-blue-wash: #283457;
+    --color-blue-tint: #24283b;
+    --color-mint: #9ece6a;
+    --color-coral: #f7768e;
+    --color-amber-800: #e0af68;
+  }
+  :is([data-workspace], [data-desk]) {
+    --color-ink: inherit;
+    --color-ink-soft: inherit;
+    --color-ground: inherit;
+    --color-field: inherit;
+    --color-line: inherit;
+    --color-blue: inherit;
+    --color-blue-deep: inherit;
+    --color-blue-wash: inherit;
+    --color-blue-tint: inherit;
+  }
+  :is(.bg-blue,.bg-coral).text-white { color: var(--color-ground); }
+  .bg-blue.text-white:hover { background: var(--color-blue-deep); }
+  .floating, .floating-low { box-shadow: 0 0 0 1px var(--control-line), 0 5px 24px #0005; }
+}
+label:has(> select[aria-label="Appearance"]:focus-visible) { outline: 2px solid var(--color-blue); }
