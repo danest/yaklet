@@ -1,3 +1,4 @@
+import { safeReturn } from "#/lib/links";
 import { createFileRoute, redirect, useRouter } from "@tanstack/react-router";
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
@@ -34,7 +35,8 @@ export const Route = createFileRoute("/signin")({
   // made-up link can't put other words on the page.
   validateSearch: (
     search: Record<string, unknown>,
-  ): { email?: string; link?: string; setup?: string } => ({
+  ): { email?: string; link?: string; setup?: string; returnTo?:string } => ({
+    returnTo: safeReturn(search.returnTo) === "/" ? undefined : safeReturn(search.returnTo),
     email: looksLikeEmail(search.email) ? search.email : undefined,
     // A sign-in link someone made, and the server's setup link.
     link: looksLikeToken(search.link) ? search.link : undefined,
@@ -99,7 +101,9 @@ function OpenLink({ token }: { token: string }) {
     try {
       const result = await signInWithLink({ data: { link: token } });
       if (!result.ok) return setProblem(result.error);
-      await router.navigate({ to: "/" });
+      const destination = safeReturn(new URL(location.href).searchParams.get("returnTo"));
+      if (destination !== "/") location.replace(destination);
+      else await router.navigate({ to: "/" });
     } catch {
       setProblem(SOMETHING_WRONG);
     } finally {
@@ -147,7 +151,9 @@ function SetUp({ token }: { token: string }) {
     try {
       const result = await setUpServer({ data: { token, email } });
       if (!result.ok) return setProblem(result.error);
-      await router.navigate({ to: "/" });
+      const destination = safeReturn(new URL(location.href).searchParams.get("returnTo"));
+      if (destination !== "/") location.replace(destination);
+      else await router.navigate({ to: "/" });
     } catch {
       setProblem(SOMETHING_WRONG);
     } finally {
@@ -197,7 +203,9 @@ function PasteLink({ autoFocus = false }: { autoFocus?: boolean }) {
     try {
       const result = await signInWithLink({ data: { link } });
       if (!result.ok) return setProblem(result.error);
-      await router.navigate({ to: "/" });
+      const destination = safeReturn(new URL(location.href).searchParams.get("returnTo"));
+      if (destination !== "/") location.replace(destination);
+      else await router.navigate({ to: "/" });
     } catch {
       setProblem(SOMETHING_WRONG);
     } finally {
@@ -312,7 +320,9 @@ function SignInForm({ invited }: { invited?: string }) {
       // Going home asks the server again who is signed in. It goes straight
       // there rather than reloading this page first, which would briefly
       // show "sign out first" if they signed in as someone not invited.
-      await router.navigate({ to: "/" });
+      const destination = safeReturn(new URL(location.href).searchParams.get("returnTo"));
+      if (destination !== "/") location.replace(destination);
+      else await router.navigate({ to: "/" });
     } catch {
       setProblem(SOMETHING_WRONG);
     } finally {
