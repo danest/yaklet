@@ -1003,6 +1003,8 @@ pub struct Chat {
     suggesting_for: Writing,
     /// The newest message, reply or not, heard of in each channel, so
     /// reading the channel covers replies that came while it was open.
+    team_emoji: crate::emoji_picker::Team,
+    loading_emoji: bool,
     reply_reads: async_channel::Sender<(String, i64)>,
     newest_heard: HashMap<String, i64>,
     /// Why replies were put back in the box of a thread that wasn't open,
@@ -1770,6 +1772,8 @@ impl Chat {
             reply_drafts: HashMap::new(),
             reply_problem: None,
             suggesting_for: Writing::Message,
+            team_emoji: Default::default(),
+            loading_emoji: false,
             reply_reads,
             newest_heard: HashMap::new(),
             reply_notes: HashMap::new(),
@@ -1944,6 +1948,7 @@ impl Chat {
                 paused_until,
                 saved,
             }) => {
+                self.refresh_emoji(window, cx);
                 self.set_ai(ai, cx);
                 self.set_web_flag(web_tools, cx);
                 self.muted = muted.into_iter().collect();
@@ -2427,6 +2432,12 @@ impl Chat {
                 message_id,
                 reactions,
             }) => {
+                if reactions
+                    .iter()
+                    .any(|r| r.emoji.starts_with(':') && !self.team_emoji.contains_key(&r.emoji))
+                {
+                    self.refresh_emoji(window, cx);
+                }
                 self.change_in_thread(message_id, |shown| shown.reactions = reactions.clone());
                 let showing = self.selected.as_deref() == Some(channel_id.as_str());
                 if let Some(stored) = self.messages.get_mut(&channel_id)
@@ -5378,6 +5389,39 @@ impl Chat {
 
     // --- The emoji picker ---
 
+    /// Fetch the current workspace's small PNGs without blocking chat.
+    fn refresh_emoji(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.loading_emoji {
+            return;
+        }
+        self.loading_emoji = true;
+        let (api, workspace) = (self.api.clone(), self.workspace_id.clone());
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    api.team_emoji(&workspace).map(|items| {
+                        items
+                            .into_iter()
+                            .take(32)
+                            .filter_map(crate::emoji_picker::TeamEmoji::decode)
+                            .collect()
+                    })
+                })
+                .await;
+            let _ = this.update_in(cx, |chat, window, cx| {
+                chat.loading_emoji = false;
+                if let Ok(team) = result {
+                    for (_, old) in std::mem::replace(&mut chat.team_emoji, team) {
+                        let _ = window.drop_image(old);
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Opens the emoji picker beside the button drawn as `anchor`, or
     /// closes it if that's what opened it.
     fn toggle_picker(
@@ -5404,7 +5448,15 @@ impl Chat {
         let for_reaction = matches!(target, PickerTarget::Reaction(..) | PickerTarget::Status);
         let view = {
             let opener = opener.clone();
-            cx.new(|cx| EmojiPicker::new(recent, opener, for_reaction, input_colors, window, cx))
+            cx.new(|cx| {
+                let picker =
+                    EmojiPicker::new(recent, opener, for_reaction, input_colors, window, cx);
+                if target == PickerTarget::Status {
+                    picker
+                } else {
+                    picker.with_team(self.team_emoji.clone())
+                }
+            })
         };
         let events = cx.subscribe_in(&view, window, |chat, _, event, window, cx| match event {
             PickerEvent::Picked(emoji) => chat.picked(emoji.clone(), window, cx),
@@ -5870,7 +5922,15 @@ impl Chat {
                 .hover(move |style| style.border_color(rgb(if mine { BLUE_DEEP } else { FIELD })))
                 .tooltip(move |_, cx| Tip::view(tip.clone(), cx))
                 .on_click(cx.listener(move |chat, _, _, _| chat.toggle_reaction(id, &emoji)))
-                .child(div().text_size(px(14.)).child(reaction.emoji.clone()))
+                .child(match self.team_emoji.get(&reaction.emoji) {
+                    Some(image) => img(ImageSource::Render(image.clone()))
+                        .size(px(15.))
+                        .into_any_element(),
+                    None => div()
+                        .text_size(px(14.))
+                        .child(reaction.emoji.clone())
+                        .into_any_element(),
+                })
                 .child(
                     div()
                         .text_size(px(12.))
@@ -9989,6 +10049,9 @@ impl Chat {
     }
 
     fn show_pane(&mut self, pane: Pane, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pane == Pane::Workspace && pane == Pane::Messages {
+            self.refresh_emoji(window, cx);
+        }
         if pane == Pane::Knowledge {
             self.fetch_library(yaklet_protocol::knowledge::COMPANY.to_string(), cx);
         } else if self.pane == Pane::Knowledge {

@@ -36,7 +36,36 @@ pub enum PickerEvent {
 
 impl EventEmitter<PickerEvent> for EmojiPicker {}
 
+#[derive(serde::Deserialize)]
+pub struct TeamEmoji {
+    code: String,
+    png: String,
+}
+pub type Team = std::collections::BTreeMap<String, std::sync::Arc<gpui::RenderImage>>;
+
+impl TeamEmoji {
+    pub fn decode(self) -> Option<(String, std::sync::Arc<gpui::RenderImage>)> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        if self.png.len() > 21848 {
+            return None;
+        }
+        let bytes = STANDARD.decode(self.png).ok()?;
+        let (w, h) =
+            image::ImageReader::with_format(std::io::Cursor::new(&bytes), image::ImageFormat::Png)
+                .into_dimensions()
+                .ok()?;
+        if !(1..=64).contains(&w) || !(1..=64).contains(&h) {
+            return None;
+        }
+        Some((
+            self.code,
+            crate::images::decode(&bytes, "image/png", 64).ok()?,
+        ))
+    }
+}
+
 enum Row {
+    Team(Vec<String>),
     Heading(SharedString),
     Emoji(Vec<&'static Emoji>),
 }
@@ -57,7 +86,8 @@ pub struct EmojiPicker {
     rows: Vec<Row>,
     sections: Vec<Section>,
     /// What Return picks: the first emoji shown.
-    first: Option<&'static Emoji>,
+    first: Option<String>,
+    team: Team,
     hovered: Option<&'static Emoji>,
     recent: Vec<String>,
     scroll: UniformListScrollHandle,
@@ -82,8 +112,8 @@ impl EmojiPicker {
         cx.observe(&search, |picker, _, cx| picker.rebuild(cx))
             .detach();
         cx.subscribe(&search, |picker, _, _: &Submitted, cx| {
-            if let Some(emoji) = picker.first {
-                cx.emit(PickerEvent::Picked(emoji.as_str().to_string()));
+            if let Some(emoji) = &picker.first {
+                cx.emit(PickerEvent::Picked(emoji.clone()));
             }
         })
         .detach();
@@ -94,6 +124,7 @@ impl EmojiPicker {
             rows: Vec::new(),
             sections: Vec::new(),
             first: None,
+            team: Team::new(),
             hovered: None,
             recent,
             scroll: UniformListScrollHandle::new(),
@@ -102,6 +133,12 @@ impl EmojiPicker {
         };
         picker.build("");
         picker
+    }
+
+    pub fn with_team(mut self, team: Team) -> Self {
+        self.team = team;
+        self.build("");
+        self
     }
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {
@@ -117,8 +154,23 @@ impl EmojiPicker {
 
     fn build(&mut self, query: &str) {
         (self.rows, self.sections) = arrange(query, &self.recent, self.for_reaction);
+        let codes: Vec<_> = self
+            .team
+            .keys()
+            .filter(|code| code.contains(query))
+            .cloned()
+            .collect();
+        if !codes.is_empty() {
+            let mut rows = vec![Row::Heading("Team emoji".into())];
+            rows.extend(codes.chunks(COLUMNS).map(|chunk| Row::Team(chunk.to_vec())));
+            for section in &mut self.sections {
+                section.row += rows.len();
+            }
+            self.rows.splice(..0, rows);
+        }
         self.first = self.rows.iter().find_map(|row| match row {
-            Row::Emoji(emoji) => emoji.first().copied(),
+            Row::Emoji(emoji) => emoji.first().map(|e| e.as_str().to_owned()),
+            Row::Team(codes) => codes.first().cloned(),
             Row::Heading(_) => None,
         });
     }
@@ -150,6 +202,29 @@ impl EmojiPicker {
             .filter_map(|ix| {
                 let row = self.rows.get(ix)?;
                 Some(match row {
+                    Row::Team(codes) => div()
+                        .h(px(CELL))
+                        .flex()
+                        .children(codes.iter().map(|code| {
+                            let image = self.team[code].clone();
+                            let value = code.clone();
+                            let tip: SharedString = code.clone().into();
+                            div()
+                                .id(ElementId::Name(code.clone().into()))
+                                .size(px(CELL))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(8.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(BLUE_TINT)))
+                                .tooltip(move |_, cx| Tip::view(tip.clone(), cx))
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.emit(PickerEvent::Picked(value.clone()))
+                                }))
+                                .child(gpui::img(gpui::ImageSource::Render(image)).size(px(22.)))
+                        }))
+                        .into_any_element(),
                     Row::Heading(name) => div()
                         .h(px(CELL))
                         .px(px(6.))
@@ -414,11 +489,26 @@ fn capitalized(name: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn team_png_is_bounded_and_decoded() {
+        let decode = |png: &str| {
+            TeamEmoji {
+                code: ":yak:".into(),
+                png: png.into(),
+            }
+            .decode()
+        };
+        assert!(decode("bad").is_none());
+        assert!(decode(&"A".repeat(22000)).is_none());
+        let (code, _) = decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=").unwrap();
+        assert_eq!(code, ":yak:");
+    }
+
     fn shown(rows: &[Row]) -> Vec<&'static str> {
         rows.iter()
             .flat_map(|row| match row {
                 Row::Emoji(emoji) => emoji.iter().map(|emoji| emoji.as_str()).collect(),
-                Row::Heading(_) => Vec::new(),
+                Row::Heading(_) | Row::Team(_) => Vec::new(),
             })
             .collect()
     }

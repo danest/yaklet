@@ -134,6 +134,14 @@ impl Api {
         &self.base
     }
 
+    pub fn team_emoji(&self, workspace: &str) -> Result<Vec<crate::emoji_picker::TeamEmoji>> {
+        json(self.send(
+            "POST",
+            &format!("/workspaces/{workspace}/emoji"),
+            Some(&json!({"action":"list"})),
+        )?)
+    }
+
     pub fn read_reply(&self, workspace: &str, channel: &str, id: i64) -> Result<()> {
         self.send(
             "POST",
