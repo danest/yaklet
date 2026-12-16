@@ -88,9 +88,38 @@ Android types into the Compose composer and uses the chat model for other action
 This test does not exercise every tap, actual media capture or an external service.
 Reinstall with `mobile/ios/simulator.sh "$IOS_ID"` to remove the test driver.
 
-## Company deployments
+## Connecting a phone
 
-Set `YAKLET_API` and `YAKLET_WEB` to the trusted HTTPS origins for the API and
+A single store build supports the hosted service and self-hosted companies.
+Open the workspace in a browser and choose **Connect phone**. In the mobile
+app choose **Scan QR code** or type the same server address. Check the domain
+before confirming. Sign in with your email code or sign-in link. To change
+deployments, sign out, then choose **Change server**. The code contains only
+the web origin and conveys no membership or account access.
+
+The web Worker serves `/.well-known/yaklet.json` and forwards the limited
+`/mobile/v1` routes to its bound API, including WebSocket upgrades. Deploy
+the current web Worker and API together and allow these paths on your reverse
+proxy. Use HTTPS with a certificate trusted by the phone. The discovery
+probe confirms protocol compatibility. Only the user or organization can
+verify that the displayed host belongs to the intended company. A QR code
+shown on localhost is for simulators only.
+
+To exercise the decoders on disposable local devices, use the debug APKs
+and iOS test build described above. From the repository root run
+
+```sh
+node web/test/phone-qr.mjs "$IOS_ID" "$ANDROID_SERIAL"
+node mobile/pair.mjs "$IOS_ID" "$ANDROID_SERIAL"
+```
+
+The first command signs out local test users and feeds a generated PNG into
+the decoders. The second verifies messaging through the gateway. Separately
+check camera focus, permission denial and a printed QR code on real devices.
+
+## Optional company builds
+
+To preselect a deployment, set `YAKLET_API` and `YAKLET_WEB` to the trusted HTTPS origins for the API and
 web deployment of the same company. Use origins without a path or query. The
 workspace view authenticates to the web origin, so use a host you control.
 Release builds have no default server. In Xcode set the two user-defined

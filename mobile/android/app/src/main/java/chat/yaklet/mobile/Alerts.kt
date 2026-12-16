@@ -65,7 +65,7 @@ class Subscriptions(private val app: Application) {
     // Called on a worker thread both by Firebase and by the opt-in screen.
     fun register(team: String, token: String, session: String) {
         val url =
-            checkNotNull(origin(BuildConfig.YAKLET_API))
+            checkNotNull(Server(app).api)
                 .newBuilder()
                 .addPathSegments("workspaces")
                 .addPathSegment(team)

@@ -8,6 +8,7 @@ import {
 } from "@tanstack/react-router";
 import { useState } from "react";
 import type { ReactNode } from "react";
+import { PhoneSetup } from "#/components/PhoneSetup";
 import { Appearance } from "#/components/Appearance";
 import { Logo } from "#/components/Logo";
 import { Page } from "#/components/ui";
@@ -125,6 +126,7 @@ function TopBar() {
           )}
           <div className="ml-auto flex min-w-0 items-center gap-2 text-xs max-sm:shrink-0">
             <span className="hidden truncate sm:block" title={me.user.email}>{me.user.email}</span>
+            <PhoneSetup />
             <Appearance />
             <button type="button" onClick={leave} disabled={busy}
               className="h-9 shrink-0 cursor-pointer font-medium hover:text-ink disabled:opacity-60">

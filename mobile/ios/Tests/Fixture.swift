@@ -1,3 +1,4 @@
+import CoreImage
 // Compiled only by simulator.sh with YAKLET_FIXTURE=1, outside the app target.
 // A single request file at a time in this disposable simulator sandbox.
 import Foundation
@@ -17,6 +18,24 @@ import Foundation
     var ok = true
     chat.error = ""
     switch q.str("op") {
+    case "qr":
+      let file = dir.appending(path: "qr.png")
+      let decoder = CIDetector(ofType: CIDetectorTypeQRCode, context: nil, options: nil)
+      if let image = CIImage(contentsOf: file),
+        let qr = decoder?.features(in: image).first as? CIQRCodeFeature,
+        let raw = qr.messageString, raw == "http://localhost:3000", let server = Config.server(raw),
+        await Config.discover(server),
+        [
+          "http://other.test", "https://alice@team.test", "https://team.test/a",
+          "https://team.test?token=x", "file:///tmp",
+        ].allSatisfy({ Config.server($0) == nil })
+      {
+        chat.clear()
+        UserDefaults.standard.set(raw, forKey: "serverOrigin")
+        ok = Config.api?.path == "/mobile/v1"
+      } else {
+        ok = false
+      }
     case "login":
       if chat.name != value {
         chat.clear()

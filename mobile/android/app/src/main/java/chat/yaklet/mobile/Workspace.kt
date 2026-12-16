@@ -17,7 +17,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 @Composable
 fun ColumnScope.Workspace(chat: Chat, tool: Tool) {
-    val base = origin(BuildConfig.YAKLET_WEB)
+    val base = chat.server.web
     BackHandler { chat.tool = null }
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 16.dp),

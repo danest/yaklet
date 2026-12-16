@@ -48,6 +48,7 @@ val local
     get() = BuildConfig.DEBUG && BuildConfig.YAKLET_API == "http://localhost:8787"
 
 class Chat(app: Application) : AndroidViewModel(app) {
+    val server = Server(app)
     private val vault = Vault(app)
     private val subscriptions = Subscriptions(app)
     var alerts by mutableStateOf(false)
@@ -194,10 +195,7 @@ class Chat(app: Application) : AndroidViewModel(app) {
     }
 
     private suspend fun request(route: String, body: Row? = null, auth: String = token): Row {
-        val api =
-            origin(BuildConfig.YAKLET_API)
-                ?: error("Set the company HTTPS API origin before building.")
-        val req = Request.Builder().url(api.newBuilder().encodedPath(route).build())
+        val req = Request.Builder().url(server.url(route) ?: error("Connect to a server first."))
         if (auth.isNotEmpty()) req.header("Authorization", "Bearer " + auth)
         body?.let { req.post(it.toString().toRequestBody("application/json".toMediaType())) }
         val (code, result) =
@@ -274,7 +272,9 @@ class Chat(app: Application) : AndroidViewModel(app) {
     fun logout() {
         val old = token
         clear()
-        viewModelScope.launch { runCatching { request("/auth/logout", Row(), old) } }
+        viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            runCatching { request("/auth/logout", Row(), old) }
+        }
     }
 
     fun direct(id: String) {
@@ -320,9 +320,7 @@ class Chat(app: Application) : AndroidViewModel(app) {
 
     private fun connect() {
         if (!active || team.isEmpty() || socket != null) return
-        val url =
-            origin(BuildConfig.YAKLET_API)?.newBuilder()?.encodedPath(path + "/ws")?.build()
-                ?: return
+        val url = server.url(path + "/ws") ?: return
         val req = Request.Builder().url(url).header("Authorization", "Bearer " + token).build()
         socket =
             http.newWebSocket(
