@@ -129,7 +129,7 @@ pub struct TextInput {
     focus_handle: FocusHandle,
     content: SharedString,
     placeholder: SharedString,
-    colors: TextInputColors,
+    colors: fn() -> TextInputColors,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -172,7 +172,7 @@ pub struct TextInput {
 impl TextInput {
     pub fn new(
         placeholder: impl Into<SharedString>,
-        colors: TextInputColors,
+        colors: fn() -> TextInputColors,
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
@@ -939,7 +939,7 @@ impl TextInput {
     fn display(&self, window: &Window) -> (SharedString, Vec<TextRun>) {
         let style = window.text_style();
         let (text, color) = if self.content.is_empty() {
-            (self.placeholder.clone(), self.colors.placeholder)
+            (self.placeholder.clone(), (self.colors)().placeholder)
         } else {
             (self.content.clone(), style.color)
         };
@@ -1386,7 +1386,7 @@ impl Element for TextElement {
         let origin = point(bounds.left(), bounds.top() - scroll_top);
 
         let selected_range = input.selected_range.clone();
-        let colors = input.colors;
+        let colors = (input.colors)();
         let (selection, cursor) = if selected_range.is_empty() {
             let cursor = Bounds::new(origin + cursor_at, size(px(2.), line_height));
             (Vec::new(), Some(fill(cursor, colors.cursor)))

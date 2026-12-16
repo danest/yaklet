@@ -28,7 +28,7 @@ pub(super) struct State {
 
 impl State {
     pub(super) fn new(cx: &mut Context<Chat>) -> Self {
-        let search = cx.new(|cx| TextInput::new("Search this collection", input_colors(), cx));
+        let search = cx.new(|cx| TextInput::new("Search this collection", input_colors, cx));
         cx.subscribe(&search, |chat, _, _: &Submitted, cx| {
             chat.search_library(0, cx)
         })
@@ -41,18 +41,17 @@ impl State {
             history: vec![],
             editing: false,
             permissions: None,
-            collection_name: cx.new(|cx| TextInput::new("Collection name", input_colors(), cx)),
+            collection_name: cx.new(|cx| TextInput::new("Collection name", input_colors, cx)),
             sources: vec![],
             review_only: false,
             watch: 0,
             pending: false,
             results: None,
             search,
-            path: cx.new(|cx| TextInput::new("support/refunds.md", input_colors(), cx)),
-            body: cx
-                .new(|cx| TextInput::new("Write in Markdown", input_colors(), cx).multiline(14)),
-            note: cx.new(|cx| TextInput::new("What changed?", input_colors(), cx)),
-            days: cx.new(|cx| TextInput::new("Review interval in days", input_colors(), cx)),
+            path: cx.new(|cx| TextInput::new("support/refunds.md", input_colors, cx)),
+            body: cx.new(|cx| TextInput::new("Write in Markdown", input_colors, cx).multiline(14)),
+            note: cx.new(|cx| TextInput::new("What changed?", input_colors, cx)),
+            days: cx.new(|cx| TextInput::new("Review interval in days", input_colors, cx)),
         }
     }
 
