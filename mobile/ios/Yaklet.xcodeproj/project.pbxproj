@@ -10,6 +10,7 @@
 		107A0DFDFDB9F422CB58DC52 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 171C80F124C99B5D857B31AF /* Assets.xcassets */; };
 		3C2C81FE9F172DD14A22F662 /* Yaklet.swift in Sources */ = {isa = PBXBuildFile; fileRef = C72B32DCCA37E8470C535CEB /* Yaklet.swift */; };
 		6A800740B4A01127F5914A06 /* ServerSetup.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6B2740E6B03DE568BF22B58B /* ServerSetup.swift */; };
+		8882CA01478DD41F07AF373E /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 6D0D99CFA293455E207128B7 /* PrivacyInfo.xcprivacy */; };
 		9988F55EFB4D53C628C57F9E /* Session.swift in Sources */ = {isa = PBXBuildFile; fileRef = 63DD5CE748E68427339DA055 /* Session.swift */; };
 		A80025F70D8FF5FFE817A52A /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = F15C0B7BC0D0D2EC045C501D /* Foundation.framework */; };
 		C2B93C33EE425FDFA465DE53 /* Workspace.swift in Sources */ = {isa = PBXBuildFile; fileRef = 543382592DEC0F21E14042D1 /* Workspace.swift */; };
@@ -34,6 +35,7 @@
 		56E898AA804DDCCADEAD3E41 /* Yaklet.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Yaklet.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		63DD5CE748E68427339DA055 /* Session.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = Session.swift; sourceTree = "<group>"; };
 		6B2740E6B03DE568BF22B58B /* ServerSetup.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ServerSetup.swift; sourceTree = "<group>"; };
+		6D0D99CFA293455E207128B7 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; includeInIndex = 1; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		8D7DCF7303D826C68DADA819 /* YakletUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = YakletUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		92CD45F1062EC1C8876B7D9A /* Info.plist */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		C72B32DCCA37E8470C535CEB /* Yaklet.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = Yaklet.swift; sourceTree = "<group>"; };
@@ -77,6 +79,7 @@
 				92CD45F1062EC1C8876B7D9A /* Info.plist */,
 				171C80F124C99B5D857B31AF /* Assets.xcassets */,
 				6B2740E6B03DE568BF22B58B /* ServerSetup.swift */,
+				6D0D99CFA293455E207128B7 /* PrivacyInfo.xcprivacy */,
 			);
 			name = Yaklet;
 			path = Yaklet;
@@ -190,6 +193,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				107A0DFDFDB9F422CB58DC52 /* Assets.xcassets in Resources */,
+				8882CA01478DD41F07AF373E /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

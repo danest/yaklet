@@ -2,6 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>CFBundleDisplayName</key><string>Yaklet</string>
+<key>YAKLET_PRIVACY_URL</key><string>$(YAKLET_PRIVACY_URL)</string>
+<key>YAKLET_DELETE_URL</key><string>$(YAKLET_DELETE_URL)</string>
 <key>YAKLET_API</key><string>$(YAKLET_API)</string>
 <key>YAKLET_WEB</key><string>$(YAKLET_WEB)</string>
 <key>UILaunchScreen</key><dict/>

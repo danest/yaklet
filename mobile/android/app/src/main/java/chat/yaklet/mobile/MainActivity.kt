@@ -88,6 +88,11 @@ private fun Yaklet(c: Chat, dark: Boolean) {
             if (it && !c.alerts) c.changeAlerts()
             else if (!it) c.error = "Allow notifications in Android settings to receive alerts."
         }
+    val uriHandler = androidx.compose.ui.platform.LocalUriHandler.current
+    fun visit(url: String) {
+        runCatching { uriHandler.openUri(url) }
+            .onFailure { c.error = "Open the link in a browser." }
+    }
     val palette =
         when {
             c.mode == "tokyo" -> tokyo
@@ -126,6 +131,10 @@ private fun Yaklet(c: Chat, dark: Boolean) {
                             }
                             if (!c.busy && c.teams.isEmpty())
                                 TextButton({ c.login() }) { Text("Refresh") }
+                            if (BuildConfig.YAKLET_DELETE_URL.startsWith("https://"))
+                                TextButton({ visit(BuildConfig.YAKLET_DELETE_URL) }) {
+                                    Text("Delete account…")
+                                }
                             TextButton({ c.logout() }) { Text("Sign out") }
                         }
                     c.tool != null -> Workspace(c, c.tool!!)
@@ -178,6 +187,14 @@ private fun Yaklet(c: Chat, dark: Boolean) {
                                     }
                                     if (c.teams.size > 1)
                                         Option("Switch workspace") { c.select("") }
+                                    if (BuildConfig.YAKLET_PRIVACY_URL.startsWith("https://"))
+                                        Option("Privacy policy") {
+                                            visit(BuildConfig.YAKLET_PRIVACY_URL)
+                                        }
+                                    if (BuildConfig.YAKLET_DELETE_URL.startsWith("https://"))
+                                        Option("Delete account…") {
+                                            visit(BuildConfig.YAKLET_DELETE_URL)
+                                        }
                                     Option("Sign out") { c.logout() }
                                 }
                             Text(

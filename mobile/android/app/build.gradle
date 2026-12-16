@@ -4,7 +4,7 @@ plugins {
 }
 // Keep Firebase optional for self-hosted installations. Read only public
 // Android client configuration, never the server service account.
-def firebaseFile = file("google-services.json")
+def firebaseFile = file(System.getenv("YAKLET_FIREBASE_CLIENT") ?: "google-services.json")
 def firebase = firebaseFile.isFile() ? new groovy.json.JsonSlurper().parse(firebaseFile) : null
 android {
     namespace "chat.yaklet.mobile"
@@ -13,12 +13,28 @@ android {
         applicationId "chat.yaklet.mobile"
         minSdk 28
         targetSdk 36
-        versionCode 1
-        versionName "0.1"
+        versionCode = (System.getenv("YAKLET_BUILD") ?: "1").toInteger()
+        versionName = System.getenv("YAKLET_VERSION") ?: "0.1"
+        ["YAKLET_PRIVACY_URL","YAKLET_DELETE_URL"].each { key ->
+            buildConfigField 'String',key,groovy.json.JsonOutput.toJson(System.getenv(key) ?: '')
+        }
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+    }
+    signingConfigs {
+        if (System.getenv('YAKLET_KEYSTORE')) {
+            create('upload') {
+                storeFile file(System.getenv('YAKLET_KEYSTORE'))
+                storePassword System.getenv('YAKLET_STORE_PASSWORD')
+                keyAlias System.getenv('YAKLET_KEY_ALIAS')
+                keyPassword System.getenv('YAKLET_KEY_PASSWORD')
+            }
+        }
     }
     buildTypes {
         debug { applicationIdSuffix ".debug" }
+        release {
+            if (signingConfigs.findByName('upload')) signingConfig signingConfigs.upload
+        }
     }
     buildTypes.each { variant ->
         def local = variant.name == 'debug'
@@ -32,7 +48,7 @@ android {
         }
         variant.buildConfigField 'boolean', 'FCM_CONFIGURED', String.valueOf(client != null)
         ['YAKLET_API': 'http://localhost:8787', 'YAKLET_WEB': 'http://localhost:3000'].each { key, fallback ->
-            def url = project.findProperty(key) ?: (local ? fallback : '')
+            def url = project.findProperty(key) ?: (local && !project.hasProperty('YAKLET_GENERIC') ? fallback : '')
             variant.buildConfigField 'String', key, groovy.json.JsonOutput.toJson(url)
         }
     }
