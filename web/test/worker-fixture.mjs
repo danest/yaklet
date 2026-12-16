@@ -14,6 +14,8 @@ const classes = ["Directory", "Workspace", "Hub"];
 export const actions = { status: 204, calls: [] };
 export const gateway = { version: "1", status: 204, calls: [] };
 export const orders = { status: "processing", calls: 0 };
+export const pushes=[];
+const pushKeys=process.env.YAKLET_TEST_PUSH==="1"?await crypto.subtle.generateKey({name:"ECDSA",namedCurve:"P-256"},true,["sign","verify"]):null;
 const testConnectors = process.env.YAKLET_TEST_CONNECTORS === "1";
 const worker = new Miniflare({
   cf: false,
@@ -26,11 +28,20 @@ const worker = new Miniflare({
   enableDevRegistry: false,
   workers: [
     {
-      dev: testConnectors
+      dev: testConnectors || pushKeys
         ? {
             outboundService: {
               type: "fetcher",
               async handler(req) {
+                if(pushKeys){
+                  assert.equal(new URL(req.url).origin,"https://fcm.googleapis.com");
+                  const jwt=req.headers.get("authorization").split("t=")[1].split(",")[0].split(".");
+                  assert.equal(await crypto.subtle.verify({name:"ECDSA",hash:"SHA-256"},pushKeys.publicKey,Buffer.from(jwt[2],"base64url"),Buffer.from(jwt.slice(0,2).join("."))),true);
+                  assert.equal(JSON.parse(Buffer.from(jwt[1],"base64url")).aud,"https://fcm.googleapis.com");
+                  assert.equal(await req.text(),"");
+                  pushes.push(req.url);
+                  return new WorkerResponse(null,{status:req.url.endsWith("expired")?410:201});
+                }
                 if (req.url === "https://flows.example.test/v1") {
                   assert.equal(
                     req.headers.get("Authorization"),
@@ -182,6 +193,7 @@ const worker = new Miniflare({
                 },
               }
             : {}),
+          ...(pushKeys?{PUSH_JWK:{type:"text",value:JSON.stringify(await crypto.subtle.exportKey("jwk",pushKeys.privateKey))},PUSH_CONTACT:{type:"text",value:"mailto:test@example.test"}}:{}),
           DEV_TOOLS: { type: "text", value: "true" },
           HOSTED: { type: "text", value: "true" },
           FILES: { type: "r2", name: "files" },

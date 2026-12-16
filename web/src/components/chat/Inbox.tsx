@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import type { ChatState } from "#/lib/chat";
 import { channelTitle } from "#/lib/chat";
+import Alerts from "./Alerts";
 import { Queue } from "./Schedule";
 import { team } from "#/lib/team";
 import { Button, Problem } from "../ui";
@@ -61,6 +62,7 @@ export default function Inbox({
           Refresh
         </Button>
       </header>
+      <Alerts workspace={workspace}/>
       <Queue workspace={workspace} refresh={rev} open={open} />
       <div className="my-3 flex flex-wrap gap-1">
         {["All", "Unread", "Mentions", "Replies", "DMs"].map((t) => (

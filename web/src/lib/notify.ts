@@ -29,7 +29,8 @@ export async function askPermission(): Promise<Permission> {
   }
 }
 
-export function showNotice(notice: {
+export async function showNotice(notice: {
+  pushWorkspace?: string;
   channelId: string;
   messageId: number;
   title: string;
@@ -37,6 +38,11 @@ export function showNotice(notice: {
   open: () => void;
 }) {
   if (permission() !== "granted") return;
+  if (notice.pushWorkspace && typeof caches !== "undefined") {
+    try {
+      if (await caches.match("/api/workspaces/" + notice.pushWorkspace + "/inbox", {cacheName:"yaklet-alerts"})) return;
+    } catch { /* Private mode can disable cache storage. */ }
+  }
   let notification: Notification;
   try {
     notification = new Notification(notice.title, { body: notice.body, icon: "/apple-touch-icon.png" });
