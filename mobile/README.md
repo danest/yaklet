@@ -12,6 +12,8 @@ keeps the current thread selected. Server permissions apply to every client.
 For opt-in APNs and FCM alerts, follow the [native push setup](../docs/native-push.md). Calls and recording depend on
 WebView capabilities and device permissions.
 
+See the [release checklist](RELEASE.md) for signed builds, required publisher settings and device verification.
+
 ## Local setup
 
 Run [the development server](../README.md#run-it-locally) from the repository root.
@@ -130,5 +132,5 @@ supply the two Gradle properties, for example from `mobile/android`:
 ./gradlew :app:assembleRelease -PYAKLET_API=https://api.example.com -PYAKLET_WEB=https://chat.example.com
 ```
 
-The resulting APK is unsigned. Configure release signing before distribution.
+Without signing settings the resulting APK is unsigned. Configure release signing before distribution.
 Validate sign-in, permissions and media on real devices with your own deployment.

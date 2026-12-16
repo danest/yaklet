@@ -48,6 +48,18 @@ struct Home: View {
   @State var showLink = false
   @State var changingServer = false
   @AppStorage("serverOrigin") private var selectedServer = ""
+  @ViewBuilder var accountLinks: some View {
+    if let address = Bundle.main.object(forInfoDictionaryKey: "YAKLET_PRIVACY_URL") as? String,
+      let url = URL(string: address), url.scheme == "https"
+    {
+      Link("Privacy policy", destination: url)
+    }
+    if let address = Bundle.main.object(forInfoDictionaryKey: "YAKLET_DELETE_URL") as? String,
+      let url = URL(string: address), url.scheme == "https"
+    {
+      Link("Delete account…", destination: url)
+    }
+  }
   var ground: Color {
     theme == "tokyo"
       ? Color(red: 0.102, green: 0.106, blue: 0.149) : Color(uiColor: .systemBackground)
@@ -75,6 +87,7 @@ struct Home: View {
               Text("No workspace available.")
               Button("Refresh") { Task { await chat.login() } }
             }
+            accountLinks
             Button("Sign out", role: .destructive) { chat.signOut() }
           }
         } else {
@@ -130,6 +143,7 @@ struct Home: View {
                 Task { await chat.changeAlerts() }
               }.disabled(chat.changingAlerts || !chat.connected)
               if chat.teams.count > 1 { Button("Switch workspace") { chat.select("") } }
+              accountLinks
               Button("Sign out", role: .destructive) { chat.signOut() }
             } label: {
               Label("Account", systemImage: "person.crop.circle")

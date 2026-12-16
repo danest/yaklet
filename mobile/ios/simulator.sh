@@ -21,8 +21,17 @@ PLIST
 "$tools/swiftc" -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __entitlements -Xlinker build/simulator.entitlements -sdk "$sdk" -target "$(uname -m)-apple-ios17.0-simulator" -swift-version 5 -D DEBUG -parse-as-library ${test_args[@]+"${test_args[@]}"} Yaklet/*.swift -o "$app/Yaklet"
 cp Yaklet/Info.plist "$app/Info.plist"
 info="$app/Info.plist"
-plutil -replace YAKLET_API -string "${YAKLET_API:-http://localhost:8787}" "$info"
-plutil -replace YAKLET_WEB -string "${YAKLET_WEB:-http://localhost:3000}" "$info"
+if [[ "${YAKLET_GENERIC:-}" == 1 ]]; then
+    plutil -replace YAKLET_API -string '' "$info"
+    plutil -replace YAKLET_WEB -string '' "$info"
+else
+    plutil -replace YAKLET_API -string "${YAKLET_API:-http://localhost:8787}" "$info"
+    plutil -replace YAKLET_WEB -string "${YAKLET_WEB:-http://localhost:3000}" "$info"
+fi
+for setting in YAKLET_DELETE_URL YAKLET_PRIVACY_URL; do
+    plutil -replace "$setting" -string "${!setting:-}" "$info"
+done
+cp Yaklet/PrivacyInfo.xcprivacy "$app/"
 plutil -insert CFBundleExecutable -string Yaklet "$info"
 plutil -insert CFBundleIdentifier -string chat.yaklet.Yaklet.debug "$info"
 plutil -insert CFBundlePackageType -string APPL "$info"
