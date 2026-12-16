@@ -328,12 +328,12 @@ export const MessageItem = memo(function MessageItem({
         if (!showBar || !isTouch() || (event.target as HTMLElement).closest("a, button, textarea, input")) return;
         setChosen((was) => !was);
       }}
-      className={`group relative isolate flex gap-2.5 px-4 hover:bg-ground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-blue ${grouped ? "py-0.5" : "pt-2 pb-0.5"} ${freshMention ? "bg-[#fffaeb]" : ""} ${chosen ? "bg-[#f7f9fc]" : ""}`}
+      className={`group relative isolate flex gap-2.5 px-4 hover:bg-ground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-blue ${grouped ? "py-0.5" : "pt-2 pb-0.5"} ${freshMention ? "bg-amber-100" : ""} ${chosen ? "bg-ground" : ""}`}
     >
       {/* Where a jump landed, fading after a moment. Under the row's text
           rather than its own colour, so hovering a row changes it at once
           instead of taking the fade's 700 ms. */}
-      <span aria-hidden="true" className={`pointer-events-none absolute inset-0 -z-10 bg-[#fff3c4] transition-opacity duration-700 ${lit ? "opacity-100" : "opacity-0"}`} />
+      <span aria-hidden="true" className={`pointer-events-none absolute inset-0 -z-10 bg-amber-100 transition-opacity duration-700 ${lit ? "opacity-100" : "opacity-0"}`} />
       <div className="w-8 shrink-0">
         {!grouped && <PersonPicture person={author} workspaceId={workspaceId} size={32} onClick={() => showProfile(message.author_id)} />}
       </div>
@@ -344,7 +344,7 @@ export const MessageItem = memo(function MessageItem({
               {author?.name ?? message.author}
             </button>
             <StatusMark status={status} />
-            {(author?.agent || author?.app) && <span className="rounded bg-[#e8ecf2] px-1 text-[11px] font-semibold text-ink-soft">{author.agent ? "Agent" : "App"}</span>}
+            {(author?.agent || author?.app) && <span className="rounded bg-line px-1 text-[11px] font-semibold text-ink-soft">{author.agent ? "Agent" : "App"}</span>}
             {author?.external && (
               <span data-org className="truncate rounded bg-blue-wash px-1 text-[11px] font-semibold text-blue-deep" title={`From ${author.external}, another organization`}>
                 {author.external}

@@ -1915,3 +1915,9 @@ The routes and their JSON bodies are documented in
 ## License
 
 MIT. `crates/app/src/text_input.rs` is adapted from Zed's gpui examples (Apache-2.0).
+
+### Workspace appearance
+
+Use the half-circle in the web workspace bar to follow the system or choose
+Light, Dark or Tokyo Night. The preference is stored in this browser.
+The night palette is inspired by [Tokyo Night](https://github.com/tokyo-night/tokyo-night-vscode-theme).

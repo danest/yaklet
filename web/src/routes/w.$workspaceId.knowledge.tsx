@@ -260,7 +260,7 @@ function LibraryPage({
                 className={
                   "flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left wrap-anywhere hover:bg-blue-wash " +
                   (scope === c.id
-                    ? "bg-[#eeeef1] font-semibold text-ink"
+                    ? "bg-line font-semibold text-ink"
                     : "text-ink-soft")
                 }
                 aria-current={scope === c.id ? "page" : undefined}

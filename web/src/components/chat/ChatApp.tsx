@@ -279,7 +279,7 @@ export function ChatApp({ userId, workspaceId, workspaceName, guest }: { userId:
 
   const searchField = (ref?: React.Ref<HTMLInputElement>) => (
     <div className="px-3 pb-2">
-      <label className="flex min-h-8 items-center gap-2 rounded-md bg-[#efeff1] px-2.5 text-ink-soft focus-within:ring-2 focus-within:ring-blue">
+      <label className="flex min-h-8 items-center gap-2 rounded-md bg-line px-2.5 text-ink-soft focus-within:ring-2 focus-within:ring-blue">
         <Icon name="search" size={14} />
         <input
           ref={ref}
@@ -362,7 +362,7 @@ export function ChatApp({ userId, workspaceId, workspaceName, guest }: { userId:
       </aside>
       <section className={`${pane.kind === "none" ? "hidden" : "flex"} min-w-0 flex-1 flex-col pr-[env(safe-area-inset-right)] max-md:pl-[env(safe-area-inset-left)] md:flex`}>
         {state.connection !== "open" && (
-          <p className="bg-[#fdf0c4] px-4 py-1 text-center text-[13px] text-[#7a5300]">{state.connection === "connecting" ? "Connecting…" : "Reconnecting…"}</p>
+          <p className="bg-amber-100 px-4 py-1 text-center text-[13px] text-amber-950">{state.connection === "connecting" ? "Connecting…" : "Reconnecting…"}</p>
         )}
         {state.notice && (
           <p role="alert" className="flex items-center justify-between gap-3 bg-coral-wash px-4 py-1.5 text-[13px] text-coral">

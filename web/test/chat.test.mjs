@@ -20,6 +20,7 @@ const { matchClaim, guidance, nextClaim }=await vite.ssrLoadModule("/src/lib/rev
 const { draftSuggestion } = await vite.ssrLoadModule("/src/lib/support.ts");
 const { sessionToken, COOKIE } = await vite.ssrLoadModule("/src/server/session.ts");
 
+const { resolveTheme } = await vite.ssrLoadModule("/src/components/Appearance.tsx");
 const cases = Number(process.env.FUZZ_CASES ?? 512);
 const seed = Number(process.env.FUZZ_SEED ?? 42137);
 assert.ok(Number.isSafeInteger(cases) && cases > 0 && Number.isSafeInteger(seed));
@@ -270,4 +271,11 @@ test("ambiguous or malformed sign-in cookies are ignored", () => {
 property("cookie parsing only returns a complete session token", (random) => {
   const token = sessionToken(COOKIE + "=" + text(random));
   if (token !== undefined) assert.match(token, /^[a-f0-9]{64}$/);
+});
+
+test("appearance follows the system only for automatic or unknown themes",()=>{
+  for (const dark of [false,true]){
+    for(const theme of ["system",null,"constructor"]) assert.equal(resolveTheme(theme,dark),dark?"dark":"light");
+    for(const theme of ["light","dark","tokyo"]) assert.equal(resolveTheme(theme,dark),theme);
+  }
 });

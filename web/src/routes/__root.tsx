@@ -8,6 +8,7 @@ import {
 } from "@tanstack/react-router";
 import { useState } from "react";
 import type { ReactNode } from "react";
+import { Appearance } from "#/components/Appearance";
 import { Logo } from "#/components/Logo";
 import { Page } from "#/components/ui";
 import { SOMETHING_WRONG } from "#/lib/messages";
@@ -33,7 +34,7 @@ export const Route = createRootRoute({
         content: "width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content",
       },
       // The phone's status bar and the browser's own the colour of the bar
-      // under them; the app is light only.
+      // under them. The workspace can override the public theme.
       { name: "theme-color", content: BAR },
       { name: "color-scheme", content: "light" },
       { title: "yaklet · chat for your team" },
@@ -102,10 +103,10 @@ function TopBar() {
 
   if (workspace && me) {
     return (
-      <header className="bg-[#fafafa] pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pl-[env(safe-area-inset-left)] text-[13px] text-ink-soft shadow-[inset_0_-1px_#e9e9ed]">
+      <header className="bg-ground pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pl-[env(safe-area-inset-left)] text-[13px] text-ink-soft shadow-[inset_0_-1px_var(--color-line)]">
         <div className="flex h-9 items-center gap-2 px-4">
           <Link to="/" className="inline-flex h-full shrink-0 items-center gap-1.5 font-bold text-ink">
-            <Logo height={16} color="#25262b" />
+            <Logo height={16} color="currentColor" dots="var(--color-paper)" />
             yaklet
           </Link>
           {import.meta.env.DEV && (
@@ -120,8 +121,9 @@ function TopBar() {
               </Link>
             </>
           )}
-          <div className="ml-auto flex min-w-0 items-center gap-4 text-xs max-sm:shrink-0">
+          <div className="ml-auto flex min-w-0 items-center gap-2 text-xs max-sm:shrink-0">
             <span className="hidden truncate sm:block" title={me.user.email}>{me.user.email}</span>
+            <Appearance />
             <button type="button" onClick={leave} disabled={busy}
               className="h-9 shrink-0 cursor-pointer font-medium hover:text-ink disabled:opacity-60">
               {busy ? "One sec…" : "Sign out"}

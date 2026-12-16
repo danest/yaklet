@@ -238,7 +238,7 @@ export function Tickets({
                 onClick={() => setSelected(c.ticket.id)}
                 className={
                   "block w-full cursor-pointer space-y-0.5 rounded-md px-2 py-2 text-left wrap-anywhere " +
-                  (entry === c ? "bg-[#eeeef1]" : "hover:bg-ground")
+                  (entry === c ? "bg-line" : "hover:bg-ground")
                 }
               >
                 <div className="flex items-center justify-between gap-2 text-xs">

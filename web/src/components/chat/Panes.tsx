@@ -833,7 +833,7 @@ function Lit({ text, found }: { text: string; found: [number, number][] }) {
   for (const [start, end] of found) {
     if (start > at) parts.push(text.slice(at, start));
     parts.push(
-      <mark key={start} className="rounded-sm bg-[#fdf0c4] text-ink">
+      <mark key={start} className="rounded-sm bg-amber-100 text-ink">
         {text.slice(start, end)}
       </mark>,
     );
@@ -868,7 +868,7 @@ function ShortcutRow({
         <span className="flex min-w-0 flex-1 items-center gap-1.5">
           <span className="truncate font-semibold">{person?.name ?? "Someone"}</span>
           <StatusMark status={statusOf(state, shortcut.id)} />
-          {(person?.agent || person?.app) && <span className="rounded bg-[#e8ecf2] px-1 text-[11px] font-semibold text-ink-soft">{person.agent ? "Agent" : "App"}</span>}
+          {(person?.agent || person?.app) && <span className="rounded bg-line px-1 text-[11px] font-semibold text-ink-soft">{person.agent ? "Agent" : "App"}</span>}
         </span>
         {hint(directWith(state, shortcut.id) ? "Direct message" : "Message")}
       </button>

@@ -466,7 +466,7 @@ function mentions(text: string, options: Options, key: string): ReactNode[] {
         plain = "";
         const length = found ? found.name.length : (broadcast as RegExpExecArray)[0].length;
         const you = !!found && found.id === me;
-        const look = `rounded px-0.5 font-semibold ${you ? "bg-[#fdf0c4] text-[#7a5300]" : "bg-blue-wash text-blue-deep"}`;
+        const look = `rounded px-0.5 font-semibold ${you ? "bg-amber-100 text-amber-950" : "bg-blue-wash text-blue-deep"}`;
         // A button only where clicking it does something: a person, where
         // their card can open.
         out.push(
