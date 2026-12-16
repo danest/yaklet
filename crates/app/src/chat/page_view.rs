@@ -76,6 +76,7 @@ type Placed = (f32, f32, f32, f32, bool);
 pub(super) struct PageWeb {
     view: RefCell<Option<(String, wry::WebView)>>,
     shown_in: Cell<u64>,
+    mode: Cell<Option<appearance::Appearance>>,
     /// Where it was last placed (left, top, width, height) and whether it
     /// was shown: placed again only when that changes.
     placed: Cell<Option<Placed>>,
@@ -1363,8 +1364,25 @@ impl Chat {
     /// Where the page's view goes: placed there as the window's drawn, or
     /// made the first time, and hidden while something's open over it.
     fn page_surface(&self, url: String) -> impl IntoElement {
-        let web = self.page_web.clone();
-        let keyboard = self.page_web.clone();
+        self.surface(url, self.page_web.clone(), None)
+    }
+    pub(super) fn workspace_surface(&self) -> impl IntoElement {
+        self.surface(
+            self.desktop_url.clone(),
+            self.desktop_web.clone(),
+            Some(self.api.clone()),
+        )
+    }
+    fn surface(&self, url: String, web: Rc<PageWeb>, desktop: Option<Api>) -> impl IntoElement {
+        if desktop.is_some() {
+            let theme = appearance::current();
+            if web.mode.replace(Some(theme)) != Some(theme)
+                && let Some((_, view)) = web.view.borrow().as_ref()
+            {
+                let _=view.evaluate_script(&format!("localStorage.setItem('yaklet.appearance', '{}'); window.dispatchEvent(new Event('storage'));",theme.key()));
+            }
+        }
+        let keyboard = web.clone();
         web.shown_in.set(self.frame);
         let asks = web.asks.borrow().clone();
         let covered = self.profile_card.is_some()
@@ -1420,7 +1438,11 @@ impl Chat {
                             web.placed.set(Some(placed));
                         }
                     }
-                    None => match page_webview(&url, rect, !covered, window, asks.clone()) {
+                    None => match if let Some(api) = desktop.as_ref() {
+                        desktop::window_view(api, &url, rect, !covered, window)
+                    } else {
+                        page_webview(&url, rect, !covered, window, asks.clone())
+                    } {
                         Ok(webview) => {
                             web.placed.set(Some(placed));
                             web.window.set(Some(window.window_handle()));
@@ -1451,6 +1473,13 @@ impl Chat {
     /// it's built: one not shown would otherwise stay over the window. The
     /// window has the keyboard back.
     pub(super) fn let_go_of_page_view(&mut self) {
+        if self.desktop_web.shown_in.get() != self.frame {
+            if let Some((_, view)) = self.desktop_web.view.borrow_mut().take() {
+                let _ = view.focus_parent();
+                let _ = view.set_visible(false);
+            }
+            self.desktop_web.placed.set(None);
+        }
         if self.page_web.shown_in.get() == self.frame {
             return;
         }

@@ -1,6 +1,7 @@
 // The chat in the browser: channels and direct messages down the side, the
 // open one's messages, its thread beside it, and a box to write in. The
 // same workspace as the desktop app, over the same live connection.
+import {launch} from "#/lib/desktop";
 import { TeamEmoji } from "./TeamEmoji";
 import { readTarget } from "#/lib/links";
 import { useRouter } from "@tanstack/react-router";
@@ -137,6 +138,13 @@ export function ChatApp({ userId, workspaceId, workspaceName, guest }: { userId:
   useEffect(() => {
     if (started.current || !state.channels.length) return;
     started.current = true;
+    const target = launch();
+    if (target) {
+      if (target.tool === "inbox" || target.tool === "library") { setPane({kind:target.tool}); return; }
+      if ((target.tool === "migration" || target.tool === "usage") && state.people[userId]?.role === "owner") { setPane({kind:target.tool}); return; }
+      if (target.room && state.channels.some(c=>c.id===target.room)) { setPane({ kind: "channel", id: target.room }); return; }
+      if (target.tool === "actions") return;
+    }
     if (!wide()) return;
     // Not one you've closed: opening it here isn't choosing it.
     const remembered = remember(workspaceId);
@@ -627,7 +635,11 @@ function ChannelMessages({
 }) {
   const [listFor, list] = useState<string>();
   const [calling, call] = useState<string>();
-  useEffect(() => call(undefined), [channel.id]);
+  useEffect(() => {
+    const target=launch();
+    call(target?.tool==="call" && target.room===channel.id && !guest && channel.kind==="direct" && channel.member_ids.length===2 ? channel.id : undefined);
+    list(target?.tool==="checklist" && target.room===channel.id && !guest && channel.kind!=="direct" ? channel.id : undefined);
+  }, [channel.id]);
   const [peopleOpen, setPeopleOpen] = useState(false);
   // Its messages, its sites, or one of them, by its tab.
   const [showing, setShowing] = useState<SiteTab>({ kind: "messages" });

@@ -134,6 +134,19 @@ impl Api {
         &self.base
     }
 
+    pub fn read_reply(&self, workspace: &str, channel: &str, id: i64) -> Result<()> {
+        self.send(
+            "POST",
+            &format!("/workspaces/{workspace}/inbox"),
+            Some(&serde_json::json!({"action":"seen","channel":channel,"id":id})),
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn desktop_session(&self) -> Option<&str> {
+        self.token.as_deref()
+    }
+
     /// Signs in as one of the made-up people on a development server.
     pub fn dev_sign_in(&self, name: &str) -> Result<Session> {
         let body = DevSignIn {

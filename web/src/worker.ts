@@ -12,6 +12,7 @@ import {
   defaultStreamHandler,
 } from "@tanstack/react-start/server";
 import { env } from "cloudflare:workers";
+import {desktopEntry} from "./server/desktop";
 import { sessionToken } from "./server/session";
 
 // As TanStack Start's own entry: errors become its error page.
@@ -85,6 +86,16 @@ export default {
     const url = new URL(request.url);
     // Apps' calls and webhooks, with their own token or secret: passed on as
     // they are, never with the cookie.
+    if (url.pathname.startsWith("/desktop/")) {
+      return desktopEntry(request, async (authorization) => {
+        const init = {headers:{authorization},redirect:"manual" as const};
+        const res = import.meta.env.DEV
+          ? await fetch((import.meta.env.VITE_YAKLET_API ?? "http://localhost:8787") + "/me",init)
+          : await env.API.fetch("https://api/me",init);
+        await res.body?.cancel();
+        return res.status===200;
+      },!import.meta.env.DEV);
+    }
     if (APP_CALL.test(url.pathname) || HOOK.test(url.pathname)) return passApp(request, url);
     if (PAGE.test(url.pathname)) return passPage(request, url);
     if (url.pathname.startsWith("/api/")) return pass(request, url);

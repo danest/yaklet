@@ -49,6 +49,8 @@ actions!(
     ]
 );
 
+mod desktop;
+use desktop::Tool;
 mod agent_pages;
 mod agents_pane;
 mod integrations;
@@ -193,6 +195,7 @@ struct OpenThread {
     parent: Option<Message>,
     /// Oldest first.
     replies: Vec<Message>,
+    last_seen: i64,
     loaded: bool,
     /// A reply to light up once it loads, as when a search found it.
     light: Option<i64>,
@@ -651,6 +654,7 @@ impl Chat {
 /// What fills the main area beside the sidebar.
 #[derive(Clone, Copy, PartialEq)]
 enum Pane {
+    Workspace,
     Messages,
     NewChannel,
     NewDirect,
@@ -813,6 +817,9 @@ pub struct Chat {
     /// its WebKit view (`page_view.rs`).
     page_shown: Option<page_view::PageShown>,
     page_web: Rc<page_view::PageWeb>,
+    desktop_web: Rc<page_view::PageWeb>,
+    desktop_url: String,
+    tools_open: bool,
     /// Takes keys to the page while it has the keyboard, before the window
     /// acts on them (Select All, Paste, ⌘B…).
     _page_keys: Subscription,
@@ -996,6 +1003,7 @@ pub struct Chat {
     suggesting_for: Writing,
     /// The newest message, reply or not, heard of in each channel, so
     /// reading the channel covers replies that came while it was open.
+    reply_reads: async_channel::Sender<(String, i64)>,
     newest_heard: HashMap<String, i64>,
     /// Why replies were put back in the box of a thread that wasn't open,
     /// shown when it is.
@@ -1562,12 +1570,27 @@ impl Chat {
 
         // Keys pressed in a page are the page's: the window hears them
         // first, as its view holds the page's.
+        let (reply_reads, seen) = async_channel::bounded::<(String, i64)>(64);
+        let client = api.clone();
+        let workspace = workspace_id.clone();
+        cx.background_executor()
+            .spawn(async move {
+                while let Ok((room, id)) = seen.recv().await {
+                    let _ = client.read_reply(&workspace, &room, id);
+                }
+            })
+            .detach();
         let page_web: Rc<page_view::PageWeb> = Rc::default();
+        let desktop_web: Rc<page_view::PageWeb> = Rc::default();
+        let desk = Rc::downgrade(&desktop_web);
         let page = Rc::downgrade(&page_web);
         let page_keys = cx.intercept_keystrokes(move |event, window, cx| {
-            if page
+            if desk
                 .upgrade()
-                .is_some_and(|page| page.page_key(event, window, cx))
+                .is_some_and(|d| d.page_key(event, window, cx))
+                || page
+                    .upgrade()
+                    .is_some_and(|page| page.page_key(event, window, cx))
             {
                 cx.stop_propagation();
             }
@@ -1629,6 +1652,9 @@ impl Chat {
             side_by_side: true,
             page_shown: None,
             page_web,
+            desktop_web,
+            desktop_url: String::new(),
+            tools_open: false,
             _page_keys: page_keys,
             sites_shown: None,
             recent_sites: HashMap::new(),
@@ -1744,6 +1770,7 @@ impl Chat {
             reply_drafts: HashMap::new(),
             reply_problem: None,
             suggesting_for: Writing::Message,
+            reply_reads,
             newest_heard: HashMap::new(),
             reply_notes: HashMap::new(),
             gone: HashSet::new(),
@@ -3294,6 +3321,21 @@ impl Chat {
         let Some(channel_id) = self.selected.clone() else {
             return;
         };
+        // A narrow window showing a thread has no channel cursor to advance.
+        if self.window_active
+            && self.pane == Pane::Messages
+            && let Some(t) = self.thread.as_mut()
+            && t.channel_id == channel_id
+            && t.loaded
+            && let Some(reply) = t.replies.last()
+            && reply.id > t.last_seen
+            && self
+                .reply_reads
+                .try_send((channel_id.clone(), reply.id))
+                .is_ok()
+        {
+            t.last_seen = reply.id;
+        }
         if !self.looking_at(&channel_id) {
             return;
         }
@@ -3862,7 +3904,7 @@ impl Chat {
                 self.thread_list.scroll_to_end();
             }
         }
-        if looking && !mine {
+        if !mine && self.selected.as_ref() == Some(&channel_id) {
             self.mark_read();
         }
     }
@@ -3917,6 +3959,7 @@ impl Chat {
             parent_id,
             parent,
             replies: Vec::new(),
+            last_seen: 0,
             loaded: false,
             light,
         });
@@ -5958,6 +6001,25 @@ impl Chat {
             .on_click(cx.listener(move |chat, _, _, cx| chat.set_pinned(message_id, !pinned, cx))),
         )
         .child(save_button)
+        .child({
+            let target = format!(
+                "{}.{}{}",
+                message.channel_id,
+                message.id,
+                message
+                    .parent_id
+                    .map(|p| format!(".{p}"))
+                    .unwrap_or_default()
+            );
+            button(
+                "more-message",
+                "list",
+                "Link, forward, follow, mark unread or remind me",
+            )
+            .on_click(cx.listener(move |chat, _, window, cx| {
+                chat.open_tool(Tool::Actions, Some(target.clone()), window, cx)
+            }))
+        })
         .when(mine, |bar| {
             bar.child(button("edit-message", "pencil", "Edit").on_click(
                 cx.listener(move |chat, _, window, cx| chat.start_editing(message_id, window, cx)),
@@ -10761,6 +10823,7 @@ impl Chat {
                     .flex_1()
                     .overflow_y_scroll()
                     .pb(px(8.))
+                    .child(self.workspace_tools(cx))
                     .child(self.saved_row(cx))
                     .when(!self.guest, |list| list.child(self.knowledge_row(cx)))
                     .children(
@@ -11563,7 +11626,6 @@ impl Chat {
         div()
             .id("saved-messages")
             .mx(px(8.))
-            .mt(px(10.))
             .h(px(26.))
             .px(px(8.))
             .flex()
@@ -12441,6 +12503,7 @@ impl Chat {
             Pane::ChannelDetails => self.render_channel_details(cx),
             Pane::Browse => self.render_browse(cx),
             Pane::Pins => self.render_pins(cx),
+            Pane::Workspace => self.workspace_surface().into_any_element(),
             Pane::Saved => self.render_saved(cx),
             Pane::NewAgent => self.render_new_agent(cx),
             Pane::EditAgent => self.render_edit_agent(cx),
@@ -12957,7 +13020,7 @@ impl Chat {
                     .child(icon("chevron-down", 12.).text_color(rgb(INK_SOFT)))
                     .on_click(cx.listener(|chat, _, window, cx| chat.toggle_people(window, cx)))
             })
-            .when_some(other, |title, other| {
+            .when_some(other.clone(), |title, other| {
                 title
                     .ml(px(-6.))
                     .px(px(6.))
@@ -13036,6 +13099,27 @@ impl Chat {
                     header.child(link_button("add-guests", "Add guests").on_click(
                         cx.listener(|chat, _, window, cx| chat.show(Pane::AddPeople, window, cx)),
                     ))
+                },
+            )
+            .when(
+                !self.guest
+                    && !channel.archived
+                    && channel.shared_with.is_empty()
+                    && (!group
+                        && (channel.kind != ChannelKind::Direct
+                            || channel.member_ids.len() == 2
+                                && other
+                                    .as_ref()
+                                    .is_some_and(|id| !self.my_agents().contains(id)))),
+                |header| {
+                    let (name, tool) = if channel.kind == ChannelKind::Direct {
+                        ("Call", Tool::Call)
+                    } else {
+                        ("Checklist", Tool::Checklist)
+                    };
+                    header.child(link_button("channel-tool", name).on_click(cx.listener(
+                        move |chat, _, window, cx| chat.open_tool(tool, None, window, cx),
+                    )))
                 },
             )
             .child(
@@ -13218,66 +13302,76 @@ impl Chat {
             .map(Vec::as_slice)
             .unwrap_or_default();
         let waiting = self.send_when_uploaded.contains(&channel.id);
-        let composer =
-            div()
-                .px(px(6.))
-                .py(px(5.))
-                .rounded(px(8.))
-                .border_1()
-                .border_color(rgb(FIELD))
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .when(!attachments.is_empty(), |composer| {
-                    composer.child(
-                        div()
-                            .pt(px(6.))
-                            .px(px(4.))
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(10.))
-                            .children(attachments.iter().map(|a| self.attachment_tile(a, cx))),
-                    )
-                })
-                .child(
+        let composer = div()
+            .px(px(6.))
+            .py(px(5.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(FIELD))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .when(!attachments.is_empty(), |composer| {
+                composer.child(
                     div()
+                        .pt(px(6.))
+                        .px(px(4.))
                         .flex()
-                        // The button stays by the last line as the box grows.
-                        .items_end()
-                        .gap(px(4.))
-                        .child(composer_button("attach", "paperclip").on_click(
+                        .flex_wrap()
+                        .gap(px(10.))
+                        .children(attachments.iter().map(|a| self.attachment_tile(a, cx))),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    // The button stays by the last line as the box grows.
+                    .items_end()
+                    .gap(px(4.))
+                    .child(
+                        composer_button("chat-tools", "list")
+                            .tooltip(|_, cx| {
+                                Tip::view("Schedule, record a clip or use team emoji".into(), cx)
+                            })
+                            .on_click(cx.listener(|chat, _, window, cx| {
+                                chat.open_tool(Tool::Conversation, None, window, cx)
+                            })),
+                    )
+                    .child(
+                        composer_button("attach", "paperclip").on_click(
                             cx.listener(|chat, _, window, cx| chat.pick_images(window, cx)),
-                        ))
-                        // Padded to the buttons' height, so one line sits level
-                        // with them.
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .py(px(4.))
-                                .child(self.composer.clone()),
-                        )
-                        .when(self.ai.voice, |row| {
-                            row.child(self.mic_button(Writing::Message, cx))
-                        })
-                        .child(
-                            composer_button("emoji", "smile")
-                                .relative()
-                                .child(remember_bounds(
-                                    &self.anchors,
-                                    "composer-emoji".into(),
-                                    self.frame,
-                                ))
-                                .on_click(cx.listener(|chat, _, window, cx| {
-                                    chat.toggle_picker(
-                                        PickerTarget::Composer,
-                                        "composer-emoji",
-                                        window,
-                                        cx,
-                                    )
-                                })),
                         ),
-                );
+                    )
+                    // Padded to the buttons' height, so one line sits level
+                    // with them.
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .py(px(4.))
+                            .child(self.composer.clone()),
+                    )
+                    .when(self.ai.voice, |row| {
+                        row.child(self.mic_button(Writing::Message, cx))
+                    })
+                    .child(
+                        composer_button("emoji", "smile")
+                            .relative()
+                            .child(remember_bounds(
+                                &self.anchors,
+                                "composer-emoji".into(),
+                                self.frame,
+                            ))
+                            .on_click(cx.listener(|chat, _, window, cx| {
+                                chat.toggle_picker(
+                                    PickerTarget::Composer,
+                                    "composer-emoji",
+                                    window,
+                                    cx,
+                                )
+                            })),
+                    ),
+            );
 
         div()
             .relative()
@@ -18157,9 +18251,22 @@ impl Render for Chat {
                             .text_size(px(14.))
                             .child(self.workspace_name.clone()),
                     )
-                    .when(self.server_searches, |bar| {
-                        bar.child(self.render_search_box(window, cx))
+                    .when(self.pane == Pane::Workspace, |bar| {
+                        bar.child(
+                            div()
+                                .id("return-to-chat")
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(|chat, _, window, cx| {
+                                    chat.show(Pane::Messages, window, cx)
+                                }))
+                                .child("‹ Back to chat"),
+                        )
                     })
+                    .when(
+                        self.server_searches && self.pane != Pane::Workspace,
+                        |bar| bar.child(self.render_search_box(window, cx)),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -18230,7 +18337,9 @@ impl Render for Chat {
                     .flex_1()
                     .min_h(px(0.))
                     .flex()
-                    .child(self.render_sidebar(cx))
+                    .when(self.pane != Pane::Workspace, |d| {
+                        d.child(self.render_sidebar(cx))
+                    })
                     .child(self.render_main(cx)),
             )
             // Beside the button that opened it: above the message box's,

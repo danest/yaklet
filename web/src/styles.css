@@ -318,3 +318,7 @@ body:has([data-workspace]) {
   .floating, .floating-low { box-shadow: 0 0 0 1px var(--control-line), 0 5px 24px #0005; }
 }
 label:has(> select[aria-label="Appearance"]:focus-visible) { outline: 2px solid var(--color-blue); }
+
+/* The signed desktop window owns appearance, notifications and sign out. */
+:root[data-native] [data-web-bar] { display: none; }
+:root[data-native] [data-chat-shell] { height: 100dvh; }

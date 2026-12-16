@@ -72,7 +72,9 @@ cat > "$app/Contents/Info.plist" <<EOF
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>NSMicrophoneUsageDescription</key>
-  <string>To write down what you say when you talk instead of typing. It's written down on this computer, and the sound never leaves it.</string>
+  <string>For voice calls, recordings you choose to send, and local dictation.</string>
+  <key>NSCameraUsageDescription</key>
+  <string>Record a video clip to review before sharing it in chat.</string>
 </dict>
 </plist>
 EOF
