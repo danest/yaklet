@@ -716,8 +716,10 @@ pub fn save_new(
 
 /// "840 KB", "3.2 MB".
 pub fn human_size(bytes: u64) -> String {
-    if bytes < 1024 * 1024 {
-        format!("{} KB", bytes.div_ceil(1024))
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{} KB", (bytes + 512) / 1024)
     } else {
         format!("{:.1} MB", bytes as f64 / 1024. / 1024.)
     }
@@ -901,6 +903,10 @@ mod tests {
 
     #[test]
     fn sizes_read_naturally() {
+        assert_eq!(human_size(76), "76 B");
+        assert_eq!(human_size(1023), "1023 B");
+        assert_eq!(human_size(1025), "1 KB");
+        assert_eq!(human_size(1536), "2 KB");
         assert_eq!(human_size(2_000), "2 KB");
         assert_eq!(human_size(3_355_443), "3.2 MB");
         assert_eq!(renamed("IMG_0042.HEIC", "jpg"), "IMG_0042.jpg");
