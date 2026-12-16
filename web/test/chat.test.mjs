@@ -25,7 +25,7 @@ const { messagePath, readTarget, safeReturn } = await vite.ssrLoadModule("/src/l
 const { previewSlack } = await vite.ssrLoadModule("/src/lib/slack.ts");
 const { clipFile, clipType } = await vite.ssrLoadModule("/src/lib/clips.ts");
 const { prepare } = await vite.ssrLoadModule("/src/lib/uploads.ts");
-const { desktopTarget }=await vite.ssrLoadModule("/src/lib/desktop.ts");
+const { desktopTarget, mobileAppearance }=await vite.ssrLoadModule("/src/lib/desktop.ts");
 const { desktopEntry }=await vite.ssrLoadModule("/src/server/desktop.ts");
 const cases = Number(process.env.FUZZ_CASES ?? 512);
 const seed = Number(process.env.FUZZ_SEED ?? 42137);
@@ -317,6 +317,13 @@ test("camera and screen clips use supported file types and reject empty captures
  }
 });
 
+test("native mobile mode only selects a supported appearance", () => {
+  for (const v of ["system","light","dark","tokyo"])
+    assert.equal(mobileAppearance("AppleWebKit YakletMobile/1 " + v), v);
+  for (const v of ["Chrome", "FakeYakletMobile/1 dark", "YakletMobile/1 owner"])
+    assert.equal(mobileAppearance(v), undefined);
+});
+
 test("desktop links select a pane only in the signed workspace surface",()=>{
  for(const tool of ["inbox","library","usage","migration"]){
   assert.equal(desktopTarget("?desktop="+tool,true).tool,tool);
@@ -334,6 +341,11 @@ test("native entry verifies fresh top-level requests and issues a private sessio
  const token="a".repeat(64);
  const path="/desktop/w/team?desktop=inbox",auth={authorization:"Bearer "+token};
  const entry=(p,headers,valid=true)=>desktopEntry(new Request("https://web.test"+p,{headers}),async a=>valid&&a===auth.authorization);
+ for (const pane of ["knowledge","workflows","support","integrations","settings"]) {
+   const link = "/w/team/" + pane;
+   assert.equal((await entry("/desktop"+link,auth)).headers.get("Location"),link);
+ }
+ assert.equal((await entry("/desktop/w/team/unknown",auth)).status,401);
  const res=await entry(path,auth);
  assert.equal(res.status,303);assert.equal(res.headers.get("Location"),"/w/team?desktop=inbox");
  assert.equal(res.headers.get("Set-Cookie"),"yaklet_session="+token+"; Path=/; HttpOnly; SameSite=Lax; Secure");

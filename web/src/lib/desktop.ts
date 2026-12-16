@@ -21,10 +21,15 @@ export function desktopTarget(search: string, embedded: boolean) {
     return { tool, room } as const;
   if (tool === "actions" && message) return { tool, message } as const;
 }
+// Only changes presentation. Access is always checked against the session.
+export function mobileAppearance(agent: string) {
+  return /(?:^| )YakletMobile\/1 (system|light|dark|tokyo)$/.exec(agent)?.[1];
+}
 export function desktop() {
   return (
     typeof window !== "undefined" &&
-    (window as Window & { yakletDesktop?: boolean }).yakletDesktop === true
+    ((window as Window & { yakletDesktop?: boolean }).yakletDesktop === true ||
+      !!mobileAppearance(window.navigator.userAgent))
   );
 }
 export const launch = () => desktopTarget(location.search, desktop());
