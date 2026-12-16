@@ -56,6 +56,7 @@ mod push;
 mod schedule;
 mod sites;
 mod support;
+mod usage;
 mod vault;
 mod web;
 mod workflows;
@@ -1637,6 +1638,7 @@ impl Workspace {
             (Method::Post, ["calls"]) => self.call_signals(&caller, body(&mut req).await?),
             (Method::Post, ["checklist"]) => self.checklist(&caller, body(&mut req).await?),
             (Method::Post, ["emoji"]) => self.emoji(&caller, body(&mut req).await?),
+            (Method::Post, ["usage"]) => self.workspace_usage(&caller),
             (Method::Post, ["inbox"]) => self.chat_inbox(&caller, body(&mut req).await?),
             (Method::Post, ["workflows"]) => self.workflow(&caller, body(&mut req).await?).await,
             (Method::Post, ["support"]) => self.support(&caller, body(&mut req).await?).await,
