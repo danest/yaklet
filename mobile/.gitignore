@@ -8,4 +8,10 @@ xcuserdata/
 *.xcresult
 *.jks
 *.keystore
+google-services.json
+*.p8
+*.p12
+*.mobileprovision
+*.pem
+.env*
 **/.kotlin/

@@ -9,7 +9,7 @@ Use the workspace menu for knowledge, support, workflows, integrations and setti
 Inbox, file search, checklists, attachments, scheduling, message actions and the DM call
 screen also open inside the app using the deployed Yaklet web UI. The plus button
 keeps the current thread selected. Server permissions apply to every client.
-These builds have no APNs or FCM background delivery. Calls and recording depend on
+For opt-in APNs and FCM alerts, follow the [native push setup](../docs/native-push.md). Calls and recording depend on
 WebView capabilities and device permissions.
 
 ## Local setup
@@ -39,7 +39,7 @@ executable if it lives outside the active developer directory.
 
 ### Android
 
-Use Android Studio or JDK 17 with the Android SDK, platform 35, platform tools and
+Use Android Studio or JDK 17 with the Android SDK, platform 36, platform tools and
 a booted emulator. Set `ANDROID_HOME` and put `adb` on PATH. Set `ANDROID_SERIAL`
 to the emulator serial from `adb devices`. Repeat the reverse and install steps
 for each additional emulator.
