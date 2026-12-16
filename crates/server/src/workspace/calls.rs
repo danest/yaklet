@@ -89,7 +89,7 @@ impl Workspace {
         match q.action.as_str() {
             "leave" => {
                 calls.remove(&q.channel);
-                return json(&true);
+                json(&true)
             }
             "sync" => {
                 if let Some(sdp) = q.sdp {

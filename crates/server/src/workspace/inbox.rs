@@ -3,6 +3,8 @@ use serde_json::json;
 
 pub(super) fn init(sql: &SqlStorage) {
     sql.exec("CREATE TABLE IF NOT EXISTS inbox_flags(owner TEXT, mid INTEGER, state TEXT, PRIMARY KEY(owner,mid));
+ CREATE TABLE IF NOT EXISTS thread_reads(owner TEXT, root INTEGER, seen INTEGER, PRIMARY KEY(owner,root));
+ INSERT OR IGNORE INTO thread_reads VALUES('',0,(SELECT coalesce(max(id),0) FROM messages));
  CREATE TABLE IF NOT EXISTS thread_choices(owner TEXT, mid INTEGER, mode TEXT, PRIMARY KEY(owner,mid));",None).expect("inbox");
 }
 
@@ -24,6 +26,10 @@ impl Workspace {
             let message = self.message_in(&c, q.id)?;
             let root = message.parent_id.unwrap_or(q.id);
             match q.action.as_str() {
+                "seen" if message.parent_id.is_some() => {
+                    self.sql.exec("INSERT INTO thread_reads VALUES(?,?,?) ON CONFLICT(owner,root) DO UPDATE SET seen=max(seen,excluded.seen)",vec![user.into(), root.into(), q.id.into()])?;
+                    return json(&true);
+                }
                 "read" | "unread" => {
                     self.sql.exec(
                         "INSERT OR REPLACE INTO inbox_flags VALUES(?,?,?)",
@@ -62,8 +68,10 @@ impl Workspace {
         let sql=format!("WITH feed AS (
  SELECT m.id, m.channel_id,m.parent_id,m.author,substr(m.body,1,320) AS body,m.sent_at_ms,
  c.kind='direct' AS direct, x.user_id IS NOT NULL AS mention,
- coalesce(f.state='unread',m.id>coalesce(r.message_id,p.read_since)) AS unread
+ coalesce(f.state='unread',m.id>CASE WHEN m.parent_id IS NOT NULL AND m.id>(SELECT seen FROM thread_reads WHERE owner='' AND root=0)
+ THEN coalesce(v.seen,p.read_since) ELSE coalesce(r.message_id,p.read_since) END) AS unread
  FROM messages m JOIN channels c ON c.id=m.channel_id JOIN people p ON p.user_id=?1
+ LEFT JOIN thread_reads v ON v.owner=?1 AND v.root=m.parent_id
  LEFT JOIN reads r ON r.user_id=?1 AND r.channel_id=m.channel_id
  LEFT JOIN inbox_flags f ON f.owner=?1 AND f.mid=m.id
  LEFT JOIN mentions x ON x.user_id=?1 AND x.message_id=m.id
