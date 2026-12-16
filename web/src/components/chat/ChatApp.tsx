@@ -29,6 +29,7 @@ const NewChannel = lazy(() => import("./Panes").then((m) => ({ default: m.NewCha
 const NewDirect = lazy(() => import("./Panes").then((m) => ({ default: m.NewDirect })));
 const Pins = lazy(() => import("./Panes").then((m) => ({ default: m.Pins })));
 const Library = lazy(() => import("./Library"));
+const Usage = lazy(() => import("./Usage"));
 const Migration = lazy(() => import("./Migration"));
 const Checklist = lazy(() => import("./Checklist"));
 const Call = lazy(() => import("./Call"));
@@ -49,6 +50,7 @@ export type Pane =
   | { kind: "new-direct" }
   | { kind: "search" }
   | { kind: "library" }
+  | { kind: "usage" }
   | { kind: "migration" }
   | { kind: "inbox" }
   | { kind: "saved" }
@@ -421,6 +423,7 @@ export function ChatApp({ userId, workspaceId, workspaceName, guest }: { userId:
           {pane.kind === "new-channel" && <NewChannel chat={chat} state={state} show={show} back={back} workspaceName={workspaceName} />}
           {pane.kind === "new-direct" && <NewDirect chat={chat} state={state} show={show} back={back} />}
           {pane.kind === "library" && <Library workspace={workspaceId} state={state} back={back} open={goTo} />}
+          {pane.kind === "usage" && <Usage workspace={workspaceId} back={back} />}
           {pane.kind === "migration" && <Migration workspace={workspaceId} state={state} back={back} />}
           {pane.kind === "inbox" && <Inbox workspace={workspaceId} state={state} back={back} open={goTo} />}
           {pane.kind === "saved" && <Saved chat={chat} state={state} back={back} open={goTo} />}

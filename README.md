@@ -11,6 +11,29 @@ app) as you go and editing or deleting what you sent, with Mac notifications
 for direct messages and @mentions. The web app has the chat too, for anyone
 without the desktop app (see [Chat in the browser](#chat-in-the-browser)).
 
+## Web workspace
+
+Choose **System**, **Light**, **Dark** or **Tokyo Night** from Appearance beside
+Sign out. Your choice stays in this browser. The dark blue palette is inspired
+by [Tokyo Night](https://github.com/tokyo-night/tokyo-night-vscode-theme).
+
+- **Inbox** collects mentions, DMs, replies and reminders. Message actions
+  include Copy link, Forward, Mark unread, thread preferences and Remind me.
+  Type a text message and use the clock beside Send to schedule it.
+- **Files & search** filters history by attachment type, sender, conversation,
+  saved status, pins and local dates. Open a result to see it in context.
+- Use the checklist in a local channel header to assign tasks. Open a DM
+  for [voice and screen sharing](docs/calls.md). The camera button records a
+  short clip. The emoji picker includes workspace images managed by admins.
+- Owners can open **Workspace tools → Usage & setup** to check server
+  configuration and attachment totals. See [deployment](#deploy-to-cloudflare)
+  for setup and [Web Push](docs/web-push.md) for optional alerts.
+- **Import Slack** accepts an extracted public channel export up to 100 MB.
+  It preserves supported text, timestamps and threads in new public channels.
+  Select only history everyone in this workspace may read. Imports can be
+  resumed using the same Slack channel IDs and timestamps. Keep the original
+  archive for files, reactions and excluded records.
+
 ## Layout
 
 | Folder            | What it is                                                               |
