@@ -46,7 +46,7 @@ import Foundation
         q.str("title"), value.replacingOccurrences(of: "ROOM", with: chat.room?.id ?? ""))
     case "close": chat.tools = nil
     case "theme": UserDefaults.standard.set(value, forKey: "theme")
-    case "observe": break
+    case "observe", "status": break
     case "reconnect":
       chat.disconnect()
       chat.connect()

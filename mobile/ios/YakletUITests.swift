@@ -18,8 +18,17 @@ final class YakletUITests: XCTestCase {
     let row = app.staticTexts[String(sample)]
     XCTAssertTrue(row.waitForExistence(timeout: 8))
     let buttons = app.buttons.matching(identifier: "Message actions")
+    XCTAssertGreaterThan(buttons.count, 0)
+    guard buttons.count > 0 else { return }
     buttons.element(boundBy: buttons.count - 1).tap()
     app.buttons["Reply in thread"].tap()
     XCTAssertTrue(app.navigationBars["Thread"].waitForExistence(timeout: 4))
+    let reply = "Reply to " + sample
+    let composer = app.descendants(matching: .any)["composer"]
+    XCTAssertTrue(composer.waitForExistence(timeout: 4))
+    composer.tap()
+    composer.typeText(String(reply))
+    app.buttons["Send"].tap()
+    XCTAssertTrue(app.staticTexts[String(reply)].waitForExistence(timeout: 8))
   }
 }

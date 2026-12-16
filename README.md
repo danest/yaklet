@@ -11,6 +11,9 @@ app) as you go and editing or deleting what you sent, with Mac notifications
 for direct messages and @mentions. The web app has the chat too, for anyone
 without the desktop app (see [Chat in the browser](#chat-in-the-browser)).
 
+The [iOS and Android apps](mobile/README.md) use SwiftUI and Jetpack Compose
+for live chat. They open the shared workspace tools inside the app.
+
 ## Web workspace
 
 Choose **System**, **Light**, **Dark** or **Tokyo Night** from Appearance beside
@@ -80,6 +83,11 @@ really sent in development: the email with the 6-digit code lands in the
 development inbox (see [Reading the emails](#reading-the-emails)).
 `HOSTED=false script/dev` runs the API as one team's own server instead of the
 hosted service.
+
+### Mobile apps
+
+With `script/dev` running, follow the [simulator setup and two-client tests](mobile/README.md).
+Use separate devices for Ana and Bob. Both connect to the same local Dev Team as the Mac and web apps.
 
 ### Desktop app
 
