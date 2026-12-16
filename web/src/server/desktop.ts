@@ -8,7 +8,7 @@ export async function desktopEntry(
   secure = true,
 ) {
   const url = new URL(request.url);
-  const match = /^\/desktop(\/w\/[\w-]+(?:\/(?:support|workflows))?)$/.exec(
+  const match = /^\/desktop(\/w\/[\w-]+(?:\/(?:support|workflows|knowledge|integrations|settings))?)$/.exec(
     url.pathname,
   );
   const auth = request.headers.get("Authorization") ?? "";

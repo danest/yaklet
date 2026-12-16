@@ -1,4 +1,4 @@
-import { desktop } from "#/lib/desktop";
+import { desktop, mobileAppearance } from "#/lib/desktop";
 import { useEffect, useState } from "react";
 
 export const themes = {
@@ -21,7 +21,7 @@ export function Appearance() {
   useEffect(() => {
     const read = () => {
       try {
-        const v = localStorage.getItem(key);
+        const v = mobileAppearance(navigator.userAgent) ?? localStorage.getItem(key);
         choose(v && Object.hasOwn(themes, v) ? (v as Theme) : "system");
       } catch {}
     };
