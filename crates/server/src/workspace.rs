@@ -45,6 +45,7 @@ mod guests;
 mod knowledge;
 use guests::Guestness;
 mod inbox;
+mod library;
 mod models;
 pub(crate) mod pages;
 mod sites;
@@ -1602,6 +1603,7 @@ impl Workspace {
                 self.someone_connected();
                 Ok(response)
             }
+            (Method::Post, ["library"]) => self.library(&caller, body(&mut req).await?),
             (Method::Post, ["inbox"]) => self.chat_inbox(&caller, body(&mut req).await?),
             (Method::Post, ["workflows"]) => self.workflow(&caller, body(&mut req).await?).await,
             (Method::Post, ["support"]) => self.support(&caller, body(&mut req).await?).await,
