@@ -1,0 +1,456 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 46;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		107A0DFDFDB9F422CB58DC52 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 171C80F124C99B5D857B31AF /* Assets.xcassets */; };
+		3C2C81FE9F172DD14A22F662 /* Yaklet.swift in Sources */ = {isa = PBXBuildFile; fileRef = C72B32DCCA37E8470C535CEB /* Yaklet.swift */; };
+		9988F55EFB4D53C628C57F9E /* Session.swift in Sources */ = {isa = PBXBuildFile; fileRef = 63DD5CE748E68427339DA055 /* Session.swift */; };
+		A80025F70D8FF5FFE817A52A /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = F15C0B7BC0D0D2EC045C501D /* Foundation.framework */; };
+		C2B93C33EE425FDFA465DE53 /* Workspace.swift in Sources */ = {isa = PBXBuildFile; fileRef = 543382592DEC0F21E14042D1 /* Workspace.swift */; };
+		D6BA24081F848F8318E01EA5 /* YakletUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00CD58C41241CF06BB543E17 /* YakletUITests.swift */; };
+		FB3251538661F11C5D37ED89 /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = F15C0B7BC0D0D2EC045C501D /* Foundation.framework */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		3B178D3DC77EB125F4CEE26E /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = B7D037D89E7394359A8A8549 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 39DD4E6A6103A24112A970E4;
+			remoteInfo = Yaklet;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		00CD58C41241CF06BB543E17 /* YakletUITests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = YakletUITests.swift; sourceTree = "<group>"; };
+		171C80F124C99B5D857B31AF /* Assets.xcassets */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		543382592DEC0F21E14042D1 /* Workspace.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = Workspace.swift; sourceTree = "<group>"; };
+		56E898AA804DDCCADEAD3E41 /* Yaklet.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Yaklet.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		63DD5CE748E68427339DA055 /* Session.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = Session.swift; sourceTree = "<group>"; };
+		8D7DCF7303D826C68DADA819 /* YakletUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = YakletUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		92CD45F1062EC1C8876B7D9A /* Info.plist */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		C72B32DCCA37E8470C535CEB /* Yaklet.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = Yaklet.swift; sourceTree = "<group>"; };
+		F15C0B7BC0D0D2EC045C501D /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.0.sdk/System/Library/Frameworks/Foundation.framework; sourceTree = DEVELOPER_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		B61A34EE998915D5FB30D113 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A80025F70D8FF5FFE817A52A /* Foundation.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		D536A9F5BC46548BDD6C3213 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				FB3251538661F11C5D37ED89 /* Foundation.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		4CF46D35D4A5A010619BA84A /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				A8EEA10357C2F13281D91CCE /* iOS */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+		60B08529C9B31EBF6B37F81F /* Yaklet */ = {
+			isa = PBXGroup;
+			children = (
+				63DD5CE748E68427339DA055 /* Session.swift */,
+				543382592DEC0F21E14042D1 /* Workspace.swift */,
+				C72B32DCCA37E8470C535CEB /* Yaklet.swift */,
+				92CD45F1062EC1C8876B7D9A /* Info.plist */,
+				171C80F124C99B5D857B31AF /* Assets.xcassets */,
+			);
+			name = Yaklet;
+			path = Yaklet;
+			sourceTree = "<group>";
+		};
+		9FC2179F9F3BDC9A5BE418B3 = {
+			isa = PBXGroup;
+			children = (
+				CB769550A5C014C5ADF5E1CC /* Products */,
+				4CF46D35D4A5A010619BA84A /* Frameworks */,
+				60B08529C9B31EBF6B37F81F /* Yaklet */,
+				00CD58C41241CF06BB543E17 /* YakletUITests.swift */,
+			);
+			sourceTree = "<group>";
+		};
+		A8EEA10357C2F13281D91CCE /* iOS */ = {
+			isa = PBXGroup;
+			children = (
+				F15C0B7BC0D0D2EC045C501D /* Foundation.framework */,
+			);
+			name = iOS;
+			sourceTree = "<group>";
+		};
+		CB769550A5C014C5ADF5E1CC /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				56E898AA804DDCCADEAD3E41 /* Yaklet.app */,
+				8D7DCF7303D826C68DADA819 /* YakletUITests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		11B16E2AE2A69E7EF221426C /* YakletUITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 4D03E5E082A8717A715888B6 /* Build configuration list for PBXNativeTarget "YakletUITests" */;
+			buildPhases = (
+				B06ABAD044660BD464C7C6C8 /* Sources */,
+				D536A9F5BC46548BDD6C3213 /* Frameworks */,
+				9295ABED134427251A9EBA34 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				8AC1A173BA6C65DBEFE85DEB /* PBXTargetDependency */,
+			);
+			name = YakletUITests;
+			productName = YakletUITests;
+			productReference = 8D7DCF7303D826C68DADA819 /* YakletUITests.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+		39DD4E6A6103A24112A970E4 /* Yaklet */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = B984234FCB66B69284FA07F2 /* Build configuration list for PBXNativeTarget "Yaklet" */;
+			buildPhases = (
+				9E85AA50B6956B3370FE4DD4 /* Sources */,
+				B61A34EE998915D5FB30D113 /* Frameworks */,
+				F11BDD0ADC84BACCA6E9BA0F /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = Yaklet;
+			productName = Yaklet;
+			productReference = 56E898AA804DDCCADEAD3E41 /* Yaklet.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		B7D037D89E7394359A8A8549 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				LastSwiftUpdateCheck = 1600;
+				LastUpgradeCheck = 1600;
+			};
+			buildConfigurationList = 06D85CF508AAF1C0E86542C4 /* Build configuration list for PBXProject "Yaklet" */;
+			compatibilityVersion = "Xcode 3.2";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = 9FC2179F9F3BDC9A5BE418B3;
+			minimizedProjectReferenceProxies = 0;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = CB769550A5C014C5ADF5E1CC /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				39DD4E6A6103A24112A970E4 /* Yaklet */,
+				11B16E2AE2A69E7EF221426C /* YakletUITests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		9295ABED134427251A9EBA34 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		F11BDD0ADC84BACCA6E9BA0F /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				107A0DFDFDB9F422CB58DC52 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		9E85AA50B6956B3370FE4DD4 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				9988F55EFB4D53C628C57F9E /* Session.swift in Sources */,
+				C2B93C33EE425FDFA465DE53 /* Workspace.swift in Sources */,
+				3C2C81FE9F172DD14A22F662 /* Yaklet.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		B06ABAD044660BD464C7C6C8 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				D6BA24081F848F8318E01EA5 /* YakletUITests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		8AC1A173BA6C65DBEFE85DEB /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			name = Yaklet;
+			target = 39DD4E6A6103A24112A970E4 /* Yaklet */;
+			targetProxy = 3B178D3DC77EB125F4CEE26E /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		0C72D6FF96F17ADF8EED6122 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_ENABLE_OBJC_WEAK = NO;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MARKETING_VERSION = 0.1;
+				PRODUCT_BUNDLE_IDENTIFIER = chat.yaklet.YakletUITests;
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = Yaklet;
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		1A93DF3DD4C87932835D8CBA /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CLANG_ENABLE_OBJC_WEAK = NO;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Yaklet/Info.plist;
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+				MARKETING_VERSION = 0.1;
+				PRODUCT_BUNDLE_IDENTIFIER = chat.yaklet.Yaklet;
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				VALIDATE_PRODUCT = YES;
+				YAKLET_API = "";
+				YAKLET_WEB = "";
+			};
+			name = Release;
+		};
+		44876FEA6B5B9DC58B853721 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_ENABLE_OBJC_WEAK = NO;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MARKETING_VERSION = 0.1;
+				PRODUCT_BUNDLE_IDENTIFIER = chat.yaklet.YakletUITests.debug;
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = Yaklet;
+			};
+			name = Debug;
+		};
+		5AAE1A8FD62E0B8D732C2C24 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		B96D68B154AE19DCA9897102 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"DEBUG=1",
+					"$(inherited)",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		FBC6388C27E715D1C38B7406 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CLANG_ENABLE_OBJC_WEAK = NO;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Yaklet/Info.plist;
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+				MARKETING_VERSION = 0.1;
+				PRODUCT_BUNDLE_IDENTIFIER = chat.yaklet.Yaklet.debug;
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				YAKLET_API = "http://localhost:8787";
+				YAKLET_WEB = "http://localhost:3000";
+			};
+			name = Debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		06D85CF508AAF1C0E86542C4 /* Build configuration list for PBXProject "Yaklet" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				B96D68B154AE19DCA9897102 /* Debug */,
+				5AAE1A8FD62E0B8D732C2C24 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		4D03E5E082A8717A715888B6 /* Build configuration list for PBXNativeTarget "YakletUITests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				0C72D6FF96F17ADF8EED6122 /* Release */,
+				44876FEA6B5B9DC58B853721 /* Debug */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		B984234FCB66B69284FA07F2 /* Build configuration list for PBXNativeTarget "Yaklet" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				1A93DF3DD4C87932835D8CBA /* Release */,
+				FBC6388C27E715D1C38B7406 /* Debug */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = B7D037D89E7394359A8A8549 /* Project object */;
+}
