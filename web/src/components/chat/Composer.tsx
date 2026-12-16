@@ -20,6 +20,7 @@ import { BROADCASTS, MAX_BODY_CHARS, visibleTo } from "#/lib/protocol";
 import type { Channel } from "#/lib/protocol";
 import { humanSize } from "#/lib/uploads";
 import { MOST_SECONDS, Recorder } from "#/lib/voice";
+import Clip from "./Clip";
 import { Later } from "./Schedule";
 import { EmojiPicker } from "./EmojiPicker";
 import { FileBadge } from "./Media";
@@ -251,6 +252,7 @@ export function Composer({
     box.current?.focus();
   }
 
+  const [clip,showClip] = useState(false);
   const [later, schedule] = useState(false);
   const tooLong = [...text].length > MAX_BODY_CHARS;
   const failed = attachments.some((a) => a.failed);
@@ -391,6 +393,10 @@ export function Composer({
         >
           <Icon name="paperclip" size={18} />
         </button>
+        {!recorder && <button type="button" aria-label="Record a clip" title="Record a clip" className="grid size-8 shrink-0 cursor-pointer place-items-center rounded-md text-ink-soft hover:bg-ground" onClick={()=>showClip(true)}>
+          <svg width="17" height="17" viewBox="0 0 18 18" stroke="currentColor" strokeWidth="1.5" fill="none" aria-hidden><rect x="1" y="4" width="10" height="10" rx="2"/><path d="m11 8 5-3v8l-5-3z"/></svg>
+        </button>}
+        {clip && <Clip close={()=>showClip(false)} attach={file=>chat.attach(channel.id,[file],parentId)} />}
         <input
           ref={fileInput}
           type="file"

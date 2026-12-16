@@ -23,6 +23,8 @@ const { sessionToken, COOKIE } = await vite.ssrLoadModule("/src/server/session.t
 const { resolveTheme } = await vite.ssrLoadModule("/src/components/Appearance.tsx");
 const { messagePath, readTarget, safeReturn } = await vite.ssrLoadModule("/src/lib/links.ts");
 const { previewSlack } = await vite.ssrLoadModule("/src/lib/slack.ts");
+const { clipFile, clipType } = await vite.ssrLoadModule("/src/lib/clips.ts");
+const { prepare } = await vite.ssrLoadModule("/src/lib/uploads.ts");
 const cases = Number(process.env.FUZZ_CASES ?? 512);
 const seed = Number(process.env.FUZZ_SEED ?? 42137);
 assert.ok(Number.isSafeInteger(cases) && cases > 0 && Number.isSafeInteger(seed));
@@ -299,4 +301,16 @@ assert.equal(p.rooms.length,1);assert.equal(p.skipped,2);assert.equal(p.rooms[0]
 test("team emoji only render known codes outside code spans",()=>{
  const html=renderToStaticMarkup(formatBody(":yak: :unknown: `:yak:`",{people:[],images:new Map([[":yak:","/img"]])}));
  assert.equal(html.split("<img").length,2);assert.match(html,/:unknown:/);
+});
+
+test("camera and screen clips use supported file types and reject empty captures",async()=>{
+ assert.equal(clipType(t=>t==="video/mp4"),"video/mp4");
+ assert.equal(clipType(()=>false),undefined);
+ assert.throws(()=>clipFile([],"video/webm"));
+ assert.throws(()=>clipFile([new Blob(["body"])],"text/html"));
+ for(const mime of ["video/webm","video/mp4"]){
+ const f=clipFile([new Blob(["first"]),new Blob(["last"])],mime);
+ assert.equal(await f.text(),"firstlast");
+ assert.equal((await prepare(f)).contentType,mime);
+ }
 });

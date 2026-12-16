@@ -144,7 +144,12 @@ export function Files({ files, workspaceId }: { files: FileInfo[]; workspaceId: 
   return (
     <div className="flex flex-col gap-1.5 pt-1">
       {files.map((file) =>
-        playable(file.content_type) && !broken.has(file.id) ? (
+        ["video/mp4", "video/webm"].includes(file.content_type) ? (
+          <div key={file.id} className="max-w-md space-y-1">
+            <video className="max-h-80 max-w-full rounded-md bg-black" aria-label={file.name} controls playsInline preload="none" src={filePath(workspaceId,file.id)} />
+            <a href={filePath(workspaceId,file.id)} download={file.name} className="text-xs text-blue hover:underline">Download {file.name}</a>
+          </div>
+        ) : playable(file.content_type) && !broken.has(file.id) ? (
           <SoundCard key={file.id} file={file} workspaceId={workspaceId} />
         ) : (
           <FileCard key={file.id} file={file} workspaceId={workspaceId} />
