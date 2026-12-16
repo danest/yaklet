@@ -76,6 +76,7 @@ export function Sidebar({
       <NotificationsPrompt />
       <nav className="min-h-0 flex-1 overflow-y-auto overscroll-contain pb-3">
         <div className="pt-1">
+          <PlainRow chosen={pane.kind === "inbox"} onClick={() => show({kind:"inbox"})} icon={<Icon name="thread" size={14}/>}>Inbox</PlainRow>
           <PlainRow chosen={pane.kind === "saved"} onClick={() => show({ kind: "saved" })} icon={<Icon name="bookmark" size={14} />}>
             Saved for later
           </PlainRow>

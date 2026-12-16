@@ -44,6 +44,7 @@ mod connect;
 mod guests;
 mod knowledge;
 use guests::Guestness;
+mod inbox;
 mod models;
 pub(crate) mod pages;
 mod sites;
@@ -1188,6 +1189,7 @@ impl DurableObject for Workspace {
         knowledge::init(&sql);
         support::init(&sql);
         workflows::init(&sql);
+        inbox::init(&sql);
         let workspace = Self {
             state,
             sql,
@@ -1600,6 +1602,7 @@ impl Workspace {
                 self.someone_connected();
                 Ok(response)
             }
+            (Method::Post, ["inbox"]) => self.chat_inbox(&caller, body(&mut req).await?),
             (Method::Post, ["workflows"]) => self.workflow(&caller, body(&mut req).await?).await,
             (Method::Post, ["support"]) => self.support(&caller, body(&mut req).await?).await,
             (Method::Post, ["knowledge"]) => {
@@ -4013,9 +4016,11 @@ impl Workspace {
         // started or had replied in by then.
         let theirs = "(m.parent_id IS NULL
             OR EXISTS (SELECT 1 FROM mentions x WHERE x.message_id = m.id AND x.user_id = ?3)
-            OR EXISTS (SELECT 1 FROM messages t WHERE t.id = m.parent_id AND t.author_id = ?3)
+            OR EXISTS (SELECT 1 FROM thread_choices f WHERE f.owner=?3 AND f.mid=m.parent_id AND f.mode='follow')
+            OR (NOT EXISTS (SELECT 1 FROM thread_choices f WHERE f.owner=?3 AND f.mid=m.parent_id AND f.mode='mute') AND
+            (EXISTS (SELECT 1 FROM messages t WHERE t.id = m.parent_id AND t.author_id = ?3)
             OR EXISTS (SELECT 1 FROM messages t
-                WHERE t.parent_id = m.parent_id AND t.author_id = ?3 AND t.id < m.id))";
+                WHERE t.parent_id = m.parent_id AND t.author_id = ?3 AND t.id < m.id))))";
         let rows: Vec<UnreadRow> = self
             .sql
             .exec(
@@ -5464,6 +5469,14 @@ impl Workspace {
     /// among its people, marked removed, so what they said keeps a name.
     fn remove_person(&self, removal: &Removal) -> Api<()> {
         let user_id = removal.user_id.as_str();
+        self.sql.exec(
+            "DELETE FROM inbox_flags WHERE owner=?",
+            vec![user_id.into()],
+        )?;
+        self.sql.exec(
+            "DELETE FROM thread_choices WHERE owner=?",
+            vec![user_id.into()],
+        )?;
         // Someone it hasn't met yet is remembered, removed, so a request
         // the directory let through just before can't bring them in.
         self.sql.exec(
