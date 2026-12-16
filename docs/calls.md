@@ -13,5 +13,24 @@ values. Only use credentials you can share with members, with limited lifetimes
 and quotas. A peer-to-peer connection can reveal network addresses to the other
 participant. No media is recorded by Yaklet.
 
-Test both ends, disconnection, screen picker cancellation and restrictive NATs
-in your deployment. Automated tests cover workspace signaling and access checks.
+## Test a pair locally
+
+With the local development API running, run `npm run test:media` from
+`web`. Open http://localhost:3001 in two independent browser profiles,
+or point a debug Mac app at that origin with `YAKLET_WEB_URL`. Sign in as
+Ana and Bob. Open the same DM and choose Call. Check for **Join test call**
+on both clients before joining. Normal dev and production builds use real
+devices. The test client replaces only Call and Clip inputs. Voice notes
+still use a microphone.
+
+Check that both ends connect, mute and unmute, then share in each direction.
+Each player should show an advancing frame number. Leave and repeat with
+the other person joining first. Record a few seconds with **Test camera**,
+stop, attach and send. Play the recording on the other client. A relay
+may be needed even on one Mac when pairing WebKit with another browser.
+If both peers have exchanged descriptions but cannot connect, the attempt
+ends after 30 seconds.
+
+These synthetic tracks exercise playback, signaling and recording. Separately
+test real device permissions, screen picker cancellation and restrictive
+networks in your deployment.

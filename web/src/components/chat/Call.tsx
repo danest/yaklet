@@ -44,12 +44,14 @@ export default function Call({
     pc?: RTCPeerConnection;
     ended?: boolean;
     timer?: ReturnType<typeof setTimeout>;
+    deadline?: ReturnType<typeof setTimeout>;
   }>({}).current;
   const signal = <T,>(action: string, sdp?: string) =>
     team<T>(workspace, "calls", { channel, id, action, sdp });
   function end() {
     session.ended = true;
     clearTimeout(session.timer);
+    clearTimeout(session.deadline);
     stop(session.screen);
     stop(session.mic);
     session.pc?.close();
@@ -65,7 +67,8 @@ export default function Call({
   function failed(e: unknown) {
     if (!session.ended) {
       end();
-      fail(String(e));
+      watch(false);
+      fail(e instanceof Error ? e.message : String(e));
       say("Ended");
     }
   }
@@ -93,17 +96,22 @@ export default function Call({
         if (!el) return;
         el.srcObject = new MediaStream([track]);
         if (track.kind === "video") {
-          track.onunmute = () => watch(true);
+          // WebKit can unmute the negotiated track before a screen exists.
+          // Only reveal the player once the peer sends a frame.
+          track.onunmute = () => {
+            if (video.current?.videoWidth) watch(true);
+          };
           track.onmute = () => watch(false);
-          watch(!track.muted);
         }
       };
       pc.onconnectionstatechange = () => {
         if (session.ended) return;
         if (pc.connectionState === "failed")
           failed("Connection failed. Check the network or TURN configuration.");
-        else if (pc.connectionState === "connected") say("Connected");
-        else if (pc.connectionState === "disconnected") say("Reconnecting…");
+        else if (pc.connectionState === "connected") {
+          clearTimeout(session.deadline);
+          say("Connected");
+        } else if (pc.connectionState === "disconnected") say("Reconnecting…");
       };
       pc.addTrack(mic.getAudioTracks()[0], mic);
       let local: string | undefined;
@@ -122,6 +130,14 @@ export default function Call({
           local = undefined;
           if (session.ended) return;
           if (sdp && !pc.remoteDescription) {
+            say("Connecting…");
+            // Start the deadline only once both participants are present.
+            session.deadline = setTimeout(() => {
+              if (pc.connectionState !== "connected")
+                failed(
+                  "Couldn’t connect. Ask your workspace admin to check the TURN relay.",
+                );
+            }, 30000);
             await pc.setRemoteDescription({
               type: offerer ? "answer" : "offer",
               sdp,
@@ -226,8 +242,10 @@ export default function Call({
       </div>
       {!status && (
         <p className="text-xs text-ink-soft">
-          Direct WebRTC connection · Share your screen once connected. Leaving
-          the conversation ends the call.
+          {typeof navigator.mediaDevices?.getDisplayMedia === "function"
+            ? "Share your screen once connected."
+            : "You can view shared screens here. Use a supported browser to share yours."}{" "}
+          Leaving the conversation ends the call.
         </p>
       )}
       {error && <Problem>{error}</Problem>}
@@ -239,7 +257,8 @@ export default function Call({
       />
       <video
         ref={video}
-        hidden={!watching}
+        onPlaying={() => watch(true)}
+        hidden={!watching || status !== "Connected"}
         className="max-h-[45dvh] w-full bg-black"
         playsInline
         autoPlay
