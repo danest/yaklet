@@ -1,0 +1,45 @@
+plugins {
+    id 'com.android.application' version '8.6.1'
+    id 'org.jetbrains.kotlin.android' version '1.9.24'
+}
+android {
+    namespace "chat.yaklet.mobile"
+    compileSdk 35
+    defaultConfig {
+        applicationId "chat.yaklet.mobile"
+        minSdk 28
+        targetSdk 35
+        versionCode 1
+        versionName "0.1"
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+    }
+    buildTypes {
+        debug { applicationIdSuffix ".debug" }
+    }
+    buildTypes.each { variant ->
+        def local = variant.name == 'debug'
+        ['YAKLET_API': 'http://localhost:8787', 'YAKLET_WEB': 'http://localhost:3000'].each { key, fallback ->
+            def url = project.findProperty(key) ?: (local ? fallback : '')
+            variant.buildConfigField 'String', key, groovy.json.JsonOutput.toJson(url)
+        }
+    }
+    buildFeatures { compose true; buildConfig true }
+    composeOptions { kotlinCompilerExtensionVersion '1.5.14' }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = '17' }
+}
+dependencies {
+    implementation platform('androidx.compose:compose-bom:2024.05.00')
+    implementation 'androidx.activity:activity-compose:1.9.3'
+    implementation 'androidx.compose.material3:material3'
+    implementation 'androidx.compose.material:material-icons-core'
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+    androidTestImplementation 'androidx.test:runner:1.6.2'
+    androidTestImplementation 'androidx.test.ext:junit:1.2.1'
+    androidTestImplementation platform('androidx.compose:compose-bom:2024.05.00')
+    androidTestImplementation 'androidx.compose.ui:ui-test-junit4'
+    debugImplementation 'androidx.compose.ui:ui-test-manifest'
+}
