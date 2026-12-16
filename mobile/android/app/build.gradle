@@ -15,7 +15,7 @@ android {
         targetSdk 36
         versionCode = (System.getenv("YAKLET_BUILD") ?: "1").toInteger()
         versionName = System.getenv("YAKLET_VERSION") ?: "0.1"
-        ["YAKLET_PRIVACY_URL","YAKLET_DELETE_URL"].each { key ->
+        ["YAKLET_PRIVACY_URL","YAKLET_DELETE_URL","YAKLET_RELAY_ORIGIN"].each { key ->
             buildConfigField 'String',key,groovy.json.JsonOutput.toJson(System.getenv(key) ?: '')
         }
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"

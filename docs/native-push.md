@@ -2,6 +2,56 @@
 
 Native push is optional per deployment. Each user opts in from Account → Notify me of DMs and mentions, separately for each workspace. The server queues generic alerts for eligible unread mentions and direct messages. The payload has no message content, sender, channel ID or workspace ID. Opening a notification launches Yaklet. The Inbox shows the account’s accessible items.
 
+## Shared store app
+
+Companies use the shared app without a Firebase account or Apple signing identity.
+Their Worker needs the publisher's public `PUSH_RELAY` origin (HTTPS, no trailing
+slash) and the deployment's existing high-entropy `VAULT_KEY`. No per-company
+relay credential is issued. The publisher supplies the origin in the deployment
+template. To opt out, remove `PUSH_RELAY`. Existing direct-provider builds and
+Web Push work separately.
+
+### Publisher setup
+
+1. Deploy a **separate** relay Worker from `crates/server` with
+   `wrangler deploy --config wrangler.relay.toml`. Give it a stable HTTPS origin.
+   Set a random sealing secret once with
+   `openssl rand -hex 32 | wrangler secret put RELAY_KEY --config wrangler.relay.toml`.
+2. Configure Apple and Google as described below, adding
+   `--config wrangler.relay.toml` to each secret command. Keep the provider
+   keys on the relay. Use isolated builds and separate origins for staging.
+3. Set `YAKLET_RELAY_ORIGIN` for both [store builds](../mobile/RELEASE.md).
+   The apps contact only this compiled origin and require an exact match from
+   the company. A mismatch fails registration. There is no raw-token fallback.
+4. Before rollout, test both providers on physical phones, set budget alerts
+   and monitor aggregate HTTP status counts. Avoid request-body logging.
+
+### Delivery and limits
+
+The signed-in phone obtains a hash of a workspace/session-specific proof from
+its server. It posts the hash and provider token directly to the publisher
+without the user's login credential. The relay returns a randomized AES-GCM
+handle valid for 30 days with the hash as authenticated data. Refreshing renews
+the handle. The company stores the handle and derives the proof from its vault
+key when dispatching. Rotating the sealing key invalidates handles until phones
+refresh. Never rotate a company vault key to reset push.
+
+The relay sees device tokens, timing, network addresses and opaque identifiers.
+It receives no user identity, message text, team name or channel. Per-device
+Durable Objects deduplicate event hashes for ten minutes and limit delivery to
+ten attempts per minute. The edge limits requests per IP to 120 per minute per
+location. Temporary failures use the workspace retry queue. Unregistered devices
+are removed. Sign-out and opt-out remove the local subscription.
+
+Enrollment is open to independent servers. This protocol assumes possession
+of a provider token is private. It does not attest the app or verify company
+ownership. A party with a leaked token can enroll it, and a malicious operator
+can reuse a previously issued handle and its proof until expiry. Only a fixed
+generic notification can be sent. Review abuse controls before public launch.
+
+Run `node test/relay.mjs` from `web` after building the Worker. The test runs
+two isolated Workers and verifies provider signatures with generated keys.
+
 ## Apple
 
 Enable Push Notifications on the Apple app identifier and regenerate the signing profile. The device target uses the development environment for Debug and production for Release. Configure the matching environment in the Worker. Use a separate deployment for the sandbox. Debug and release use different bundle identifiers by default.

@@ -28,7 +28,7 @@ else
     plutil -replace YAKLET_API -string "${YAKLET_API:-http://localhost:8787}" "$info"
     plutil -replace YAKLET_WEB -string "${YAKLET_WEB:-http://localhost:3000}" "$info"
 fi
-for setting in YAKLET_DELETE_URL YAKLET_PRIVACY_URL; do
+for setting in YAKLET_RELAY_ORIGIN YAKLET_DELETE_URL YAKLET_PRIVACY_URL; do
     plutil -replace "$setting" -string "${!setting:-}" "$info"
 done
 cp Yaklet/PrivacyInfo.xcprivacy "$app/"

@@ -122,7 +122,7 @@ async fn jwt(pem: &str, header: Value, claims: Value, apple: bool) -> Result<Str
     ))
 }
 
-async fn post(url: &str, headers: Headers, body: String) -> Result<Response> {
+pub(super) async fn post(url: &str, headers: Headers, body: String) -> Result<Response> {
     let mut init = RequestInit::new();
     init.with_method(Method::Post)
         .with_headers(headers)

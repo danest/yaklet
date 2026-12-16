@@ -17,7 +17,8 @@ export const orders = { status: "processing", calls: 0 };
 export const pushes=[];
 const pushKeys=process.env.YAKLET_TEST_PUSH==="1"?await crypto.subtle.generateKey({name:"ECDSA",namedCurve:"P-256"},true,["sign","verify"]):null;
 const mobilePush = process.env.YAKLET_TEST_NATIVE_PUSH === "1"
-  ? await import("./native-providers.mjs") : null;
+  ? await import("./native-providers.mjs")
+  : process.env.YAKLET_TEST_RELAY === "1" ? await import("./relay-fixture.mjs") : null;
 const testConnectors = process.env.YAKLET_TEST_CONNECTORS === "1";
 const worker = new Miniflare({
   cf: false,

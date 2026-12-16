@@ -90,3 +90,20 @@ test("Android requires an upload key and the matching public Firebase client", (
     assert.deepEqual(check("android", env), ["YAKLET_FIREBASE_CLIENT"]);
   }
 });
+
+test("the shared app pins one canonical HTTPS relay origin", () => {
+  const ios = { ...common, YAKLET_TEAM_ID: "ABCDE12345" };
+  for (const value of [
+    "http://push.publisher.org",
+    "https://push.publisher.org/path",
+    "https://push.publisher.org/",
+  ]) {
+    assert.deepEqual(check("ios", { ...ios, YAKLET_RELAY_ORIGIN: value }), [
+      "YAKLET_RELAY_ORIGIN",
+    ]);
+  }
+  assert.deepEqual(
+    check("ios", { ...ios, YAKLET_RELAY_ORIGIN: "https://push.publisher.org" }),
+    [],
+  );
+});

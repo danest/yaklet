@@ -14,12 +14,11 @@ For a local preview with no preset server, run
 `(cd mobile/android && ./gradlew :app:assembleDebug -PYAKLET_GENERIC=true)`.
 Use fresh simulator data so a previously selected server is not restored.
 
-Chat works without push. Direct [native push](../docs/native-push.md) needs
-server credentials matching the installed app. Independent operators who
-want push should provision their own signed build, identifiers and provider
-configuration. Update the identifiers in the project and release checks
-together for a fork. Never share the publisher's private keys with tenants.
-There is no shared push relay.
+Set `YAKLET_RELAY_ORIGIN` to the publisher's canonical HTTPS relay origin
+when building both shared store apps. Use the same value for the template's
+`PUSH_RELAY`. See [shared push](../docs/native-push.md). Company servers
+need no publisher credentials. Leave the origin unset only for private
+direct-provider builds. Chat works without push.
 
 ## Prepare the publisher
 

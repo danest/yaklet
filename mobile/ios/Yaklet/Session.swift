@@ -196,9 +196,26 @@ private final class NoRedirect: NSObject, URLSessionTaskDelegate {
         defer { if self.token == session { self.changingAlerts = false } }
         for id in ids where self.token == session && (interactive || self.alertTeams.contains(id)) {
           do {
-            let endpoint = "apns:" + (try result.get())
+            var endpoint = "apns:" + (try result.get())
+            let route = "/workspaces/" + id + "/push"
+            let configured = Bundle.main.infoDictionary?["YAKLET_RELAY_ORIGIN"] as? String ?? ""
+            if !configured.isEmpty {
+              // Never take a token destination from a workspace or QR code.
+              guard let relay = Config.origin("YAKLET_RELAY_ORIGIN"), relay.scheme == "https"
+              else { throw URLError(.badURL) }
+              let challenge = try await self.request(route, ["action": "relay"])
+              guard challenge.str("origin") == configured, self.token == session
+              else { throw URLError(.badServerResponse) }
+              let result = try await self.request(
+                "v1/register", ["endpoint": endpoint, "binding": challenge.str("binding")],
+                auth: "", base: relay)
+              endpoint = result.str("endpoint")
+              guard endpoint.hasPrefix("relay:"), self.token == session,
+                interactive || self.alertTeams.contains(id)
+              else { throw URLError(.badServerResponse) }
+            }
             _ = try await self.request(
-              "/workspaces/" + id + "/push",
+              route,
               [
                 "action": "add", "endpoint": endpoint,
                 "offset": -TimeZone.current.secondsFromGMT() / 60,
