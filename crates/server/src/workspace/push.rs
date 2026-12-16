@@ -1,4 +1,5 @@
 use super::*;
+mod native;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use serde_json::json;
 use worker::{
@@ -100,6 +101,10 @@ impl Workspace {
         let Some(session) = c.session.as_deref() else {
             return fail(403, "Sign in to manage devices.");
         };
+        if q.action == "remove-native" {
+            self.sql.exec("DELETE FROM devices WHERE session=? AND (endpoint LIKE 'apns:%' OR endpoint LIKE 'fcm:%')", vec![session.into()])?;
+            return json(&true);
+        }
         let owned = vec![q.endpoint.as_str().into(), session.into()];
         if q.action == "status" {
             let active = self.count(
@@ -113,11 +118,18 @@ impl Workspace {
                 .exec("DELETE FROM devices WHERE endpoint=? AND session=?", owned)?;
             return json(&true);
         }
-        if self.push_config().is_none() {
+        let native = q.endpoint.starts_with("apns:") || q.endpoint.starts_with("fcm:");
+        if !native && self.push_config().is_none() {
             return fail(503, "Push is not configured.");
         }
+        if native && native::for_device(&self.env, &q.endpoint).is_none() {
+            return fail(
+                400,
+                "Unsupported token or native alerts are not configured.",
+            );
+        }
         if q.action != "add"
-            || provider(&q.endpoint).is_none()
+            || (!native && provider(&q.endpoint).is_none())
             || !(0..1440).contains(&q.quiet_start)
             || !(0..1440).contains(&q.quiet_end)
             || q.offset.abs_diff(0) > 840
@@ -125,11 +137,16 @@ impl Workspace {
             return fail(400, "Unsupported provider or quiet hours.");
         }
         if self.count(
-            "SELECT COUNT(*) AS n FROM devices WHERE owner=? AND endpoint!=?",
-            vec![c.user_id.as_str().into(), q.endpoint.as_str().into()],
+            "SELECT COUNT(*) AS n FROM devices WHERE owner=? AND endpoint!=? AND expires>? AND NOT (?=1 AND session=? AND (endpoint LIKE 'apns:%' OR endpoint LIKE 'fcm:%'))",
+            vec![c.user_id.as_str().into(), q.endpoint.as_str().into(),now_ms().into(),i64::from(native).into(),session.into()],
         )? >= 10
         {
             return fail(400, "Remove an old device first.");
+        }
+        if native {
+            // A native session represents one app installation. Token rotation
+            // must not leave earlier tokens subscribed.
+            self.sql.exec("DELETE FROM devices WHERE session=? AND (endpoint LIKE 'apns:%' OR endpoint LIKE 'fcm:%')",vec![session.into()])?;
         }
         self.sql.exec(
             "INSERT OR REPLACE INTO devices VALUES(?,?,?,?,?,?,?)",
@@ -146,7 +163,10 @@ impl Workspace {
         json(&true)
     }
     pub(super) async fn queue_push(&self, mid: i64) -> Api<()> {
-        if self.env.var("PUSH_CONTACT").is_err() {
+        if self.env.var("PUSH_CONTACT").is_err()
+            && self.env.secret("APNS_CONFIG").is_err()
+            && self.env.secret("FCM_SERVICE_ACCOUNT").is_err()
+        {
             return Ok(());
         }
         let due = now_ms() + 5000;
@@ -161,9 +181,7 @@ impl Workspace {
         Ok(())
     }
     pub(super) async fn push_due(&self) -> Api<()> {
-        let Some((public, key, contact)) = self.push_config() else {
-            return Ok(());
-        };
+        let web = self.push_config();
         let now = now_ms();
         self.sql
             .exec("DELETE FROM devices WHERE expires<=?", vec![now.into()])?;
@@ -186,21 +204,28 @@ impl Workspace {
                 && !self.muted_by(c)?.contains(u)
                 && self.paused_until(u)?.unwrap_or(0) <= now
                 && self.read_position(u, c)? < j.mid
-                && let Some(aud) = provider(&j.endpoint)
             {
-                let token = signed(&key, &aud, &contact).await?;
-                let headers = Headers::new();
-                headers.set("TTL", "600")?;
-                headers.set("Authorization", &format!("vapid t={token}, k={public}"))?;
-                let mut init = RequestInit::new();
-                init.with_method(Method::Post)
-                    .with_headers(headers)
-                    .with_redirect(RequestRedirect::Manual);
-                let request = Request::new_with_init(&j.endpoint, &init)?;
-                let code = Fetch::Request(request)
-                    .send()
-                    .await
-                    .map_or(503, |r| r.status_code());
+                let code = if let Some(native) = native::for_device(&self.env, &j.endpoint) {
+                    native.deliver(&j.endpoint).await.unwrap_or(503)
+                } else if let (Some(aud), Some((public, key, contact))) =
+                    (provider(&j.endpoint), web.as_ref())
+                {
+                    let token = signed(key, &aud, contact).await?;
+                    let headers = Headers::new();
+                    headers.set("TTL", "600")?;
+                    headers.set("Authorization", &format!("vapid t={token}, k={public}"))?;
+                    let mut init = RequestInit::new();
+                    init.with_method(Method::Post)
+                        .with_headers(headers)
+                        .with_redirect(RequestRedirect::Manual);
+                    let request = Request::new_with_init(&j.endpoint, &init)?;
+                    Fetch::Request(request)
+                        .send()
+                        .await
+                        .map_or(503, |r| r.status_code())
+                } else {
+                    400
+                };
                 if code == 410 || code == 404 {
                     self.sql.exec(
                         "DELETE FROM devices WHERE endpoint=? AND session=?",
