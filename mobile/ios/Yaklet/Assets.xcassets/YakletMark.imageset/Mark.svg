@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="100 100 824 824">
+  <!-- The app icon (crates/app/assets/icon.svg) without its shadow, filling the tab. -->
+  <defs>
+    <linearGradient id="body" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3f82e8"/>
+      <stop offset="1" stop-color="#1a4fb0"/>
+    </linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#body)"/>
+  <g fill="#ffffff" stroke="#ffffff" stroke-linejoin="round">
+    <path d="M330 470 C 222 462 168 384 204 246 C 222 330 272 378 404 394 Z" stroke-width="8"/>
+    <path d="M694 470 C 802 462 856 384 820 246 C 802 330 752 378 620 394 Z" stroke-width="8"/>
+    <rect x="252" y="380" width="520" height="360" rx="150" stroke="none"/>
+    <path d="M340 690 L 300 812 L 450 718 Z" stroke-width="12"/>
+  </g>
+  <g fill="#2560c4">
+    <circle cx="414" cy="560" r="34"/>
+    <circle cx="512" cy="560" r="34"/>
+    <circle cx="610" cy="560" r="34"/>
+  </g>
+</svg>
