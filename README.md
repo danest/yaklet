@@ -1830,6 +1830,13 @@ a second message arrives live and asks macOS to quit the app.
 
 ## Deploy to Cloudflare
 
+For a new self-hosted team, use the [single-Worker installation template](deploy/cloudflare/README.md).
+It packages the web app, API, mobile gateway and desktop API together. The
+publisher configures the shared relay once. The company needs no store keys.
+The first owner enters their setup token on the sign-in page.
+
+### Separate API and web deployments
+
 Deploy the API with Wrangler first. The web app reaches it through a
 service binding. Its deploy script builds with Vite and uses the local
 Cloudflare CLI (`cf`) to deploy that build. To verify the target and
