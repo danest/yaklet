@@ -2069,16 +2069,16 @@ mod tests {
 
     #[test]
     fn the_start_of_a_secret_waits_while_its_written() {
-        let secrets = hidden(&[("CF_TOKEN", "cf_live_0123456789abcdef")]);
-        let mut writing = reply("Your token is cf_live_0123");
+        let secrets = hidden(&[("CF_TOKEN", "test-example")]);
+        let mut writing = reply("Your token is test-ex");
         writing.steps.clear();
         assert_eq!(writing.body(&secrets), "Your token is");
-        writing.text.push_str("456789abcdef, there.");
+        writing.text.push_str("ample, there.");
         assert_eq!(writing.body(&secrets), "Your token is [CF_TOKEN], there.");
         // Ended, nothing waits: it never will be the rest.
-        let mut ended = reply("It ends with cf_live_01");
+        let mut ended = reply("It ends with test-e");
         ended.end(WorkState::Done, None);
-        assert_eq!(ended.body(&secrets), "It ends with cf_live_01");
+        assert_eq!(ended.body(&secrets), "It ends with test-e");
         // Text that merely ends as no secret starts goes as it is.
         assert_eq!(reply("Deployed.").body(&secrets), "Deployed.");
     }

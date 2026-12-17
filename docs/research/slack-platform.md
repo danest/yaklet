@@ -133,7 +133,7 @@ settings:
 
 From [Sending messages using incoming webhooks](https://docs.slack.dev/messaging/sending-messages-using-incoming-webhooks):
 
-- **A URL like `https://hooks.slack.com/services/T00000000/B00000000/XXXXXXXXXXXXXXXXXXXXXXXX`,**
+- **A URL like `https://hooks.slack.com/services/{team}/{app}/{secret}`,**
   "specific to a single user and a single channel".
   - It's made in the app's settings, or handed out by the OAuth install with the `incoming-webhook`
     scope; the installer picks the channel.

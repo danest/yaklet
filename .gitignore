@@ -10,3 +10,20 @@ node_modules
 
 # The cf CLI's cache of which Cloudflare account it uses
 .cloudflare/
+
+# Local credentials and per-environment overrides
+.env
+.env.*
+*.env
+.dev.vars.*
+!.env.example
+!.dev.vars.example
+*.pem
+*.p8
+*.p12
+*.key
+*.keystore
+*.jks
+*.mobileprovision
+google-services.json
+*-firebase-adminsdk-*.json

@@ -1361,7 +1361,7 @@ mod tests {
 
     #[test]
     fn sign_in_links_give_their_token() {
-        let token = "0f736a1eecd79ab39ea8396c";
+        let token = "abcd1234";
         assert_eq!(
             sign_in_token(&format!("https://chat.example.com/signin?link={token}")).as_deref(),
             Some(token)
