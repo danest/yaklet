@@ -90,8 +90,10 @@ cannot be matched to the original text falls back to the full message.
 - **Compare** sends the same request to two or three agents. Each runs
   separately and may incur provider charges. Save a preferred set on this
   device for the channel, then choose **Use saved agents** on another review.
-  Different explicit assessments are flagged. Check the evidence even
-  when the agents use the same label.
+  End with one proposed action, such as “Should we refund now?” Yaklet
+  compares explicit recommendations to proceed, wait or decline. A
+  difference in confidence alone does not trigger a disagreement. Review
+  the evidence yourself when the answer lacks a clear decision.
 - **Summarize** starts with the loaded messages. Use **Context** to narrow
   them. Follow numbered links to verify claims, open questions and owners.
   A valid message number alone cannot establish that a claim is correct.

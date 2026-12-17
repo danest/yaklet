@@ -240,13 +240,41 @@ test("access loss, cross-customer responses and stale orders fail closed", async
   ])
     assert.equal(live.unchanged(initial, { ...initial, ...changed }), false);
 });
-test("comparison flags explicit differing assessments without guessing from free text", () => {
-  assert.ok(r.differentAssessments(["Supported. [1]", "Unclear: pending [2]"]));
-  assert.ok(
-    !r.differentAssessments([
-      "Supported. [1]",
-      "supported [2]",
-      "I see disputed charges.",
+test("confidence differences alone never trigger a disagreement", () => {
+  const original = [
+    "Unclear: [1] shows one succeeded and one failed USD 89.00 charge, and [2] says the two bank entries may not both have posted. Do not refund yet; first confirm which charges actually settled.",
+    "Disputed: the provided events show one succeeded charge and one failed payment [1]; two banking entries do not establish two completed charges because their posting status is unknown [2]. Do not refund yet; verify whether both entries posted and reconcile them with the payment records.",
+  ];
+  assert.match(r.compareDecisions(original), /No clear comparison/);
+  const waiting = original.map((a) => "Decision: Wait\n" + a);
+  assert.match(r.compareDecisions(waiting), /recommend waiting/);
+  assert.match(
+    r.compareDecisions([
+      waiting[0],
+      "Decision: Proceed\nUnclear but issue it now.",
     ]),
+    /different actions/,
   );
+});
+test("compare only explicit decisions and never claim agreement on partial answers", () => {
+  const one = "Decision: Proceed\nSupported. [1]";
+  const two = "**Decision:** Decline\nSupported, but do not proceed.";
+  assert.match(r.compareDecisions([one, two]), /different actions/);
+  assert.match(
+    r.compareDecisions([one, two, "Decision: Unknown"]),
+    /different actions/,
+  );
+  assert.match(r.compareDecisions([one, one, one]), /All three/);
+  for (const x of [
+    "Decision: Unknown",
+    "Quoted: Decision: Wait",
+    "Decision: Wait or proceed",
+    "Decision: Wait\nDecision: Proceed",
+    "Decision: Proceed\n**Decision:** Wait",
+    "Unclear.",
+  ]) {
+    assert.match(r.compareDecisions([one, x]), /No clear/);
+  }
+  assert.equal(r.compareDecisions([one, ""]), undefined);
+  assert.equal(r.compareDecisions([one]), undefined);
 });
