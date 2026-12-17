@@ -7,6 +7,7 @@ const vite = await createServer({
   server: { middlewareMode: true, watch: null, hmr: false, ws: false },
 });
 after(() => vite.close());
+const live = await vite.ssrLoadModule("/src/lib/reviewSupport.ts");
 const r = await vite.ssrLoadModule("/src/lib/review.ts");
 const { askPrivately } = await vite.ssrLoadModule("/src/lib/specialists.ts");
 const root = { id: 1, channel_id: "c", body: "original" };
@@ -164,4 +165,74 @@ test("on-device memory uses an unambiguous workspace, account, channel and agent
     if (original) Object.defineProperty(globalThis, "localStorage", original);
     else delete globalThis.localStorage;
   }
+});
+
+const target = { agent_id: "a", channel_id: "dm" };
+const query = { ticket: "T-412", name: false, payments: false };
+const order = {
+  source: "Orders",
+  id: "Y1",
+  status: "shipped",
+  customer_id: "C",
+  checked_ms: 1234,
+};
+const event = {
+  customer: "C",
+  order: "Y1",
+  status: "succeeded",
+  currency: "usd",
+  amount: 8900,
+};
+const demo = {
+  ticket: {
+    ticket: { id: "T-412", order: "Y1", customer: "C" },
+    status: "open",
+    version: 1,
+  },
+  order,
+  customer: {
+    customer: { id: "C", name: "Mira", email: "private" },
+    payment_access: true,
+    payment_events: [
+      event,
+      { ...event, order: "Y2", status: "unrelated" },
+      { ...event, customer: "wrong", status: "private" },
+    ],
+  },
+};
+const load = (q = {}, values = demo) =>
+  live.lookup("w", target, { ...query, ...q }, async (w, p) => {
+    assert.equal(w, "w");
+    assert.deepEqual(p.agent, target);
+    return values[p.action];
+  });
+test("support context is minimal by default and restricts events to this order and customer", async () => {
+  const minimal = await load({}, { ...demo, customer: undefined });
+  assert.doesNotMatch(minimal.text, /Mira|succeeded|private/);
+  const full = await load({ payments: true, name: true });
+  assert.match(full.text, /succeeded USD\s89.00/);
+  assert.match(full.text, /Mira/);
+  assert.doesNotMatch(full.text, /unrelated|private/);
+});
+test("access loss, cross-customer responses and stale orders fail closed", async () => {
+  await assert.rejects(
+    load(
+      { payments: true },
+      { ...demo, customer: { ...demo.customer, payment_access: false } },
+    ),
+    /payment access/,
+  );
+  await assert.rejects(
+    load({}, { ...demo, order: { ...order, customer_id: "other" } }),
+    /do not match/,
+  );
+  const initial = await load();
+  assert.equal(live.unchanged(initial, { ...initial, checked: 2345 }), true);
+  for (const changed of [
+    { version: 2 },
+    { customer: "other" },
+    { agent: { ...target, agent_id: "other" } },
+    await load({}, { ...demo, order: { ...order, status: "delivered" } }),
+  ])
+    assert.equal(live.unchanged(initial, { ...initial, ...changed }), false);
 });

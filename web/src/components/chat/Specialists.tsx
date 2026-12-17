@@ -2,6 +2,8 @@ import { messagePath } from "#/lib/links";
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Button, Problem } from "#/components/ui";
+import { lookup, unchanged, type Snapshot } from "#/lib/reviewSupport";
+import { ReviewSupport } from "./ReviewSupport";
 import { ReviewMemory } from "./ReviewMemory";
 import { ReviewLibrary } from "./ReviewLibrary";
 import {
@@ -114,12 +116,16 @@ export function ReviewDialog({
   const context = evidence(selected, state.people, doc);
   const valid = () =>
     current() && selected.every((m) => reviewable(chat.get(), m));
+  const [looking, checking] = useState(false);
+  const [record, link] = useState<Snapshot>();
   const [note, remember] = useState("");
   const scope =
     mode === "Ask" && chosen.length === 1 && state.me === owner && owner
       ? memoryScope(chat.workspaceId, owner, source.channel_id, chosen[0])
       : "";
   function select(ids: string[]) {
+    checking(false);
+    link(undefined);
     remember("");
     setAgents(ids);
   }
@@ -130,6 +136,9 @@ export function ReviewDialog({
       [
         summary ? "" : question.trim(),
         context,
+        scope && record
+          ? record.text + "\nChecked " + new Date(record.checked).toISOString()
+          : "",
         scope && note ? "My preference: " + note : "",
       ]
         .filter(Boolean)
@@ -141,23 +150,50 @@ export function ReviewDialog({
   const tooLong = prompts.some((p) => !fits(p.text));
   async function send() {
     wait(true);
+    let sent = 0;
     problem("");
     try {
       for (const { id, text: prompt } of prompts) {
         if (!valid()) throw Error("Source changed. Reopen this review.");
-        const review = await askPrivately(chat, id, prompt, valid, (agent) =>
-          verifyReferences(
-            chat.workspaceId,
-            [template, doc].filter((d): d is Reference => !!d),
-            agent,
-          ),
+        const review = await askPrivately(
+          chat,
+          id,
+          prompt,
+          valid,
+          async (agent) => {
+            await verifyReferences(
+              chat.workspaceId,
+              [template, doc].filter((d): d is Reference => !!d),
+              agent,
+            );
+            if (scope && record) {
+              const latest = await lookup(
+                chat.workspaceId,
+                agent,
+                record.query,
+              );
+              if (!unchanged(record, latest))
+                throw Error(
+                  "Support data changed. Refresh and review before sending.",
+                );
+            }
+          },
         );
+        sent++;
         set((list) => [...list, review]);
       }
     } catch (e) {
+      link(undefined);
       problem(
         (e as Error).message +
-          " Check the agent DMs for requests already sent.",
+          (record
+            ? " Support status unknown. Last checked " +
+              new Date(record.checked).toLocaleTimeString() +
+              "."
+            : "") +
+          (sent
+            ? " Check the agent DMs for requests already sent."
+            : " Nothing was sent."),
       );
     } finally {
       wait(false);
@@ -332,6 +368,20 @@ export function ReviewDialog({
             })}
           </div>
           {scope && (
+            <ReviewSupport
+              key={scope + "-lookup"}
+              chat={chat}
+              id={chosen[0]}
+              seed={source.body}
+              record={record}
+              checking={checking}
+              change={(v) => {
+                link(v);
+                problem("");
+              }}
+            />
+          )}
+          {scope && (
             <ReviewMemory
               key={scope}
               scope={scope}
@@ -368,6 +418,7 @@ export function ReviewDialog({
           <Button
             busy={busy}
             disabled={
+              looking ||
               tooLong ||
               !!doc?.doc.warnings.length ||
               incomplete ||
