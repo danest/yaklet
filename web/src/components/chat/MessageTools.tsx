@@ -4,22 +4,28 @@ import { Button, Problem } from "../ui";
 import type { Chat } from "#/lib/chat";
 import { channelTitle, useChat } from "#/lib/chat";
 import type { Message } from "#/lib/protocol";
+import { ReviewDialog } from "./Specialists";
+import { reviewable } from "#/lib/review";
+import { eligibleAgents } from "#/lib/specialists";
 import { Later } from "./Schedule";
 import { team } from "#/lib/team";
 import { messagePath } from "#/lib/links";
 export default function MessageTools({
   chat,
   message,
+  quote,
   close,
 }: {
   chat: Chat;
   message: Message;
+  quote: string;
   close: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null),
     state = useChat(chat);
   const [to, set] = useState(""),
     [error, fail] = useState("");
+  const [asking, ask] = useState(false);
   const [later, schedule] = useState(false);
   const [mode, change] = useState("");
   async function update(action: string) {
@@ -51,6 +57,16 @@ export default function MessageTools({
     chat.showNotice(text);
     close();
   }
+  if (asking)
+    return (
+      <ReviewDialog
+        chat={chat}
+        state={state}
+        source={message}
+        seed={quote || message.body}
+        close={close}
+      />
+    );
   if (later)
     return (
       <Later
@@ -77,6 +93,11 @@ export default function MessageTools({
           Close
         </Button>
       </header>
+      {reviewable(state, message) && eligibleAgents(state).length > 0 && (
+        <Button variant="plain" onClick={() => ask(true)}>
+          {quote ? "Ask privately about selection" : "Ask privately"}
+        </Button>
+      )}
       <div className="flex items-center gap-2">
         <input
           aria-label="Message link"

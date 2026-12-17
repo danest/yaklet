@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Button, Problem } from "#/components/ui";
-import { type Chat, type ChatState } from "#/lib/chat";
+import { reviewable } from "#/lib/review";
+import type { Message } from "#/lib/protocol";
+import { typingKey, type Chat, type ChatState } from "#/lib/chat";
 import {
   eligibleAgents,
   answer,
@@ -13,11 +15,11 @@ import {
 export function Specialists({
   chat,
   state,
-  seed,
+  source,
 }: {
   chat: Chat;
   state: ChatState;
-  seed: string;
+  source: Message;
 }) {
   const [open, show] = useState(false);
   if (!open && !eligibleAgents(state).length) return null;
@@ -33,14 +35,16 @@ export function Specialists({
         <ReviewDialog
           state={state}
           chat={chat}
-          seed={seed}
+          source={source}
+          seed={source.body}
           close={() => show(false)}
         />
       )}
     </>
   );
 }
-function ReviewDialog({
+export function ReviewDialog({
+  source: initial,
   chat,
   state,
   seed,
@@ -48,21 +52,32 @@ function ReviewDialog({
 }: {
   chat: Chat;
   state: ChatState;
+  source: Message;
   seed: string;
   close: () => void;
 }) {
+  const [source] = useState(initial);
   const dialog = useRef<HTMLDialogElement>(null);
   const [chosen, select] = useState<string[]>([]);
-  const [question, edit] = useState(seed.slice(0, 2500));
+  const [question, edit] = useState(seed);
   const [reviews, set] = useState<Review[]>([]);
   const [error, problem] = useState("");
   const [busy, wait] = useState(false);
   const [copied, copy] = useState("");
+  const [draft, setDraft] = useState<string>();
+  const [owner] = useState(state.me);
+  const alive = useRef(false);
+  const current = () =>
+    alive.current && owner === chat.get().me && reviewable(chat.get(), source);
   const agents = eligibleAgents(state);
   useEffect(() => {
     const el = dialog.current!;
     el.showModal();
-    return () => el.close();
+    alive.current = true;
+    return () => {
+      alive.current = false;
+      el.close();
+    };
   }, []);
   async function send() {
     wait(true);
@@ -79,7 +94,7 @@ function ReviewDialog({
           question,
           batch,
         );
-        const review = await askPrivately(chat, id, prompt);
+        const review = await askPrivately(chat, id, prompt, current);
         set((list) => [...list, review]);
       }
     } catch (e) {
@@ -94,6 +109,7 @@ function ReviewDialog({
       ref={dialog}
       aria-label="Private agent review"
       onCancel={close}
+      onClick={(e) => e.stopPropagation()}
       onKeyDown={(e) => e.stopPropagation()}
       className="m-auto max-h-[90dvh] w-[min(610px,94vw)] space-y-4 overflow-y-auto rounded-xl bg-paper p-4 text-sm text-ink shadow-xl backdrop:bg-slate-950/40"
     >
@@ -104,8 +120,8 @@ function ReviewDialog({
         </Button>
       </div>
       <p className="text-ink-soft">
-        Each agent gets the question in a separate DM. Only you see the answers
-        here.
+        Answers stay in your agent DMs until you share them. Agents may have
+        prior conversation history and connected tools.
       </p>
       {reviews.length === 0 ? (
         <fieldset disabled={busy} className="space-y-4">
@@ -118,6 +134,9 @@ function ReviewDialog({
               onChange={(e) => edit(e.target.value)}
             />
           </label>
+          {question.length > 2500 && (
+            <Problem>Shorten the question to 2,500 characters.</Problem>
+          )}
           <div className="space-y-2">
             {agents.map((a) => {
               const id = a.user_id,
@@ -161,7 +180,12 @@ function ReviewDialog({
           </p>
           <Button
             busy={busy}
-            disabled={!question.trim() || !chosen.length}
+            disabled={
+              !reviewable(state, source) ||
+              question.length > 2500 ||
+              !question.trim() ||
+              !chosen.length
+            }
             onClick={send}
           >
             Ask privately
@@ -192,6 +216,14 @@ function ReviewDialog({
                   <span className="text-xs text-ink-soft">
                     {["Evidence", "Second opinion", "Customer draft"][i]}
                   </span>
+                  {done && draft === undefined && (
+                    <Button
+                      variant="quiet"
+                      onClick={() => setDraft(reply.body)}
+                    >
+                      Edit for thread
+                    </Button>
+                  )}
                   {done && (
                     <Button
                       variant="quiet"
@@ -217,6 +249,44 @@ function ReviewDialog({
               </div>
             );
           })}
+          {draft !== undefined && (
+            <div className="space-y-2">
+              <label className="block font-semibold">
+                Public thread reply
+                <textarea
+                  autoFocus
+                  className="mt-1 w-full min-h-28 rounded-md border border-field p-2 font-normal"
+                  value={draft}
+                  onChange={(e) => setDraft(e.target.value)}
+                />
+              </label>
+              <p className="text-xs text-ink-soft">
+                Check for private details and mentions. This will post as you in
+                #{state.channels.find((c) => c.id === source.channel_id)?.name}.
+              </p>
+              <Button
+                disabled={!draft.trim()}
+                onClick={() => {
+                  const parent = source.parent_id ?? source.id;
+                  if (
+                    !current() ||
+                    chat.get().attachments[typingKey(source.channel_id, parent)]
+                      ?.length ||
+                    !chat.send(source.channel_id, draft, parent)
+                  )
+                    return problem(
+                      "Check the original message and clear pending attachments before sharing.",
+                    );
+                  close();
+                }}
+              >
+                Post to thread
+              </Button>
+              <Button variant="quiet" onClick={() => setDraft(undefined)}>
+                Discard
+              </Button>
+            </div>
+          )}
         </>
       )}
       {error && <Problem>{error}</Problem>}
