@@ -73,6 +73,18 @@ pub struct Ask {
     pub tools: Vec<Value>,
 }
 
+impl Ask {
+    // Only restrict a turn. A message prefix can never grant access.
+    fn private_review(&self) -> bool {
+        self.thread.is_none()
+            && self
+                .text
+                .strip_prefix("Private review ")
+                .and_then(|s| s.split_once(". "))
+                .is_some_and(|(id, _)| id.len() == 8 && id.bytes().all(|c| c.is_ascii_hexdigit()))
+    }
+}
+
 /// Something its owner should hear about, if they aren't looking.
 pub struct HeadsUp {
     pub channel_id: String,
@@ -934,10 +946,14 @@ impl AgentHost {
         }
         conversation.busy = true;
         conversation.used = turn;
+        // Keep ordinary DM history intact. The one-shot session neither reads
+        // nor replaces it, and has no Yaklet MCP servers or conversation intro.
+        let isolated = ask.private_review();
+        let close_after = isolated && runner.closes_sessions;
         let session = conversation
             .session
             .clone()
-            .filter(|(of, _)| *of == generation)
+            .filter(|(of, _)| !isolated && *of == generation)
             .map(|(_, session)| session);
         let current = conversation.current.clone();
         let started = conversation.started.clone();
@@ -946,7 +962,11 @@ impl AgentHost {
         let chosen = runner.setup.chosen.clone();
         // Its own session's, not whichever reported last.
         let known = conversation.settings.clone();
-        let tools = ask.tools.clone();
+        let tools = if isolated {
+            Vec::new()
+        } else {
+            ask.tools.clone()
+        };
         let client_id = self.post(&ask, cx);
         let agent_id = ask.agent_id.clone();
         cx.spawn(async move |this, cx| {
@@ -1123,11 +1143,18 @@ impl AgentHost {
                         current,
                         started,
                     };
-                    host.began(&client_id, &agent_id, &key, generation, &session, set)
+                    host.began(
+                        &client_id,
+                        &agent_id,
+                        &key,
+                        generation,
+                        &session,
+                        (!isolated).then_some(set),
+                    )
                 })
                 .unwrap_or(false);
             let result = if go {
-                let text = if fresh {
+                let text = if fresh && !isolated {
                     format!("{}\n\n{}", ask.intro, ask.text)
                 } else {
                     ask.text
@@ -1142,6 +1169,9 @@ impl AgentHost {
             } else {
                 Ok("cancelled".to_string())
             };
+            if close_after {
+                agent.close(&session);
+            }
             this.update(cx, |host, cx| {
                 host.finish(&client_id, &agent_id, &key, result, cx)
             })
@@ -1174,9 +1204,10 @@ impl AgentHost {
         key: &Key,
         generation: u64,
         session: &str,
-        set: SessionSettings,
+        set: Option<SessionSettings>,
     ) -> bool {
-        if let Some(runner) = self.runners.get_mut(agent_id)
+        if let Some(set) = set
+            && let Some(runner) = self.runners.get_mut(agent_id)
             && runner.generation == generation
             && runner.agent.is_some()
             && let Some(conversation) = runner.conversations.get_mut(key)
@@ -1887,6 +1918,30 @@ async fn on_model(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_review_is_only_a_top_level_dm_with_a_batch_id() {
+        let mut ask = Ask {
+            agent_id: "a".into(),
+            channel_id: "c".into(),
+            thread: None,
+            intro: String::new(),
+            text: "Private review 01ac5678. Check the evidence.".into(),
+            tools: Vec::new(),
+        };
+        assert!(ask.private_review());
+        ask.thread = Some(2);
+        assert!(!ask.private_review());
+        ask.thread = None;
+        for text in [
+            "Private review notes. Hi",
+            "Private review 0000000x. Hi",
+            "hello",
+        ] {
+            ask.text = text.into();
+            assert!(!ask.private_review());
+        }
+    }
 
     fn reply(text: &str) -> Reply {
         let ask = Ask {

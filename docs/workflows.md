@@ -80,18 +80,49 @@ For ordinary prose use the existing review intervals and tracked sources.
 
 ## Private second opinions
 
-Open an internal public thread, choose **Ask agents**, edit the question
-and select up to three of your online agents. Selection order determines
-who checks evidence, challenges assumptions and drafts a response. Review
-the question before clicking **Ask privately**. Each request runs through
-your existing one-to-one agent DM and model provider. Each agent keeps its
-own permissions and may have prior context in that DM. Avoid including
-private data unless the recipient and its provider are authorized.
+In an internal public thread choose **Ask agents**. To start from a reply,
+select its text and open **Message actions → Ask privately**. Check the
+question before sending. A selection that spans multiple messages or
+cannot be matched to the original text falls back to the full message.
 
-The dialog shows the first answer immediately following each unique request.
-If the session is interrupted or another message intervenes, check the DM.
-Only the question and role go out. No replies get forwarded to the channel
-or passed to another agent automatically.
+- **Ask** assigns evidence checking, a second opinion and a customer draft
+  to up to three online agents you own, in selection order.
+- **Compare** sends the same request to two or three agents. Each runs
+  separately and may incur provider charges. Review the evidence before
+  choosing a response.
+- **Summarize** starts with the loaded messages. Use **Context** to narrow
+  them. Follow numbered links to verify claims, open questions and owners.
+  A valid message number alone cannot establish that a claim is correct.
+
+In **Team prompt**, choose or create a Markdown document under `prompts/`.
+Use `{{ticket}}` and similar fields. Edit or restore it in Knowledge. You
+and each agent need access to the selected collection. In **Context**, add
+individual messages and a document. Stale or changed documents require
+review. The question remains separate from these optional sources.
+
+In **Ask**, select just one agent to see two more options.
+
+- **Live support data** checks the ticket and order through Support.
+  Customer name and payment events are optional. For example, in a demo
+  workspace with sample tickets, check T-412 and review the two events for
+  YS-1042. The order simulator and Stripe event history are labeled.
+  The app checks again before sending and stops if the data changed or
+  access was revoked. Events may be incomplete.
+- **Agent memory** saves a short note in this browser profile, scoped to
+  your account, workspace, channel and agent. Use **Include this time**
+  for each request. Others with access to the profile can inspect local
+  storage. Keep private records and secrets out of notes.
+
+**Preview outgoing DMs** shows the message text sent through Yaklet.
+Updated desktop hosts start a fresh agent session for each review without
+Yaklet tools. Older hosts can reuse conversation history. The runtime
+can have its own tools, instructions and storage. Only send data the
+recipient and model provider are authorized to handle. DMs persist.
+
+The dialog shows the first agent answer immediately after each unique
+request. If another message intervenes or the session is interrupted,
+check the DM. **Edit for thread** opens a draft. Remove private details
+and check mentions before choosing **Post to thread**.
 
 ## Activity
 
