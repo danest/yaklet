@@ -48,3 +48,38 @@ export function excerpt(
   const text = selection.toString().trim();
   return body.includes(text) ? text : "";
 }
+
+import { client, type Full } from "./knowledge";
+export type Reference = { collection: string; doc: Full };
+export type Audience = { channel_id: string; agent_id: string };
+const variable = /\{\{([a-zA-Z][\w-]{0,39})\}\}/g;
+export const fields = (text: string) => [
+  ...new Set(Array.from(text.matchAll(variable), (m) => m[1])),
+];
+export function expand(text: string, values: Record<string, string>) {
+  return text.replace(variable, (token, name) =>
+    Object.hasOwn(values, name) ? values[name].trim() || token : token,
+  );
+}
+export function verifyVersion(original: Full, latest: Full) {
+  if (
+    latest.id !== original.id ||
+    latest.version !== original.version ||
+    latest.body !== original.body ||
+    latest.archived ||
+    latest.warnings.length
+  )
+    throw Error("Knowledge changed or needs review. Reselect the item.");
+}
+export async function verifyReferences(
+  workspace: string,
+  refs: Reference[],
+  agent: Audience,
+) {
+  for (const { collection, doc } of refs) {
+    const read = client(workspace, collection);
+    for (const audience of [{}, { agent }])
+      verifyVersion(doc, await read<Full>("read", { id: doc.id, ...audience }));
+  }
+}
+export const fits = (text: string) => Array.from(text).length <= 4000;

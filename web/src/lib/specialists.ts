@@ -49,8 +49,13 @@ export async function askPrivately(
   id: string,
   prompt: string,
   current = () => true,
+  authorize?: (agent: {
+    channel_id: string;
+    agent_id: string;
+  }) => Promise<void>,
 ): Promise<Review> {
   const { id: channel } = await chat.openDirect([id]);
+  if (authorize) await authorize({ channel_id: channel, agent_id: id });
   const fresh = chat.get();
   const agent = eligibleAgents(fresh).find((p) => p.user_id === id);
   if (!current()) throw Error("Review cancelled.");

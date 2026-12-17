@@ -1,7 +1,15 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Button, Problem } from "#/components/ui";
-import { reviewable } from "#/lib/review";
+import { ReviewLibrary } from "./ReviewLibrary";
+import {
+  type Reference,
+  verifyReferences,
+  fields,
+  expand,
+  fits,
+  reviewable,
+} from "#/lib/review";
 import type { Message } from "#/lib/protocol";
 import { typingKey, type Chat, type ChatState } from "#/lib/chat";
 import {
@@ -60,6 +68,15 @@ export function ReviewDialog({
   const dialog = useRef<HTMLDialogElement>(null);
   const [chosen, select] = useState<string[]>([]);
   const [question, edit] = useState(seed);
+  const [template, pick] = useState<Reference>();
+  const [values, fill] = useState<Record<string, string>>({});
+  const instruction = template ? expand(template.doc.body, values) : "";
+  const incomplete =
+    template &&
+    (template.doc.warnings.length > 0 ||
+      fields(template.doc.body).some(
+        (k) => !Object.hasOwn(values, k) || !values[k].trim(),
+      ));
   const [reviews, set] = useState<Review[]>([]);
   const [error, problem] = useState("");
   const [busy, wait] = useState(false);
@@ -90,11 +107,15 @@ export function ReviewDialog({
             "Check the evidence and propose a next step.",
             "Independently challenge the claim and flag any unsupported conclusion.",
             "Draft a customer-facing answer without internal details.",
-          ][i],
+          ][i] + (instruction ? " Team request: " + instruction : ""),
           question,
           batch,
         );
-        const review = await askPrivately(chat, id, prompt, current);
+        if (!fits(prompt))
+          throw Error("Shorten the request to 4,000 characters.");
+        const review = await askPrivately(chat, id, prompt, current, (agent) =>
+          verifyReferences(chat.workspaceId, template ? [template] : [], agent),
+        );
         set((list) => [...list, review]);
       }
     } catch (e) {
@@ -125,6 +146,16 @@ export function ReviewDialog({
       </p>
       {reviews.length === 0 ? (
         <fieldset disabled={busy} className="space-y-4">
+          <ReviewLibrary
+            workspace={chat.workspaceId}
+            item={template}
+            choose={(v) => {
+              pick(v);
+              fill({});
+            }}
+            values={values}
+            update={fill}
+          />
           <label className="block font-semibold">
             Question
             <textarea
@@ -181,6 +212,7 @@ export function ReviewDialog({
           <Button
             busy={busy}
             disabled={
+              incomplete ||
               !reviewable(state, source) ||
               question.length > 2500 ||
               !question.trim() ||
@@ -269,6 +301,7 @@ export function ReviewDialog({
                 onClick={() => {
                   const parent = source.parent_id ?? source.id;
                   if (
+                    !fits(draft) ||
                     !current() ||
                     chat.get().attachments[typingKey(source.channel_id, parent)]
                       ?.length ||
