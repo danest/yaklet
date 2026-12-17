@@ -7,10 +7,7 @@ import { publisher } from "./publisher.mjs";
 const template = parseEnv(
   readFileSync(new URL("publisher.env.example", import.meta.url), "utf8"),
 );
-const settings = {
-  YAKLET_TEMPLATE_REPO: "https://github.com/fixture/chat",
-  YAKLET_RELAY_ORIGIN: "https://push.fixture.org",
-};
+const settings = { YAKLET_RELAY_ORIGIN: "https://push.fixture.org" };
 
 test("preview ignores ambient settings and omits the button", () => {
   for (const env of [{}, template, settings]) {
@@ -20,16 +17,9 @@ test("preview ignores ambient settings and omits the button", () => {
     });
   }
 });
-test("release rejects either unfilled setting independently", () => {
-  assert.throws(
-    () =>
-      publisher({
-        ...settings,
-        YAKLET_TEMPLATE_REPO: template.YAKLET_TEMPLATE_REPO,
-      }),
-    /YAKLET_TEMPLATE_REPO/,
-  );
+test("release rejects placeholder or unsafe relay URLs", () => {
   for (const relay of [
+    "",
     template.YAKLET_RELAY_ORIGIN,
     "https://relay.fixture.test",
     "https://example.org",
@@ -39,19 +29,26 @@ test("release rejects either unfilled setting independently", () => {
     "https://user@push.fixture.org",
   ]) {
     assert.throws(
-      () => publisher({ ...settings, YAKLET_RELAY_ORIGIN: relay }),
+      () => publisher({ YAKLET_RELAY_ORIGIN: relay }),
       /YAKLET_RELAY_ORIGIN/,
     );
   }
 });
-test("release points the button and relay at their separate destinations", () => {
-  const { relay, button } = publisher(settings);
-  assert.equal(relay, settings.YAKLET_RELAY_ORIGIN);
+test("the README and the installer use the same isolated subdirectory with or without push", () => {
+  const { relay, button } = publisher({});
+  assert.equal(relay, null);
   assert(
     button.endsWith(
-      "(https://deploy.workers.cloudflare.com/?url=" +
-        settings.YAKLET_TEMPLATE_REPO +
-        ")",
+      "?url=https://github.com/danest/yaklet/tree/main/deploy/cloudflare/installer)",
     ),
   );
+  assert(
+    readFileSync(new URL("../../README.md", import.meta.url), "utf8").includes(
+      button,
+    ),
+  );
+  assert.deepEqual(publisher(settings), {
+    button,
+    relay: settings.YAKLET_RELAY_ORIGIN,
+  });
 });

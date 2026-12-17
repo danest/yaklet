@@ -1,56 +1,43 @@
-# Cloudflare install template
+# Cloudflare installation
 
-The publisher builds one standalone repository for new installations. A company
-can launch [Deploy to Cloudflare](https://developers.cloudflare.com/workers/platform/deploy-buttons/)
-from its README, authorize Cloudflare and GitHub, name its resources and supply
-two private values. See the [company instructions](install.md). The generated
-template has no Rust compilation or second Worker to configure. Existing
-two-Worker installations keep their original resources and migration history.
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/danest/yaklet/tree/main/deploy/cloudflare/installer)
 
-## Publisher settings
+Follow the [setup instructions](installer/README.md) for a new team. Cloudflare
+copies only the [installer directory](installer) to your account. It contains
+the web app, compiled API and all runtime dependencies. Keep existing deployments
+on their original resources and migration history.
 
-Leave [publisher.env.example](publisher.env.example) unchanged for local testing.
-Run `node deploy/cloudflare/package.mjs --preview` with no accounts or domains.
-Preview builds ignore any publisher settings in your shell.
+The same HTTPS address serves the web app and phone QR code. On desktop set
+both `YAKLET_SERVER` and `YAKLET_WEB_URL` to that origin. Mobile push is optional.
 
-For a release, copy the example to `deploy/cloudflare/publisher.env` and
-replace both URLs. These are public settings shared by every installation.
-Company-specific secrets stay in Cloudflare. The packager rejects the example
-values and does not copy the filled-in file into the template.
+## Refreshing the installer
 
-## Publisher release
-
-1. Set up the [shared relay](../../docs/native-push.md) once. Use the same
-   canonical `YAKLET_RELAY_ORIGIN` as the shared phone builds. Set
-   `YAKLET_TEMPLATE_REPO` to the full public GitHub URL reserved for the
-   standalone template. Do not expose a private checkout.
-2. Install the repository's Rust toolchain, worker-build, Node, Wrangler 4.173.1
-   and the web dependencies with `npm ci --prefix web`. Run from the repository root.
+The installer is a release snapshot. Regenerate it when publishing a new version.
+In a clean checkout with the repository Rust toolchain, worker-build, Node and
+Wrangler 4.173.1 installed, run these commands from the repository root.
 
 ```sh
-node --env-file=deploy/cloudflare/publisher.env deploy/cloudflare/package.mjs
-(cd target/cloudflare-template && wrangler deploy --dry-run --outdir ../template-dry)
-node web/test/cloudflare-install.mjs
+npm ci --prefix web
+node --test deploy/cloudflare/publisher.test.mjs
+node deploy/cloudflare/package.mjs --installer
+(cd deploy/cloudflare/installer && wrangler deploy --dry-run --outdir ../../../target/template-dry)
+node web/test/cloudflare-install.mjs --installer
 ```
 
-3. Inspect the generated files in `target/cloudflare-template`. Publish only
-   those files, including the hidden `.dev.vars.example` and `.gitignore`,
-   to the designated template repo after approval. Exclude Wrangler state.
-   The public artifacts include compiled server code and browser JavaScript.
-   The packager does not publish, deploy or change repository visibility.
-4. Test the actual button in a fresh Cloudflare account with R2 enabled. Verify
-   first sign-in, file storage, device registration and real push before rollout.
-   The desktop client takes the new HTTPS origin as both `YAKLET_SERVER` and
-   `YAKLET_WEB_URL`.
+Review generated files and scan for credentials before committing them.
+Only the files under `installer/` go to the [Cloudflare deploy button](https://developers.cloudflare.com/workers/platform/deploy-buttons/).
+The test runs the Wrangler output with local storage and exercises first sign-in,
+workspace creation, one-time links, desktop and mobile sockets, access checks and
+the native push configuration. It does not provision a Cloudflare account.
 
-## Local checks
+Leave `YAKLET_RELAY_ORIGIN` unset for a chat-only build. Once the app publisher
+has configured the [shared relay](../../docs/native-push.md), the publisher can
+copy `publisher.env.example` to `publisher.env`, enter the HTTPS origin used by
+both store apps and run
+`node --env-file=deploy/cloudflare/publisher.env deploy/cloudflare/package.mjs --installer`.
+Never include provider keys or company credentials in the installer.
 
-Use `node deploy/cloudflare/package.mjs --preview` in step 2 to build with a
-non-routable fixture relay and omit the public button. Never publish that output.
-The optional `--prebuilt` flag reuses existing release artifacts for local
-iteration. Always rebuild before publishing. Smoke tests run against the exact
-dry-run JS and Wasm with disposable storage, exercising the first-run page,
-owner authentication, workspace creation, phone discovery, single-use links,
-desktop and mobile sockets, relay configuration and denial of anonymous access.
-The [relay test](../../web/test/relay.mjs) separately uses intercepted provider
-calls. Neither test uses a real Cloudflare account.
+For local relay tests, `node deploy/cloudflare/package.mjs --preview` writes
+a test package under `target/cloudflare-template` with a fixture relay and no
+deploy button. It cannot overwrite the installer. Use Wrangler in that folder
+with `--outdir ../template-dry` and run the smoke test without `--installer`.

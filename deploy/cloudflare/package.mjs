@@ -16,8 +16,13 @@ import { publisher } from "./publisher.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const base = join(root, "deploy/cloudflare");
-const out = join(root, "target/cloudflare-template");
+const installer = process.argv.includes("--installer");
+const out = installer
+  ? join(base, "installer")
+  : join(root, "target/cloudflare-template");
 const preview = process.argv.includes("--preview");
+if (preview && installer)
+  throw Error("A preview cannot replace the public installer");
 const { relay, button } = publisher(process.env, preview);
 if (!preview && process.argv.includes("--prebuilt")) {
   throw Error("Reusing build outputs is available only with --preview");
@@ -49,7 +54,10 @@ if (
 // Never replace a checkout or a directory with local credentials.
 if ([".git", ".env", ".dev.vars"].some((name) => existsSync(join(out, name))))
   throw Error("Move the existing template checkout before packaging");
-rmSync(out, { recursive: true, force: true });
+// Refresh generated content without removing local files at the template root.
+for (const name of ["api", "web", "public", "publisher.env.example"]) {
+  rmSync(join(out, name), { recursive: true, force: true });
+}
 mkdirSync(join(out, "api"), { recursive: true });
 for (const file of ["entry.mjs", ".dev.vars.example"])
   cpSync(join(base, file), join(out, file));
@@ -77,7 +85,10 @@ const write = (path, data) =>
     join(out, path),
     typeof data === "string" ? data : JSON.stringify(data, null, 2) + "\n",
   );
-write(".gitignore", ".wrangler/\n.dev.vars\n.env\nnode_modules/\n");
+write(
+  ".gitignore",
+  ".wrangler/\n.dev.vars*\n!.dev.vars.example\n.env*\n*.env\nnode_modules/\n",
+);
 write("package.json", {
   name: "yaklet-cloudflare",
   private: true,
@@ -92,7 +103,7 @@ write("wrangler.jsonc", {
   compatibility_flags: ["nodejs_compat"],
   workers_dev: true,
   assets: { directory: "./public" },
-  vars: { HOSTED: "false", PUSH_RELAY: relay },
+  vars: { HOSTED: "false", ...(relay && { PUSH_RELAY: relay }) },
   r2_buckets: [{ binding: "FILES", bucket_name: "yaklet-files" }],
   durable_objects: {
     bindings: classes.map((name) => ({
@@ -111,8 +122,11 @@ write(
   "README.md",
   "# Yaklet for your team\n\n" +
     (button ??
-      "**Local preview.** The deploy button is disabled and push uses a test address. The publisher copies `publisher.env.example` to `publisher.env` in the source project and fills in both URLs before building a release.\n\n## Installation after publication") +
+      "**Local preview.** The deploy button is disabled and push uses a test address. The publisher copies `publisher.env.example` to `publisher.env` in the source project and sets the optional relay URL before building a release.\n\n## Installation after publication") +
     "\n\n" +
-    readFileSync(join(base, "install.md"), "utf8"),
+    readFileSync(join(base, "install.md"), "utf8") +
+    (relay && !preview
+      ? "\nMobile alerts use the publisher’s shared relay. It sees device tokens and timing and sends only a generic alert. Remove `PUSH_RELAY` to disable it.\n"
+      : "\nShared mobile push is disabled in this build. Chat works without it.\n"),
 );
 console.log(out);
