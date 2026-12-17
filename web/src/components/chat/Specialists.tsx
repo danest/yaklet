@@ -1,9 +1,13 @@
-import { candidates, evidence } from "#/lib/review";
+import { messagePath } from "#/lib/links";
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Button, Problem } from "#/components/ui";
 import { ReviewLibrary } from "./ReviewLibrary";
 import {
+  candidates,
+  evidence,
+  handoff,
+  citations,
   type Reference,
   verifyReferences,
   fields,
@@ -99,6 +103,8 @@ export function ReviewDialog({
   }, []);
   const [batch] = useState(() => crypto.randomUUID().slice(0, 8));
   const [available] = useState(() => candidates(state, source));
+  const [mode, switchMode] = useState<"Ask" | "Summarize">("Ask");
+  const summary = mode === "Summarize";
   const [included, include] = useState<number[]>([]);
   const [doc, attach] = useState<Reference>();
   const selected = available.filter((m) => included.includes(m.id));
@@ -108,13 +114,16 @@ export function ReviewDialog({
   const prompts = chosen.map((id, i) => ({
     id,
     text: promptFor(
-      [
-        "Check the evidence and propose a next step.",
-        "Independently challenge the claim and flag any unsupported conclusion.",
-        "Draft a customer-facing answer without internal details.",
-      ][i] + (instruction ? " Team request: " + instruction : ""),
-      [question.trim(), context].filter(Boolean).join("\n\n"),
+      summary
+        ? handoff
+        : [
+            "Check the evidence and propose a next step.",
+            "Independently challenge the claim and flag any unsupported conclusion.",
+            "Draft a customer-facing answer without internal details.",
+          ][i] + (instruction ? " Team request: " + instruction : ""),
+      [summary ? "" : question.trim(), context].filter(Boolean).join("\n\n"),
       batch,
+      summary,
     ),
   }));
   const tooLong = prompts.some((p) => !fits(p.text));
@@ -161,27 +170,57 @@ export function ReviewDialog({
       </p>
       {reviews.length === 0 ? (
         <fieldset disabled={busy} className="space-y-4">
-          <ReviewLibrary
-            workspace={chat.workspaceId}
-            item={template}
-            choose={(v) => {
-              pick(v);
-              fill({});
-            }}
-            values={values}
-            update={fill}
-          />
-          <label className="block font-semibold">
-            Question
-            <textarea
-              className="mt-2 block min-h-28 w-full rounded-lg border border-field p-3 font-normal"
-              value={question}
-              maxLength={2500}
-              onChange={(e) => edit(e.target.value)}
-            />
-          </label>
-          {question.length > 2500 && (
-            <Problem>Shorten the question to 2,500 characters.</Problem>
+          <div className="flex gap-1" role="group" aria-label="Review mode">
+            {(["Ask", "Summarize"] as const).map((m) => (
+              <button
+                type="button"
+                key={m}
+                aria-pressed={m === mode}
+                className="cursor-pointer rounded-md px-3 py-1 font-semibold aria-pressed:bg-blue-wash aria-pressed:text-blue"
+                onClick={() => {
+                  if (mode === m) return;
+                  switchMode(m);
+                  include(m === "Summarize" ? available.map((a) => a.id) : []);
+                  select(chosen.slice(0, 1));
+                  pick(undefined);
+                  attach(undefined);
+                  problem("");
+                }}
+              >
+                {m}
+              </button>
+            ))}
+          </div>
+          {summary ? (
+            <p>
+              Summarize {selected.length} selected messages with decisions,
+              questions, owners and source links.
+            </p>
+          ) : (
+            <>
+              <ReviewLibrary
+                workspace={chat.workspaceId}
+                item={template}
+                choose={(v) => {
+                  pick(v);
+                  fill({});
+                }}
+                values={values}
+                update={fill}
+              />
+              <label className="block font-semibold">
+                Question
+                <textarea
+                  className="mt-2 block min-h-28 w-full rounded-lg border border-field p-3 font-normal"
+                  value={question}
+                  maxLength={2500}
+                  onChange={(e) => edit(e.target.value)}
+                />
+              </label>
+              {question.length > 2500 && (
+                <Problem>Shorten the question to 2,500 characters.</Problem>
+              )}
+            </>
           )}
           <details className="space-y-2">
             <summary className="cursor-pointer font-semibold text-blue">
@@ -212,12 +251,14 @@ export function ReviewDialog({
                 </span>
               </label>
             ))}
-            <ReviewLibrary
-              document
-              workspace={chat.workspaceId}
-              item={doc}
-              choose={attach}
-            />
+            {!summary && (
+              <ReviewLibrary
+                document
+                workspace={chat.workspaceId}
+                item={doc}
+                choose={attach}
+              />
+            )}
           </details>
           <div className="space-y-2">
             {agents.map((a) => {
@@ -229,27 +270,34 @@ export function ReviewDialog({
                   className="flex items-center gap-3 rounded-md bg-ground px-2 py-2"
                 >
                   <input
-                    type="checkbox"
+                    type={summary ? "radio" : "checkbox"}
+                    name="review-agent"
                     className="size-4 shrink-0 accent-blue"
                     checked={index >= 0}
-                    disabled={index < 0 && chosen.length >= 3}
+                    disabled={!summary && index < 0 && chosen.length >= 3}
                     onChange={() =>
-                      select(
-                        index >= 0
-                          ? chosen.filter((k) => k !== id)
-                          : [...chosen, id],
-                      )
+                      summary
+                        ? select([id])
+                        : select(
+                            index >= 0
+                              ? chosen.filter((k) => k !== id)
+                              : [...chosen, id],
+                          )
                     }
                   />
                   <strong className="min-w-0 wrap-anywhere" dir="auto">
                     {a.name}
                   </strong>
                   <span className="ml-auto max-w-[52%] text-right text-ink-soft wrap-anywhere">
-                    {[
-                      "Check evidence",
-                      "Challenge assumptions",
-                      "Draft a reply",
-                    ][index] ?? "Available"}
+                    {summary
+                      ? index < 0
+                        ? "Available"
+                        : "Summarize"
+                      : ([
+                          "Check evidence",
+                          "Challenge assumptions",
+                          "Draft a reply",
+                        ][index] ?? "Available")}
                   </span>
                 </label>
               );
@@ -283,19 +331,22 @@ export function ReviewDialog({
               !!doc?.doc.warnings.length ||
               incomplete ||
               !reviewable(state, source) ||
-              question.length > 2500 ||
-              !question.trim() ||
+              (summary
+                ? !selected.length
+                : question.length > 2500 || !question.trim()) ||
               !chosen.length
             }
             onClick={send}
           >
-            Ask privately
+            {summary ? "Summarize privately" : "Ask privately"}
           </Button>
         </fieldset>
       ) : (
         <>
           <p className="rounded-xl bg-blue-wash p-4 whitespace-pre-wrap wrap-anywhere">
-            {question}
+            {summary
+              ? "Thread summary · " + selected.length + " messages"
+              : question}
           </p>
           {reviews.map((r, i) => {
             const reply = answer(
@@ -305,6 +356,7 @@ export function ReviewDialog({
               r.prompt,
             );
             const done = reply?.work?.state === "done";
+            const refs = citations(reply?.body ?? "", selected);
             return (
               <div
                 key={r.channel}
@@ -315,12 +367,33 @@ export function ReviewDialog({
                     {r.name}
                   </strong>
                   <span className="text-xs text-ink-soft">
-                    {["Evidence", "Second opinion", "Customer draft"][i]}
+                    {summary
+                      ? "Summary"
+                      : ["Evidence", "Second opinion", "Customer draft"][i]}
                   </span>
                   {done && draft === undefined && (
                     <Button
                       variant="quiet"
-                      onClick={() => setDraft(reply.body)}
+                      onClick={() =>
+                        setDraft(
+                          summary
+                            ? [
+                                reply.body,
+                                ...refs.numbers.map(
+                                  (n) =>
+                                    "[" +
+                                    n +
+                                    "] " +
+                                    location.origin +
+                                    messagePath(
+                                      chat.workspaceId,
+                                      selected[n - 1],
+                                    ),
+                                ),
+                              ].join("\n")
+                            : reply.body,
+                        )
+                      }
                     >
                       Edit for thread
                     </Button>
@@ -347,6 +420,30 @@ export function ReviewDialog({
                     reply?.work?.state ||
                     "Waiting for the agent… Check its DM for updates."}
                 </p>
+                {summary && done && (
+                  <div className="space-y-1 text-xs">
+                    {refs.invalid && (
+                      <Problem>
+                        Missing or invalid citations. Verify the summary before
+                        sharing.
+                      </Problem>
+                    )}
+                    {refs.numbers.map((n) => {
+                      const m = selected[n - 1];
+                      return (
+                        <a
+                          className="block truncate text-blue hover:underline"
+                          key={n}
+                          href={messagePath(chat.workspaceId, m)}
+                          target="_blank"
+                          rel="noreferrer"
+                        >
+                          [{n}] {state.people[m.author_id]?.name} · {m.body}
+                        </a>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             );
           })}
@@ -374,7 +471,7 @@ export function ReviewDialog({
                   const parent = source.parent_id ?? source.id;
                   if (
                     !fits(draft) ||
-                    !current() ||
+                    !valid() ||
                     chat.get().attachments[typingKey(source.channel_id, parent)]
                       ?.length ||
                     !chat.send(source.channel_id, draft, parent)

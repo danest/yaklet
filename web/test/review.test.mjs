@@ -124,3 +124,11 @@ test("context includes only selected evidence in thread order", () => {
   assert.ok(r.reviewable(t, a));
   assert.ok(!r.reviewable({ ...t, thread: { ...t.thread, replies: [] } }, a));
 });
+test("citations use the selected message list and reject fabricated numbers", () => {
+  assert.deepEqual(r.citations("Open [2] [2] Done [1]", [root, root]), {
+    numbers: [2, 1],
+    invalid: false,
+  });
+  for (const line of ["unknown", "[0]", "[2]", "[1] [9999]"])
+    assert.ok(r.citations(line, [root]).invalid);
+});
