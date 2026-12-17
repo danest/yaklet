@@ -125,3 +125,16 @@ export function evidence(
     );
   return lines.join("\n");
 }
+
+export const handoff =
+  "HANDOFF: Summarize only the numbered messages. Cover confirmed facts and decisions, open questions, and next actions with owners. Cite each claim with [n]. Never guess an owner or decision.";
+export function citations(answer: string, sources: Message[]) {
+  const numbers = [
+    ...new Set(Array.from(answer.matchAll(/\[(\d+)\]/g), (m) => Number(m[1]))),
+  ];
+  return {
+    numbers: numbers.filter((n) => n >= 1 && n <= sources.length),
+    invalid:
+      !numbers.length || numbers.some((n) => n < 1 || n > sources.length),
+  };
+}
