@@ -154,3 +154,26 @@ export function assignment(
         ][i];
   return role + (instruction ? " Team request: " + instruction : "");
 }
+
+// Notes are private to a browser profile. No account or channel fallbacks.
+export function memoryScope(
+  workspace: string,
+  user: string,
+  channel: string,
+  agent: string,
+) {
+  return (
+    "yaklet.review.note." + JSON.stringify([workspace, user, channel, agent])
+  );
+}
+export function readMemory(key: string) {
+  try {
+    return localStorage.getItem(key) ?? "";
+  } catch {
+    return "";
+  }
+}
+export function saveMemory(key: string, text: string) {
+  if (text) localStorage.setItem(key, text);
+  else localStorage.removeItem(key);
+}
