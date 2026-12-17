@@ -105,7 +105,7 @@ export function ThreadPanel({
           </div>
         </div>
         {canCapture && thread.parent && !channel.archived && (
-          <div className="shrink-0 text-[13px]"><Specialists key={thread.parent_id} chat={chat} state={state} seed={thread.parent.body} /></div>
+          <div className="shrink-0 text-[13px]"><Specialists key={thread.parent_id} chat={chat} state={state} source={thread.parent} /></div>
         )}
         {canCapture && thread.parent && (
           <button type="button" ref={toolsButton} title="Thread tools" aria-label="Thread tools" aria-expanded={toolsOpen}

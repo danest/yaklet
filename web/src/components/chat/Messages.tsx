@@ -1,5 +1,6 @@
 // Messages: the open channel's, and each message's row, in the channel or
 // its thread, with what can be done to it.
+import { excerpt } from "#/lib/review";
 import { createContext, lazy, Suspense, memo, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { ReactNode, RefObject } from "react";
 import type { Chat, ChatState, Pending } from "#/lib/chat";
@@ -266,6 +267,7 @@ export const MessageItem = memo(function MessageItem({
   const myAgents = !!author?.agent && author.agent.owner_id === me;
   const pinned = !!message.pinned_by;
   const threadable = place === "channel" && !message.parent_id;
+  const [quote, setQuote] = useState("");
   const [tools, setTools] = useState(() => {
     const target=launch()?.message;
     return !!target && message.id===target.id && target.channel_id===message.channel_id;
@@ -392,7 +394,7 @@ export const MessageItem = memo(function MessageItem({
         ) : (
           // An agent's answer isn't folded: it's what was asked for, and
           // it's written as it's read.
-          <Folded foldable={!big && !message.work && foldable(message.body ?? "")} className={big ? "text-[32px] leading-tight" : ""}>
+          <div data-review-body><Folded foldable={!big && !message.work && foldable(message.body ?? "")} className={big ? "text-[32px] leading-tight" : ""}>
             {formatBody(message.body ?? "", {
               people,
               images,
@@ -405,7 +407,7 @@ export const MessageItem = memo(function MessageItem({
                 </span>
               ) : undefined,
             })}
-          </Folded>
+          </Folded></div>
         )}
         {message.work && (
           <WorkView
@@ -477,12 +479,13 @@ export const MessageItem = memo(function MessageItem({
           </div>
         )}
       </div>
-      {tools && <Suspense fallback={null}><MessageTools chat={chat} message={message} close={() => setTools(false)} /></Suspense>}
+      {tools && <Suspense fallback={null}><MessageTools quote={quote} chat={chat} message={message} close={() => setTools(false)} /></Suspense>}
       {running && <Suspense fallback={null}>
         <ChatWorkflow body={message.body ?? ""} workspace={workspaceId} close={() => setRunning(false)} />
       </Suspense>}
       {showBar && (
         <div
+          onPointerDownCapture={(e) => setQuote(excerpt(message.body, window.getSelection(), e.currentTarget.closest("[data-message]")))}
           className={`floating-low absolute top-0 right-4 z-10 -translate-y-1/3 gap-0.5 rounded-lg bg-paper p-0.5 group-focus-visible:flex group-has-[:focus-visible]:flex group-hover:flex ${chosen || picker ? "flex" : "hidden"}`}
         >
           {button("Message actions", "more", () => { setChosen(false); setTools(true); })}
