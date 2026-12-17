@@ -10,14 +10,17 @@ import { Conversation } from "./Tickets";
 export function ChatDraft({
   workspace,
   body,
+  ticketHint,
   close,
 }: {
   workspace: string;
   body: string;
+  /** A dedicated customer draft gets its ticket from the reviewer, never generated text. */
+  ticketHint?: string;
   close: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
-  const [suggestion] = useState(() => draftSuggestion(body));
+  const [suggestion] = useState(() => draftSuggestion(body, ticketHint));
   const [reply, setReply] = useState(suggestion.text);
   const [query, setQuery] = useState(suggestion.ticket);
   const [entry, link] = useState<Case>();

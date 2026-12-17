@@ -1,5 +1,8 @@
 // A suggestion only. Linking a ticket always requires a separate user action.
-export function draftSuggestion(body: string) {
+export function draftSuggestion(body: string, ticketHint?:string) {
+  // In a dedicated draft the reviewer controls the ticket. An empty hint
+  // deliberately disables inferring a destination from agent prose.
+  if (ticketHint !== undefined) return { ticket: ticketHint, text: body.trim() };
   const normalized = body.replace(/\r\n?/g, "\n").trim();
   const ids = new Set(
     normalized.match(/\bT-[a-zA-Z0-9_]+(?:-[a-zA-Z0-9_]+)*(?![\w-])/g),
