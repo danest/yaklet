@@ -227,3 +227,31 @@ export function compareDecisions(answers: string[]) {
       return who + " recommend against the proposed action.";
   }
 }
+
+// A comparison team belongs to a channel. Personal single-agent defaults
+// follow the user across the workspace, independently for each workflow.
+export function reviewerSelection(
+  workspace: string,
+  user: string,
+  channel: string,
+  mode: ReviewMode,
+  eligible: string[],
+) {
+  const key =
+    mode === "Compare"
+      ? "yaklet.review.team." + JSON.stringify([workspace, user, channel])
+      : "yaklet.review.default." + JSON.stringify([workspace, user, mode]);
+  const stored = readMemory(key);
+  const saved =
+    mode === "Compare"
+      ? savedTeam(key, eligible)
+      : eligible.includes(stored)
+        ? [stored]
+        : [];
+  // Never silently substitute the only online agent for an unavailable choice.
+  const chosen =
+    !stored && mode !== "Compare" && eligible.length === 1
+      ? [eligible[0]]
+      : saved;
+  return { key, saved, chosen, unavailable: !!stored && !saved.length };
+}

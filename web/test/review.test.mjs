@@ -296,3 +296,49 @@ test("a generated ticket ID cannot redirect or populate a dedicated customer dra
   assert.equal(draftSuggestion(text, "").ticket, "");
   assert.equal(draftSuggestion(text).ticket, "T-999");
 });
+test("reviewer defaults isolate people, workspaces and modes and fail closed when offline", () => {
+  const map = new Map(),
+    original = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  try {
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      value: {
+        getItem: (k) => map.get(k),
+        setItem: (k, v) => map.set(k, v),
+        removeItem: (k) => map.delete(k),
+      },
+    });
+    const selection = (
+      mode = "Draft",
+      ids = ["a", "b"],
+      user = "u",
+      workspace = "w",
+      channel = "c",
+    ) => r.reviewerSelection(workspace, user, channel, mode, ids);
+    r.saveMemory(selection().key, "a");
+    r.saveMemory(selection("Ask").key, "b");
+    assert.deepEqual(selection().chosen, ["a"]);
+    assert.deepEqual(selection("Ask").chosen, ["b"]);
+    assert.deepEqual(selection("Summarize").chosen, []);
+    assert.deepEqual(selection("Draft", undefined, "other").chosen, []);
+    assert.deepEqual(selection("Draft", undefined, "u", "other").chosen, []);
+    assert.deepEqual(selection("Draft", ["b"]).chosen, []);
+    assert.ok(selection("Draft", ["b"]).unavailable);
+    assert.deepEqual(selection("Draft", undefined, "u", "w", "other").chosen, [
+      "a",
+    ]);
+    r.saveMemory(selection("Compare").key, JSON.stringify(["b", "a"]));
+    assert.deepEqual(selection("Compare").chosen, ["b", "a"]);
+    assert.deepEqual(
+      selection("Compare", undefined, "u", "w", "other").chosen,
+      [],
+    );
+    assert.deepEqual(selection("Compare", ["a"]).chosen, []);
+    r.saveMemory(selection().key, "");
+    assert.deepEqual(selection().chosen, []);
+    assert.deepEqual(selection("Draft", ["b"]).chosen, ["b"]);
+  } finally {
+    if (original) Object.defineProperty(globalThis, "localStorage", original);
+    else delete globalThis.localStorage;
+  }
+});
