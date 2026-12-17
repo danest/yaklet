@@ -25,7 +25,7 @@ export default function MessageTools({
     state = useChat(chat);
   const [to, set] = useState(""),
     [error, fail] = useState("");
-  const [asking, ask] = useState(false);
+  const [asking, ask] = useState<"Ask" | "Draft">();
   const [later, schedule] = useState(false);
   const [mode, change] = useState("");
   async function update(action: string) {
@@ -63,6 +63,7 @@ export default function MessageTools({
         chat={chat}
         state={state}
         source={message}
+        initialMode={asking}
         seed={quote || message.body}
         close={close}
       />
@@ -94,9 +95,14 @@ export default function MessageTools({
         </Button>
       </header>
       {reviewable(state, message) && eligibleAgents(state).length > 0 && (
-        <Button variant="plain" onClick={() => ask(true)}>
-          {quote ? "Ask privately about selection" : "Ask privately"}
-        </Button>
+        <div className="flex flex-wrap gap-2">
+          <Button variant="plain" onClick={() => ask("Ask")}>
+            {quote ? "Ask privately about selection" : "Ask privately"}
+          </Button>
+          <Button variant="plain" onClick={() => ask("Draft")}>
+            Draft customer reply
+          </Button>
+        </div>
       )}
       <div className="flex items-center gap-2">
         <input

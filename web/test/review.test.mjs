@@ -7,6 +7,7 @@ const vite = await createServer({
   server: { middlewareMode: true, watch: null, hmr: false, ws: false },
 });
 after(() => vite.close());
+const { draftSuggestion } = await vite.ssrLoadModule("/src/lib/support.ts");
 const live = await vite.ssrLoadModule("/src/lib/reviewSupport.ts");
 const r = await vite.ssrLoadModule("/src/lib/review.ts");
 const { askPrivately } = await vite.ssrLoadModule("/src/lib/specialists.ts");
@@ -277,4 +278,21 @@ test("compare only explicit decisions and never claim agreement on partial answe
   }
   assert.equal(r.compareDecisions([one, ""]), undefined);
   assert.equal(r.compareDecisions([one]), undefined);
+});
+test("customer drafts give one clear role even when a team prompt is selected", () => {
+  const draft = r.assignment("Draft", 0, "Use our return policy.");
+  assert.equal(draft, r.assignment("Draft", 1, "Use our return policy."));
+  assert.match(draft, /Use our return policy/);
+  assert.match(draft, /addressed directly to the customer/);
+  assert.match(draft, /Omit internal IDs/);
+  assert.doesNotMatch(
+    draft,
+    /Check the evidence|propose a next step|Decision:/,
+  );
+});
+test("a generated ticket ID cannot redirect or populate a dedicated customer draft", () => {
+  const text = "Please refer to T-999.";
+  assert.deepEqual(draftSuggestion(text, "T-412"), { ticket: "T-412", text });
+  assert.equal(draftSuggestion(text, "").ticket, "");
+  assert.equal(draftSuggestion(text).ticket, "T-999");
 });

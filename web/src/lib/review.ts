@@ -138,12 +138,15 @@ export function citations(answer: string, sources: Message[]) {
       !numbers.length || numbers.some((n) => n < 1 || n > sources.length),
   };
 }
-export function assignment(
-  mode: "Ask" | "Compare" | "Summarize",
-  i: number,
-  instruction: string,
-) {
+export const modes = ["Ask", "Summarize", "Compare", "Draft"] as const;
+export type ReviewMode = (typeof modes)[number];
+export function assignment(mode: ReviewMode, i: number, instruction: string) {
   if (mode === "Summarize") return handoff;
+  if (mode === "Draft")
+    return (
+      (instruction ? "Team guidance: " + instruction + " " : "") +
+      "Write only a short reply addressed directly to the customer. Acknowledge their concern, explain verified facts in plain language and ask for clarification if needed. Omit internal IDs, citations, tools, private notes and instructions to staff. Describe what you can verify without making policy decisions. Never invent actions taken, promise a refund, deny a refund or request sensitive information."
+    );
   const role =
     mode === "Compare"
       ? 'For the last proposed action in the question, put exactly one decision on the first line: "Decision: Proceed" to do it now, "Decision: Wait" to check first, "Decision: Decline" to rule it out, or "Decision: Unknown" if there is no clear proposal or recommendation. On the next line explain your reasoning and next step. Cite numbered evidence with [n] when available.'

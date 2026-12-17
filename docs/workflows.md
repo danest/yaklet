@@ -87,6 +87,10 @@ cannot be matched to the original text falls back to the full message.
 
 - **Ask** assigns evidence checking, a second opinion and a customer draft
   to up to three online agents you own, in selection order.
+- **Draft** asks one agent for customer-facing text. You can also choose
+  **Draft customer reply** in Message actions. The answer opens in the
+  private editor. Review and copy it or load a ticket to use connected
+  actions. Check the recipient before sending. No draft is posted to chat.
 - **Compare** sends the same request to two or three agents. Each runs
   separately and may incur provider charges. Save a preferred set on this
   device for the channel, then choose **Use saved agents** on another review.
@@ -104,7 +108,7 @@ and each agent need access to the selected collection. In **Context**, add
 individual messages and a document. Stale or changed documents require
 review. The question remains separate from these optional sources.
 
-In **Ask**, select just one agent to see two more options.
+In **Ask** or **Draft**, select just one agent to see two more options.
 
 - **Live support data** checks the ticket and order through Support.
   Customer name and payment events are optional. For example, in a demo

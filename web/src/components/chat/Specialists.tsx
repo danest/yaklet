@@ -1,5 +1,6 @@
 import { messagePath } from "#/lib/links";
-import { useEffect, useRef, useState } from "react";
+import { draftSuggestion } from "#/lib/support";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Button, Problem } from "#/components/ui";
 import { lookup, unchanged, type Snapshot } from "#/lib/reviewSupport";
@@ -7,6 +8,8 @@ import { ReviewSupport } from "./ReviewSupport";
 import { ReviewMemory } from "./ReviewMemory";
 import { ReviewLibrary } from "./ReviewLibrary";
 import {
+  modes,
+  type ReviewMode,
   candidates,
   evidence,
   savedTeam,
@@ -32,6 +35,11 @@ import {
   type Review,
 } from "#/lib/specialists";
 
+const ChatDraft = lazy(() =>
+  import("../support/ChatDraft").then(({ ChatDraft }) => ({
+    default: ChatDraft,
+  })),
+);
 export function Specialists({
   chat,
   state,
@@ -65,6 +73,7 @@ export function Specialists({
 }
 export function ReviewDialog({
   source: initial,
+  initialMode = "Ask",
   chat,
   state,
   seed,
@@ -74,6 +83,7 @@ export function ReviewDialog({
   state: ChatState;
   source: Message;
   seed: string;
+  initialMode?: "Ask" | "Draft";
   close: () => void;
 }) {
   const [source] = useState(initial);
@@ -113,7 +123,9 @@ export function ReviewDialog({
   }, []);
   const [batch] = useState(() => crypto.randomUUID().slice(0, 8));
   const [available] = useState(() => candidates(state, source));
-  const [mode, switchMode] = useState<"Ask" | "Summarize" | "Compare">("Ask");
+  const [mode, switchMode] = useState<ReviewMode>(initialMode);
+  const drafting = mode === "Draft";
+  const single = drafting || mode === "Summarize";
   const comparing = mode === "Compare";
   const summary = mode === "Summarize";
   const [included, include] = useState<number[]>([]);
@@ -147,7 +159,10 @@ export function ReviewDialog({
   const [record, link] = useState<Snapshot>();
   const [note, remember] = useState("");
   const scope =
-    mode === "Ask" && chosen.length === 1 && state.me === owner && owner
+    (mode === "Ask" || drafting) &&
+    chosen.length === 1 &&
+    state.me === owner &&
+    owner
       ? memoryScope(chat.workspaceId, owner, source.channel_id, chosen[0])
       : "";
   function select(ids: string[]) {
@@ -156,6 +171,12 @@ export function ReviewDialog({
     remember("");
     setAgents(ids);
   }
+  const [customerReply, prepared] = useState<string>();
+  const result = drafting ? replies[0] : undefined;
+  useEffect(() => {
+    if (result?.work?.state === "done" && result.body.trim())
+      prepared(result.body);
+  }, [result]);
   const prompts = chosen.map((id, i) => ({
     id,
     text: promptFor(
@@ -226,6 +247,17 @@ export function ReviewDialog({
       wait(false);
     }
   }
+  if (customerReply !== undefined)
+    return (
+      <Suspense fallback={null}>
+        <ChatDraft
+          workspace={chat.workspaceId}
+          body={customerReply}
+          ticketHint={record?.query.ticket ?? draftSuggestion(question).ticket}
+          close={close}
+        />
+      </Suspense>
+    );
   return createPortal(
     <dialog
       data-desk
@@ -251,8 +283,12 @@ export function ReviewDialog({
       </p>
       {reviews.length === 0 ? (
         <fieldset disabled={busy} className="min-w-0 space-y-2.5">
-          <div className="flex gap-1" role="group" aria-label="Review mode">
-            {(["Ask", "Summarize", "Compare"] as const).map((m) => (
+          <div
+            className="flex flex-wrap gap-1"
+            role="group"
+            aria-label="Review mode"
+          >
+            {modes.map((m) => (
               <button
                 type="button"
                 key={m}
@@ -272,6 +308,12 @@ export function ReviewDialog({
               </button>
             ))}
           </div>
+          {drafting && (
+            <p>
+              Choose one agent. You can edit and copy the draft or link a ticket
+              before sending. Nothing posts to the thread.
+            </p>
+          )}
           {comparing && (
             <p>
               Choose two or three agents. End your question with one proposed
@@ -296,7 +338,7 @@ export function ReviewDialog({
                 update={fill}
               />
               <label className="block font-semibold">
-                Question
+                {drafting ? "Customer request and background" : "Question"}
                 <textarea
                   className="mt-1 block min-h-20 w-full rounded-md border border-field p-2 font-normal"
                   value={question}
@@ -394,13 +436,13 @@ export function ReviewDialog({
                   className="flex items-center gap-3 rounded-md bg-ground px-2 py-2"
                 >
                   <input
-                    type={summary ? "radio" : "checkbox"}
+                    type={single ? "radio" : "checkbox"}
                     name="review-agent"
                     className="size-4 shrink-0 accent-blue"
                     checked={index >= 0}
-                    disabled={!summary && index < 0 && chosen.length >= 3}
+                    disabled={!single && index < 0 && chosen.length >= 3}
                     onChange={() =>
-                      summary
+                      single
                         ? select([id])
                         : select(
                             index >= 0
@@ -417,10 +459,12 @@ export function ReviewDialog({
                       ? [runtimeName(a.agent!.runtime), a.agent!.model]
                           .filter(Boolean)
                           .join(" · ")
-                      : summary
+                      : single
                         ? index < 0
                           ? "Available"
-                          : "Summarize"
+                          : drafting
+                            ? "Customer draft"
+                            : "Summarize"
                         : ([
                             "Check evidence",
                             "Challenge assumptions",
@@ -495,11 +539,13 @@ export function ReviewDialog({
             }
             onClick={send}
           >
-            {summary
-              ? "Summarize privately"
-              : comparing
-                ? "Compare answers"
-                : "Ask privately"}
+            {drafting
+              ? "Draft customer reply"
+              : summary
+                ? "Summarize privately"
+                : comparing
+                  ? "Compare answers"
+                  : "Ask privately"}
           </Button>
         </fieldset>
       ) : (
@@ -539,11 +585,15 @@ export function ReviewDialog({
                         ? [runtimeName(r.runtime), r.model]
                             .filter(Boolean)
                             .join(" · ")
-                        : summary
-                          ? "Summary"
-                          : ["Evidence", "Second opinion", "Customer draft"][i]}
+                        : drafting
+                          ? "Customer draft"
+                          : summary
+                            ? "Summary"
+                            : ["Evidence", "Second opinion", "Customer draft"][
+                                i
+                              ]}
                     </span>
-                    {done && draft === undefined && (
+                    {!drafting && done && draft === undefined && (
                       <Button
                         variant="quiet"
                         onClick={() =>
