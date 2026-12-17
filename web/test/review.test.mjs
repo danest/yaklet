@@ -62,3 +62,39 @@ test("only quote a selection wholly in this message", () => {
   assert.equal(r.excerpt("original", selection, row), "gin");
   assert.equal(r.excerpt("original", { ...selection, focusNode: {} }, row), "");
 });
+test("templates deduplicate fields and interpolate untrusted values once", () => {
+  const txt = "{{ticket}} {{ticket}} {{order}}";
+  assert.deepEqual(r.fields(txt), ["ticket", "order"]);
+  assert.equal(
+    r.expand(txt, { ticket: "{{order}}", order: "$&" }),
+    "{{order}} {{order}} $&",
+  );
+  assert.equal(r.expand("{{constructor}}", {}), "{{constructor}}");
+  assert.ok(!r.fits("🥝".repeat(4001)));
+});
+test("changed, archived or stale library items require review", () => {
+  const d = { id: "a", version: 3, warnings: [], body: "x" };
+  for (const patch of [
+    { version: 4 },
+    { archived: true },
+    { body: "y" },
+    { warnings: ["past due"] },
+  ])
+    assert.throws(() => r.verifyVersion(d, { ...d, ...patch }));
+  r.verifyVersion(d, d);
+});
+test("revoked agent access stops before sending", async () => {
+  await assert.rejects(
+    askPrivately(
+      { openDirect: async () => ({ id: "dm" }), send: () => assert.fail() },
+      "a",
+      "text",
+      () => true,
+      async (audience) => {
+        assert.deepEqual(audience, { channel_id: "dm", agent_id: "a" });
+        throw Error("revoked");
+      },
+    ),
+    /revoked/,
+  );
+});
