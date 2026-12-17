@@ -146,7 +146,7 @@ export function assignment(
   if (mode === "Summarize") return handoff;
   const role =
     mode === "Compare"
-      ? "Begin with Supported, Disputed or Unclear for the claim. Give independent evidence and a next step. Cite numbered messages with [n] when available."
+      ? 'For the last proposed action in the question, put exactly one decision on the first line: "Decision: Proceed" to do it now, "Decision: Wait" to check first, "Decision: Decline" to rule it out, or "Decision: Unknown" if there is no clear proposal or recommendation. On the next line explain your reasoning and next step. Cite numbered evidence with [n] when available.'
       : [
           "Check the evidence and propose a next step.",
           "Independently challenge the claim and flag any unsupported conclusion.",
@@ -194,14 +194,33 @@ export function savedTeam(key: string, eligible: string[]) {
   }
   return [];
 }
-export function differentAssessments(answers: string[]) {
-  const labels = answers
-    .map((a) =>
-      a
-        .trim()
-        .match(/^(supported|disputed|unclear)\b/i)?.[1]
-        .toLowerCase(),
-    )
-    .filter(Boolean);
-  return new Set(labels).size > 1;
+// Compare an explicit decision about the shared proposal, never the agent's
+// confidence or labels in quoted evidence. No extra model call or DM sharing.
+export function decision(text: string) {
+  const lines = text.trim().replaceAll("**", "").split(/\r?\n/);
+  if (lines.slice(1).some((line) => /^\s*Decision:/i.test(line))) return;
+  const first = lines[0].trim();
+  const choice = first
+    .match(/^Decision:\s*(proceed|wait|decline|unknown)\.?$/i)?.[1]
+    .toLowerCase();
+  if (choice === "unknown") return;
+  return choice;
+}
+export function compareDecisions(answers: string[]) {
+  if (answers.length < 2 || answers.some((a) => !a.trim())) return;
+  const decisions = answers.map(decision);
+  const known = new Set(decisions.filter(Boolean));
+  if (known.size > 1)
+    return "Agents recommend different actions. Check their reasoning before deciding.";
+  if (decisions.includes(undefined))
+    return "No clear comparison. Review the individual answers.";
+  const who = answers.length === 2 ? "Both agents" : "All three agents";
+  switch (decisions[0]) {
+    case "proceed":
+      return who + " recommend proceeding now.";
+    case "wait":
+      return who + " recommend waiting before acting.";
+    case "decline":
+      return who + " recommend against the proposed action.";
+  }
 }

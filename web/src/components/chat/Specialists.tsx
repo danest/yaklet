@@ -11,7 +11,7 @@ import {
   evidence,
   savedTeam,
   saveMemory,
-  differentAssessments,
+  compareDecisions,
   memoryScope,
   assignment,
   citations,
@@ -137,9 +137,11 @@ export function ReviewDialog({
   const replies = reviews.map((r) =>
     answer(state.messages[r.channel] ?? [], state.me!, r.agent, r.prompt),
   );
-  const different =
+  const comparison =
     comparing &&
-    differentAssessments(
+    !busy &&
+    reviews.length === chosen.length &&
+    compareDecisions(
       replies.map((r) => (r?.work?.state === "done" ? r.body : "")),
     );
   const [record, link] = useState<Snapshot>();
@@ -272,8 +274,8 @@ export function ReviewDialog({
           </div>
           {comparing && (
             <p>
-              Choose two or three agents. Each gets the same request in a
-              separate DM. Check their evidence before choosing a reply.
+              Choose two or three agents. End your question with one proposed
+              action to compare their recommendations.
             </p>
           )}
           {summary ? (
@@ -502,10 +504,9 @@ export function ReviewDialog({
         </fieldset>
       ) : (
         <>
-          {different && (
+          {comparison && (
             <p role="status" className="font-semibold">
-              Agents gave different assessments. Check the cited messages before
-              sharing.
+              {comparison}
             </p>
           )}
           <p className="rounded-lg bg-blue-wash p-3 whitespace-pre-wrap wrap-anywhere">
