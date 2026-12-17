@@ -138,3 +138,19 @@ export function citations(answer: string, sources: Message[]) {
       !numbers.length || numbers.some((n) => n < 1 || n > sources.length),
   };
 }
+export function assignment(
+  mode: "Ask" | "Compare" | "Summarize",
+  i: number,
+  instruction: string,
+) {
+  if (mode === "Summarize") return handoff;
+  const role =
+    mode === "Compare"
+      ? "Give an independent assessment. State the evidence, uncertainty and recommended next step."
+      : [
+          "Check the evidence and propose a next step.",
+          "Independently challenge the claim and flag any unsupported conclusion.",
+          "Draft a customer-facing answer without internal details.",
+        ][i];
+  return role + (instruction ? " Team request: " + instruction : "");
+}

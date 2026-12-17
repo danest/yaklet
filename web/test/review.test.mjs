@@ -132,3 +132,10 @@ test("citations use the selected message list and reject fabricated numbers", ()
   for (const line of ["unknown", "[0]", "[2]", "[1] [9999]"])
     assert.ok(r.citations(line, [root]).invalid);
 });
+test("comparison gives every agent the same assignment while specialist roles differ", () => {
+  const task = (i) => r.assignment("Compare", i, "Check policy");
+  assert.equal(task(0), task(2));
+  assert.match(task(1), /Check policy/);
+  assert.notEqual(r.assignment("Ask", 0, ""), r.assignment("Ask", 1, ""));
+  assert.equal(r.assignment("Summarize", 0, "override"), r.handoff);
+});

@@ -50,6 +50,8 @@ export function promptFor(
 export type Review = {
   agent: string;
   name: string;
+  runtime: string;
+  model?: string;
   prompt: string;
   channel: string;
 };
@@ -80,5 +82,12 @@ export async function askPrivately(
     );
   chat.loadHistory(channel);
   if (!chat.send(channel, prompt)) throw Error("Could not send the question.");
-  return { channel, agent: id, name: agent.name, prompt };
+  return {
+    channel,
+    agent: id,
+    name: agent.name,
+    runtime: agent.agent!.runtime,
+    model: agent.agent!.model,
+    prompt,
+  };
 }
