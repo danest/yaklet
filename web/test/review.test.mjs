@@ -98,3 +98,29 @@ test("revoked agent access stops before sending", async () => {
     /revoked/,
   );
 });
+test("context includes only selected evidence in thread order", () => {
+  const a = { ...root, author_id: "u", parent_id: 1, id: 2, body: "yes" };
+  const b = { ...a, id: 3, body: "secret", channel_id: "other" };
+  const t = {
+    ...s,
+    thread: {
+      channel_id: "c",
+      parent_id: 1,
+      loaded: true,
+      parent: root,
+      replies: [a, b],
+    },
+  };
+  assert.deepEqual(r.candidates(t, a), [root, a]);
+  assert.deepEqual(r.candidates(s, root), [root]);
+  assert.equal(
+    r.evidence(
+      [a],
+      { u: { name: "Ana" } },
+      { doc: { path: "a", version: 2, body: "ok" } },
+    ),
+    "[1] Ana: yes\nDocument: a v2\nok",
+  );
+  assert.ok(r.reviewable(t, a));
+  assert.ok(!r.reviewable({ ...t, thread: { ...t.thread, replies: [] } }, a));
+});

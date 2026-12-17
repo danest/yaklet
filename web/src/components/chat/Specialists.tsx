@@ -1,3 +1,4 @@
+import { candidates, evidence } from "#/lib/review";
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Button, Problem } from "#/components/ui";
@@ -96,25 +97,39 @@ export function ReviewDialog({
       el.close();
     };
   }, []);
+  const [batch] = useState(() => crypto.randomUUID().slice(0, 8));
+  const [available] = useState(() => candidates(state, source));
+  const [included, include] = useState<number[]>([]);
+  const [doc, attach] = useState<Reference>();
+  const selected = available.filter((m) => included.includes(m.id));
+  const context = evidence(selected, state.people, doc);
+  const valid = () =>
+    current() && selected.every((m) => reviewable(chat.get(), m));
+  const prompts = chosen.map((id, i) => ({
+    id,
+    text: promptFor(
+      [
+        "Check the evidence and propose a next step.",
+        "Independently challenge the claim and flag any unsupported conclusion.",
+        "Draft a customer-facing answer without internal details.",
+      ][i] + (instruction ? " Team request: " + instruction : ""),
+      [question.trim(), context].filter(Boolean).join("\n\n"),
+      batch,
+    ),
+  }));
+  const tooLong = prompts.some((p) => !fits(p.text));
   async function send() {
     wait(true);
     problem("");
-    const batch = crypto.randomUUID().slice(0, 8);
     try {
-      for (const [i, id] of chosen.entries()) {
-        const prompt = promptFor(
-          [
-            "Check the evidence and propose a next step.",
-            "Independently challenge the claim and flag any unsupported conclusion.",
-            "Draft a customer-facing answer without internal details.",
-          ][i] + (instruction ? " Team request: " + instruction : ""),
-          question,
-          batch,
-        );
-        if (!fits(prompt))
-          throw Error("Shorten the request to 4,000 characters.");
-        const review = await askPrivately(chat, id, prompt, current, (agent) =>
-          verifyReferences(chat.workspaceId, template ? [template] : [], agent),
+      for (const { id, text: prompt } of prompts) {
+        if (!valid()) throw Error("Source changed. Reopen this review.");
+        const review = await askPrivately(chat, id, prompt, valid, (agent) =>
+          verifyReferences(
+            chat.workspaceId,
+            [template, doc].filter((d): d is Reference => !!d),
+            agent,
+          ),
         );
         set((list) => [...list, review]);
       }
@@ -168,6 +183,42 @@ export function ReviewDialog({
           {question.length > 2500 && (
             <Problem>Shorten the question to 2,500 characters.</Problem>
           )}
+          <details className="space-y-2">
+            <summary className="cursor-pointer font-semibold text-blue">
+              Context · {selected.length} messages{doc ? " + 1 document" : ""}
+            </summary>
+            <p className="text-xs text-ink-soft">
+              Selected text is added to the question. Files are excluded.
+            </p>
+            {available.map((m) => (
+              <label
+                className="flex items-start gap-2 wrap-anywhere"
+                key={m.id}
+              >
+                <input
+                  type="checkbox"
+                  className="mt-1 accent-blue"
+                  checked={included.includes(m.id)}
+                  onChange={(e) =>
+                    include(
+                      e.target.checked
+                        ? [...included, m.id]
+                        : included.filter((i) => i !== m.id),
+                    )
+                  }
+                />
+                <span>
+                  <strong>{state.people[m.author_id]?.name}</strong> {m.body}
+                </span>
+              </label>
+            ))}
+            <ReviewLibrary
+              document
+              workspace={chat.workspaceId}
+              item={doc}
+              choose={attach}
+            />
+          </details>
           <div className="space-y-2">
             {agents.map((a) => {
               const id = a.user_id,
@@ -204,14 +255,32 @@ export function ReviewDialog({
               );
             })}
           </div>
+          {prompts.length > 0 && (
+            <details className="space-y-2">
+              <summary className="cursor-pointer text-blue">
+                Preview outgoing DMs
+              </summary>
+              {prompts.map((p) => (
+                <div key={p.id}>
+                  <strong>{state.people[p.id]?.name}</strong>
+                  <p className="whitespace-pre-wrap wrap-anywhere">{p.text}</p>
+                </div>
+              ))}
+            </details>
+          )}
           <p className="text-xs text-ink-soft">
-            Review the text before sharing with the agents’ model providers.
-            Each receives the question and its own role. No other messages are
-            forwarded.
+            Review what you share with each agent’s model provider.
           </p>
+          {tooLong && (
+            <Problem>
+              Shorten the question or context. DMs allow 4,000 characters.
+            </Problem>
+          )}
           <Button
             busy={busy}
             disabled={
+              tooLong ||
+              !!doc?.doc.warnings.length ||
               incomplete ||
               !reviewable(state, source) ||
               question.length > 2500 ||
@@ -296,8 +365,11 @@ export function ReviewDialog({
                 Check for private details and mentions. This will post as you in
                 #{state.channels.find((c) => c.id === source.channel_id)?.name}.
               </p>
+              {!fits(draft) && (
+                <Problem>Shorten your reply to 4,000 characters.</Problem>
+              )}
               <Button
-                disabled={!draft.trim()}
+                disabled={!draft.trim() || !fits(draft)}
                 onClick={() => {
                   const parent = source.parent_id ?? source.id;
                   if (

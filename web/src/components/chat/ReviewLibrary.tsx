@@ -12,14 +12,16 @@ export function ReviewLibrary({
   workspace,
   item,
   choose,
-  values,
+  values = {},
   update,
+  document = false,
 }: {
   workspace: string;
   item?: Reference;
   choose: (v?: Reference) => void;
-  values: Record<string, string>;
-  update: (v: Record<string, string>) => void;
+  document?: boolean;
+  values?: Record<string, string>;
+  update?: (v: Record<string, string>) => void;
 }) {
   const [list, set] = useState<Collection[]>([]);
   const [scope, select] = useState("");
@@ -48,7 +50,7 @@ export function ReviewLibrary({
     const result = await client(workspace, id)<Library>("list");
     show(
       result.documents.filter(
-        (d) => !d.archived && /^prompts\/.+\.md$/.test(d.path),
+        (d) => !d.archived && (document || /^prompts\/.+\.md$/.test(d.path)),
       ),
     );
   }
@@ -78,13 +80,14 @@ export function ReviewLibrary({
       }}
     >
       <summary className="cursor-pointer font-semibold text-blue">
-        Team prompt{item && " · " + item.doc.path + " v" + item.doc.version}
+        {document ? "Knowledge document" : "Team prompt"}
+        {item && " · " + item.doc.path + " v" + item.doc.version}
       </summary>
       <fieldset disabled={busy} className="space-y-2">
         <div className="flex gap-2">
           <select
             className={input}
-            aria-label="Prompt collection"
+            aria-label={document ? "Document collection" : "Prompt collection"}
             value={scope}
             onChange={(e) => void run(() => load(e.target.value))}
           >
@@ -96,30 +99,33 @@ export function ReviewLibrary({
           </select>
           <select
             className={input}
-            aria-label="Team prompt"
+            aria-label={document ? "Knowledge document" : "Team prompt"}
             value={item?.doc.id ?? ""}
             onChange={(e) => void run(() => open(e.target.value))}
           >
-            <option value="">No prompt</option>
+            <option value="">{document ? "No document" : "No prompt"}</option>
             {docs.map((d) => (
               <option key={d.id} value={d.id}>
-                {d.path.slice(8, -3)} · v{d.version}
+                {document ? d.path : d.path.slice(8, -3)} · v{d.version}
               </option>
             ))}
           </select>
         </div>
         {item && (
           <>
-            {fields(item.doc.body).map((key) => (
-              <label key={key} className="flex items-center gap-2">
-                {key}
-                <input
-                  className={input}
-                  value={Object.hasOwn(values, key) ? values[key] : ""}
-                  onChange={(e) => update({ ...values, [key]: e.target.value })}
-                />
-              </label>
-            ))}
+            {update &&
+              fields(item.doc.body).map((key) => (
+                <label key={key} className="flex items-center gap-2">
+                  {key}
+                  <input
+                    className={input}
+                    value={Object.hasOwn(values, key) ? values[key] : ""}
+                    onChange={(e) =>
+                      update({ ...values, [key]: e.target.value })
+                    }
+                  />
+                </label>
+              ))}
             <p className="whitespace-pre-wrap wrap-anywhere">
               {expand(item.doc.body, values)}
             </p>
@@ -129,10 +135,11 @@ export function ReviewLibrary({
           </>
         )}
         <p className="text-xs text-ink-soft">
-          Edit and restore versions in Knowledge under prompts/. Each agent
-          needs read access.
+          {!document &&
+            "Edit and restore versions in Knowledge under prompts/. "}
+          Each agent needs read access.
         </p>
-        {(permission === "manage" || permission === "edit") && (
+        {!document && (permission === "manage" || permission === "edit") && (
           <details className="space-y-2">
             <summary className="cursor-pointer">New shared prompt</summary>
             <input

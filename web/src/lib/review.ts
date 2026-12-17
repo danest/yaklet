@@ -83,3 +83,45 @@ export async function verifyReferences(
   }
 }
 export const fits = (text: string) => Array.from(text).length <= 4000;
+
+export function candidates(s: ChatState, source: Message) {
+  const t = s.thread;
+  if (
+    !t?.loaded ||
+    !t.parent ||
+    t.channel_id !== source.channel_id ||
+    t.parent_id !== (source.parent_id ?? source.id)
+  )
+    return [source];
+  return [t.parent, ...t.replies].filter(
+    (m) =>
+      m.channel_id === source.channel_id &&
+      (m.parent_id ?? m.id) === t.parent_id &&
+      m.body.trim(),
+  );
+}
+export function evidence(
+  messages: Message[],
+  people: ChatState["people"],
+  reference?: Reference,
+) {
+  const lines = messages.map(
+    (m, i) =>
+      "[" +
+      (i + 1) +
+      "] " +
+      (people[m.author_id]?.name ?? "Member") +
+      ": " +
+      m.body,
+  );
+  if (reference)
+    lines.push(
+      "Document: " +
+        reference.doc.path +
+        " v" +
+        reference.doc.version +
+        "\n" +
+        reference.doc.body,
+    );
+  return lines.join("\n");
+}
