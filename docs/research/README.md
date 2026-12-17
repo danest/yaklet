@@ -6,6 +6,7 @@ the dates.
 
 | Note | What it's for |
 |---|---|
+| [TypingMind](typingmind.md) | Private questions from a message selection, team prompts and permission-aware handoffs. |
 | [Slack for small teams](slack-small-teams.md) | Everyday chat coverage, gaps, suggested build order and the cost of self-hosting. |
 | [Glean: integrations](glean-integrations.md) | The Integrations page: what admins connect and what each person connects, their app or yours, permissions, agents never holding credentials, approvals before acting. |
 | [Viktor: integrations](viktor-integrations.md) | The Integrations page too: each connection owned by whoever connects it, shared or private, a Connect button in chat, off/automatic/ask per tool, and how it compares with Glean. |
