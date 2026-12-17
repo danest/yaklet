@@ -5,7 +5,24 @@ import { toJSON } from "seroval";
 import assert from "node:assert/strict";
 const root = new URL("../../target/", import.meta.url);
 const read = (path) => readFileSync(new URL(path, root), "utf8");
-const cfg = JSON.parse(read("cloudflare-template/wrangler.jsonc"));
+const installer = process.argv.includes("--installer");
+const folder = installer
+  ? "../deploy/cloudflare/installer"
+  : "cloudflare-template";
+const cfg = JSON.parse(read(folder + "/wrangler.jsonc"));
+if (installer) {
+  const { button } = await import("../../deploy/cloudflare/publisher.mjs");
+  assert(read(folder + "/README.md").includes(button));
+  assert(!cfg.vars.PUSH_RELAY?.endsWith(".test"));
+  assert(!cfg.vars.DEV_TOOLS);
+  for (const key of ["VAULT_KEY", "SETUP_TOKEN"]) {
+    assert(!Object.hasOwn(cfg.vars, key));
+    assert.match(
+      read(folder + "/.dev.vars.example"),
+      new RegExp("^" + key + "= *#", "m"),
+    );
+  }
+}
 const entry = read("template-dry/entry.js");
 const wasm = readdirSync(new URL("template-dry/", root)).find(
   (x) => x.endsWith(".wasm") && entry.includes(x),
@@ -133,8 +150,13 @@ try {
     headers: { ...headers, "content-type": "application/json" },
     body: JSON.stringify({ action: "relay" }),
   });
-  assert.equal(relay.status, 200);
-  assert.equal((await relay.json()).origin, cfg.vars.PUSH_RELAY);
+  if (cfg.vars.PUSH_RELAY) {
+    assert.equal(relay.status, 200);
+    assert.equal((await relay.json()).origin, cfg.vars.PUSH_RELAY);
+  } else {
+    assert.equal(relay.status, 503);
+    assert.match((await relay.json()).error, /not configured/);
+  }
   assert.equal((await send("/mobile/v1/me")).status, 401);
   assert.equal(
     (await send("/mobile/v1/dev/sign-in", { method: "POST" })).status,

@@ -1,18 +1,15 @@
+// The Cloudflare button clones only this directory, including all dependencies.
+const source =
+  "https://github.com/danest/yaklet/tree/main/deploy/cloudflare/installer";
+export const button = `[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=${source})`;
+
 export function publisher(env, preview) {
-  // A preview must never direct users to a real repo or send device data
-  // to a production relay, even on a configured release machine.
   if (preview) return { relay: "https://relay.fixture.test", button: null };
 
-  const repo = env.YAKLET_TEMPLATE_REPO;
+  // Chat, sign-in and WebSockets work independently of native notifications.
   const relay = env.YAKLET_RELAY_ORIGIN;
+  if (relay === undefined) return { button, relay: null };
   if (
-    !repo ||
-    !/^https:\/\/github\.com\/[\w-]+\/[\w.-]+$/.test(repo) ||
-    new URL(repo).href !== repo
-  )
-    throw Error("Set YAKLET_TEMPLATE_REPO to the public GitHub template URL");
-  if (
-    !relay ||
     !/^https:\/\/[a-z0-9.-]+\.[a-z]+$/.test(relay) ||
     !URL.canParse(relay) ||
     new URL(relay).origin !== relay ||
@@ -21,10 +18,7 @@ export function publisher(env, preview) {
     )
   )
     throw Error(
-      "Set YAKLET_RELAY_ORIGIN to the canonical public HTTPS origin in the store apps",
+      "Set YAKLET_RELAY_ORIGIN to the public HTTPS origin in the store apps or leave it unset",
     );
-  return {
-    relay,
-    button: `[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=${repo})`,
-  };
+  return { relay, button };
 }

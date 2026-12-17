@@ -1,0 +1,47 @@
+{
+  "name": "yaklet",
+  "main": "entry.mjs",
+  "compatibility_date": "2026-09-01",
+  "compatibility_flags": [
+    "nodejs_compat"
+  ],
+  "workers_dev": true,
+  "assets": {
+    "directory": "./public"
+  },
+  "vars": {
+    "HOSTED": "false"
+  },
+  "r2_buckets": [
+    {
+      "binding": "FILES",
+      "bucket_name": "yaklet-files"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "DIRECTORY",
+        "class_name": "Directory"
+      },
+      {
+        "name": "WORKSPACE",
+        "class_name": "Workspace"
+      },
+      {
+        "name": "HUB",
+        "class_name": "Hub"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "Directory",
+        "Workspace",
+        "Hub"
+      ]
+    }
+  ]
+}

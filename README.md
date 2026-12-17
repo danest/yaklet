@@ -1,5 +1,9 @@
 # yaklet
 
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/danest/yaklet/tree/main/deploy/cloudflare/installer)
+
+[Set up your own workspace](deploy/cloudflare/installer/README.md) with one Worker and an R2 bucket.
+
 An open-source, Slack-like team chat for small businesses. The desktop app is
 native Rust ([gpui](https://gpui.rs)); the server is a single Cloudflare Worker
 that fits in Cloudflare's free plan.
@@ -1831,8 +1835,8 @@ a second message arrives live and asks macOS to quit the app.
 ## Deploy to Cloudflare
 
 For a new self-hosted team, use the [single-Worker installation template](deploy/cloudflare/README.md).
-It packages the web app, API, mobile gateway and desktop API together. The
-publisher configures the shared relay once. The company needs no store keys.
+It packages the web app, API, mobile gateway and desktop API together. Native
+push is optional and disabled until the app publisher configures a relay.
 The first owner enters their setup token on the sign-in page.
 
 ### Separate API and web deployments

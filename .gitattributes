@@ -1,0 +1,3 @@
+deploy/cloudflare/installer/api/** linguist-generated=true -whitespace
+deploy/cloudflare/installer/web/** linguist-generated=true -whitespace
+deploy/cloudflare/installer/public/** linguist-generated=true -whitespace
