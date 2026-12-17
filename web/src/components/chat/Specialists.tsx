@@ -12,7 +12,7 @@ import {
   type ReviewMode,
   candidates,
   evidence,
-  savedTeam,
+  reviewerSelection,
   saveMemory,
   compareDecisions,
   memoryScope,
@@ -88,10 +88,7 @@ export function ReviewDialog({
 }) {
   const [source] = useState(initial);
   const dialog = useRef<HTMLDialogElement>(null);
-  const [chosen, setAgents] = useState<string[]>(() => {
-    const ready = eligibleAgents(state);
-    return ready.length === 1 ? [ready[0].user_id] : [];
-  });
+
   const [question, edit] = useState(seed);
   const [template, pick] = useState<Reference>();
   const [values, fill] = useState<Record<string, string>>({});
@@ -124,6 +121,16 @@ export function ReviewDialog({
   const [batch] = useState(() => crypto.randomUUID().slice(0, 8));
   const [available] = useState(() => candidates(state, source));
   const [mode, switchMode] = useState<ReviewMode>(initialMode);
+  const selectionFor = (workflow: ReviewMode) =>
+    reviewerSelection(
+      chat.workspaceId,
+      owner!,
+      source.channel_id,
+      workflow,
+      agents.map((a) => a.user_id),
+    );
+  const [selection, setSelection] = useState(() => selectionFor(initialMode));
+  const { key: preferenceKey, chosen, saved, unavailable } = selection;
   const drafting = mode === "Draft";
   const single = drafting || mode === "Summarize";
   const comparing = mode === "Compare";
@@ -135,16 +142,30 @@ export function ReviewDialog({
   const valid = () =>
     current() && selected.every((m) => reviewable(chat.get(), m));
   const [looking, checking] = useState(false);
-  const teamKey =
-    "yaklet.review.team." +
-    JSON.stringify([chat.workspaceId, owner, source.channel_id]);
-  const [team, save] = useState(() =>
-    savedTeam(
-      teamKey,
-      agents.map((a) => a.user_id),
-    ),
-  );
-  const matches = JSON.stringify(team) === JSON.stringify(chosen);
+  const matches =
+    saved.length > 0 && JSON.stringify(saved) === JSON.stringify(chosen);
+  const purpose = {
+    Ask: "questions",
+    Draft: "customer drafts",
+    Summarize: "summaries",
+    Compare: "comparisons",
+  }[mode];
+  function changeDefault(clear: boolean) {
+    try {
+      saveMemory(
+        preferenceKey,
+        clear ? "" : comparing ? JSON.stringify(chosen) : chosen[0],
+      );
+      setSelection((prev) => ({
+        ...prev,
+        saved: clear ? [] : chosen,
+        unavailable: false,
+      }));
+      problem("");
+    } catch {
+      problem("Could not save this selection on your device.");
+    }
+  }
   const recipients = chosen.every((id) => agents.some((a) => a.user_id === id));
   const replies = reviews.map((r) =>
     answer(state.messages[r.channel] ?? [], state.me!, r.agent, r.prompt),
@@ -165,11 +186,14 @@ export function ReviewDialog({
     owner
       ? memoryScope(chat.workspaceId, owner, source.channel_id, chosen[0])
       : "";
-  function select(ids: string[]) {
+  function clearExtras() {
     checking(false);
     link(undefined);
     remember("");
-    setAgents(ids);
+  }
+  function select(ids: string[]) {
+    clearExtras();
+    setSelection((prev) => ({ ...prev, chosen: ids }));
   }
   const [customerReply, prepared] = useState<string>();
   const result = drafting ? replies[0] : undefined;
@@ -298,7 +322,8 @@ export function ReviewDialog({
                   if (mode === m) return;
                   switchMode(m);
                   include(m === "Summarize" ? available.map((a) => a.id) : []);
-                  select(chosen.slice(0, 1));
+                  clearExtras();
+                  setSelection(selectionFor(m));
                   pick(undefined);
                   attach(undefined);
                   problem("");
@@ -328,6 +353,7 @@ export function ReviewDialog({
           ) : (
             <>
               <ReviewLibrary
+                key={mode}
                 workspace={chat.workspaceId}
                 item={template}
                 choose={(v) => {
@@ -382,6 +408,7 @@ export function ReviewDialog({
             ))}
             {!summary && (
               <ReviewLibrary
+                key={mode + "-doc"}
                 document
                 workspace={chat.workspaceId}
                 item={doc}
@@ -389,35 +416,6 @@ export function ReviewDialog({
               />
             )}
           </details>
-          {comparing && (
-            <div className="flex flex-wrap items-center gap-2">
-              {team.length > 0 && !matches && (
-                <Button variant="quiet" onClick={() => select(team)}>
-                  Use saved agents
-                </Button>
-              )}
-              {chosen.length >= 2 && recipients && (
-                <Button
-                  variant="quiet"
-                  onClick={() => {
-                    try {
-                      saveMemory(
-                        teamKey,
-                        matches ? "" : JSON.stringify(chosen),
-                      );
-                      save(matches ? [] : chosen);
-                    } catch {
-                      problem("Could not save this selection on your device.");
-                    }
-                  }}
-                >
-                  {matches
-                    ? "Forget saved agents"
-                    : "Save agents for this channel"}
-                </Button>
-              )}
-            </div>
-          )}
           {!recipients && (
             <Problem>
               An agent is unavailable.{" "}
@@ -475,6 +473,35 @@ export function ReviewDialog({
               );
             })}
           </div>
+          {unavailable && (
+            <div className="flex flex-wrap items-center gap-2 text-xs text-ink-soft">
+              Saved choice unavailable. Choose manually or
+              <button
+                type="button"
+                className="cursor-pointer underline"
+                onClick={() => changeDefault(true)}
+              >
+                clear default
+              </button>
+            </div>
+          )}
+          {recipients &&
+            (comparing ? chosen.length >= 2 : chosen.length === 1) && (
+              <label className="flex cursor-pointer items-center gap-2 text-xs text-ink-soft">
+                <input
+                  type="checkbox"
+                  className="accent-blue"
+                  checked={matches}
+                  onChange={(e) => changeDefault(!e.target.checked)}
+                />
+                {comparing ? (
+                  "Use this team by default in this channel"
+                ) : (
+                  <>Default for {purpose} in this workspace</>
+                )}
+                <span className="ml-auto">This device</span>
+              </label>
+            )}
           {scope && (
             <ReviewSupport
               key={scope + "-lookup"}

@@ -92,8 +92,8 @@ cannot be matched to the original text falls back to the full message.
   private editor. Review and copy it or load a ticket to use connected
   actions. Check the recipient before sending. No draft is posted to chat.
 - **Compare** sends the same request to two or three agents. Each runs
-  separately and may incur provider charges. Save a preferred set on this
-  device for the channel, then choose **Use saved agents** on another review.
+  separately and may incur provider charges. You can set a default team
+  for comparisons in this channel.
   End with one proposed action, such as “Should we refund now?” Yaklet
   compares explicit recommendations to proceed, wait or decline. A
   difference in confidence alone does not trigger a disagreement. Review
@@ -101,6 +101,12 @@ cannot be matched to the original text falls back to the full message.
 - **Summarize** starts with the loaded messages. Use **Context** to narrow
   them. Follow numbered links to verify claims, open questions and owners.
   A valid message number alone cannot establish that a claim is correct.
+
+Select an agent and check **Default** to remember a separate choice for
+questions, summaries or customer drafts on this device. Each applies to your
+account in the current workspace. Uncheck it to forget that choice. Pick
+another agent for one request without changing the default. If a saved
+recipient is unavailable, choose manually. Nothing sends automatically.
 
 In **Team prompt**, choose or create a Markdown document under `prompts/`.
 Use `{{ticket}}` and similar fields. Edit or restore it in Knowledge. You
