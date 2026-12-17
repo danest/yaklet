@@ -154,6 +154,10 @@ test("on-device memory uses an unambiguous workspace, account, channel and agent
         removeItem: (k) => map.delete(k),
       },
     });
+    for (const ids of [["a", "b"], ["a", "a"], ["a", "gone"], ["a"]]) {
+      r.saveMemory(key, JSON.stringify(ids));
+      assert.deepEqual(r.savedTeam(key, ["a", "b"]), ids[1] === "b" ? ids : []);
+    }
     r.saveMemory(key, "brief");
     assert.equal(r.readMemory(key), "brief");
     for (let i = 0; i < 4; i++)
@@ -235,4 +239,14 @@ test("access loss, cross-customer responses and stale orders fail closed", async
     await load({}, { ...demo, order: { ...order, status: "delivered" } }),
   ])
     assert.equal(live.unchanged(initial, { ...initial, ...changed }), false);
+});
+test("comparison flags explicit differing assessments without guessing from free text", () => {
+  assert.ok(r.differentAssessments(["Supported. [1]", "Unclear: pending [2]"]));
+  assert.ok(
+    !r.differentAssessments([
+      "Supported. [1]",
+      "supported [2]",
+      "I see disputed charges.",
+    ]),
+  );
 });

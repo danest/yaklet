@@ -88,8 +88,10 @@ cannot be matched to the original text falls back to the full message.
 - **Ask** assigns evidence checking, a second opinion and a customer draft
   to up to three online agents you own, in selection order.
 - **Compare** sends the same request to two or three agents. Each runs
-  separately and may incur provider charges. Review the evidence before
-  choosing a response.
+  separately and may incur provider charges. Save a preferred set on this
+  device for the channel, then choose **Use saved agents** on another review.
+  Different explicit assessments are flagged. Check the evidence even
+  when the agents use the same label.
 - **Summarize** starts with the loaded messages. Use **Context** to narrow
   them. Follow numbered links to verify claims, open questions and owners.
   A valid message number alone cannot establish that a claim is correct.

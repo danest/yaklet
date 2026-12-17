@@ -146,7 +146,7 @@ export function assignment(
   if (mode === "Summarize") return handoff;
   const role =
     mode === "Compare"
-      ? "Give an independent assessment. State the evidence, uncertainty and recommended next step."
+      ? "Begin with Supported, Disputed or Unclear for the claim. Give independent evidence and a next step. Cite numbered messages with [n] when available."
       : [
           "Check the evidence and propose a next step.",
           "Independently challenge the claim and flag any unsupported conclusion.",
@@ -176,4 +176,32 @@ export function readMemory(key: string) {
 export function saveMemory(key: string, text: string) {
   if (text) localStorage.setItem(key, text);
   else localStorage.removeItem(key);
+}
+
+export function savedTeam(key: string, eligible: string[]) {
+  try {
+    const saved: unknown = JSON.parse(readMemory(key));
+    if (
+      Array.isArray(saved) &&
+      saved.length >= 2 &&
+      saved.length <= 3 &&
+      new Set(saved).size === saved.length &&
+      saved.every((id) => eligible.includes(id))
+    )
+      return saved as string[];
+  } catch {
+    /* Missing and unreadable preferences both start empty. */
+  }
+  return [];
+}
+export function differentAssessments(answers: string[]) {
+  const labels = answers
+    .map((a) =>
+      a
+        .trim()
+        .match(/^(supported|disputed|unclear)\b/i)?.[1]
+        .toLowerCase(),
+    )
+    .filter(Boolean);
+  return new Set(labels).size > 1;
 }

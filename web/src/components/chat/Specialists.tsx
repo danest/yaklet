@@ -9,6 +9,9 @@ import { ReviewLibrary } from "./ReviewLibrary";
 import {
   candidates,
   evidence,
+  savedTeam,
+  saveMemory,
+  differentAssessments,
   memoryScope,
   assignment,
   citations,
@@ -75,7 +78,10 @@ export function ReviewDialog({
 }) {
   const [source] = useState(initial);
   const dialog = useRef<HTMLDialogElement>(null);
-  const [chosen, setAgents] = useState<string[]>([]);
+  const [chosen, setAgents] = useState<string[]>(() => {
+    const ready = eligibleAgents(state);
+    return ready.length === 1 ? [ready[0].user_id] : [];
+  });
   const [question, edit] = useState(seed);
   const [template, pick] = useState<Reference>();
   const [values, fill] = useState<Record<string, string>>({});
@@ -117,6 +123,25 @@ export function ReviewDialog({
   const valid = () =>
     current() && selected.every((m) => reviewable(chat.get(), m));
   const [looking, checking] = useState(false);
+  const teamKey =
+    "yaklet.review.team." +
+    JSON.stringify([chat.workspaceId, owner, source.channel_id]);
+  const [team, save] = useState(() =>
+    savedTeam(
+      teamKey,
+      agents.map((a) => a.user_id),
+    ),
+  );
+  const matches = JSON.stringify(team) === JSON.stringify(chosen);
+  const recipients = chosen.every((id) => agents.some((a) => a.user_id === id));
+  const replies = reviews.map((r) =>
+    answer(state.messages[r.channel] ?? [], state.me!, r.agent, r.prompt),
+  );
+  const different =
+    comparing &&
+    differentAssessments(
+      replies.map((r) => (r?.work?.state === "done" ? r.body : "")),
+    );
   const [record, link] = useState<Snapshot>();
   const [note, remember] = useState("");
   const scope =
@@ -210,7 +235,7 @@ export function ReviewDialog({
       style={
         comparing && reviews.length ? { width: "min(1060px,94vw)" } : undefined
       }
-      className="m-auto max-h-[90dvh] w-[min(610px,94vw)] space-y-4 overflow-y-auto rounded-xl bg-paper p-4 text-sm text-ink shadow-xl backdrop:bg-slate-950/40"
+      className="m-auto max-h-[90dvh] w-[min(610px,94vw)] space-y-3 overflow-y-auto rounded-xl bg-paper p-4 text-sm text-ink shadow-xl backdrop:bg-slate-950/40"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h2 className="text-base font-semibold">Private agent review</h2>
@@ -218,12 +243,12 @@ export function ReviewDialog({
           Close
         </Button>
       </div>
-      <p className="text-ink-soft">
-        Answers stay in your agent DMs until you share them. Agents may have
-        prior conversation history and connected tools.
+      <p className="text-xs text-ink-soft">
+        Replies stay in your agent DMs until shared. Older hosts may reuse DM
+        history. Agents can have their own tools.
       </p>
       {reviews.length === 0 ? (
-        <fieldset disabled={busy} className="space-y-4">
+        <fieldset disabled={busy} className="min-w-0 space-y-2.5">
           <div className="flex gap-1" role="group" aria-label="Review mode">
             {(["Ask", "Summarize", "Compare"] as const).map((m) => (
               <button
@@ -271,7 +296,7 @@ export function ReviewDialog({
               <label className="block font-semibold">
                 Question
                 <textarea
-                  className="mt-2 block min-h-28 w-full rounded-lg border border-field p-3 font-normal"
+                  className="mt-1 block min-h-20 w-full rounded-md border border-field p-2 font-normal"
                   value={question}
                   maxLength={2500}
                   onChange={(e) => edit(e.target.value)}
@@ -320,7 +345,44 @@ export function ReviewDialog({
               />
             )}
           </details>
-          <div className="space-y-2">
+          {comparing && (
+            <div className="flex flex-wrap items-center gap-2">
+              {team.length > 0 && !matches && (
+                <Button variant="quiet" onClick={() => select(team)}>
+                  Use saved agents
+                </Button>
+              )}
+              {chosen.length >= 2 && recipients && (
+                <Button
+                  variant="quiet"
+                  onClick={() => {
+                    try {
+                      saveMemory(
+                        teamKey,
+                        matches ? "" : JSON.stringify(chosen),
+                      );
+                      save(matches ? [] : chosen);
+                    } catch {
+                      problem("Could not save this selection on your device.");
+                    }
+                  }}
+                >
+                  {matches
+                    ? "Forget saved agents"
+                    : "Save agents for this channel"}
+                </Button>
+              )}
+            </div>
+          )}
+          {!recipients && (
+            <Problem>
+              An agent is unavailable.{" "}
+              <button className="underline" onClick={() => select([])}>
+                Clear selection
+              </button>
+            </Problem>
+          )}
+          <div className="space-y-1">
             {agents.map((a) => {
               const id = a.user_id,
                 index = chosen.indexOf(id);
@@ -418,6 +480,7 @@ export function ReviewDialog({
           <Button
             busy={busy}
             disabled={
+              !recipients ||
               looking ||
               tooLong ||
               !!doc?.doc.warnings.length ||
@@ -439,7 +502,13 @@ export function ReviewDialog({
         </fieldset>
       ) : (
         <>
-          <p className="rounded-xl bg-blue-wash p-4 whitespace-pre-wrap wrap-anywhere">
+          {different && (
+            <p role="status" className="font-semibold">
+              Agents gave different assessments. Check the cited messages before
+              sharing.
+            </p>
+          )}
+          <p className="rounded-lg bg-blue-wash p-3 whitespace-pre-wrap wrap-anywhere">
             {summary
               ? "Thread summary · " + selected.length + " messages"
               : question}
@@ -452,18 +521,13 @@ export function ReviewDialog({
             }
           >
             {reviews.map((r, i) => {
-              const reply = answer(
-                state.messages[r.channel] ?? [],
-                state.me!,
-                r.agent,
-                r.prompt,
-              );
+              const reply = replies[i];
               const done = reply?.work?.state === "done";
               const refs = citations(reply?.body ?? "", selected);
               return (
                 <div
                   key={r.channel}
-                  className="space-y-2 border-t border-line pt-4"
+                  className="min-w-0 space-y-2 border-t border-line pt-3"
                 >
                   <div className="flex flex-wrap items-center gap-2">
                     <strong className="wrap-anywhere" dir="auto">
@@ -530,12 +594,12 @@ export function ReviewDialog({
                       reply?.work?.state ||
                       "Waiting for the agent… Check its DM for updates."}
                   </p>
-                  {summary && done && (
+                  {(summary || (comparing && selected.length > 0)) && done && (
                     <div className="space-y-1 text-xs">
                       {refs.invalid && (
                         <Problem>
-                          Missing or invalid citations. Verify the summary
-                          before sharing.
+                          Missing or invalid citations. Verify the answer before
+                          sharing.
                         </Problem>
                       )}
                       {refs.numbers.map((n) => {
