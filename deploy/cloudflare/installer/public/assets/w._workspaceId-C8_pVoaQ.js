@@ -1,0 +1,1 @@
+import{lt as e,ot as t}from"./index-DuQfqjBC.js";var n=e(),r=()=>(0,n.jsx)(`div`,{"data-workspace":!0,children:(0,n.jsx)(t,{})});export{r as component};
