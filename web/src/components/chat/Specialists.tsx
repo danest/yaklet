@@ -6,7 +6,7 @@ import { ReviewLibrary } from "./ReviewLibrary";
 import {
   candidates,
   evidence,
-  handoff,
+  assignment,
   citations,
   type Reference,
   verifyReferences,
@@ -15,7 +15,7 @@ import {
   fits,
   reviewable,
 } from "#/lib/review";
-import type { Message } from "#/lib/protocol";
+import { runtimeName, type Message } from "#/lib/protocol";
 import { typingKey, type Chat, type ChatState } from "#/lib/chat";
 import {
   eligibleAgents,
@@ -103,7 +103,8 @@ export function ReviewDialog({
   }, []);
   const [batch] = useState(() => crypto.randomUUID().slice(0, 8));
   const [available] = useState(() => candidates(state, source));
-  const [mode, switchMode] = useState<"Ask" | "Summarize">("Ask");
+  const [mode, switchMode] = useState<"Ask" | "Summarize" | "Compare">("Ask");
+  const comparing = mode === "Compare";
   const summary = mode === "Summarize";
   const [included, include] = useState<number[]>([]);
   const [doc, attach] = useState<Reference>();
@@ -114,13 +115,7 @@ export function ReviewDialog({
   const prompts = chosen.map((id, i) => ({
     id,
     text: promptFor(
-      summary
-        ? handoff
-        : [
-            "Check the evidence and propose a next step.",
-            "Independently challenge the claim and flag any unsupported conclusion.",
-            "Draft a customer-facing answer without internal details.",
-          ][i] + (instruction ? " Team request: " + instruction : ""),
+      assignment(mode, i, instruction),
       [summary ? "" : question.trim(), context].filter(Boolean).join("\n\n"),
       batch,
       summary,
@@ -143,7 +138,10 @@ export function ReviewDialog({
         set((list) => [...list, review]);
       }
     } catch (e) {
-      problem((e as Error).message);
+      problem(
+        (e as Error).message +
+          " Check the agent DMs for requests already sent.",
+      );
     } finally {
       wait(false);
     }
@@ -156,6 +154,9 @@ export function ReviewDialog({
       onCancel={close}
       onClick={(e) => e.stopPropagation()}
       onKeyDown={(e) => e.stopPropagation()}
+      style={
+        comparing && reviews.length ? { width: "min(1060px,94vw)" } : undefined
+      }
       className="m-auto max-h-[90dvh] w-[min(610px,94vw)] space-y-4 overflow-y-auto rounded-xl bg-paper p-4 text-sm text-ink shadow-xl backdrop:bg-slate-950/40"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -171,7 +172,7 @@ export function ReviewDialog({
       {reviews.length === 0 ? (
         <fieldset disabled={busy} className="space-y-4">
           <div className="flex gap-1" role="group" aria-label="Review mode">
-            {(["Ask", "Summarize"] as const).map((m) => (
+            {(["Ask", "Summarize", "Compare"] as const).map((m) => (
               <button
                 type="button"
                 key={m}
@@ -191,6 +192,12 @@ export function ReviewDialog({
               </button>
             ))}
           </div>
+          {comparing && (
+            <p>
+              Choose two or three agents. Each gets the same request in a
+              separate DM. Check their evidence before choosing a reply.
+            </p>
+          )}
           {summary ? (
             <p>
               Summarize {selected.length} selected messages with decisions,
@@ -289,15 +296,19 @@ export function ReviewDialog({
                     {a.name}
                   </strong>
                   <span className="ml-auto max-w-[52%] text-right text-ink-soft wrap-anywhere">
-                    {summary
-                      ? index < 0
-                        ? "Available"
-                        : "Summarize"
-                      : ([
-                          "Check evidence",
-                          "Challenge assumptions",
-                          "Draft a reply",
-                        ][index] ?? "Available")}
+                    {comparing
+                      ? [runtimeName(a.agent!.runtime), a.agent!.model]
+                          .filter(Boolean)
+                          .join(" · ")
+                      : summary
+                        ? index < 0
+                          ? "Available"
+                          : "Summarize"
+                        : ([
+                            "Check evidence",
+                            "Challenge assumptions",
+                            "Draft a reply",
+                          ][index] ?? "Available")}
                   </span>
                 </label>
               );
@@ -334,11 +345,15 @@ export function ReviewDialog({
               (summary
                 ? !selected.length
                 : question.length > 2500 || !question.trim()) ||
-              !chosen.length
+              (comparing ? chosen.length < 2 : !chosen.length)
             }
             onClick={send}
           >
-            {summary ? "Summarize privately" : "Ask privately"}
+            {summary
+              ? "Summarize privately"
+              : comparing
+                ? "Compare answers"
+                : "Ask privately"}
           </Button>
         </fieldset>
       ) : (
@@ -348,105 +363,120 @@ export function ReviewDialog({
               ? "Thread summary · " + selected.length + " messages"
               : question}
           </p>
-          {reviews.map((r, i) => {
-            const reply = answer(
-              state.messages[r.channel] ?? [],
-              state.me!,
-              r.agent,
-              r.prompt,
-            );
-            const done = reply?.work?.state === "done";
-            const refs = citations(reply?.body ?? "", selected);
-            return (
-              <div
-                key={r.channel}
-                className="space-y-2 border-t border-line pt-4"
-              >
-                <div className="flex flex-wrap items-center gap-2">
-                  <strong className="wrap-anywhere" dir="auto">
-                    {r.name}
-                  </strong>
-                  <span className="text-xs text-ink-soft">
-                    {summary
-                      ? "Summary"
-                      : ["Evidence", "Second opinion", "Customer draft"][i]}
-                  </span>
-                  {done && draft === undefined && (
-                    <Button
-                      variant="quiet"
-                      onClick={() =>
-                        setDraft(
-                          summary
-                            ? [
-                                reply.body,
-                                ...refs.numbers.map(
-                                  (n) =>
-                                    "[" +
-                                    n +
-                                    "] " +
-                                    location.origin +
-                                    messagePath(
-                                      chat.workspaceId,
-                                      selected[n - 1],
-                                    ),
-                                ),
-                              ].join("\n")
-                            : reply.body,
-                        )
-                      }
-                    >
-                      Edit for thread
-                    </Button>
-                  )}
-                  {done && (
-                    <Button
-                      variant="quiet"
-                      className="ml-auto"
-                      onClick={async () => {
-                        try {
-                          await navigator.clipboard.writeText(reply.body);
-                          copy(r.agent);
-                        } catch {
-                          problem("Select the response to copy it.");
+          <div
+            className={
+              comparing
+                ? "grid gap-4 grid-cols-[repeat(auto-fit,minmax(min(100%,275px),1fr))]"
+                : "space-y-4"
+            }
+          >
+            {reviews.map((r, i) => {
+              const reply = answer(
+                state.messages[r.channel] ?? [],
+                state.me!,
+                r.agent,
+                r.prompt,
+              );
+              const done = reply?.work?.state === "done";
+              const refs = citations(reply?.body ?? "", selected);
+              return (
+                <div
+                  key={r.channel}
+                  className="space-y-2 border-t border-line pt-4"
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <strong className="wrap-anywhere" dir="auto">
+                      {r.name}
+                    </strong>
+                    <span className="text-xs text-ink-soft">
+                      {comparing
+                        ? [runtimeName(r.runtime), r.model]
+                            .filter(Boolean)
+                            .join(" · ")
+                        : summary
+                          ? "Summary"
+                          : ["Evidence", "Second opinion", "Customer draft"][i]}
+                    </span>
+                    {done && draft === undefined && (
+                      <Button
+                        variant="quiet"
+                        onClick={() =>
+                          setDraft(
+                            summary
+                              ? [
+                                  reply.body,
+                                  ...refs.numbers.map(
+                                    (n) =>
+                                      "[" +
+                                      n +
+                                      "] " +
+                                      location.origin +
+                                      messagePath(
+                                        chat.workspaceId,
+                                        selected[n - 1],
+                                      ),
+                                  ),
+                                ].join("\n")
+                              : reply.body,
+                          )
                         }
-                      }}
-                    >
-                      {copied === r.agent ? "Copied" : "Copy"}
-                    </Button>
+                      >
+                        Edit for thread
+                      </Button>
+                    )}
+                    {done && (
+                      <Button
+                        variant="quiet"
+                        className="ml-auto"
+                        onClick={async () => {
+                          try {
+                            await navigator.clipboard.writeText(reply.body);
+                            copy(r.agent);
+                          } catch {
+                            problem("Select the response to copy it.");
+                          }
+                        }}
+                      >
+                        {copied === r.agent ? "Copied" : "Copy"}
+                      </Button>
+                    )}
+                  </div>
+                  <p
+                    className="whitespace-pre-wrap wrap-anywhere"
+                    role="status"
+                  >
+                    {reply?.body ||
+                      reply?.work?.state ||
+                      "Waiting for the agent… Check its DM for updates."}
+                  </p>
+                  {summary && done && (
+                    <div className="space-y-1 text-xs">
+                      {refs.invalid && (
+                        <Problem>
+                          Missing or invalid citations. Verify the summary
+                          before sharing.
+                        </Problem>
+                      )}
+                      {refs.numbers.map((n) => {
+                        const m = selected[n - 1];
+                        return (
+                          <a
+                            className="block truncate text-blue hover:underline"
+                            key={n}
+                            href={messagePath(chat.workspaceId, m)}
+                            target="_blank"
+                            rel="noreferrer"
+                          >
+                            [{n}] {state.people[m.author_id]?.name} · {m.body}
+                          </a>
+                        );
+                      })}
+                    </div>
                   )}
                 </div>
-                <p className="whitespace-pre-wrap wrap-anywhere" role="status">
-                  {reply?.body ||
-                    reply?.work?.state ||
-                    "Waiting for the agent… Check its DM for updates."}
-                </p>
-                {summary && done && (
-                  <div className="space-y-1 text-xs">
-                    {refs.invalid && (
-                      <Problem>
-                        Missing or invalid citations. Verify the summary before
-                        sharing.
-                      </Problem>
-                    )}
-                    {refs.numbers.map((n) => {
-                      const m = selected[n - 1];
-                      return (
-                        <a
-                          className="block truncate text-blue hover:underline"
-                          key={n}
-                          href={messagePath(chat.workspaceId, m)}
-                          target="_blank"
-                          rel="noreferrer"
-                        >
-                          [{n}] {state.people[m.author_id]?.name} · {m.body}
-                        </a>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            );
-          })}
+              );
+            })}
+          </div>
           {draft !== undefined && (
             <div className="space-y-2">
               <label className="block font-semibold">
