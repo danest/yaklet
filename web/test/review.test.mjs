@@ -139,3 +139,29 @@ test("comparison gives every agent the same assignment while specialist roles di
   assert.notEqual(r.assignment("Ask", 0, ""), r.assignment("Ask", 1, ""));
   assert.equal(r.assignment("Summarize", 0, "override"), r.handoff);
 });
+test("on-device memory uses an unambiguous workspace, account, channel and agent key", () => {
+  const ids = ["a:b", "u", "c", "agent"];
+  const key = r.memoryScope(...ids);
+  const map = new Map();
+  const original = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  try {
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      value: {
+        getItem: (k) => map.get(k),
+        setItem: (k, v) => map.set(k, v),
+        removeItem: (k) => map.delete(k),
+      },
+    });
+    r.saveMemory(key, "brief");
+    assert.equal(r.readMemory(key), "brief");
+    for (let i = 0; i < 4; i++)
+      assert.equal(r.readMemory(r.memoryScope(...ids.with(i, "changed"))), "");
+    assert.notEqual(key, r.memoryScope("a", "b:u", "c", "agent"));
+    r.saveMemory(key, "");
+    assert.equal(map.size, 0);
+  } finally {
+    if (original) Object.defineProperty(globalThis, "localStorage", original);
+    else delete globalThis.localStorage;
+  }
+});

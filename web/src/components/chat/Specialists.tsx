@@ -2,10 +2,12 @@ import { messagePath } from "#/lib/links";
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Button, Problem } from "#/components/ui";
+import { ReviewMemory } from "./ReviewMemory";
 import { ReviewLibrary } from "./ReviewLibrary";
 import {
   candidates,
   evidence,
+  memoryScope,
   assignment,
   citations,
   type Reference,
@@ -71,7 +73,7 @@ export function ReviewDialog({
 }) {
   const [source] = useState(initial);
   const dialog = useRef<HTMLDialogElement>(null);
-  const [chosen, select] = useState<string[]>([]);
+  const [chosen, setAgents] = useState<string[]>([]);
   const [question, edit] = useState(seed);
   const [template, pick] = useState<Reference>();
   const [values, fill] = useState<Record<string, string>>({});
@@ -112,11 +114,26 @@ export function ReviewDialog({
   const context = evidence(selected, state.people, doc);
   const valid = () =>
     current() && selected.every((m) => reviewable(chat.get(), m));
+  const [note, remember] = useState("");
+  const scope =
+    mode === "Ask" && chosen.length === 1 && state.me === owner && owner
+      ? memoryScope(chat.workspaceId, owner, source.channel_id, chosen[0])
+      : "";
+  function select(ids: string[]) {
+    remember("");
+    setAgents(ids);
+  }
   const prompts = chosen.map((id, i) => ({
     id,
     text: promptFor(
       assignment(mode, i, instruction),
-      [summary ? "" : question.trim(), context].filter(Boolean).join("\n\n"),
+      [
+        summary ? "" : question.trim(),
+        context,
+        scope && note ? "My preference: " + note : "",
+      ]
+        .filter(Boolean)
+        .join("\n\n"),
       batch,
       summary,
     ),
@@ -314,6 +331,19 @@ export function ReviewDialog({
               );
             })}
           </div>
+          {scope && (
+            <ReviewMemory
+              key={scope}
+              scope={scope}
+              agent={state.people[chosen[0]]?.name ?? "agent"}
+              channel={
+                state.channels.find((c) => c.id === source.channel_id)?.name ??
+                ""
+              }
+              value={note}
+              include={remember}
+            />
+          )}
           {prompts.length > 0 && (
             <details className="space-y-2">
               <summary className="cursor-pointer text-blue">
